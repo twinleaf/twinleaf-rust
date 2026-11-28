@@ -11,9 +11,9 @@
 //! these types are the `--help` text.
 
 use crate::figure::{self, Format};
-use crate::lang::{self, check::format_rate, diag, Analysis, Severity};
+use crate::lang::{self, check::format_rate, diag, Analysis, Severity, Streams};
 use crate::library::Library;
-use crate::run::{run_log, RunError, RunOptions};
+use crate::run::{log_streams, run_log, RunError, RunOptions};
 use crate::serve::{MountSpec, ServeError, ServeOptions, Server};
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap::{Command, ValueHint};
@@ -62,6 +62,10 @@ pub struct CheckCli {
     /// The spec to check
     #[arg(value_hint = ValueHint::FilePath)]
     pub spec: String,
+
+    /// A recording to check it against. Its streams give each source the rate, channels and units the source does not state
+    #[arg(long, value_name = "RECORDING", value_hint = ValueHint::FilePath)]
+    pub log: Option<PathBuf>,
 }
 
 /// The arguments of `graph`. Exactly one of the forms is asked for.
@@ -71,6 +75,10 @@ pub struct GraphCli {
     /// The spec to draw
     #[arg(value_hint = ValueHint::FilePath)]
     pub spec: String,
+
+    /// A recording to check it against. Its streams give each source the rate, channels and units the source does not state
+    #[arg(long, value_name = "RECORDING", value_hint = ValueHint::FilePath)]
+    pub log: Option<PathBuf>,
 
     /// Print the graph in Graphviz DOT
     #[arg(long, group = "form")]
@@ -259,7 +267,10 @@ pub fn execute(library: &Library, cli: DspCli, console: &mut Console<'_>) -> u8 
             let Some(spec) = Spec::read(library, &check.spec, console) else {
                 return USAGE_ERROR;
             };
-            let Some(analysis) = spec.check(library, console) else {
+            let Ok(streams) = streams_of(library, check.log.as_deref(), console) else {
+                return USAGE_ERROR;
+            };
+            let Some(analysis) = spec.check(library, streams.as_ref(), console) else {
                 return FAILED;
             };
             let _ = write!(console.out, "{}", summary(&spec.name, &analysis));
@@ -317,11 +328,16 @@ impl Spec {
         }
     }
 
-    /// Checks the spec and writes its diagnostics. Returns the analysis if
-    /// it has no errors.
-    fn check(&self, library: &Library, console: &mut Console<'_>) -> Option<Analysis> {
+    /// Checks the spec, against `streams` where there are any to ask, and
+    /// writes its diagnostics. Returns the analysis if it has no errors.
+    fn check(
+        &self,
+        library: &Library,
+        streams: Option<&Streams>,
+        console: &mut Console<'_>,
+    ) -> Option<Analysis> {
         let name = &self.name;
-        let analysis = lang::analyze_with(&self.source, library);
+        let analysis = lang::analyze_in(&self.source, library, streams);
         if !analysis.diagnostics.is_empty() {
             say!(
                 console.err,
@@ -369,12 +385,39 @@ impl Spec {
     }
 }
 
+/// The streams of the recording a spec is to be checked against, if one was
+/// named. A recording that cannot be read is said, and is an error.
+fn streams_of(
+    library: &Library,
+    log: Option<&Path>,
+    console: &mut Console<'_>,
+) -> Result<Option<Streams>, ()> {
+    let Some(log) = log else {
+        return Ok(None);
+    };
+    match log_streams(log) {
+        Ok(streams) => Ok(Some(streams)),
+        Err(error) => {
+            say!(
+                console.err,
+                "{}: cannot read {}: {error}",
+                library.command(),
+                log.display()
+            );
+            Err(())
+        }
+    }
+}
+
 /// Writes a spec's graph in the form asked for.
 fn draw(library: &Library, graph: &GraphCli, console: &mut Console<'_>) -> u8 {
     let Some(spec) = Spec::read(library, &graph.spec, console) else {
         return USAGE_ERROR;
     };
-    let Some(analysis) = spec.check(library, console) else {
+    let Ok(streams) = streams_of(library, graph.log.as_deref(), console) else {
+        return USAGE_ERROR;
+    };
+    let Some(analysis) = spec.check(library, streams.as_ref(), console) else {
         return FAILED;
     };
     let program = &analysis.program;
@@ -529,7 +572,11 @@ fn over_log(library: &Library, run: &RunCli, console: &mut Console<'_>) -> u8 {
     let Some(spec) = Spec::read(library, &run.spec, console) else {
         return USAGE_ERROR;
     };
-    let Some(analysis) = spec.check(library, console) else {
+    // The recording says what its streams are, so a source need not.
+    let Ok(streams) = streams_of(library, Some(&run.log), console) else {
+        return USAGE_ERROR;
+    };
+    let Some(analysis) = spec.check(library, streams.as_ref(), console) else {
         return FAILED;
     };
     let recording = match run_log(&analysis.program, &run.log, &run.options(library)) {

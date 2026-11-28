@@ -11,13 +11,14 @@
 //! Offsets here count UTF-16 code units, as a text view does, and not the
 //! bytes the rest of the language counts.
 
-use super::builtins::{ArgKind, Builtin, Signals, BUILTINS};
-use super::check::{Op, Program};
+use super::builtins::{self, ArgKind, Builtin, Rule, Signals, BUILTINS};
+use super::check::{format_rate, Op, Program};
 use super::diag::{self, Diagnostic, NoteKind, Severity};
 use super::dot::{arguments, scalar};
 use super::lexer::split_number;
+use super::streams::{Stream, Streams};
 use super::syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
-use super::{analyze_with, ast, Span};
+use super::{analyze_in, ast, Span};
 use crate::library::Library;
 use crate::lower::{RUNNABLE, WHOLE_RUN};
 
@@ -42,6 +43,11 @@ pub struct Outline {
     /// The graph, each node after the nodes that feed it.
     pub nodes: Vec<Shape>,
     pub params: Vec<Knob>,
+    /// The streams there are to read, each with the text that makes it a
+    /// source. Empty where there is no device to ask.
+    pub streams: Vec<Readable>,
+    /// Every function the text may call.
+    pub functions: Vec<Callable>,
 }
 
 /// A stretch of text and what kind of thing is written there.
@@ -125,6 +131,12 @@ pub struct Shape {
     /// The stages that may be piped on there, each as it would be written
     /// for a signal at this rate.
     pub stages: Vec<Stage>,
+    /// Where an output that starts from this node goes. Only a source has
+    /// one, since nothing is piped onto a source where it is defined.
+    pub start: Option<usize>,
+    /// The outputs that may be started there. Each is a whole definition,
+    /// which pipes one stage onto the source, with its line breaks.
+    pub starts: Vec<Stage>,
 }
 
 /// A stage to pipe on, written out.
@@ -134,6 +146,63 @@ pub struct Stage {
     pub function: &'static str,
     /// What to insert, the pipe included, such as ` | lowpass(50 Hz)`.
     pub text: String,
+}
+
+/// A stream there is to read, with the definitions that make it a source.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Readable {
+    /// How a source names it. That is its name, or its path where several
+    /// sensors have a stream of that name.
+    pub stream: String,
+    /// Where its sensor is in the tree, such as `/0`.
+    pub route: String,
+    /// It in words, such as `500 Hz · 2 ch · V`.
+    pub signal: String,
+    /// The definition that reads every column of it.
+    pub all: Insert,
+    /// Its columns, in its own order.
+    pub columns: Vec<ReadableColumn>,
+}
+
+/// One column of a stream, with the definition that reads it alone.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ReadableColumn {
+    pub name: String,
+    /// Empty where the sensor gives none.
+    pub unit: String,
+    pub one: Insert,
+}
+
+/// Text to put into the spec, which defines something on a line of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Insert {
+    /// Where it goes.
+    pub at: usize,
+    /// What goes there, with the line breaks that set it apart.
+    pub text: String,
+    /// The name it defines, where that stands once the text is in. This
+    /// is what to select, so that it can be typed over.
+    pub name: Range,
+}
+
+/// A function the text may call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Callable {
+    pub name: &'static str,
+    /// How a call is written, defaults included.
+    pub usage: &'static str,
+    /// What it gives, in a few words. Empty where nothing says.
+    pub gives: &'static str,
+    /// Whether it is piped onto one signal. The rest join several signals,
+    /// and are written by hand.
+    pub piped: bool,
+    /// Whether a graph that is running can run it. Some need a whole
+    /// recording, and some have no signal processing behind them yet.
+    pub live: bool,
 }
 
 /// A param, and where its value is written.
@@ -153,12 +222,20 @@ pub struct Knob {
     pub digits: Range,
 }
 
-/// Reads `source` and says what an editor needs to know about it.
+/// Reads `source` and says what an editor needs to know about it. No device
+/// is there to ask, so each source states its own rate and channels.
 pub fn outline(source: &str) -> Outline {
+    outline_in(source, None)
+}
+
+/// Reads `source` against the streams there are to read, and says what an
+/// editor needs to know about it. A source takes from its stream whatever
+/// it does not state, so that `source a = field` is enough.
+pub fn outline_in(source: &str, streams: Option<&Streams>) -> Outline {
     // The text may be bound for a graph with functions of its own. One
     // that is not known here is drawn as passing its input on and remarked
     // on, and the graph that runs the text has the last word.
-    let analysis = analyze_with(source, &Library::standard().trusting());
+    let analysis = analyze_in(source, &Library::standard().trusting(), streams);
     let offsets = Offsets::new(source);
     let params: Vec<&str> = analysis
         .program
@@ -183,6 +260,19 @@ pub fn outline(source: &str) -> Outline {
             .map(|diagnostic| problem(diagnostic, source, &offsets))
             .collect(),
         nodes: shapes(&analysis.program, &analysis.syntax, source, &offsets),
+        streams: streams.map_or_else(Vec::new, |streams| {
+            readables(streams, &analysis.syntax, source, &offsets)
+        }),
+        functions: BUILTINS
+            .iter()
+            .map(|builtin| Callable {
+                name: builtin.name,
+                usage: builtin.usage,
+                gives: builtins::summary(builtin.name),
+                piped: builtin.signals == Signals::One && builtin.named_signal.is_none(),
+                live: RUNNABLE.contains(&builtin.name) && !WHOLE_RUN.contains(&builtin.name),
+            })
+            .collect(),
         params: analysis
             .program
             .params
@@ -252,7 +342,7 @@ fn mark(node: &SyntaxNode, source: &str, params: &[&str], out: &mut Vec<(Span, &
     use SyntaxKind::*;
     // Everything in a path or a unit is the path or the unit.
     let whole = match node.kind {
-        Path => Some("path"),
+        Path | StreamName => Some("path"),
         Unit => Some("unit"),
         _ => None,
     };
@@ -441,6 +531,20 @@ fn shapes(program: &Program, root: &SyntaxNode, source: &str, offsets: &Offsets)
         let channels = &program.nodes[node].ty.channels;
         channels.iter().map(|c| c.name.clone()).collect()
     };
+    let one_unit = |node: usize| -> bool {
+        let channels = &program.nodes[node].ty.channels;
+        let first = channels.get(0).map(|channel| &channel.unit);
+        channels.iter().all(|channel| Some(&channel.unit) == first)
+    };
+
+    // An output started from a source goes at the end of the text, a line
+    // clear of what is there.
+    let taken = taken_names(&file);
+    let gap = match source {
+        text if text.is_empty() || text.ends_with("\n\n") => "",
+        text if text.ends_with('\n') => "\n",
+        _ => "\n\n",
+    };
 
     let mut shapes = Vec::with_capacity(program.nodes.len() + program.outputs.len());
     for (index, node) in program.nodes.iter().enumerate() {
@@ -485,6 +589,21 @@ fn shapes(program: &Program, root: &SyntaxNode, source: &str, offsets: &Offsets)
             Op::Source { source } => Some(program.sources[*source].name.clone()),
             _ => names[index].take(),
         };
+        // Each named for what it is, as `field_lowpass`, since the name is
+        // what its stream is called.
+        let starts: Vec<Stage> = match (&node.op, &name) {
+            (Op::Source { .. }, Some(from)) => stages(rate, one_unit(index))
+                .into_iter()
+                .map(|stage| {
+                    let made = free_name(&format!("{from}_{}", stage.function), &taken);
+                    Stage {
+                        function: stage.function,
+                        text: format!("{gap}out {made} = {from}{}\n", stage.text),
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         shapes.push(Shape {
             id: format!("n{index}"),
             kind,
@@ -505,9 +624,11 @@ fn shapes(program: &Program, root: &SyntaxNode, source: &str, offsets: &Offsets)
             remove: place.remove.map(|span| offsets.range(span)),
             append: place.append.map(|offset| offsets.at(offset)),
             stages: match place.append {
-                Some(_) => stages(rate),
+                Some(_) => stages(rate, one_unit(index)),
                 None => Vec::new(),
             },
+            start: (!starts.is_empty()).then(|| offsets.at(source.len())),
+            starts,
         });
     }
     for (index, output) in program.outputs.iter().enumerate() {
@@ -538,17 +659,199 @@ fn shapes(program: &Program, root: &SyntaxNode, source: &str, offsets: &Offsets)
             remove: None,
             append: append.map(|offset| offsets.at(offset)),
             stages: match append {
-                Some(_) => stages(rate),
+                Some(_) => stages(rate, one_unit(output.node)),
                 None => Vec::new(),
             },
+            start: None,
+            starts: Vec::new(),
         });
     }
     shapes
 }
 
+/// The streams there are to read, each with the definitions that would make
+/// it a source of this text.
+fn readables(
+    streams: &Streams,
+    root: &SyntaxNode,
+    source: &str,
+    offsets: &Offsets,
+) -> Vec<Readable> {
+    let file = ast::lower(root, source);
+    // A new source goes under the last one there is, on a line of its own.
+    // Where there is none it goes ahead of the first definition, and in a
+    // text with no definitions at its end.
+    let last_source = file
+        .items
+        .iter()
+        .filter(|item| matches!(item, ast::Item::Source(_)))
+        .map(|item| item.span().end)
+        .next_back();
+    let (at, before, after) = match (last_source, file.items.first()) {
+        (Some(end), _) => {
+            // After whatever else is on its line, such as a comment.
+            let line_end = source[end..].find('\n').map_or(source.len(), |at| end + at);
+            (line_end, "\n", "")
+        }
+        (None, Some(first)) => (first.span().start, "", "\n\n"),
+        (None, None) => {
+            let fresh = source.is_empty() || source.ends_with('\n');
+            (source.len(), if fresh { "" } else { "\n" }, "\n")
+        }
+    };
+    let taken = taken_names(&file);
+    let insert = |wanted: &str, reference: &str| {
+        let name = free_name(wanted, &taken);
+        let lead = format!("{before}source ");
+        let start = offsets.at(at) + lead.encode_utf16().count();
+        Insert {
+            at: offsets.at(at),
+            text: format!("{lead}{name} = {reference}{after}"),
+            name: Range {
+                start,
+                end: start + name.encode_utf16().count(),
+            },
+        }
+    };
+
+    streams
+        .iter()
+        .filter_map(|stream| {
+            // By its name where that says which stream, and by its path
+            // where it does not, or where the name cannot be written bare.
+            let bare = streams.named(&stream.name).len() == 1 && is_name(&stream.name);
+            let path = stream.path();
+            if !bare && !fits_a_path(&stream.name) {
+                return None;
+            }
+            let named = if bare { &stream.name } else { &path };
+            let columns: Vec<ReadableColumn> = stream
+                .columns
+                .iter()
+                .filter_map(|column| {
+                    let dotted = bare && column.name.split('.').all(is_name);
+                    let reference = if dotted {
+                        format!("{named}.{}", column.name)
+                    } else if fits_a_path(&stream.name) && fits_a_path(&column.name) {
+                        format!("{path}/{}", column.name)
+                    } else {
+                        return None;
+                    };
+                    // Called for the last part of its name, as `x` of
+                    // `sync.vco.x`.
+                    let wanted = column.name.rsplit('.').next().unwrap_or(&column.name);
+                    Some(ReadableColumn {
+                        name: column.name.clone(),
+                        unit: column.unit.clone(),
+                        one: insert(wanted, &reference),
+                    })
+                })
+                .collect();
+            Some(Readable {
+                stream: named.clone(),
+                route: route_of(stream),
+                signal: in_words(stream),
+                all: insert(&stream.name, named),
+                columns,
+            })
+        })
+        .collect()
+}
+
+/// The names a new definition may not take, which are those the text
+/// defines, those of the functions, and the words the language keeps.
+fn taken_names(file: &ast::File) -> Vec<&str> {
+    file.items
+        .iter()
+        .filter_map(|item| item.name().map(|name| name.text.as_str()))
+        .chain(BUILTINS.iter().map(|builtin| builtin.name))
+        .chain(KEYWORDS.iter().copied())
+        .collect()
+}
+
+/// The words a name cannot be, because each begins or joins something.
+const KEYWORDS: [&str; 6] = ["source", "param", "let", "out", "fn", "in"];
+
+/// Whether `text` can be written as a name.
+fn is_name(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && characters.all(|c| c.is_alphanumeric() || c == '_')
+        && !KEYWORDS.contains(&text)
+}
+
+/// Whether `text` can be written as one part of a stream path.
+fn fits_a_path(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !text.split(['.', '-']).any(|part| part == "in")
+}
+
+/// A name like `wanted` that nothing in `taken` has. What cannot be in a
+/// name is written `_`, and a number is counted up from 2 until it is free.
+fn free_name(wanted: &str, taken: &[&str]) -> String {
+    let mut base: String = wanted
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !base
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+    {
+        base.insert(0, '_');
+    }
+    let mut name = base.clone();
+    let mut count = 2;
+    while taken.contains(&name.as_str()) {
+        name = format!("{base}{count}");
+        count += 1;
+    }
+    name
+}
+
+/// Where a stream's sensor is in the tree, such as `/0`, or `/` at the root.
+fn route_of(stream: &Stream) -> String {
+    if stream.route.is_empty() {
+        return "/".to_owned();
+    }
+    stream.route.iter().map(|hop| format!("/{hop}")).collect()
+}
+
+/// A stream in words, such as `500 Hz · 2 ch · V`. The unit is left out
+/// where its columns do not share one.
+fn in_words(stream: &Stream) -> String {
+    let mut text = format!("{} · {} ch", format_rate(stream.rate), stream.columns.len());
+    if let Some(first) = stream
+        .columns
+        .first()
+        .filter(|first| !first.unit.is_empty())
+    {
+        if stream
+            .columns
+            .iter()
+            .all(|column| column.unit == first.unit)
+        {
+            text.push_str(&format!(" · {}", first.unit));
+        }
+    }
+    text
+}
+
 /// The stages that can be piped onto a signal at `rate`, each written with
-/// arguments that suit it.
-fn stages(rate: f64) -> Vec<Stage> {
+/// arguments that suit it. `one_unit` is whether the signal's channels share
+/// a unit, which is what a length of them needs.
+fn stages(rate: f64, one_unit: bool) -> Vec<Stage> {
     BUILTINS
         .iter()
         .filter(|builtin| {
@@ -558,6 +861,7 @@ fn stages(rate: f64) -> Vec<Stage> {
                 // An editor edits a graph that is running, which cannot
                 // run what needs a whole recording.
                 && !WHOLE_RUN.contains(&builtin.name)
+                && (one_unit || builtin.rule != Rule::Magnitude)
         })
         .map(|builtin| Stage {
             function: builtin.name,

@@ -51,13 +51,25 @@ impl Item {
     }
 }
 
-/// `source a = /0/field @rate(1000)`
+/// `source a = field` or `source a = /0/field @rate(1000)`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
     pub span: Span,
     pub name: Option<Ident>,
+    /// The stream, where it is written as a path.
     pub path: Option<Path>,
+    /// The stream, where it is written by its name.
+    pub stream: Option<StreamName>,
     pub attrs: Vec<Attr>,
+}
+
+/// A stream by its name as written, such as `field` or `field.x`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamName {
+    pub span: Span,
+    pub text: String,
+    /// The stream's name, and after it the parts of a column's.
+    pub parts: Vec<Ident>,
 }
 
 /// A stream path as written, such as `/0/field/x`.
@@ -272,6 +284,21 @@ impl Lower<'_> {
                     .node(SyntaxKind::Path)
                     .filter(|_| !broken)
                     .map(|path| self.path(path)),
+                stream: node
+                    .node(SyntaxKind::StreamName)
+                    .filter(|_| !broken)
+                    .map(|stream| StreamName {
+                        span: stream.span,
+                        text: stream.span.text(self.source).to_owned(),
+                        parts: stream
+                            .tokens()
+                            .filter(|token| token.kind == SyntaxKind::Ident)
+                            .map(|token| Ident {
+                                text: token.span.text(self.source).to_owned(),
+                                span: token.span,
+                            })
+                            .collect(),
+                    }),
                 attrs: node
                     .nodes()
                     .filter(|child| child.kind == SyntaxKind::Attr)

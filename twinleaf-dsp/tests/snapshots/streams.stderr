@@ -1,0 +1,38 @@
+error[E0305]: more than one device has a stream `field`
+ --> streams.tsl:1:12
+  |
+1 | source a = field
+  |            ^^^^^ which device is not said
+  |
+  = help: name the device by the stream's path: `/0/field` or `/1/field`
+
+error[E0304]: there is no stream `magnet` here
+ --> streams.tsl:2:12
+  |
+2 | source m = magnet
+  |            ^^^^^^ not a stream of any device here
+  |
+  = help: the streams here are `/0/field`, `/1/field`, `therm`
+
+error[E0420]: `/1/therm` has no column `kelvin`
+ --> streams.tsl:3:12
+  |
+3 | source k = therm.kelvin
+  |            ^^^^^^^^^^^^ not a column of this stream
+  |
+  = help: it has: t
+
+error[E0304]: there is no stream `/0/pressure` here
+ --> streams.tsl:4:12
+  |
+4 | source p = /0/pressure
+  |            ^^^^^^^^^^^ not a stream of any device here
+  |
+  = help: the streams here are `/0/field`, `/1/field`, `therm`
+
+error[E0302]: `@channels` does not apply to a single column
+ --> streams.tsl:5:20
+  |
+5 | source c = therm.t @channels(t)
+  |            ------- this names one column
+  |                    ^^^^^^^^^^^^

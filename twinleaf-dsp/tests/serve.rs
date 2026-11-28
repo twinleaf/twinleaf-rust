@@ -334,3 +334,103 @@ fn a_spec_that_does_not_fit_the_sensors_says_so_once() {
         said[0].1
     );
 }
+
+/// The spec with each source leaving its stream to say what it is.
+fn named() -> String {
+    SPEC.replace(" @rate(1000) @channels(x, y, z) @unit(nT)", "")
+        .replace(" @rate(500) @channels(x, y, z) @unit(nT)", "")
+}
+
+/// Every sample a device has sent on a connection, as a client reads them:
+/// its time, then its values.
+fn published(link: &Receiver<Packet>) -> Vec<(u64, Vec<u64>)> {
+    let mut parser = PacketParser::new(false);
+    for packet in link.try_iter() {
+        let _ = parser.push_packet(&packet);
+    }
+    let mut samples = Vec::new();
+    for batch in parser.finish() {
+        let columns: Vec<_> = batch.columns().iter().map(|c| c.to_f64()).collect();
+        for row in 0..batch.len() {
+            let time = batch.row(row).unwrap().timestamp_begin();
+            samples.push((
+                time.to_bits(),
+                columns.iter().map(|column| column[row].to_bits()).collect(),
+            ));
+        }
+    }
+    samples
+}
+
+#[test]
+fn a_spec_that_names_its_streams_is_served_as_one_that_states_them() {
+    let log = record(
+        "served-named",
+        &[
+            Sensor::new("/0", FAST, first_sensor(4000, 1.0, 0.01)),
+            Sensor::new("/1", SLOW, second_sensor(2000, 0.01)),
+        ],
+    );
+    assert!(named().contains("source a = /0/field\nsource b = /1/field\n"));
+    let mut stated = device();
+    // Nothing is known of the sensors yet, and the spec is taken all the
+    // same, with its params there to set.
+    let mut named = Device::new(named(), RunOptions::default()).unwrap();
+    assert_eq!(float(call(&mut named, "dsp.gain", &[])), 1.0);
+    let (stated_link, named_link) = (stated.attach(), named.attach());
+    for batch in batches(&log) {
+        stated.take(&batch);
+        named.take(&batch);
+    }
+    let expected = published(&stated_link);
+    assert!(expected.len() > 1500, "{}", expected.len());
+    assert_eq!(published(&named_link), expected);
+}
+
+#[test]
+fn what_the_sensors_show_to_be_wrong_is_said_once_they_are_seen() {
+    // Both sensors run at one rate, so halving the first leaves the two
+    // apart. Nothing says so until both have been seen.
+    let log = record(
+        "misfit-named",
+        &[
+            Sensor::new("/0", FAST, first_sensor(400, 1.0, 0.0)),
+            Sensor::new("/1", FAST, second_sensor(400, 0.0)),
+        ],
+    );
+    let mut device = Device::new(named(), RunOptions::default()).unwrap();
+    let link = device.attach();
+    logs(&link);
+    for batch in batches(&log) {
+        device.take(&batch);
+    }
+    // One error, which is long enough to take two messages.
+    let said = logs(&link);
+    assert!(said.iter().all(|(level, _)| *level == 1), "{said:?}");
+    let text: String = said.iter().map(|(_, text)| text.as_str()).collect();
+    assert!(
+        text.starts_with(
+            "error[E0412]: cannot align signals in different rate domains\n --> dsp.spec:8:"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("error[").count(), 1, "{text}");
+    assert!(published(&link).is_empty());
+
+    // The text that halves neither is taken, and runs.
+    let fixed = named().replace("align(a | decimate(2), b)", "align(a, b)");
+    for (index, piece) in fixed.as_bytes().chunks(100).enumerate() {
+        let at = (index * 100) as u32;
+        call(
+            &mut device,
+            "dsp.spec.write",
+            &[&at.to_le_bytes()[..], piece].concat(),
+        )
+        .unwrap();
+    }
+    call(&mut device, "dsp.spec.apply", &[]).unwrap();
+    for batch in batches(&log) {
+        device.take(&batch);
+    }
+    assert!(!published(&link).is_empty());
+}

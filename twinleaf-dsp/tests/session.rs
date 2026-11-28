@@ -1,7 +1,10 @@
 //! Changing a spec while it runs: every change is a change to its text.
 
-use twinleaf_dsp::run::RunOptions;
+use twinleaf_dsp::run::{Emitted, RunError, RunOptions};
 use twinleaf_dsp::session::{Session, SetError};
+
+mod common;
+use common::*;
 
 const SPEC: &str = "\
 # A filter with three knobs.
@@ -88,4 +91,201 @@ fn a_spec_that_does_not_check_is_not_taken() {
     session.set_param("line", 70.0).unwrap();
     assert_eq!(session.waiting_for(), ["/0/field"]);
     assert!(!session.is_running());
+}
+
+/// A gradiometer whose sources say everything of their streams.
+const STATED: &str = "\
+source a = /0/field @rate(1000) @channels(x, y, z) @unit(nT)
+source b = /1/field @rate(500) @channels(x, y, z) @unit(nT)
+param gain = 2
+let fr = align(a | decimate(2), b)
+out gradient = (fr.a - fr.b) * gain
+";
+
+/// The same, with each source leaving its stream to say it.
+const NAMED: &str = "\
+source a = /0/field
+source b = /1/field
+param gain = 2
+let fr = align(a | decimate(2), b)
+out gradient = (fr.a - fr.b) * gain
+";
+
+fn two_sensors(name: &str) -> Vec<twinleaf::data::SampleBatch> {
+    batches(&record(
+        name,
+        &[
+            Sensor::new("/0", FAST, first_sensor(2000, 1.0, 0.01)),
+            Sensor::new("/1", SLOW, second_sensor(1000, 0.01)),
+        ],
+    ))
+}
+
+/// Everything a session makes of `batches`.
+fn run(session: &mut Session, batches: &[twinleaf::data::SampleBatch]) -> Vec<Emitted> {
+    let mut emitted = Vec::new();
+    for batch in batches {
+        session.offer(batch).unwrap();
+        session.deliver().unwrap();
+        emitted.extend(session.drain());
+    }
+    emitted
+}
+
+#[test]
+fn a_source_takes_from_its_stream_what_it_does_not_state() {
+    let batches = two_sensors("session-named");
+    let mut stated = Session::open(STATED.to_owned(), RunOptions::default(), "the device").unwrap();
+    let mut named = Session::open(NAMED.to_owned(), RunOptions::default(), "the device").unwrap();
+
+    // Nothing has been seen, so nothing can be said of the text's streams.
+    // It is taken all the same, and held.
+    assert!(named.is_held());
+    assert!(!named.is_running());
+    assert_eq!(named.waiting_for(), ["/0/field", "/1/field"]);
+    assert_eq!(named.params()[0].name, "gain");
+    assert_eq!(named.revision(), 1);
+
+    let expected = run(&mut stated, &batches);
+    let made = run(&mut named, &batches);
+    assert!(!named.is_held());
+    assert!(named.is_running());
+    assert!(named.waiting_for().is_empty());
+    // It was checked against what the sensors said, and runs as the text
+    // that states all of it runs, from the same sample on.
+    let frames: usize = made.iter().map(|emitted| emitted.block.frames).sum();
+    assert!(frames > 800, "{frames}");
+    assert_eq!(made.len(), expected.len());
+    for (made, expected) in made.iter().zip(&expected) {
+        assert_eq!(made.block.first, expected.block.first);
+        assert_eq!(made.block.data, expected.block.data);
+        assert_eq!(made.block.channels, expected.block.channels);
+    }
+    let units: Vec<&str> = made[0]
+        .block
+        .channels
+        .iter()
+        .map(|channel| channel.unit.symbol())
+        .collect();
+    assert_eq!(units, ["nT", "nT", "nT"]);
+}
+
+#[test]
+fn a_stream_that_never_appears_holds_the_text_and_says_which() {
+    let batches = two_sensors("session-missing");
+    let text = NAMED.replace("/1/field", "/1/feild");
+    let mut session = Session::open(text, RunOptions::default(), "the device").unwrap();
+    let made = run(&mut session, &batches);
+    assert!(made.is_empty());
+    assert!(session.is_held());
+    assert_eq!(session.waiting_for(), ["/1/feild"]);
+
+    // Its params are there to set while it waits, and setting one is still
+    // a change of the text.
+    session.set_param("gain", 3.0).unwrap();
+    assert!(session.source().contains("param gain = 3\n"));
+    assert!(session.is_held());
+
+    // The text that names the stream there is runs on the next batch.
+    session
+        .replace(session.source().replace("/1/feild", "/1/field"))
+        .unwrap();
+    assert!(!session.is_held());
+    let made = run(&mut session, &batches[..40]);
+    assert!(session.is_running());
+    assert!(!made.is_empty());
+}
+
+#[test]
+fn a_running_graph_refuses_a_stream_that_is_not_there() {
+    let batches = two_sensors("session-refuse");
+    let mut session = Session::open(NAMED.to_owned(), RunOptions::default(), "the device").unwrap();
+    run(&mut session, &batches[..40]);
+    assert!(session.is_running());
+    let revision = session.revision();
+
+    let refused = session
+        .replace(NAMED.replace("/1/field", "/1/aux"))
+        .unwrap_err();
+    assert_eq!(refused[0].code, Some("E0304"));
+    assert_eq!(refused[0].message, "there is no stream `/1/aux` here");
+    assert_eq!(session.source(), NAMED);
+    assert_eq!(session.revision(), revision);
+    assert!(session.is_running());
+
+    // A text that reads what is there is taken.
+    let one = "source a = /0/field/x\nout x = a * 2\n";
+    session.replace(one.to_owned()).unwrap();
+    assert_eq!(session.source(), one);
+    // Two sensors have a `field`, so its name alone does not say which.
+    let refused = session
+        .replace("source a = field.x\nout x = a * 2\n".to_owned())
+        .unwrap_err();
+    assert_eq!(refused[0].code, Some("E0305"));
+}
+
+#[test]
+fn what_is_wrong_once_a_stream_is_seen_is_said_then() {
+    let batches = two_sensors("session-wrong");
+    // Whether `a` has a channel `w` cannot be told until `a` is seen.
+    let text = "source a = /0/field\nout w = a.w\n";
+    let mut session = Session::open(text.to_owned(), RunOptions::default(), "the device").unwrap();
+    assert!(session.is_held());
+    let first = batches
+        .iter()
+        .position(|batch| batch.stream_key().route.to_string() == "/0")
+        .unwrap();
+    let Err(RunError::Spec(diagnostics)) = session.offer(&batches[first]) else {
+        panic!("a text that does not check against its stream was not refused");
+    };
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, Some("E0420"));
+    // It is said once. The text stays held until it is replaced.
+    for batch in &batches[first + 1..first + 20] {
+        session.offer(batch).unwrap();
+    }
+    assert!(session.is_held());
+    assert!(!session.is_running());
+    session
+        .replace("source a = /0/field\nout w = a.x\n".to_owned())
+        .unwrap();
+    let made = run(&mut session, &batches[first + 20..first + 30]);
+    assert!(!made.is_empty());
+}
+
+#[test]
+fn a_stream_that_changes_rate_is_followed_where_the_rate_is_not_stated() {
+    // One sensor, set to half its rate part way through.
+    let fast = batches(&record(
+        "session-fast",
+        &[Sensor::new("/0", FAST, first_sensor(400, 1.0, 0.0))],
+    ));
+    let slow = batches(&record(
+        "session-slow",
+        &[Sensor::new("/0", SLOW, first_sensor(400, 1.0, 0.0))],
+    ));
+    let text = "source a = field\nout twice = a * 2\n";
+    let mut session = Session::open(text.to_owned(), RunOptions::default(), "the device").unwrap();
+    let made = run(&mut session, &fast);
+    assert!(!made.is_empty());
+    assert_eq!(session.outputs()[0].domain.rate, f64::from(FAST));
+    let revision = session.revision();
+
+    // The text says nothing of the rate, so it is checked against the new
+    // one and carries on at it.
+    let made = run(&mut session, &slow);
+    assert!(!made.is_empty());
+    assert!(session.is_running());
+    assert_eq!(session.outputs()[0].domain.rate, f64::from(SLOW));
+    assert_eq!(session.revision(), revision + 1);
+
+    // A text that states the rate is held to it, as it always was.
+    let stated = "source a = /0/field @rate(1000) @channels(x, y, z)\nout twice = a * 2\n";
+    let mut session =
+        Session::open(stated.to_owned(), RunOptions::default(), "the device").unwrap();
+    run(&mut session, &fast);
+    let Err(RunError::Spec(diagnostics)) = session.offer(&slow[0]) else {
+        panic!("a rate other than the one stated was taken");
+    };
+    assert_eq!(diagnostics[0].code, Some("E0501"));
 }

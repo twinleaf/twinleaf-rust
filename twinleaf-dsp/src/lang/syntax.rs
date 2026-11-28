@@ -62,6 +62,8 @@ pub enum SyntaxKind {
     Range,
     /// `/0/field/x`
     Path,
+    /// `field` or `field.x`, which is a stream by its name.
+    StreamName,
     /// A number, with its sign where a declaration allows one.
     Literal,
     /// A use of a name.

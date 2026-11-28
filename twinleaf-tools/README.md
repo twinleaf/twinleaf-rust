@@ -192,6 +192,7 @@ its functions.
 
 ```sh
 tio dsp check {spec}                          # check a spec
+tio dsp check {spec} --log {file}             # against a recording's streams
 tio dsp functions                             # the functions a spec may call
 tio dsp graph {spec} --dot                    # draw it
 tio dsp run {spec} --log {file} --csv {file}  # run it over a recording

@@ -244,6 +244,28 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|builtin| builtin.name == name)
 }
 
+/// What a public function gives, in a few words, for a list of them to show
+/// beside each name. Empty for a name that is not one of them.
+pub fn summary(name: &str) -> &'static str {
+    match name {
+        "align" => "Signals of one rate on one time grid, as one signal",
+        "decimate" => "The rate lowered by a whole factor, anti-aliased",
+        "resample" => "Any other rate",
+        "notch" => "A line and its harmonics removed",
+        "bandpass" => "Butterworth band-pass",
+        "lowpass" => "Butterworth low-pass",
+        "highpass" => "Butterworth high-pass",
+        "detrend" => "The mean, a line or a parabola taken out of a whole run",
+        "magnitude" => "The length of a vector, as one channel",
+        "decorrelate" => "What a reference explains of a signal, removed",
+        "psd" => "Power spectral density, by Welch's method",
+        "rms" => "Root mean square over a sliding window",
+        "integrate" => "The integral over time",
+        "derivative" => "The slope over time",
+        _ => "",
+    }
+}
+
 /// The name in `candidates` that `name` was most likely meant to be.
 pub fn closest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     candidates
@@ -289,5 +311,13 @@ mod tests {
         // A one-letter name is not a misspelling of another.
         assert_eq!(closest("b", ["a"]), None);
         assert_eq!(distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn every_public_function_says_what_it_gives() {
+        for builtin in BUILTINS {
+            assert!(!summary(builtin.name).is_empty(), "{}", builtin.name);
+        }
+        assert_eq!(summary("nothing"), "");
     }
 }

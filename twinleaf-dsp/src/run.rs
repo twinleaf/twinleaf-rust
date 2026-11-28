@@ -11,6 +11,7 @@
 use crate::graph::{Graph, Options};
 use crate::lang::check::{format_rate, Program, Source};
 use crate::lang::diag::{code, Diagnostic};
+use crate::lang::streams::{Column, Stream, Streams};
 use crate::lang::units::UnitExpr;
 use crate::library::Library;
 use crate::lower::{lower, SourceFacts};
@@ -572,6 +573,36 @@ impl Pipeline {
         };
         Ok((feed, facts))
     }
+}
+
+/// A stream as a source may name it, from what its device says of it.
+pub fn stream_of(key: StreamKey, metadata: &StreamMetadataSnapshot) -> Stream {
+    Stream {
+        route: key.route.as_slice().to_vec(),
+        name: metadata.schema().stream().name().to_owned(),
+        rate: metadata.rate_hz(),
+        columns: metadata
+            .schema()
+            .columns()
+            .map(|column| Column {
+                name: column.name().to_owned(),
+                unit: column.units().to_owned(),
+            })
+            .collect(),
+    }
+}
+
+/// The streams of the recording at `path`, which are what a spec run over
+/// it may name. Each is as it was when the recording first had it.
+pub fn log_streams(path: &Path) -> Result<Streams, RunError> {
+    let log = LogFile::open(path)?;
+    let index = log.scan(false);
+    Ok(index
+        .summary()
+        .streams()
+        .iter()
+        .filter_map(|(key, runs)| Some(stream_of(*key, runs.first()?.metadata())))
+        .collect())
 }
 
 /// Runs `program` over the recording at `path`.

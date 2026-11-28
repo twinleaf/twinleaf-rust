@@ -21,6 +21,7 @@
 use super::ast::{self, BinaryOp, Expr};
 use super::builtins::{self, ArgKind, ArgSpec, Builtin, Rule, Signals};
 use super::diag::{code, Diagnostic};
+use super::streams::Streams;
 use super::units::{self, UnitExpr};
 use super::Span;
 use crate::library::{remembered, Library};
@@ -333,14 +334,19 @@ pub fn format_rate(rate: f64) -> String {
 }
 
 /// Checks a spec. The program is incomplete when there are errors.
+///
+/// `streams` is what there is to read, where a device or a recording has
+/// said. A source takes from its stream whatever it does not state.
 pub fn check<'a>(
     file: &'a ast::File,
     source: &'a str,
     library: &'a Library,
+    streams: Option<&'a Streams>,
 ) -> (Program, Vec<Diagnostic>) {
     let mut checker = Checker {
         source,
         library,
+        known: streams,
         program: Program {
             library: library.clone(),
             ..Program::default()
@@ -349,7 +355,7 @@ pub fn check<'a>(
         scope: HashMap::new(),
         declared: HashMap::new(),
         forward: HashSet::new(),
-        streams: HashMap::new(),
+        read: HashMap::new(),
         derived: HashMap::new(),
         item: Span::at(0),
         functions: HashMap::new(),
@@ -432,6 +438,8 @@ struct Checker<'a> {
     source: &'a str,
     /// The functions the spec may call.
     library: &'a Library,
+    /// The streams there are to read, where anything has said.
+    known: Option<&'a Streams>,
     program: Program,
     diagnostics: Vec<Diagnostic>,
     scope: HashMap<String, Binding>,
@@ -440,7 +448,7 @@ struct Checker<'a> {
     /// Names used above their definition, which is an error but still a use.
     forward: HashSet<String>,
     /// The domain of each stream a source names, and where it was given.
-    streams: HashMap<(Vec<u8>, String), (DomainId, Span)>,
+    read: HashMap<(Vec<u8>, String), (DomainId, Span)>,
     derived: HashMap<(DomainId, Derived), DomainId>,
     /// The definition being checked.
     item: Span,
@@ -894,12 +902,24 @@ impl<'a> Checker<'a> {
     }
 
     fn source_node(&mut self, item: &ast::Source, name: &ast::Ident) -> Option<usize> {
-        let written = item.path.as_ref()?;
-        let path = self.path(written)?;
+        // What the source reads, where that is written, and how.
+        let (path, written, text) = match (&item.path, &item.stream) {
+            (Some(written), _) => (self.path(written)?, written.span, written.text.as_str()),
+            (None, Some(written)) => (
+                self.named(written, name)?,
+                written.span,
+                written.text.as_str(),
+            ),
+            (None, None) => return None,
+        };
+        // What a device or a recording says of the stream, if one has.
+        let known = self
+            .known
+            .and_then(|streams| streams.get(&path.route, &path.stream));
 
         let mut rate = None;
         let mut names: Option<(Vec<String>, Span)> = None;
-        let mut unit = Unit::none();
+        let mut unit: Option<Unit> = None;
         let mut ok = true;
         for attr in &item.attrs {
             let Some(attr_name) = &attr.name else {
@@ -961,7 +981,7 @@ impl<'a> Checker<'a> {
                         _ => None,
                     };
                     match written {
-                        Some(written) if !written.is_none() => unit = written.label(),
+                        Some(written) if !written.is_none() => unit = Some(written.label()),
                         _ => {
                             self.report(malformed("@unit(nT)"));
                             ok = false;
@@ -993,19 +1013,34 @@ impl<'a> Checker<'a> {
                     *span,
                     "`@channels` does not apply to a single column",
                 )
-                .secondary(written.span, "this path names one column"),
+                .secondary(
+                    written,
+                    if item.path.is_some() {
+                        "this path names one column"
+                    } else {
+                        "this names one column"
+                    },
+                ),
             );
             return None;
         }
 
-        let needs_channels = path.column.is_none() && names.is_none();
+        // What the source does not state, its stream does.
+        let rate = rate.or(known.map(|stream| stream.rate));
+        let needs_channels = path.column.is_none() && names.is_none() && known.is_none();
         if rate.is_none() || needs_channels {
+            if self.known.is_some() {
+                // Something was asked, and it has no such stream.
+                let missing = self.no_stream(written, &path.stream_path());
+                self.report(missing);
+                return None;
+            }
             let (what, verb, them) = match (rate.is_none(), needs_channels) {
                 (true, true) => ("sample rate and channels", "are", "them"),
                 (true, false) => ("sample rate", "is", "it"),
                 _ => ("channels", "are", "them"),
             };
-            let mut example = format!("source {} = {}", name.text, written.text);
+            let mut example = format!("source {} = {text}", name.text);
             for attr in &item.attrs {
                 example.push(' ');
                 example.push_str(attr.span.text(self.source));
@@ -1019,7 +1054,7 @@ impl<'a> Checker<'a> {
             self.report(
                 Diagnostic::error(
                     code::SOURCE_TYPE_UNKNOWN,
-                    written.span,
+                    written,
                     format!("the {what} of `{}` {verb} not known", name.text),
                 )
                 .label("there is no device here to ask")
@@ -1036,14 +1071,14 @@ impl<'a> Checker<'a> {
         let rate = rate?;
 
         let stream = (path.route.clone(), path.stream.clone());
-        let domain = match self.streams.get(&stream) {
+        let domain = match self.read.get(&stream) {
             Some(&(domain, first)) => {
                 let known = self.program.domain(domain).rate;
                 if known != rate {
                     self.report(
                         Diagnostic::error(
                             code::ATTRIBUTE,
-                            written.span,
+                            written,
                             format!("`{}` is given two rates", path.stream_path()),
                         )
                         .label(format!("{} here", format_rate(rate)))
@@ -1055,21 +1090,54 @@ impl<'a> Checker<'a> {
             }
             None => {
                 let domain = self.new_domain(rate, Origin::Stream(path.stream_path()));
-                self.streams.insert(stream, (domain, written.span));
+                self.read.insert(stream, (domain, written));
                 domain
             }
         };
 
         let (listed, listed_span) = match (&path.column, names) {
-            (Some(column), _) => (vec![column.clone()], written.span),
+            (Some(column), _) => (vec![column.clone()], written),
             (None, Some(names)) => names,
-            (None, None) => return None,
+            // Every column the stream has, in the stream's own order.
+            (None, None) => (
+                known?
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect(),
+                written,
+            ),
         };
+        if let Some(stream) = known {
+            if let Some(missing) = listed.iter().find(|name| stream.column(name).is_none()) {
+                let has: Vec<&str> = stream
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect();
+                self.report(
+                    Diagnostic::error(
+                        code::NO_CHANNEL,
+                        listed_span,
+                        format!("`{}` has no column `{missing}`", stream.path()),
+                    )
+                    .label("not a column of this stream")
+                    .help(format!("it has: {}", has.join(", "))),
+                );
+                return None;
+            }
+        }
+        // A unit written on the source is the unit. Otherwise each channel
+        // has the unit its column is in.
         let channels = listed
             .into_iter()
             .map(|name| Channel {
+                unit: unit.clone().unwrap_or_else(|| {
+                    known
+                        .and_then(|stream| stream.column(&name))
+                        .map_or_else(Unit::none, |column| column.label())
+                }),
                 name,
-                unit: unit.clone(),
             })
             .collect();
         let channels = match ChannelSet::new(channels) {
@@ -1098,6 +1166,108 @@ impl<'a> Checker<'a> {
             span: item.span,
         });
         Some(node)
+    }
+
+    /// A stream written by its name, such as `field` or `field.x`. Which
+    /// device has it is looked up in the streams there are.
+    fn named(&mut self, written: &ast::StreamName, name: &ast::Ident) -> Option<StreamPath> {
+        let (stream, rest) = written.parts.split_first()?;
+        let column = (!rest.is_empty()).then(|| {
+            rest.iter()
+                .map(|part| part.text.as_str())
+                .collect::<Vec<_>>()
+                .join(".")
+        });
+        let Some(streams) = self.known else {
+            let (what, example) = match &column {
+                Some(column) => (
+                    "sample rate",
+                    format!("/0/{}/{column} @rate(1000)", stream.text),
+                ),
+                None => (
+                    "sample rate and channels",
+                    format!("/0/{} @rate(1000) @channels(x, y, z)", stream.text),
+                ),
+            };
+            let (verb, them) = if column.is_some() {
+                ("is", "it")
+            } else {
+                ("are", "them")
+            };
+            self.report(
+                Diagnostic::error(
+                    code::SOURCE_TYPE_UNKNOWN,
+                    written.span,
+                    format!("the {what} of `{}` {verb} not known", name.text),
+                )
+                .label("there is no device here to ask")
+                .help(format!(
+                    "check the spec over a recording of the stream, with `{} check --log`,\n\
+                     or write its path and state {them}, for example:\n  source {} = {example}",
+                    self.library.command(),
+                    name.text
+                ))
+                .note(
+                    "a source named for its stream takes its rate, channels and units\n\
+                     from the device or the recording that has the stream",
+                ),
+            );
+            return None;
+        };
+        match streams.named(&stream.text).as_slice() {
+            [one] => Some(StreamPath {
+                route: one.route.clone(),
+                stream: one.name.clone(),
+                column,
+            }),
+            [] => {
+                let missing = self.no_stream(stream.span, &stream.text);
+                self.report(missing);
+                None
+            }
+            several => {
+                let paths: Vec<String> = several
+                    .iter()
+                    .map(|stream| format!("`{}`", stream.path()))
+                    .collect();
+                self.report(
+                    Diagnostic::error(
+                        code::AMBIGUOUS_STREAM,
+                        stream.span,
+                        format!("more than one device has a stream `{}`", stream.text),
+                    )
+                    .label("which device is not said")
+                    .help(format!(
+                        "name the device by the stream's path: {}",
+                        paths.join(" or ")
+                    )),
+                );
+                None
+            }
+        }
+    }
+
+    /// What to say of a stream that none of the devices asked has.
+    fn no_stream(&self, span: Span, wanted: &str) -> Diagnostic {
+        let here: Vec<String> = self
+            .known
+            .map(Streams::names)
+            .unwrap_or_default()
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect();
+        let missing = Diagnostic::error(
+            code::NO_STREAM,
+            span,
+            format!("there is no stream `{wanted}` here"),
+        );
+        if here.is_empty() {
+            missing.label("no stream has been seen yet")
+        } else {
+            missing
+                .label("not a stream of any device here")
+                .help(format!("the streams here are {}", here.join(", ")))
+        }
     }
 
     fn path(&mut self, written: &ast::Path) -> Option<StreamPath> {
@@ -1520,10 +1690,19 @@ impl<'a> Checker<'a> {
                     format!("the sample rate and channels of `{}` are not known", written.text),
                 )
                 .label("no source names this stream")
-                .help(format!(
-                    "declare it first, for example:\n  source s = {} @rate(1000) @channels(x, y, z)",
-                    path.stream_path()
-                )),
+                .help(
+                    if self
+                        .known
+                        .is_some_and(|streams| streams.get(&path.route, &path.stream).is_some())
+                    {
+                        format!("declare it first:\n  source s = {}", path.stream_path())
+                    } else {
+                        format!(
+                            "declare it first, for example:\n  source s = {} @rate(1000) @channels(x, y, z)",
+                            path.stream_path()
+                        )
+                    },
+                ),
             );
             return Value::Poison;
         };

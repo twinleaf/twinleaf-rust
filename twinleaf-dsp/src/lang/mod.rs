@@ -17,6 +17,7 @@ pub mod dot;
 pub mod lexer;
 pub mod outline;
 pub mod parser;
+pub mod streams;
 pub mod syntax;
 pub mod typst;
 pub mod units;
@@ -24,6 +25,7 @@ pub mod units;
 pub use crate::library::Library;
 pub use check::Program;
 pub use diag::{Diagnostic, Severity};
+pub use streams::Streams;
 
 /// A byte range in the source text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,11 +79,20 @@ pub fn analyze(source: &str) -> Analysis {
     analyze_with(source, &Library::standard())
 }
 
-/// Parses and checks a spec that may call any function in `library`.
+/// Parses and checks a spec that may call any function in `library`. No
+/// device is there to ask, so each source states its own rate and channels.
 pub fn analyze_with(source: &str, library: &Library) -> Analysis {
+    analyze_in(source, library, None)
+}
+
+/// Parses and checks a spec against the streams there are to read. A source
+/// takes from its stream whatever it does not state, so that
+/// `source a = field` is enough. With no streams given, there is no device
+/// to ask.
+pub fn analyze_in(source: &str, library: &Library, streams: Option<&Streams>) -> Analysis {
     let parse = parser::parse(source);
     let file = ast::lower(&parse.root, source);
-    let (program, checked) = check::check(&file, source, library);
+    let (program, checked) = check::check(&file, source, library, streams);
     let mut diagnostics = parse.diagnostics;
     diagnostics.extend(checked);
     diagnostics.sort_by_key(|d| d.span.start);

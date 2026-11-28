@@ -20,6 +20,8 @@ pub mod code {
     pub const SOURCE_TYPE_UNKNOWN: &str = "E0301";
     pub const ATTRIBUTE: &str = "E0302";
     pub const PARAM: &str = "E0303";
+    pub const NO_STREAM: &str = "E0304";
+    pub const AMBIGUOUS_STREAM: &str = "E0305";
 
     pub const WRONG_KIND: &str = "E0401";
     pub const ARGUMENTS: &str = "E0402";
@@ -58,6 +60,11 @@ pub mod code {
         ),
         (ATTRIBUTE, "an attribute is unknown or malformed"),
         (PARAM, "a param's value, unit and range disagree"),
+        (NO_STREAM, "a source names a stream that is not there"),
+        (
+            AMBIGUOUS_STREAM,
+            "a source names a stream that several devices have",
+        ),
         (
             WRONG_KIND,
             "a signal where a number belongs, or the reverse",

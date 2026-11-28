@@ -50,6 +50,30 @@ text when it does not hold:
 Each diagnostic has a code, a place in the text, and where it can a
 suggestion.
 
+## Sources
+
+A source names a stream, and the sensor that has the stream says the rest:
+its rate, its columns and the unit of each.
+
+```text
+source a = field          # every column of the stream `field`
+source x = field.x        # one column of it
+source b = /1/field       # the `field` of the sensor at /1
+source y = /1/field/y     # and one column of that
+```
+
+A name alone is enough while one sensor has a stream of that name. Where two
+do, the path says which, and the checker asks for it. A served graph learns
+its sensors' streams as their first samples arrive, and a recording has its
+own, so `serve` and `run` need nothing more than the name.
+
+What a source does state stands, and its stream says only the rest:
+`@channels(z, x)` takes some of the columns, in that order, `@unit(pT)` calls
+them something else, and `@rate(1000)` holds the stream to a rate. A source
+that states its rate and its channels needs no sensor at all, which is how the
+spec above checks on its own. `check` and `graph` are otherwise given a
+recording to ask, with `--log`.
+
 ## Functions
 
 | Function | What it gives |
@@ -78,6 +102,7 @@ can say anything. They work over a recording and are refused by a live graph.
 
 ```sh
 tio dsp check gradiometer.tsl       # check a spec, and say what it will publish
+tio dsp check spec.tsl --log session.tio   # with a recording's streams to ask
 tio dsp graph gradiometer.tsl --dot # draw it
 tio dsp run gradiometer.tsl --log session.tio --csv gradient.csv
 tio dsp serve gradiometer.tsl --mount tcp://sensor-a.local --mount serial:///dev/ttyACM0 --port 7900
@@ -106,6 +131,9 @@ What the device at `/255` has:
 
 A text that does not check is refused and the one that was running carries on.
 When a new text is taken, the stages the change did not reach keep their state.
+A text that names a stream no sensor has shown yet is held until one does, and
+runs from then. Once a graph is running, such a text is refused instead, since
+the streams are known by then and it is not one of them.
 
 ## Figures
 

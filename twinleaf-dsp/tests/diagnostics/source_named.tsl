@@ -1,0 +1,5 @@
+# Sources named for their streams, checked where there is no device to ask.
+source a = aux.triangle
+source b = aux
+out one = a
+out all = b

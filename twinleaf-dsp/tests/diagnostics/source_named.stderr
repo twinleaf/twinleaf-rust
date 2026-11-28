@@ -1,0 +1,23 @@
+error[E0301]: the sample rate of `a` is not known
+ --> source_named.tsl:2:12
+  |
+2 | source a = aux.triangle
+  |            ^^^^^^^^^^^^ there is no device here to ask
+  |
+  = help: check the spec over a recording of the stream, with `tio dsp check --log`,
+          or write its path and state it, for example:
+            source a = /0/aux/triangle @rate(1000)
+  = note: a source named for its stream takes its rate, channels and units
+          from the device or the recording that has the stream
+
+error[E0301]: the sample rate and channels of `b` are not known
+ --> source_named.tsl:3:12
+  |
+3 | source b = aux
+  |            ^^^ there is no device here to ask
+  |
+  = help: check the spec over a recording of the stream, with `tio dsp check --log`,
+          or write its path and state them, for example:
+            source b = /0/aux @rate(1000) @channels(x, y, z)
+  = note: a source named for its stream takes its rate, channels and units
+          from the device or the recording that has the stream

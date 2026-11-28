@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! file     := item*
-//! item     := "source" name "=" path attr*
+//! item     := "source" name "=" (path | stream) attr*
 //!           | "param" name (":" unit)? "=" literal range?
 //!           | "let" name "=" expr
 //!           | "out" name (":" unit)? "=" expr
@@ -22,6 +22,7 @@
 //! call     := name "(" (arg ("," arg)*)? ")"
 //! arg      := (name "=")? expr
 //! path     := ("/" segment)+        no spaces; a segment may contain dots
+//! stream   := name ("." name)*      a stream by its name, and a column of it
 //! ```
 //!
 //! A pipe binds looser than arithmetic, so `a - b | f()` filters the
@@ -349,13 +350,26 @@ impl Parser<'_> {
     fn source(&mut self) -> Parsed {
         self.expect(Ident, "a name for the source")?;
         self.expect(Eq, "`=`")?;
-        if !self.at(Slash) {
-            return Err(self.unexpected("a stream path such as `/0/field`"));
+        match self.peek() {
+            Slash => self.path()?,
+            Ident => self.stream_name()?,
+            _ => return Err(self.unexpected("a stream, such as `field` or `/0/field`")),
         }
-        self.path()?;
         while self.at(At) {
             self.attr()?;
         }
+        Ok(())
+    }
+
+    /// A stream by its name, and a column of it after a dot.
+    fn stream_name(&mut self) -> Parsed {
+        self.start(StreamName);
+        self.bump();
+        while self.at(Dot) {
+            self.bump();
+            self.expect(Ident, "a column name")?;
+        }
+        self.finish();
         Ok(())
     }
 
