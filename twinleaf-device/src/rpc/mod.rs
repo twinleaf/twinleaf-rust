@@ -7,12 +7,16 @@
 //! answered or when: [`crate::device::Device`] decides that.
 
 mod capture;
+mod facts;
 mod settings;
 mod table;
 
 pub use capture::{Capture, Selector, Status};
+pub use facts::{
+    describe, Confirm, Edge, End, Facts, GroupFacts, Groups, Named, Range, Relation, Role,
+};
 pub use settings::{finite, Atomic, Changed, Persisted, Publish, Scalar, Setting, Text};
 pub use table::{
-    hash, id, info, list, listed, match_name, name, put, read, Access, Channel, Kind, Method,
-    Reply, RpcSpec, Std, REPLY_MAX, STANDARD, UID_SIZE,
+    hash, hash_with, id, info, list, listed, match_name, name, put, read, Access, Channel, Kind,
+    Method, Reply, RpcSpec, Std, REPLY_MAX, STANDARD, UID_SIZE,
 };

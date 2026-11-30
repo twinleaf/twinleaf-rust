@@ -11,7 +11,7 @@ use core::sync::atomic::{
 
 use twinleaf_proto::rpc::RpcError;
 
-use crate::rpc::{self, put, Access, Reply, RpcSpec};
+use crate::rpc::{self, put, Access, Facts, Range, Reply, RpcSpec};
 
 /// A value a setting holds, encoded as its RPC reads and writes it.
 pub trait Scalar: Copy + PartialEq + Send + Sync + 'static {
@@ -23,10 +23,16 @@ pub trait Scalar: Copy + PartialEq + Send + Sync + 'static {
 
     /// Append the value as the RPC replies it.
     fn encode(self, out: &mut Reply) -> Result<(), RpcError>;
+
+    /// Whether `range` holds the value. A value that is no number is held by every range.
+    fn within(self, range: &Range) -> bool {
+        let _ = range;
+        true
+    }
 }
 
 macro_rules! number {
-    ($($type:ty => $variant:ident,)*) => {$(
+    ($($type:ty => $variant:ident $holds:ident $wide:ty,)*) => {$(
         impl Scalar for $type {
             const KIND: rpc::Kind = rpc::Kind::$variant(core::mem::size_of::<$type>() as u16);
 
@@ -38,18 +44,22 @@ macro_rules! number {
             fn encode(self, out: &mut Reply) -> Result<(), RpcError> {
                 put(out, &self.to_le_bytes())
             }
+
+            fn within(self, range: &Range) -> bool {
+                range.$holds(self as $wide)
+            }
         }
     )*};
 }
 
 number! {
-    u8 => Uint,
-    u16 => Uint,
-    u32 => Uint,
-    i16 => Int,
-    i32 => Int,
-    f32 => Float,
-    f64 => Float,
+    u8 => Uint holds_int i64,
+    u16 => Uint holds_int i64,
+    u32 => Uint holds_int i64,
+    i16 => Int holds_int i64,
+    i32 => Int holds_int i64,
+    f32 => Float holds_float f64,
+    f64 => Float holds_float f64,
 }
 
 /// A short string a setting holds, at most `N - 1` bytes, since the NUL that
@@ -209,6 +219,7 @@ pub struct Setting<T: Scalar> {
     access: Access,
     check: fn(T) -> Result<T, RpcError>,
     target: Option<&'static dyn Publish<T>>,
+    facts: &'static Facts,
 }
 
 impl<T: Scalar> Setting<T> {
@@ -221,12 +232,23 @@ impl<T: Scalar> Setting<T> {
             access: Access::RW,
             check: Ok,
             target: None,
+            facts: &Facts::UNSTATED,
         }
     }
 
     /// The same setting, taking only the values `check` passes.
     pub const fn checked(self, check: fn(T) -> Result<T, RpcError>) -> Self {
         Self { check, ..self }
+    }
+
+    /// The same setting, described by `facts`, taking only the values their range holds.
+    pub const fn described(self, facts: &'static Facts) -> Self {
+        Self { facts, ..self }
+    }
+
+    /// What the board states of it.
+    pub fn facts(&self) -> &'static Facts {
+        self.facts
     }
 
     /// The same setting, saved to flash and taken back from it at a boot.
@@ -295,9 +317,12 @@ impl<T: Scalar> Setting<T> {
         Ok(changed)
     }
 
-    /// Take `value` through the check, saying whether it moved.
+    /// Take `value` through the check and the range its facts state, saying whether it moved.
     pub(crate) fn put(&mut self, value: T) -> Result<Changed, RpcError> {
         let value = (self.check)(value)?;
+        if self.facts.range.is_some_and(|range| !value.within(&range)) {
+            return Err(RpcError::Range);
+        }
         if value == self.value {
             return Ok(Changed::Unchanged);
         }
@@ -307,7 +332,9 @@ impl<T: Scalar> Setting<T> {
 
     /// The table entry it answers, announced as every setting and report is.
     pub fn spec(&self) -> RpcSpec {
-        RpcSpec::prop(self.name, T::KIND, self.access).announced()
+        RpcSpec::prop(self.name, T::KIND, self.access)
+            .announced()
+            .described(self.facts)
     }
 }
 
@@ -472,6 +499,33 @@ mod tests {
         assert!(cal.spec().access.is_privileged());
         assert!(cal.spec().access.contains(Access::PERSISTENT));
         assert!(cal.spec().access.contains(Access::ANNOUNCED));
+    }
+
+    /// A described setting takes the values the range of its facts holds, its ends included,
+    /// refuses any other as out of range, a NaN too, and keeps what it held.
+    #[test]
+    fn a_described_setting_takes_only_what_its_range_holds() {
+        use crate::rpc::Role;
+        static WHOLE: Facts = Facts::new(Role::Request).range(Range::int(2, 5));
+        static REAL: Facts = Facts::new(Role::Request).range(Range::float(-1.5, 1.5));
+
+        let mut whole = Setting::new("test.whole", 3u8).described(&WHOLE);
+        for (value, taken) in [(1u8, false), (2, true), (5, true), (6, false)] {
+            assert_eq!(whole.put(value).is_ok(), taken, "{value}");
+        }
+        assert_eq!(whole.put(9), Err(RpcError::Range));
+        assert_eq!(whole.get(), 5);
+        assert_eq!(whole.spec().facts, &WHOLE);
+
+        let mut real = Setting::new("test.real", 0.0f32).described(&REAL);
+        for (value, taken) in [
+            (-1.5f32, true),
+            (1.5, true),
+            (1.6, false),
+            (f32::NAN, false),
+        ] {
+            assert_eq!(real.put(value).is_ok(), taken, "{value}");
+        }
     }
 
     #[test]

@@ -3,13 +3,16 @@
 //! An entry carries the flags word libtio firmware uses, since `rpc.hash` is a
 //! CRC over that encoding, and the wire metadata is derived from it.
 //!
-//! The table is fixed per firmware image: every entry is listed to every
-//! session, so `rpc.hash` never changes while the image runs. A privileged
-//! entry says so in its metadata, and a locked session calling it is refused.
+//! The table is fixed per firmware image. A locked session is listed its public
+//! entries and an unlocked one the privileged entries after them, so `rpc.hash`
+//! has one value for each. A privileged entry says so in its metadata, and a
+//! locked session calling it is refused.
 
 use twinleaf_proto::packet::Packet;
 use twinleaf_proto::rpc::{RpcError, RpcMetaFlags};
 use twinleaf_proto::serial::CRC32;
+
+use crate::rpc::facts::{Confirm, Facts, Named, Role};
 
 /// Bytes in `dev.uid`, an MCU's 96-bit unique id.
 pub const UID_SIZE: usize = 12;
@@ -139,6 +142,8 @@ pub struct RpcSpec {
     pub signature: &'static str,
     /// Metadata bits the flags word cannot carry, such as capture.
     pub extra_meta: u16,
+    /// What the board states of it beyond the above, which its description carries.
+    pub facts: &'static Facts,
 }
 
 impl RpcSpec {
@@ -152,6 +157,7 @@ impl RpcSpec {
             desc: "",
             signature: "",
             extra_meta: 0,
+            facts: &Facts::UNSTATED,
         }
     }
 
@@ -173,6 +179,11 @@ impl RpcSpec {
     /// The same entry with metadata bits beyond the flags word.
     pub const fn with_extra_meta(self, extra_meta: u16) -> Self {
         Self { extra_meta, ..self }
+    }
+
+    /// The same entry, described by `facts`.
+    pub const fn described(self, facts: &'static Facts) -> Self {
+        Self { facts, ..self }
     }
 
     /// The same entry, its every change announced so a host may cache it.
@@ -272,7 +283,7 @@ impl Channel {
 /// the entry carries, its [`Channel`], and the [`RpcSpec`] constructor that
 /// describes it.
 macro_rules! standard {
-    ($($variant:ident $name:literal $channel:ident $method:ident($($arg:expr),*) $(.$build:ident())*,)*) => {
+    ($($variant:ident $name:literal $channel:ident $method:ident($($arg:expr),*) $(.$build:ident())* $([$facts:expr])?,)*) => {
         /// One entry of [`STANDARD`], in the id order that is on the wire.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Std {
@@ -300,14 +311,29 @@ macro_rules! standard {
         ///
         /// A platform that does not implement a listed RPC answers
         /// [`RpcError::State`].
-        pub static STANDARD: &[RpcSpec] = &[$(RpcSpec::$method($name $(, $arg)*)$(.$build())*,)*];
+        pub static STANDARD: &[RpcSpec] =
+            &[$(RpcSpec::$method($name $(, $arg)*)$(.$build())*$(.described($facts))?,)*];
     };
 }
 
+/// An action a host asks a person about before it runs it.
+static CONFIRMED: Facts = Facts::new(Role::Action).confirm(Confirm::Always);
+/// The password, which a host asks a person about before it writes it.
+static PASSWORD: Facts = Facts::new(Role::Request).confirm(Confirm::Always);
+static SYSTIME: Facts = Facts::UNSTATED.unit("ns");
+static UPTIME: Facts = Facts::UNSTATED.unit("s");
+static LIFETIME: Facts = Facts::new(Role::Report).unit("h");
+static AUTOSTART: Facts = Facts::new(Role::Request).unit("s");
+static SYNC_DELAY: Facts = Facts::new(Role::Request).unit("ns");
+static BROADCAST_PERIOD: Facts = Facts::new(Role::Request).unit("ms");
+/// The codes of `sync.status`, each at the position of its value.
+static SYNC_STATUS: Facts =
+    Facts::new(Role::Report).names(Named::Choice(&["legacy", "free run", "holdover", "locked"]));
+
 standard! {
     Metadata "dev.metadata" Protocol std(Access::RW),
-    Systime "dev.systime" Protocol prop(Kind::Uint(8), Access::READ),
-    Reboot "dev.reboot" Action action(),
+    Systime "dev.systime" Protocol prop(Kind::Uint(8), Access::READ) [&SYSTIME],
+    Reboot "dev.reboot" Action action() [&CONFIRMED],
     Loglevel "dev.loglevel" Setting prop(Kind::Uint(1), Access::RW).announced(),
     Name "dev.name" Report prop(Kind::String, Access::READ).announced(),
     Model "dev.model" Report prop(Kind::String, Access::READ).announced(),
@@ -318,12 +344,12 @@ standard! {
     Session "dev.session" Report prop(Kind::Uint(4), Access::READ).announced(),
     Mcu "dev.mcu.model" Report prop(Kind::String, Access::READ).announced(),
     FirmwareSerial "dev.firmware.serial" Report prop(Kind::String, Access::READ).announced(),
-    ConfLoad "dev.conf.load" Action action(),
+    ConfLoad "dev.conf.load" Action action() [&CONFIRMED],
     ConfSave "dev.conf.save" Action action(),
-    ConfReset "dev.conf.reset" Action action(),
-    Uptime "dev.uptime" Protocol prop(Kind::Uint(4), Access::READ),
+    ConfReset "dev.conf.reset" Action action() [&CONFIRMED],
+    Uptime "dev.uptime" Protocol prop(Kind::Uint(4), Access::READ) [&UPTIME],
     Upload "dev.firmware.upload" Protocol std(Access::RW),
-    Upgrade "dev.firmware.upgrade" Protocol action(),
+    Upgrade "dev.firmware.upgrade" Protocol action() [&CONFIRMED],
     RpcName "rpc.name" Protocol std(Access::RW),
     RpcId "rpc.id" Protocol std(Access::RW),
     RpcInfo "rpc.info" Protocol std(Access::RW),
@@ -332,22 +358,23 @@ standard! {
     RpcMatch "rpc.match" Protocol std(Access::RW),
     RpcHash "rpc.hash" Protocol prop(Kind::Uint(4), Access::READ),
     Autostart "dev.autostart" Setting
-        prop(Kind::Uint(1), Access::RW.union(Access::PERSISTENT)).announced(),
+        prop(Kind::Uint(1), Access::RW.union(Access::PERSISTENT)).announced() [&AUTOSTART],
     Start "dev.start" Action action(),
     Stop "dev.stop" Action action(),
     Restart "dev.restart" Action action(),
     Abort "dev.firmware.abort" Protocol action(),
     SettingsVersion "settings.version" Protocol prop(Kind::Uint(4), Access::READ),
-    SyncStatus "sync.status" Report prop(Kind::Uint(1), Access::READ).announced(),
-    Lifetime "dev.lifetime" Report prop(Kind::Uint(4), Access::READ).announced(),
+    SyncStatus "sync.status" Report prop(Kind::Uint(1), Access::READ).announced() [&SYNC_STATUS],
+    Lifetime "dev.lifetime" Report prop(Kind::Uint(4), Access::READ).announced() [&LIFETIME],
     SyncDelay "sync.delay" Setting
-        prop(Kind::Float(4), Access::RW.union(Access::PERSISTENT)).announced(),
+        prop(Kind::Float(4), Access::RW.union(Access::PERSISTENT)).announced() [&SYNC_DELAY],
     Priv "dev.priv" Protocol std(Access::RW),
     PrivLock "dev.priv.lock" Protocol action().privileged(),
     PrivPassword "dev.priv.password" Protocol
-        prop(Kind::String, Access::WRITE.union(Access::PERSISTENT)).privileged(),
+        prop(Kind::String, Access::WRITE.union(Access::PERSISTENT)).privileged() [&PASSWORD],
     BroadcastPeriod "dev.metadata.broadcast.period" Setting
-        prop(Kind::Uint(2), Access::RW.union(Access::PERSISTENT)).announced(),
+        prop(Kind::Uint(2), Access::RW.union(Access::PERSISTENT)).announced() [&BROADCAST_PERIOD],
+    Description "rpc.description" Protocol std(Access::READ),
 }
 
 /// The entries a session sees, numbered by their wire id: the public ones in
@@ -364,6 +391,17 @@ pub fn listed(table: &[RpcSpec], unlocked: bool) -> impl Iterator<Item = (usize,
 /// `rpc.hash`: a CRC32 over the name, flags, description, and signature of
 /// every entry a session sees, so a host caches the locked and unlocked tables apart.
 pub fn hash(table: &[RpcSpec], unlocked: bool) -> u32 {
+    hash_with(table, unlocked, |_| {})
+}
+
+/// The same CRC32, carried on over the bytes `more` feeds it. A device feeds it the description
+/// of the table, so `rpc.hash` moves with what the board states of an entry as it does with the
+/// entry.
+pub fn hash_with(
+    table: &[RpcSpec],
+    unlocked: bool,
+    more: impl FnOnce(&mut dyn FnMut(&[u8])),
+) -> u32 {
     let mut digest = CRC32.digest();
     for (_, spec) in listed(table, unlocked) {
         digest.update(spec.name.as_bytes());
@@ -371,6 +409,7 @@ pub fn hash(table: &[RpcSpec], unlocked: bool) -> u32 {
         digest.update(spec.desc.as_bytes());
         digest.update(spec.signature.as_bytes());
     }
+    more(&mut |bytes| digest.update(bytes));
     digest.finalize()
 }
 
@@ -530,7 +569,7 @@ mod tests {
     use super::*;
 
     /// What [`STANDARD`] hashes to unlocked, its privileged entries last.
-    const HASH: u32 = 0x8259_f2f3;
+    const HASH: u32 = 0xaa6b_5616;
 
     fn table() -> [RpcSpec; 3] {
         [
@@ -581,12 +620,9 @@ mod tests {
 
     #[test]
     fn the_standard_table_order_is_pinned() {
-        assert_eq!(STANDARD.len(), 39);
+        assert_eq!(STANDARD.len(), 40);
         assert_eq!(STANDARD.first().unwrap().name, "dev.metadata");
-        assert_eq!(
-            STANDARD.last().unwrap().name,
-            "dev.metadata.broadcast.period"
-        );
+        assert_eq!(STANDARD.last().unwrap().name, "rpc.description");
         assert_eq!(hash(STANDARD, true), HASH);
     }
 
@@ -642,7 +678,7 @@ mod tests {
     #[test]
     fn every_position_of_the_standard_table_names_an_entry() {
         assert_eq!(Std::at(0), Some(Std::Metadata));
-        assert_eq!(Std::at(STANDARD.len() - 1), Some(Std::BroadcastPeriod));
+        assert_eq!(Std::at(STANDARD.len() - 1), Some(Std::Description));
         assert_eq!(Std::at(STANDARD.len()), None);
     }
 

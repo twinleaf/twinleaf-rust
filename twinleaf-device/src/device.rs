@@ -15,6 +15,7 @@
 
 use heapless::String;
 use twinleaf_proto::data::{self, Metadata, MetadataFlags};
+use twinleaf_proto::description::{Length, Sink as Described, Window};
 use twinleaf_proto::heartbeat::{self, Heartbeat};
 use twinleaf_proto::log::{LogLevel, LogMessage, MAX_MESSAGE_SIZE};
 use twinleaf_proto::packet::{Packet, PacketType, PacketView, WriteError};
@@ -25,7 +26,8 @@ use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::metadata::{self, Streams};
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
-use crate::rpc::{finite, Atomic, Changed, Persisted, Scalar, Setting, Text, UID_SIZE};
+use crate::rpc::{describe, finite, hash_with, Atomic, Changed, GroupFacts, Persisted};
+use crate::rpc::{Scalar, Setting, Text, REPLY_MAX, UID_SIZE};
 use crate::storage::conf::{self, Image};
 use crate::Sink;
 
@@ -392,9 +394,47 @@ impl<S: Group> Device<S> {
         self.table
     }
 
-    /// `rpc.hash`, which the table and whether the session is unlocked fix.
+    /// `rpc.hash`, which the table, its description and whether the session is unlocked fix.
     pub fn hash(&self) -> u32 {
-        table::hash(self.table, self.privileged)
+        /// Hands a description's bytes on to a digest.
+        struct Fed<'a>(&'a mut dyn FnMut(&[u8]));
+
+        impl Described for Fed<'_> {
+            fn put(&mut self, bytes: &[u8]) {
+                (self.0)(bytes);
+            }
+        }
+
+        hash_with(self.table, self.privileged, |update| {
+            self.describe(&mut Fed(update));
+        })
+    }
+
+    /// Write the description of the table as this session sees it, locked or unlocked.
+    pub fn describe(&self, sink: &mut impl Described) {
+        let groups = |visit: &mut dyn FnMut(&'static GroupFacts)| self.settings.groups(visit);
+        describe(self.table, self.privileged, &groups, sink);
+    }
+
+    /// `rpc.description`: no argument reads the length of the description in bytes, and a
+    /// four-byte offset reads the bytes from there on that fit a reply, none at or past its end.
+    fn description(&self, args: &[u8], out: &mut Reply) -> Result<(), RpcError> {
+        if args.is_empty() {
+            let mut length = Length::default();
+            self.describe(&mut length);
+            return put(
+                out,
+                &u32::try_from(length.0).unwrap_or(u32::MAX).to_le_bytes(),
+            );
+        }
+        let offset = u32::from_le_bytes(args.try_into().map_err(|_| RpcError::ArgsSize)?);
+        out.resize_default(REPLY_MAX)
+            .map_err(|_| RpcError::NoBufs)?;
+        let mut window = Window::new(offset as usize, out);
+        self.describe(&mut window);
+        let kept = window.kept();
+        out.truncate(kept);
+        Ok(())
     }
 
     /// The board's own entries, for the tasks that read them.
@@ -631,6 +671,7 @@ impl<S: Group> Device<S> {
                 Std::RpcListInfo => table::list(table, self.privileged, args, true, &mut reply),
                 Std::RpcMatch => table::match_name(table, self.privileged, args, &mut reply),
                 Std::RpcHash => read(&mut reply, args, &self.hash().to_le_bytes()),
+                Std::Description => self.description(args, &mut reply),
                 Std::Autostart => write(
                     &mut self.settings_version,
                     &mut self.autostart,
@@ -1131,6 +1172,12 @@ pub trait Group {
     /// Every entry this group adds, in table order.
     fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>));
 
+    /// Every group this one states, each parent ahead of its children, in the same order at
+    /// every call. A description holds them, and the edges and outputs each states.
+    fn groups(&self, visit: &mut dyn FnMut(&'static GroupFacts)) {
+        let _ = visit;
+    }
+
     /// Hand every task that reads one of these what they now say.
     fn publish(&self) {}
 
@@ -1299,7 +1346,9 @@ impl<'a, V: Scalar, R: Scalar, P: Fn(V) -> R> Writable<'a, V, R, P> {
 
 impl<V: Scalar, R: Scalar, P: Fn(V) -> R> View for Writable<'_, V, R, P> {
     fn spec(&self) -> RpcSpec {
-        let spec = RpcSpec::prop(self.view.name(), V::KIND, Access::RW).announced();
+        let spec = RpcSpec::prop(self.view.name(), V::KIND, Access::RW)
+            .announced()
+            .described(self.view.facts());
         match Setting::spec(self.request).access.is_privileged() {
             true => spec.privileged(),
             false => spec,
@@ -1435,10 +1484,12 @@ mod tests {
     use crate::data::Params;
     use crate::data::{ColumnDef, DataStream, StreamDef};
     use crate::rpc::put;
+    use crate::rpc::{Edge, End, Facts, Range, Relation, Role};
     use core::num::NonZeroU32;
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use std::string::String;
     use twinleaf_proto::data::{MetadataReply, MetadataType};
+    use twinleaf_proto::description::{self as wire, Description, Target};
     use twinleaf_proto::packet::{Header, PacketType};
     use twinleaf_proto::rpc::{Answer, Method};
     use twinleaf_proto::settings::Setting as Announcement;
@@ -1533,20 +1584,50 @@ mod tests {
         fn new() -> Self {
             let taken = Box::leak(Box::new(AtomicU32::new(0)));
             Self {
-                first: Setting::new("board.first", 7).persistent(),
+                first: Setting::new("board.first", 7)
+                    .persistent()
+                    .described(&FIRST),
                 second: Setting::new("board.second", 0)
                     .persistent()
                     .publishes(taken),
                 counter: Counter {
                     value: Setting::new("board.count", 5).persistent(),
                 },
-                secret: Setting::new("board.secret", 11).privileged(),
+                secret: Setting::new("board.secret", 11)
+                    .privileged()
+                    .described(&SECRET),
                 live: Setting::new("board.live", 3).read_only(),
                 published: core::cell::Cell::new(0),
                 taken,
             }
         }
     }
+
+    /// The board's group, whose edges end at a privileged entry and at an output.
+    static BOARD: GroupFacts = GroupFacts::new("board").edges(
+        &[
+            Edge {
+                from: "board.first",
+                to: End::Entry("board.secret"),
+            },
+            Edge {
+                from: "board.second",
+                to: End::Output("timer"),
+            },
+            Edge {
+                from: "board.second",
+                to: End::Entry("board.absent"),
+            },
+        ],
+        &["timer"],
+    );
+    /// A group inside it that holds nothing but a privileged entry.
+    static LAB: GroupFacts = GroupFacts::new("lab").within(&BOARD);
+    static FIRST: Facts = Facts::new(Role::Request)
+        .unit("V")
+        .relation(Relation::OwnedBy("board.secret"))
+        .group(&BOARD);
+    static SECRET: Facts = Facts::new(Role::Request).group(&LAB);
 
     impl Group for Board {
         fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
@@ -1555,6 +1636,11 @@ mod tests {
             Group::entries(&mut self.counter, visit);
             Group::entries(&mut self.secret, visit);
             Group::entries(&mut self.live, visit);
+        }
+
+        fn groups(&self, visit: &mut dyn FnMut(&'static GroupFacts)) {
+            visit(&BOARD);
+            visit(&LAB);
         }
 
         fn publish(&self) {
@@ -1588,6 +1674,9 @@ mod tests {
         fn publish(&self) {}
     }
 
+    static COUNT: Facts = Facts::new(Role::Request).range(Range::int(0, 500));
+    static TWICE: Facts = Facts::new(Role::View).relation(Relation::ViewOf("board.count"));
+
     /// A count a host writes directly or through `board.twice`, the twice-as-large view of it.
     struct Twice {
         counter: Counter,
@@ -1598,14 +1687,13 @@ mod tests {
         fn new() -> Self {
             Self {
                 counter: Counter {
-                    value: Setting::new("board.count", 5).persistent().checked(
-                        |count| match count {
-                            0..=500 => Ok(count),
-                            _ => Err(RpcError::Range),
-                        },
-                    ),
+                    value: Setting::new("board.count", 5)
+                        .persistent()
+                        .described(&COUNT),
                 },
-                twice: Setting::new("board.twice", 10).read_only(),
+                twice: Setting::new("board.twice", 10)
+                    .read_only()
+                    .described(&TWICE),
             }
         }
 
@@ -1654,7 +1742,9 @@ mod tests {
                 total: Setting::new("budget.total", 10).persistent(),
                 part: Setting::new("budget.part", 4).persistent(),
                 room: Setting::new("budget.room", 6).read_only(),
-                conflict: Setting::new("budget.conflict", "").read_only(),
+                conflict: Setting::new("budget.conflict", "")
+                    .read_only()
+                    .described(&CONFLICT),
                 running: Box::leak(Box::new(AtomicU32::new(6))),
             }
         }
@@ -1677,12 +1767,19 @@ mod tests {
         }
     }
 
+    static BUDGET: GroupFacts = GroupFacts::new("budget");
+    static CONFLICT: Facts = Facts::new(Role::Reason).group(&BUDGET);
+
     impl Group for Budget {
         fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
             visit(Entry::Setting(&mut self.total));
             visit(Entry::Setting(&mut self.part));
             visit(Entry::Setting(&mut self.room));
             visit(Entry::Setting(&mut self.conflict));
+        }
+
+        fn groups(&self, visit: &mut dyn FnMut(&'static GroupFacts)) {
+            visit(&BUDGET);
         }
 
         fn publish(&self) {
@@ -2138,7 +2235,6 @@ mod tests {
         );
         assert_eq!(device.ask("rpc.match", b"dev.priv").value(), b"dev.priv");
         let locked = device.ask("rpc.hash", &[]).value().to_vec();
-        assert_eq!(locked, table::hash(device.table(), false).to_le_bytes());
 
         device.ask("dev.priv", PASSWORD.as_bytes());
         assert_eq!(device.listed(), device.table().len());
@@ -2150,6 +2246,152 @@ mod tests {
             "a board's privileged setting says so and is announced"
         );
         assert_ne!(device.ask("rpc.hash", &[]).value(), locked.as_slice());
+    }
+
+    /// The description a session reads through `rpc.description`, block after block, which is
+    /// as long as the call with no argument says.
+    fn described<S: Group>(device: &mut Harness<S>) -> Vec<u8> {
+        let length = device.ask("rpc.description", &[]).value().to_vec();
+        let mut bytes = Vec::new();
+        loop {
+            let offset = (bytes.len() as u32).to_le_bytes();
+            let block = device.ask("rpc.description", &offset).value().to_vec();
+            if block.is_empty() {
+                break;
+            }
+            bytes.extend(block);
+        }
+        assert_eq!(length, (bytes.len() as u32).to_le_bytes());
+        bytes
+    }
+
+    /// The listed id of `name`.
+    fn id_of<S: Group>(device: &mut Harness<S>, name: &str) -> u16 {
+        let listing = device.listing();
+        listing.iter().position(|listed| listed == name).unwrap() as u16
+    }
+
+    /// A description reads from any offset, holds a record for each entry the session is
+    /// listed, and carries what the standard table states.
+    #[test]
+    fn a_description_reads_in_blocks_and_holds_a_record_for_each_listed_entry() {
+        let mut device = harness();
+        let bytes = described(&mut device);
+        let half = bytes.len() / 2;
+        assert_eq!(
+            device
+                .ask("rpc.description", &(half as u32).to_le_bytes())
+                .value(),
+            &bytes[half..]
+        );
+        assert_eq!(
+            device.ask("rpc.description", &[0]).error(),
+            RpcError::ArgsSize
+        );
+
+        let read = Description::parse(&bytes).unwrap();
+        assert_eq!(usize::from(read.counts().entries), device.listed());
+        let reboot = id_of(&mut device, "dev.reboot");
+        let reboot = read.entries().nth(reboot.into()).unwrap();
+        assert_eq!(reboot.kind, Role::Action);
+        assert!(reboot.marks.confirm_true && reboot.marks.confirm_false);
+        let status = id_of(&mut device, "sync.status");
+        let status = read.entries().nth(status.into()).unwrap();
+        assert!(status.marks.choice);
+        assert!(status
+            .names
+            .iter()
+            .eq(["legacy", "free run", "holdover", "locked"]));
+        let delay = id_of(&mut device, "sync.delay");
+        assert_eq!(read.entries().nth(delay.into()).unwrap().unit, "ns");
+    }
+
+    /// Locked, a description holds no record and no group of what needs privilege, a link or
+    /// an edge end that names it reads hidden, and an edge to a name the table lacks is left
+    /// out. Unlocked it holds them, each link a listed id.
+    #[test]
+    fn a_locked_description_hides_what_needs_privilege() {
+        let mut device = harness();
+        let first = id_of(&mut device, "board.first");
+        let second = id_of(&mut device, "board.second");
+        let locked = described(&mut device);
+        let read = Description::parse(&locked).unwrap();
+        let groups: Vec<_> = read.groups().map(|group| group.name).collect();
+        assert_eq!(groups, ["board"]);
+        let entry = read.entries().nth(first.into()).unwrap();
+        assert_eq!(
+            (entry.group, entry.unit, entry.relation),
+            (Some(0), "V", wire::Relation::OwnedBy(Target::Hidden))
+        );
+        let edges = |to| {
+            [
+                wire::Edge {
+                    from: wire::End::Entry(first),
+                    to,
+                },
+                wire::Edge {
+                    from: wire::End::Entry(second),
+                    to: wire::End::Output(0),
+                },
+            ]
+        };
+        assert!(read.edges().eq(edges(wire::End::Hidden)));
+        assert!(read.outputs().eq(["timer"]));
+
+        device.ask("dev.priv", PASSWORD.as_bytes());
+        let secret = id_of(&mut device, "board.secret");
+        let unlocked = described(&mut device);
+        let read = Description::parse(&unlocked).unwrap();
+        let groups: Vec<_> = read
+            .groups()
+            .map(|group| (group.name, group.parent))
+            .collect();
+        assert_eq!(groups, [("board", None), ("lab", Some(0))]);
+        assert_eq!(
+            read.entries().nth(first.into()).unwrap().relation,
+            wire::Relation::OwnedBy(Target::Entry(secret))
+        );
+        assert_eq!(read.entries().nth(secret.into()).unwrap().group, Some(1));
+        assert!(read.edges().eq(edges(wire::End::Entry(secret))));
+    }
+
+    /// A group's record names the entry that says why it holds a write, a view names the
+    /// entry it is a form of, and a range is written in its entry's own type.
+    #[test]
+    fn a_description_names_a_groups_reason_a_views_request_and_a_range() {
+        let mut device = Budget::harness();
+        let conflict = id_of(&mut device, "budget.conflict");
+        let bytes = described(&mut device);
+        let read = Description::parse(&bytes).unwrap();
+        assert!(read.groups().eq([wire::Group {
+            parent: None,
+            reason: Some(Target::Entry(conflict)),
+            name: "budget",
+        }]));
+        assert_eq!(
+            read.entries().nth(conflict.into()).unwrap().kind,
+            Role::Reason
+        );
+
+        let mut device = Twice::harness();
+        let count = id_of(&mut device, "board.count");
+        let twice = id_of(&mut device, "board.twice");
+        let bytes = described(&mut device);
+        let read = Description::parse(&bytes).unwrap();
+        assert_eq!(
+            read.entries().nth(count.into()).unwrap().range,
+            Some(wire::Range::Uint {
+                size: 4,
+                min: 0,
+                max: 500,
+                step: None,
+            })
+        );
+        let view = read.entries().nth(twice.into()).unwrap();
+        assert_eq!(
+            (view.kind, view.relation),
+            (Role::View, wire::Relation::ViewOf(Target::Entry(count)))
+        );
     }
 
     /// A locked session finds no privileged entry by name or by id, and
@@ -2701,7 +2943,7 @@ mod tests {
         let device = harness();
         let names: Vec<&str> = device.table().iter().map(|spec| spec.name).collect();
         assert_eq!(names[0], "dev.metadata", "the standard table comes first");
-        assert_eq!(names[STANDARD.len() - 1], "dev.metadata.broadcast.period");
+        assert_eq!(names[STANDARD.len() - 1], "rpc.description");
         assert_eq!(&names[STANDARD.len()..], BOARD_NAMES);
     }
 

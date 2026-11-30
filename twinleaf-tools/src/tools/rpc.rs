@@ -446,7 +446,7 @@ mod tests {
         assert!(selected(&[], true).contains(&"rpc.listinfo".to_string()));
         assert_eq!(selected(&["diag"], false), ["diag.adc.raw"]);
         assert!(!selected(&["dev"], false).contains(&"dev.systime".to_string()));
-        assert_eq!(selected(&["rpc.*"], false).len(), 7);
+        assert_eq!(selected(&["rpc.*"], false).len(), 8);
         assert_eq!(selected(&["dev.systime"], false), ["dev.systime"]);
     }
 
