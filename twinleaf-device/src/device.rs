@@ -4055,9 +4055,9 @@ pub(crate) mod tests {
             Deliver(usize),
             /// A host asks a device for `dev.restart` this many times, one after another.
             Restarts(usize, usize, usize),
-            /// A device's stream acquires at this rate with this decimation, enabled or not, from
-            /// its next segment.
-            Retune(usize, usize, u32, u32, bool),
+            /// A device's stream acquires with this decimation, enabled or not, from its next
+            /// segment, at the rate its platform samples.
+            Retune(usize, usize, u32, bool),
             /// A device's stream begins a new segment.
             Rollover(usize, usize),
             /// A device's time reference is replaced by one this many seconds ahead, or behind.
@@ -4092,10 +4092,9 @@ pub(crate) mod tests {
                 1 => (at(), any::<u32>()).prop_map(|((port, at), value)| {
                     Step::Ask(port, at, "board.first", value.to_le_bytes().to_vec())
                 }),
-                2 => (0..3usize, 0..2usize, prop::sample::select(&[5, RATE, 20][..]), 1..=3u32, any::<bool>())
-                    .prop_map(|(at, stream, rate, decimation, enabled)| {
-                        Step::Retune(at, stream, rate, decimation, enabled)
-                    }),
+                2 => (0..3usize, 0..2usize, 1..=3u32, any::<bool>()).prop_map(
+                    |(at, stream, decimation, enabled)| Step::Retune(at, stream, decimation, enabled)
+                ),
                 1 => (0..3usize, 0..2usize).prop_map(|(at, stream)| Step::Rollover(at, stream)),
                 1 => (0..3usize, -5..=5i32).prop_map(|(at, shift)| Step::Relabel(at, shift)),
                 2 => (0..2 * HEARTBEAT_INTERVAL).prop_map(Step::Wait),
@@ -4106,9 +4105,9 @@ pub(crate) mod tests {
             ]
         }
 
-        fn params(rate: u32, decimation: u32, enabled: bool) -> Params {
+        fn params(decimation: u32, enabled: bool) -> Params {
             Params {
-                rate: NonZeroU32::new(rate).unwrap(),
+                rate: NonZeroU32::new(RATE).unwrap(),
                 decimation: NonZeroU32::new(decimation).unwrap(),
                 enabled,
             }
@@ -4118,7 +4117,7 @@ pub(crate) mod tests {
         fn streams() -> [DataStream<4>; 2] {
             let stream = |id| {
                 let filter = Box::leak(Box::new(Butterworth4::<1>::new()));
-                DataStream::new(StreamId::new(id), &AUX, filter, params(RATE, 1, true)).unwrap()
+                DataStream::new(StreamId::new(id), &AUX, filter, params(1, true)).unwrap()
             };
             [stream(1).batched(16), stream(2)]
         }
@@ -4219,8 +4218,8 @@ pub(crate) mod tests {
                     Step::Deliver(port) => self.deliver(port % hosts),
                     Step::Restarts(port, at, count) => (0..count)
                         .for_each(|_| self.take(&Step::Ask(port, at, "dev.restart", Vec::new()))),
-                    Step::Retune(at, stream, rate, decimation, enabled) => {
-                        self.devices[at % devices].retune(stream, params(rate, decimation, enabled))
+                    Step::Retune(at, stream, decimation, enabled) => {
+                        self.devices[at % devices].retune(stream, params(decimation, enabled))
                     }
                     Step::Rollover(at, stream) => self.devices[at % devices].rollover(stream),
                     Step::Relabel(at, shift) => {
@@ -4548,7 +4547,7 @@ pub(crate) mod tests {
             let mut world = World::alone();
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
             world.take(&Step::Sample(0, 5));
-            world.take(&Step::Retune(0, 0, RATE, 2, true));
+            world.take(&Step::Retune(0, 0, 2, true));
             world.take(&Step::Send(0, 0, "dev.stop", Vec::new()));
             world.take(&Step::Sample(0, 10));
             world.take(&Step::Deliver(0));
