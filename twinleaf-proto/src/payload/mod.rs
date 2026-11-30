@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod data;
+pub mod description;
 pub mod heartbeat;
 pub mod log;
 pub mod proxy;
