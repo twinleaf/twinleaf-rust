@@ -7,12 +7,14 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use twinleaf::device::rpc::RpcValue;
 use twinleaf::proto::data::{self as wire, DataType};
 use twinleaf::proto::rpc::Method;
 use twinleaf::proto::sync::Epoch;
 use twinleaf::tio::packet::Payload;
 use twinleaf::tio::Packet;
 use twinleaf::{ColumnId, Connection, DeviceRoute, SegmentId, SessionId, StreamId};
+use twinleaf_dsp::client::write_spec;
 use twinleaf_dsp::run::RunOptions;
 use twinleaf_dsp::serve::{MountSpec, ServeOptions, Server};
 
@@ -281,6 +283,104 @@ fn a_client_reads_the_outputs_and_sets_a_param_through_the_served_tree() {
     drop(connection);
     drop(server);
     assert!(TcpStream::connect(endpoint.trim_start_matches("tcp://")).is_err());
+}
+
+/// A client reads a device's RPCs once and keeps what it read, so a param
+/// written into a running spec is an RPC it can list only if it is told the
+/// table changed. It is, and the proxy hands it the new table.
+#[test]
+fn a_client_is_handed_the_table_of_a_spec_with_another_param() {
+    let sensor = FakeSensor::start();
+    let server = Server::start(
+        SPEC.to_owned(),
+        ServeOptions {
+            mounts: vec![MountSpec {
+                url: sensor.url.clone(),
+                prefix: "/0".parse().unwrap(),
+                source: DeviceRoute::root(),
+            }],
+            port: 0,
+            all_interfaces: false,
+            run: RunOptions::default(),
+        },
+    )
+    .unwrap();
+    let connection = Connection::open(server.endpoint()).unwrap();
+    let outputs = connection.device(server.route());
+
+    // The table of the spec it started with.
+    let tables = outputs.rpc_registry_updates();
+    let wait = Duration::from_secs(20);
+    let first = tables.recv_timeout(wait).unwrap().unwrap();
+    assert!(first.find("dsp.gain").is_some());
+    assert!(first.find("dsp.extra").is_none());
+
+    // Another param, with a range, written as the editor writes it.
+    let more = SPEC.replace("param gain", "param extra = 3 [1 .. 5]\nparam gain");
+    write_spec(|name, arg| outputs.raw_rpc(name, arg), &more).unwrap();
+
+    // The next table lists it, with its range and what was there before.
+    let next = tables.recv_timeout(wait).unwrap().unwrap();
+    for name in ["dsp.extra", "dsp.extra.min", "dsp.extra.max", "dsp.gain"] {
+        assert!(next.find(name).is_some(), "{name} is not listed");
+    }
+    let extra = outputs.raw_rpc("dsp.extra", &[]).unwrap();
+    assert_eq!(f64::from_le_bytes(extra.try_into().unwrap()), 3.0);
+
+    // Taken out again, it is no longer listed.
+    write_spec(|name, arg| outputs.raw_rpc(name, arg), SPEC).unwrap();
+    let last = tables.recv_timeout(wait).unwrap().unwrap();
+    assert!(last.find("dsp.extra").is_none());
+    assert!(last.find("dsp.gain").is_some());
+}
+
+/// A client reads a param's value once and keeps it, so it shows the value
+/// another client has set, or a spec has given, only if it is told. It is,
+/// through the proxy, with the table that decodes what it is told.
+#[test]
+fn a_client_hears_a_param_change_whoever_made_it() {
+    let sensor = FakeSensor::start();
+    let server = Server::start(
+        SPEC.to_owned(),
+        ServeOptions {
+            mounts: vec![MountSpec {
+                url: sensor.url.clone(),
+                prefix: "/0".parse().unwrap(),
+                source: DeviceRoute::root(),
+            }],
+            port: 0,
+            all_interfaces: false,
+            run: RunOptions::default(),
+        },
+    )
+    .unwrap();
+    let connection = Connection::open(server.endpoint()).unwrap();
+    let outputs = connection.device(server.route());
+    let changes = outputs.setting_changes();
+    // With the table in force, what is announced decodes.
+    outputs.rpc_registry().unwrap();
+    let wait = Duration::from_secs(20);
+
+    // Another client sets the gain.
+    let elsewhere = Connection::open(server.endpoint()).unwrap();
+    let written = elsewhere
+        .device(server.route())
+        .raw_rpc("dsp.gain", &3.0_f64.to_le_bytes())
+        .unwrap();
+    assert_eq!(written, 3.0_f64.to_le_bytes());
+    let change = changes.recv_timeout(wait).unwrap();
+    assert_eq!((change.name.as_str(), change.seq), ("dsp.gain", None));
+    assert_eq!(change.value().unwrap(), RpcValue::F64(3.0));
+
+    // A spec gives it another value, and is one character longer for it.
+    let text = SPEC.replace("gain = 2", "gain = 1.5");
+    write_spec(|name, arg| outputs.raw_rpc(name, arg), &text).unwrap();
+    let change = changes.recv_timeout(wait).unwrap();
+    assert_eq!(change.name, "dsp.gain");
+    assert_eq!(change.value().unwrap(), RpcValue::F64(1.5));
+    let change = changes.recv_timeout(wait).unwrap();
+    assert_eq!(change.name, "dsp.spec.size");
+    assert_eq!(change.value().unwrap(), RpcValue::U64(text.len() as u64));
 }
 
 /// Not a test of anything: a measurement, run by hand with

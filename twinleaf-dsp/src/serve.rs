@@ -22,6 +22,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use twinleaf::proto::log::{LogLevel, LogMessage};
 use twinleaf::proto::rpc::{Method, RpcError};
+use twinleaf::proto::settings::Setting;
 use twinleaf::proto::SessionId;
 use twinleaf::proxy::{HostOptions, Layout, Listen, Mount, Proxy};
 use twinleaf::tio::packet::{DecodeError, Payload};
@@ -351,6 +352,21 @@ fn link(stream: TcpStream, shared: &Arc<Mutex<Device>>) {
     let _ = reader.shutdown(Shutdown::Both);
 }
 
+/// The packet that announces that the RPC `name` now replies `reply`, or
+/// `None` for a name or a reply too long to announce. It is not numbered,
+/// since the table lists no count of them for a client to keep.
+fn announcement(name: &[u8], reply: &[u8]) -> Option<Packet> {
+    let setting = Setting {
+        name,
+        seq: None,
+        reply,
+    };
+    let mut buffer = [0u8; 512];
+    let written = setting.write(&mut buffer)?;
+    let (packet, _) = Packet::from_slice_prefix(&buffer[..written]).ok()?;
+    Some(packet)
+}
+
 /// What a listed RPC does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -510,7 +526,57 @@ impl Device {
             }
         }
         self.table = table;
-        self.hash = hash;
+        if hash != self.hash {
+            self.hash = hash;
+            self.announce_table();
+        }
+    }
+
+    /// Tells every connection that the table is now another, as firmware
+    /// whose table changes does, by announcing `rpc.hash`. A client keeps
+    /// the table it has read until it hears this, so without it a param
+    /// added to a running spec is an RPC that nothing lists.
+    fn announce_table(&mut self) {
+        let packets = announcement(b"rpc.hash", &self.hash.to_le_bytes());
+        self.send(packets.into_iter().collect());
+    }
+
+    /// What each RPC a client can read replies now, by name.
+    fn readings(&mut self) -> Vec<(String, Vec<u8>)> {
+        let readable: Vec<String> = self
+            .table
+            .iter()
+            .filter(|entry| entry.meta & READABLE != 0)
+            .map(|entry| entry.name.clone())
+            .collect();
+        readable
+            .into_iter()
+            .filter_map(|name| {
+                let reply = self.call(Method::ByName(name.as_bytes()), &[]).ok()?;
+                Some((name, reply))
+            })
+            .collect()
+    }
+
+    /// Announces each RPC that no longer replies what it did in `before`,
+    /// as a sensor announces a setting that has changed, whoever changed
+    /// it. A client reads a value once and keeps it until it hears this,
+    /// so without it a param given another value in the spec, or set by
+    /// another client, goes on showing the old one. An RPC that was not
+    /// there before is not announced. A client learns of it from the new
+    /// table and reads it then.
+    fn announce_changes(&mut self, before: &[(String, Vec<u8>)]) {
+        let packets = self
+            .readings()
+            .iter()
+            .filter(|(name, reply)| {
+                before
+                    .iter()
+                    .any(|(known, was)| known == name && was != reply)
+            })
+            .filter_map(|(name, reply)| announcement(name.as_bytes(), reply))
+            .collect();
+        self.send(packets);
     }
 
     /// Answers an RPC.
@@ -627,10 +693,12 @@ impl Device {
     /// Sets a param, which rewrites the spec.
     fn set(&mut self, index: usize, value: f64) -> Result<(), RpcError> {
         let name = self.session.params()[index].name.clone();
+        let before = self.readings();
         match self.session.set_param(&name, value) {
             Ok(()) => {
                 self.settings = self.settings.wrapping_add(1);
                 self.refresh_table();
+                self.announce_changes(&before);
                 self.log(LogLevel::INFO, &format!("dsp.{name} = {value}"));
                 Ok(())
             }
@@ -651,10 +719,12 @@ impl Device {
             self.log(LogLevel::ERROR, "dsp.spec: the text written is not UTF-8");
             RpcError::Invalid
         })?;
+        let before = self.readings();
         match self.session.replace(text.clone()) {
             Ok(()) => {
                 self.settings = self.settings.wrapping_add(1);
                 self.refresh_table();
+                self.announce_changes(&before);
                 self.announce();
                 Ok(())
             }

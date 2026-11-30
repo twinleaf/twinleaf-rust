@@ -237,6 +237,164 @@ fn the_spec_is_read_and_replaced_in_pieces() {
     assert!(said.contains("spec revision 2:"), "{said}");
 }
 
+/// Every announcement waiting on a connection: the RPC it names, the number
+/// it was given, if any, and the reply it says that RPC now gives.
+fn announced(link: &Receiver<Packet>) -> Vec<(String, Option<u32>, Vec<u8>)> {
+    link.try_iter()
+        .filter_map(|packet| match packet.payload() {
+            Payload::Setting(setting) => Some((
+                String::from_utf8(setting.name.to_vec()).unwrap(),
+                setting.seq,
+                setting.reply.to_vec(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every announcement of `rpc.hash` waiting on a connection: the number it
+/// was given, if any, and the hash it names.
+fn tables(link: &Receiver<Packet>) -> Vec<(Option<u32>, u32)> {
+    announced(link)
+        .into_iter()
+        .filter(|(name, _, _)| name == "rpc.hash")
+        .map(|(_, seq, reply)| (seq, u32::from_le_bytes(reply.try_into().unwrap())))
+        .collect()
+}
+
+/// Writes `text` in one piece and has the device run it.
+fn replace(device: &mut Device, text: &str) -> Result<Vec<u8>, RpcError> {
+    let request = [&0u32.to_le_bytes()[..], text.as_bytes()].concat();
+    call(device, "dsp.spec.write", &request)?;
+    call(device, "dsp.spec.apply", &[])
+}
+
+#[test]
+fn a_spec_with_other_params_announces_another_table() {
+    let mut device = device();
+    let link = device.attach();
+    let hash = count(call(&mut device, "rpc.hash", &[]));
+    // A connection is told nothing of the table it is about to read.
+    assert!(tables(&link).is_empty());
+
+    // A param that is set, and a spec that gives a param another value,
+    // have the RPCs they had. Nothing is said of the table.
+    call(&mut device, "dsp.gain", &2.0_f64.to_le_bytes()).unwrap();
+    let retuned = SPEC.replace("spare : Hz = 10", "spare : Hz = 20");
+    assert_eq!(replace(&mut device, &retuned), Ok(Vec::new()));
+    assert_eq!(float(call(&mut device, "dsp.spare", &[])), 20.0);
+    assert_eq!(count(call(&mut device, "rpc.hash", &[])), hash);
+    assert!(tables(&link).is_empty());
+
+    // One more param is one more RPC, and so another table. It is announced
+    // once, unnumbered, with the hash a client then reads, to every
+    // connection, so that a client holding the old table reads the new.
+    let other = device.attach();
+    assert!(tables(&other).is_empty());
+    let more = SPEC.replace("param spare", "param extra = 3\nparam spare");
+    assert_eq!(replace(&mut device, &more), Ok(Vec::new()));
+    let grown = count(call(&mut device, "rpc.hash", &[]));
+    assert_ne!(grown, hash);
+    assert_eq!(tables(&link), [(None, grown)]);
+    assert_eq!(tables(&other), [(None, grown)]);
+    assert_eq!(float(call(&mut device, "dsp.extra", &[])), 3.0);
+
+    // A range is two more RPCs beside the param's own.
+    let ranged = more.replace("extra = 3", "extra = 3 [1 .. 5]");
+    assert_eq!(replace(&mut device, &ranged), Ok(Vec::new()));
+    let ends = count(call(&mut device, "rpc.hash", &[]));
+    assert_ne!(ends, grown);
+    assert_eq!(tables(&link), [(None, ends)]);
+    assert_eq!(float(call(&mut device, "dsp.extra.max", &[])), 5.0);
+
+    // A spec that is refused leaves the table, and says nothing of it.
+    let broken = ranged.replace("fr.a - fr.b", "fr.a - fr.c");
+    assert_eq!(replace(&mut device, &broken), Err(RpcError::Invalid));
+    assert_eq!(count(call(&mut device, "rpc.hash", &[])), ends);
+    assert!(tables(&link).is_empty());
+
+    // The params it began with are the table it began with.
+    assert_eq!(replace(&mut device, SPEC), Ok(Vec::new()));
+    assert_eq!(tables(&link), [(None, hash)]);
+    assert_eq!(call(&mut device, "dsp.extra", &[]), Err(RpcError::NotFound));
+}
+
+#[test]
+fn a_value_that_changes_is_announced() {
+    let mut device = device();
+    let link = device.attach();
+    let other = device.attach();
+    assert!(announced(&link).is_empty());
+    assert!(announced(&other).is_empty());
+    let double = |value: f64| value.to_le_bytes().to_vec();
+    let size = |device: &Device| (device.source().len() as u32).to_le_bytes().to_vec();
+
+    // A param that is set is announced to every connection, unnumbered,
+    // with what a read of it now replies. So is the size of the spec, which
+    // the longer number made longer. They come in the order they are listed.
+    call(&mut device, "dsp.gain", &2.5_f64.to_le_bytes()).unwrap();
+    let said = announced(&link);
+    assert_eq!(
+        said,
+        [
+            ("dsp.gain".to_owned(), None, double(2.5)),
+            ("dsp.spec.size".to_owned(), None, size(&device)),
+        ]
+    );
+    assert_eq!(announced(&other), said);
+    for (name, _, reply) in &said {
+        assert_eq!(&call(&mut device, name, &[]).unwrap(), reply);
+    }
+
+    // Set to what it is already, or to what it cannot be, it has not
+    // changed, and nothing is said.
+    call(&mut device, "dsp.gain", &2.5_f64.to_le_bytes()).unwrap();
+    assert!(call(&mut device, "dsp.gain", &9.0_f64.to_le_bytes()).is_err());
+    assert!(announced(&link).is_empty());
+
+    // A spec that gives a param another value announces that param, and
+    // nothing that it left as it was.
+    let retuned = device
+        .source()
+        .replace("spare : Hz = 10", "spare : Hz = 20");
+    assert_eq!(replace(&mut device, &retuned), Ok(Vec::new()));
+    assert_eq!(
+        announced(&link),
+        [("dsp.spare".to_owned(), None, double(20.0))]
+    );
+
+    // An end of a range is a value a client has read too.
+    let wider = device.source().replace("[0.5 .. 4]", "[0.5 .. 8]");
+    assert_eq!(replace(&mut device, &wider), Ok(Vec::new()));
+    assert_eq!(
+        announced(&link),
+        [("dsp.gain.max".to_owned(), None, double(8.0))]
+    );
+
+    // With another param the table is announced first. The new RPC is not
+    // announced, since a client reads it with the table that lists it. What
+    // was listed before and changed is, which here is the size.
+    let more = device
+        .source()
+        .replace("param spare", "param extra = 3\nparam spare");
+    assert_eq!(replace(&mut device, &more), Ok(Vec::new()));
+    let hash = call(&mut device, "rpc.hash", &[]).unwrap();
+    assert_eq!(
+        announced(&link),
+        [
+            ("rpc.hash".to_owned(), None, hash),
+            ("dsp.spec.size".to_owned(), None, size(&device)),
+        ]
+    );
+
+    // The same spec again, and one that is refused, change nothing.
+    let same = device.source().to_owned();
+    assert_eq!(replace(&mut device, &same), Ok(Vec::new()));
+    let broken = same.replace("fr.a - fr.b", "fr.a - fr.c");
+    assert_eq!(replace(&mut device, &broken), Err(RpcError::Invalid));
+    assert!(announced(&link).is_empty());
+}
+
 #[test]
 fn outputs_are_published_as_a_run_would_compute_them() {
     let log = record(
