@@ -1478,7 +1478,7 @@ impl Announcer<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::data::filter::Butterworth4;
     use crate::data::Params;
@@ -1497,7 +1497,7 @@ mod tests {
 
     const SESSION: SessionId = SessionId::new(0xBAE5_B410);
     /// A round second, so `dev.systime` counts from something visible.
-    const BOOT: u64 = 1_800_000_000_000_000_000;
+    pub(crate) const BOOT: u64 = 1_800_000_000_000_000_000;
 
     static AUX: StreamDef = StreamDef {
         name: "aux",
@@ -1563,7 +1563,7 @@ mod tests {
 
     /// Two plain settings, then a group of its own: the whole vocabulary, a
     /// developer's privileged setting, and a report.
-    struct Board {
+    pub(crate) struct Board {
         first: Setting<u32>,
         second: Setting<u32>,
         counter: Counter,
@@ -1817,7 +1817,7 @@ mod tests {
 
     /// Every packet one lane took.
     #[derive(Default)]
-    struct Sent(Vec<Vec<u8>>);
+    pub(crate) struct Sent(Vec<Vec<u8>>);
 
     impl Sink for Sent {
         fn send(&mut self, packet: &[u8]) {
@@ -1846,16 +1846,16 @@ mod tests {
             }
         }
 
-        fn value(&self) -> &[u8] {
+        pub(crate) fn value(&self) -> &[u8] {
             self.answer().expect("a reply, not an error")
         }
 
-        fn error(&self) -> RpcError {
+        pub(crate) fn error(&self) -> RpcError {
             self.answer().expect_err("an error, not a reply")
         }
 
         /// The settings announced, in order.
-        fn announced(&self) -> Vec<(String, Vec<u8>)> {
+        pub(crate) fn announced(&self) -> Vec<(String, Vec<u8>)> {
             self.0
                 .iter()
                 .map(|packet| {
@@ -1879,9 +1879,9 @@ mod tests {
 
     /// The two lanes a port has.
     #[derive(Default)]
-    struct Both {
+    pub(crate) struct Both {
         to: Sent,
-        events: Sent,
+        pub(crate) events: Sent,
     }
 
     impl Lanes for Both {
@@ -1900,26 +1900,26 @@ mod tests {
     }
 
     /// One device, the streams it describes, and the two lanes.
-    struct Harness<S: Group = Board> {
-        device: Device<S>,
+    pub(crate) struct Harness<S: Group = Board> {
+        pub(crate) device: Device<S>,
         streams: [DataStream<4>; 1],
-        lanes: Both,
+        pub(crate) lanes: Both,
         reboot: bool,
         deferred: Option<(RpcRequestId, Deferred)>,
         logged: Vec<(LogLevel, &'static str)>,
         loglevel: LogLevel,
     }
 
-    fn table(mut settings: impl Group) -> &'static [RpcSpec] {
+    pub(crate) fn table(mut settings: impl Group) -> &'static [RpcSpec] {
         let mut specs: Vec<RpcSpec> = STANDARD.to_vec();
         settings.entries(&mut |entry| specs.push(entry.spec()));
         Box::leak(specs.into_boxed_slice())
     }
 
     /// The developer password the tests' board names.
-    const PASSWORD: &str = "test-password";
+    pub(crate) const PASSWORD: &str = "test-password";
 
-    fn identity() -> Identity {
+    pub(crate) fn identity() -> Identity {
         Identity::new(
             "COMM-USB",
             "Twinleaf COMM-USB R8 (52373720) [2026-07-24/abc123-DEV]",
@@ -1930,7 +1930,7 @@ mod tests {
     }
 
     /// A device come up at boot with no streams, its session opened where no port hears it.
-    fn opened<S: Group>(
+    pub(crate) fn opened<S: Group>(
         identity: Identity,
         table: &'static [RpcSpec],
         settings: S,
@@ -1960,7 +1960,7 @@ mod tests {
     }
 
     /// `device`, describing one stream, on two lanes no one has read.
-    fn harnessed<S: Group>(device: Device<S>) -> Harness<S> {
+    pub(crate) fn harnessed<S: Group>(device: Device<S>) -> Harness<S> {
         let params = Params {
             rate: NonZeroU32::new(10).unwrap(),
             decimation: NonZeroU32::new(4).unwrap(),
@@ -2035,7 +2035,7 @@ mod tests {
     impl<S: Group> Harness<S> {
         /// Drive one input, carrying out what comes back the way a platform
         /// does: a name no entry answers is `NotFound`.
-        fn drive(&mut self, input: Input<'_>, now_ns: u64) {
+        pub(crate) fn drive(&mut self, input: Input<'_>, now_ns: u64) {
             let Harness {
                 device,
                 streams,
@@ -2062,7 +2062,7 @@ mod tests {
         }
 
         /// Ask by name, and collect what came back on the port's own lane.
-        fn ask(&mut self, name: &str, args: &[u8]) -> &Sent {
+        pub(crate) fn ask(&mut self, name: &str, args: &[u8]) -> &Sent {
             self.ask_at(name, args, BOOT)
         }
 

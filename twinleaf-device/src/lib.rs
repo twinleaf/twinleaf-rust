@@ -8,6 +8,7 @@
 //!
 //! - [`device`] — the one machine that answers a request: the device, its
 //!   settings, and the [`Actions`](device::Actions) a platform is to perform.
+//! - [`declare`] — the macros a board declares its groups of entries with.
 //! - [`rpc`] — what a request finds: the standard table and its `rpc.hash`,
 //!   the [`Setting`](rpc::Setting) cells behind properties, and capture.
 //! - [`data`] — what a stream carries: its definition, its segment ring, the
@@ -44,6 +45,7 @@
 #![deny(missing_docs)]
 #![warn(rustdoc::all)]
 
+pub mod declare;
 pub mod device;
 pub mod rpc;
 

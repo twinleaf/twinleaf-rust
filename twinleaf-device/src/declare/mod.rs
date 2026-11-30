@@ -1,0 +1,943 @@
+//! What a board's entries are declared with: [`settings!`](crate::settings),
+//! [`plan!`](crate::plan), [`report!`](crate::report) and [`diagnostics!`](crate::diagnostics)
+//! build its groups, so a firmware board and a simulated one declare theirs the same way.
+//!
+//! A plan's outputs and shares go to a [`Publish`](crate::rpc::Publish), and its inputs are
+//! taken from a [`Take`]; a platform implements both for the cells its tasks wait on.
+//!
+//! # Examples
+//!
+//! ```
+//! use core::sync::atomic::{AtomicBool, AtomicU32};
+//! use twinleaf_device::{declare::Counted, device::Group, rpc::Setting};
+//!
+//! static ON: AtomicBool = AtomicBool::new(false);
+//! static CYCLES: AtomicU32 = AtomicU32::new(7);
+//!
+//! /// The step the regulator holds.
+//! fn step() -> u8 {
+//!     2
+//! }
+//!
+//! twinleaf_device::report! {
+//!     /// The regulator's state.
+//!     pub struct RegulatorReport as "regulator" {
+//!         /// Whether it is on.
+//!         on: bool = &ON,
+//!         /// The step it holds.
+//!         step as "set.step": u8 = step,
+//!     }
+//! }
+//!
+//! twinleaf_device::diagnostics! {
+//!     /// The regulator's counters, for developers.
+//!     pub struct RegulatorCounters as "regulator" {
+//!         /// Cycles since boot.
+//!         cycles: u32 = &CYCLES,
+//!     }
+//! }
+//!
+//! twinleaf_device::settings! {
+//!     /// Board settings.
+//!     pub struct Settings {
+//!         /// The sensor's gain.
+//!         gain: Setting<f32> = Setting::new("sensor.gain", 1.0),
+//!         /// The regulator's state.
+//!         regulator: RegulatorReport = RegulatorReport::new(),
+//!         /// The regulator's counters.
+//!         counters: RegulatorCounters = RegulatorCounters::new(),
+//!     }
+//! }
+//!
+//! let mut settings = Settings::new();
+//! assert_eq!(settings.gain.get(), 1.0);
+//! let mut names = Vec::new();
+//! settings.entries(&mut |entry| names.push(entry.spec().name));
+//! assert_eq!(
+//!     names,
+//!     ["sensor.gain", "regulator.on", "regulator.set.step", "regulator.cycles"]
+//! );
+//! assert_eq!(Settings::ENTRIES, 4);
+//! ```
+
+use crate::device::{Group, NoSettings, Probe};
+use crate::rpc::{Atomic, Scalar, Setting};
+
+#[cfg(test)]
+mod tests;
+
+/// A [`Group`] that states how many entries it visits, so its board's table is sized at compile time.
+pub trait Counted: Group {
+    /// How many entries [`Group::entries`] visits.
+    const ENTRIES: usize;
+}
+
+impl Counted for NoSettings {
+    const ENTRIES: usize = 0;
+}
+
+impl<T: Scalar> Counted for Setting<T> {
+    const ENTRIES: usize = 1;
+}
+
+impl<T: Scalar> Counted for Probe<T> {
+    const ENTRIES: usize = 1;
+}
+
+/// Where a plan's `input` takes what a task last signalled the request it moves, once.
+pub trait Take<T>: Sync {
+    /// What was signalled since the last take, if anything.
+    fn try_take(&self) -> Option<T>;
+}
+
+/// A host's cell for a plan's outputs, shares and inputs: the last value until it is taken.
+#[cfg(any(test, feature = "sim"))]
+impl<T: Send> crate::rpc::Publish<T> for std::sync::Mutex<Option<T>> {
+    fn publish(&self, value: T) {
+        *self
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+    }
+}
+
+#[cfg(any(test, feature = "sim"))]
+impl<T: Send> Take<T> for std::sync::Mutex<Option<T>> {
+    fn try_take(&self) -> Option<T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Where a report's or a diagnostic's field reads its value, `Via` telling an atomic from a function.
+pub trait Source<T, Via> {
+    /// The value now.
+    fn read(&self) -> T;
+}
+
+/// [`Source`] through an [`Atomic`].
+#[doc(hidden)]
+pub enum ByAtomic {}
+
+/// [`Source`] through a function.
+#[doc(hidden)]
+pub enum ByCall {}
+
+impl<T, A: Atomic<T> + ?Sized> Source<T, ByAtomic> for &A {
+    fn read(&self) -> T {
+        A::load(self)
+    }
+}
+
+impl<T, F: Fn() -> T> Source<T, ByCall> for F {
+    fn read(&self) -> T {
+        self()
+    }
+}
+
+/// What a [`plan!`](crate::plan) expression finds in place of a node its inputs do not name.
+#[doc(hidden)]
+pub struct NotAnInput;
+
+/// Declares a struct of board settings; see [the module](crate::declare).
+///
+/// `pub struct Settings(range: Range) { … }` takes `range` in `new`, for initial
+/// values a board reads at boot, such as its straps.
+///
+/// ```
+/// use twinleaf_device::rpc::Setting;
+///
+/// twinleaf_device::settings! {
+///     /// A gain the board's straps choose.
+///     pub struct Strapped(gain: f32) {
+///         /// The sensor's gain.
+///         gain: Setting<f32> = Setting::new("sensor.gain", gain),
+///     }
+/// }
+///
+/// assert_eq!(Strapped::new(2.0).gain.get(), 2.0);
+/// ```
+///
+/// A struct of settings alone may follow them with sections, each optional and in this order:
+/// `keeps` holds what is no setting; an input moves a request to what a task last signalled into
+/// its source, at each refresh, announced and published; a view announces what its expression
+/// computes from the settings, by name, at each refresh, writable when `put` names the one request
+/// a write moves; a rule refuses a write whose expression is an error, saying why; an output is
+/// signalled the expression at each publish.
+///
+/// ```
+/// use std::sync::Mutex;
+/// use twinleaf_device::{declare::{Counted, Take}, device::Group, rpc::{Publish, Setting, finite}};
+/// use twinleaf_proto::rpc::RpcError;
+///
+/// # struct Last(Mutex<Option<f32>>);
+/// # impl Publish<f32> for Last {
+/// #     fn publish(&self, value: f32) { *self.0.lock().unwrap() = Some(value); }
+/// # }
+/// # impl Take<f32> for Last {
+/// #     fn try_take(&self) -> Option<f32> { self.0.lock().unwrap().take() }
+/// # }
+/// static POWER: Last = Last(Mutex::new(None));
+/// static KNOB: Last = Last(Mutex::new(None));
+///
+/// twinleaf_device::settings! {
+///     /// A load driven at a current.
+///     pub struct Load(resistance: f32) {
+///         /// The current, in mA.
+///         current: Setting<f32> = Setting::new("load.current", 10.0).checked(finite),
+///         /// The resistance, in ohms.
+///         resistance: Setting<f32> = Setting::new("load.resistance", resistance).checked(finite),
+///     }
+///     keeps {
+///         /// Where the power goes.
+///         target: &'static Last = &POWER,
+///     }
+///     inputs {
+///         &KNOB => current;
+///     }
+///     views {
+///         /// The power, in mW; a write moves the current.
+///         power: f32 = "load.power" => current * current * resistance / 1000.0,
+///             put current = (power * 1000.0 / resistance).sqrt();
+///         /// The voltage, in V.
+///         voltage: f32 = "load.voltage" => current * resistance / 1000.0;
+///     }
+///     rules {
+///         sink: "the load sinks no current" => match current < 0.0 {
+///             true => Err(RpcError::Range),
+///             false => Ok(()),
+///         };
+///     }
+///     outputs {
+///         target => current * current * resistance / 1000.0;
+///     }
+/// }
+///
+/// let mut load = Load::new(20.0);
+/// let mut names = Vec::new();
+/// load.entries(&mut |entry| names.push(entry.spec().name));
+/// assert_eq!(names, ["load.current", "load.resistance", "load.power", "load.voltage"]);
+/// assert_eq!(Load::ENTRIES, 4);
+/// assert_eq!(load.power.get(), 2.0);
+/// assert_eq!(load.check(), Ok(()));
+/// load.publish();
+/// assert_eq!(POWER.try_take(), Some(2.0));
+/// ```
+#[macro_export]
+macro_rules! settings {
+    (@bind $self:ident [$($field:ident)*] [$($kept:ident)*]) => {
+        $(#[allow(unused_variables)] let $field = $self.$field.get();)*
+        $(#[allow(unused_variables)] let $kept = &$self.$kept;)*
+    };
+    (@view $self:ident $visit:ident $view:ident: $view_ty:ty) => {
+        $visit($crate::device::Entry::Setting(&mut $self.$view))
+    };
+    (@view $self:ident $visit:ident $view:ident: $view_ty:ty, $request:ident = $put:expr) => {
+        $visit($crate::device::Entry::View(&mut $crate::device::Writable::new(
+            &$self.$view,
+            &mut $self.$request,
+            move |$view: $view_ty| $put,
+        )))
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident ($($arg:ident: $arg_ty:ty),* $(,)?) {
+            $($(#[$field_meta:meta])* $field:ident: $ty:ty = $init:expr),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $($(#[$field_meta])* $field: $ty,)*
+        }
+
+        impl $name {
+            /// Creates board settings with their declared initial values.
+            pub fn new($($arg: $arg_ty),*) -> Self {
+                Self { $($field: $init,)* }
+            }
+        }
+
+        impl $crate::device::Group for $name {
+            fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
+                $($crate::device::Group::entries(&mut self.$field, visit);)*
+            }
+
+            fn publish(&self) {
+                $($crate::device::Group::publish(&self.$field);)*
+            }
+
+            fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
+                $($crate::device::Group::refresh(&mut self.$field, to);)*
+            }
+
+            fn check(&self) -> ::core::result::Result<(), $crate::device::Refusal> {
+                $($crate::device::Group::check(&self.$field)?;)*
+                Ok(())
+            }
+
+            fn hold(&self) -> ::core::result::Result<(), $crate::device::Refusal> {
+                $($crate::device::Group::hold(&self.$field)?;)*
+                Ok(())
+            }
+
+            fn repair(
+                &mut self,
+                to: &mut $crate::device::Announcer<'_>,
+            ) -> ::core::result::Result<(), $crate::device::Refusal> {
+                let repaired = Ok(());
+                $(let repaired = repaired.and($crate::device::Group::repair(&mut self.$field, to));)*
+                repaired
+            }
+        }
+
+        impl $crate::declare::Counted for $name {
+            const ENTRIES: usize = 0 $(+ <$ty as $crate::declare::Counted>::ENTRIES)*;
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident ($($arg:ident: $arg_ty:ty),* $(,)?) {
+            $($(#[$field_meta:meta])* $field:ident: $ty:ty = $init:expr),* $(,)?
+        }
+        $(keeps {
+            $($(#[$kept_meta:meta])* $kept:ident: $kept_ty:ty = $kept_init:expr),* $(,)?
+        })?
+        $(inputs {
+            $($source:expr => $input:ident);* $(;)?
+        })?
+        $(views {
+            $($(#[$view_meta:meta])* $view:ident: $view_ty:ty = $view_name:expr => $value:expr
+                $(, put $request:ident = $put:expr)?);* $(;)?
+        })?
+        $(rules {
+            $($rule:ident: $why:literal => $test:expr);* $(;)?
+        })?
+        $(outputs {
+            $($target:expr => $sent:expr);* $(;)?
+        })?
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $($(#[$field_meta])* $field: $ty,)*
+            $($($(#[$kept_meta])* $kept: $kept_ty,)*)?
+            $($($(#[$view_meta])* $view: $crate::rpc::Setting<$view_ty>,)*)?
+        }
+
+        impl $name {
+            /// Creates board settings with their declared initial values, and the views they give.
+            pub fn new($($arg: $arg_ty),*) -> Self {
+                let ($($field,)* $($($kept,)*)?) = ($($init,)* $($($kept_init,)*)?);
+                #[allow(clippy::unused_unit)]
+                let ($($($view,)*)?) = {
+                    $(#[allow(unused_variables)] let $field = $field.get();)*
+                    $($(#[allow(unused_variables)] let $kept = &$kept;)*)?
+                    ($($($value,)*)?)
+                };
+                Self {
+                    $($field,)*
+                    $($($kept,)*)?
+                    $($($view: $crate::rpc::Setting::new($view_name, $view).read_only(),)*)?
+                }
+            }
+        }
+
+        impl $crate::device::Group for $name {
+            fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
+                $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
+                $(visit($crate::device::Entry::Setting(&mut self.$field));)*
+                $($($crate::settings!(@view self visit $view: $view_ty $(, $request = $put)?);)*)?
+            }
+
+            fn publish(&self) {
+                #[allow(unused_imports)]
+                use $crate::rpc::Publish as _;
+                $($crate::device::Group::publish(&self.$field);)*
+                $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
+                $($($target.publish($sent);)*)?
+            }
+
+            fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
+                #[allow(unused_imports)]
+                use $crate::declare::Take as _;
+                $($(if let Some(value) = $source.try_take() {
+                    let _ = to.set(&mut self.$input, value);
+                    $crate::device::Group::publish(&self.$input);
+                })*)?
+                $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
+                $($(let _ = to.set(&mut self.$view, $value);)*)?
+            }
+
+            fn check(&self) -> ::core::result::Result<(), $crate::device::Refusal> {
+                $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
+                $($(($test).map_err(|error| $crate::device::Refusal { error, why: $why })?;)*)?
+                Ok(())
+            }
+        }
+
+        impl $crate::declare::Counted for $name {
+            const ENTRIES: usize =
+                [$(stringify!($field),)* $($(stringify!($view),)*)?].len();
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $($(#[$field_meta:meta])* $field:ident: $ty:ty = $init:expr),* $(,)?
+        }
+        $($sections:tt)*
+    ) => {
+        $crate::settings! {
+            $(#[$meta])*
+            $vis struct $name() {
+                $($(#[$field_meta])* $field: $ty = $init),*
+            }
+            $($sections)*
+        }
+
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+    };
+}
+
+/// Declares a group whose views and outputs are one plan of its requests; see [the module](crate::declare).
+///
+/// `pub struct Name as "prefix" policy { … }` holds `const name: ty = expr;`, a `request name as
+/// "rpc": ty = default, lo..=hi, flags;` (range, flags and `as` optional, each flag a
+/// [`Setting`](crate::rpc::Setting) builder such as `persistent`), a node `name (inputs) = expr;`
+/// after the nodes it reads, a `view name as "rpc": ty (inputs) = expr, put request (inputs) =
+/// |value| expr;` (`put` optional), and an `output name: Type (inputs) => &TARGET;` signalled
+/// `Type { inputs }` at each publish; a `share` in its place is also signalled each time the plan
+/// runs, into a cell another group's `const` reads. An `input &SOURCE => request;` moves the
+/// request to what a task last signalled into `SOURCE` at each refresh, announced, and publishes
+/// the plan it makes. An expression reads only the inputs it lists, constants after a `;`, and may
+/// fail with `?` on a reason. `Name::plan` gives the views and outputs, and the policy, `refuse` or
+/// `hold`, what a write does when it fails: hold keeps the write and the last plan, reported as
+/// `prefix.conflict`.
+///
+/// ```
+/// use std::sync::Mutex;
+/// use twinleaf_device::{device::Group, rpc::Publish};
+///
+/// /// What the part leaves of the total, as the task applies it.
+/// #[derive(Clone, Copy, Debug, PartialEq)]
+/// pub struct Room {
+///     room: u32,
+/// }
+///
+/// # struct Last(Mutex<Option<Room>>);
+/// # impl Publish<Room> for Last {
+/// #     fn publish(&self, value: Room) { *self.0.lock().unwrap() = Some(value); }
+/// # }
+/// static ROOM: Last = Last(Mutex::new(None));
+///
+/// twinleaf_device::plan! {
+///     /// A part inside a total.
+///     pub struct Budget as "budget" hold {
+///         const unit: u32 = 2;
+///         /// The total, in units.
+///         request total: u32 = 10, 1..=100, persistent;
+///         /// The part, in units.
+///         request part: u32 = 4;
+///         room (total, part) = total.checked_sub(part).ok_or("the part exceeds the total")?;
+///         /// What is left, in half units; a write moves the part.
+///         view left as "room": u32 (room; unit) = room * unit,
+///             put part (total; unit) = |left| total - left / unit;
+///         /// The room the task runs.
+///         output running: Room (room) => &ROOM;
+///     }
+/// }
+///
+/// let mut budget = Budget::new();
+/// let mut names = Vec::new();
+/// budget.entries(&mut |entry| names.push(entry.spec().name));
+/// assert_eq!(names, ["budget.total", "budget.part", "budget.room", "budget.conflict"]);
+/// let mut requests = budget.requests();
+/// assert_eq!(Budget::plan(&requests).map(|plan| plan.left), Ok(12));
+/// requests.part = 12;
+/// assert_eq!(Budget::plan(&requests).unwrap_err().why, "the part exceeds the total");
+/// budget.publish();
+/// assert_eq!(ROOM.0.lock().unwrap().take(), Some(Room { room: 6 }));
+/// ```
+///
+/// An expression that reads what its inputs leave out does not compile:
+///
+/// ```compile_fail
+/// twinleaf_device::plan! {
+///     /// A part inside a total.
+///     pub struct Budget as "budget" refuse {
+///         /// The total, in units.
+///         request total: u32 = 10;
+///         /// The part, in units.
+///         request part: u32 = 4;
+///         /// What is left, in units.
+///         view left as "room": u32 (total) = total - part;
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! plan {
+    (@policy refuse $head:tt $($body:tt)*) => {
+        $crate::plan!(@munch [$head check []] [] [] [] [] [] [] [] $($body)*);
+    };
+    (@policy hold $head:tt $($body:tt)*) => {
+        $crate::plan!(@munch [$head hold [conflict]] [] [] [] [] [] [] [] $($body)*);
+    };
+    (@share output $target:expr, $value:expr) => {
+        let _ = $value;
+    };
+    (@share share $target:expr, $value:expr) => {
+        $target.publish($value)
+    };
+    (@scope [$($all:ident)*] [] $value:expr) => {{
+        $(#[allow(unused_variables)] let $all = $crate::declare::NotAnInput;)*
+        $value
+    }};
+    (@scope [$($all:ident)*] [$($input:ident)+] $value:expr) => {{
+        let inputs = ($($input,)+);
+        $(#[allow(unused_variables)] let $all = $crate::declare::NotAnInput;)*
+        let ($($input,)+) = inputs;
+        $value
+    }};
+    (@view $self:ident $visit:ident $names:tt $view:ident: $ty:ident) => {
+        $visit($crate::device::Entry::Setting(&mut $self.$view))
+    };
+    (@view $self:ident $visit:ident $names:tt $view:ident: $ty:ident
+        $request:ident [$($input:ident)*] $written:ident [$put:expr]
+    ) => {
+        $visit($crate::device::Entry::View(&mut $crate::device::Writable::new(
+            &$self.$view,
+            &mut $self.$request,
+            $crate::plan!(@scope $names [$($input)*] move |$written: $ty| $put),
+        )))
+    };
+    (@munch $head:tt [$($names:ident)*] [$($const:tt)*] $requests:tt $nodes:tt $views:tt $outputs:tt $inputs:tt
+        $(#[$doc:meta])* const $name:ident: $ty:ty = $value:expr; $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $head [$($names)* $name] [$($const)* [$name [$ty] [$value]]]
+            $requests $nodes $views $outputs $inputs $($rest)*);
+    };
+    (@munch $head:tt [$($names:ident)*] $consts:tt [$($request:tt)*] $nodes:tt $views:tt $outputs:tt $inputs:tt
+        $(#[$doc:meta])* request $field:ident $(as $rpc:literal)?: $ty:ty = $default:expr,
+            $lo:literal ..= $hi:literal $(, $flag:ident)*; $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $head [$($names)* $field] $consts
+            [$($request)* [[$(#[$doc])*] $field [$($rpc)?] [$ty] [$default] [$lo $hi] [$($flag)*]]]
+            $nodes $views $outputs $inputs $($rest)*);
+    };
+    (@munch $head:tt [$($names:ident)*] $consts:tt [$($request:tt)*] $nodes:tt $views:tt $outputs:tt $inputs:tt
+        $(#[$doc:meta])* request $field:ident $(as $rpc:literal)?: $ty:ty = $default:expr
+            $(, $flag:ident)*; $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $head [$($names)* $field] $consts
+            [$($request)* [[$(#[$doc])*] $field [$($rpc)?] [$ty] [$default] [] [$($flag)*]]]
+            $nodes $views $outputs $inputs $($rest)*);
+    };
+    (@munch $head:tt [$($names:ident)*] $consts:tt $requests:tt $nodes:tt [$($view:tt)*] $outputs:tt $inputs:tt
+        $(#[$doc:meta])* view $field:ident $(as $rpc:literal)?: $ty:ident
+            ($($input:ident),* $(; $($constant:ident),*)?) = $value:expr
+            $(, put $request:ident ($($put_input:ident),* $(; $($put_constant:ident),*)?)
+                = |$written:ident| $put:expr)?;
+        $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $head [$($names)* $field] $consts $requests $nodes
+            [$($view)* [[$(#[$doc])*] $field [$($rpc)?] $ty [$($input)* $($($constant)*)?] [$value]
+                [$($request [$($put_input)* $($($put_constant)*)?] $written [$put])?]]]
+            $outputs $inputs $($rest)*);
+    };
+    (@munch $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt [$($output:tt)*] $inputs:tt
+        $(#[$doc:meta])* $kind:ident $field:ident: $($path:ident)::+
+            ($($input:ident),* $(; $($constant:ident),*)?) => $target:expr; $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $head $names $consts $requests $nodes $views
+            [$($output)*
+                [[$(#[$doc])*] $field [$($path)::+] [$($input)* $($($constant)*)?] [$target] $kind]]
+            $inputs $($rest)*);
+    };
+    (@munch $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt $outputs:tt [$($input:tt)*]
+        input $source:expr => $request:ident; $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $head $names $consts $requests $nodes $views $outputs
+            [$($input)* [$source => $request]] $($rest)*);
+    };
+    (@munch $head:tt [$($names:ident)*] $consts:tt $requests:tt [$($node:tt)*] $views:tt $outputs:tt $inputs:tt
+        $(#[$doc:meta])* $field:ident ($($input:ident),* $(; $($constant:ident),*)?) = $value:expr;
+        $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $head [$($names)* $field] $consts $requests
+            [$($node)* [$field [$($input)* $($($constant)*)?] [$value]]] $views $outputs $inputs
+            $($rest)*);
+    };
+    (@munch [[[$($meta:tt)*] $vis:vis $name:ident $prefix:literal] $fails:ident [$($conflict:ident)?]]
+        $names:tt
+        [$([$const:ident [$const_ty:ty] [$const_value:expr]])*]
+        [$([[$($request_doc:tt)*] $request:ident [$($request_rpc:literal)?] [$request_ty:ty]
+            [$default:expr] [$($lo:literal $hi:literal)?] [$($flag:ident)*]])*]
+        [$([$node:ident [$($node_input:ident)*] [$node_value:expr]])*]
+        [$([[$($view_doc:tt)*] $view:ident [$($view_rpc:literal)?] $view_ty:ident
+            [$($view_input:ident)*] [$view_value:expr] [$($put:tt)*]])*]
+        [$([[$($output_doc:tt)*] $output:ident [$($output_ty:tt)*] [$($output_input:ident)*]
+            [$target:expr] $kind:ident])*]
+        [$([$source:expr => $moved:ident])*]
+    ) => {
+        $($meta)*
+        $vis struct $name {
+            $($($request_doc)* $request: $crate::rpc::Setting<$request_ty>,)*
+            $($($view_doc)* $view: $crate::rpc::Setting<$view_ty>,)*
+            $($conflict: $crate::rpc::Setting<&'static str>,)?
+        }
+
+        /// The group's requests and their plan, named only through it.
+        const _: () = {
+            #[allow(unused_imports)]
+            use $crate::{declare::Take as _, rpc::Publish as _};
+
+            /// What a host asked of the group, as its plan reads it.
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            pub struct Requests {
+                $($($request_doc)* pub $request: $request_ty,)*
+            }
+
+            /// What the requests run: the group's views, then what its tasks are signalled.
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            pub struct Plan {
+                $($($view_doc)* pub $view: $view_ty,)*
+                $($($output_doc)* pub $output: $($output_ty)*,)*
+            }
+
+            impl $name {
+                /// Creates the group at its defaults, and the views their plan gives.
+                ///
+                /// # Panics
+                ///
+                /// If its defaults plan nothing.
+                pub fn new() -> Self {
+                    let ($($request,)*) = ($($crate::rpc::Setting::new(
+                        $crate::diagnostics!(@name $prefix $request $($request_rpc)?),
+                        $default,
+                    )
+                    $(.described(&const {
+                        $crate::rpc::Facts::UNSTATED.range(&const {
+                            $crate::rpc::Range::float($lo as $request_ty as f64, $hi as $request_ty as f64)
+                        })
+                    }))?
+                    $(.$flag())*,)*);
+                    let plan = Self::plan(&Requests { $($request: $request.get(),)* })
+                        .expect("a group's defaults plan");
+                    $($crate::plan!(@share $kind $target, plan.$output);)*
+                    Self {
+                        $($request,)*
+                        $($view: $crate::rpc::Setting::new(
+                            $crate::diagnostics!(@name $prefix $view $($view_rpc)?),
+                            plan.$view,
+                        )
+                        .read_only(),)*
+                        $($conflict: $crate::rpc::Setting::new(concat!($prefix, ".conflict"), "")
+                            .read_only(),)?
+                    }
+                }
+
+                /// What a host asked, as the plan reads it.
+                pub fn requests(&self) -> Requests {
+                    Requests { $($request: self.$request.get(),)* }
+                }
+
+                /// What `requests` run, or the constraint they break.
+                pub fn plan(requests: &Requests) -> Result<Plan, $crate::device::Refusal> {
+                    let Requests { $($request,)* } = *requests;
+                    $(let $const: $const_ty = $crate::plan!(@scope $names [] $const_value);)*
+                    $(let $node = $crate::plan!(@scope $names [$($node_input)*] $node_value);)*
+                    $(let $view: $view_ty =
+                        $crate::plan!(@scope $names [$($view_input)*] $view_value);)*
+                    $(let $output = $crate::plan!(
+                        @scope $names [$($output_input)*] $($output_ty)* { $($output_input),* }
+                    );)*
+                    Ok(Plan { $($view,)* $($output,)* })
+                }
+            }
+
+            impl ::core::default::Default for $name {
+                fn default() -> Self {
+                    Self::new()
+                }
+            }
+
+            impl $crate::device::Group for $name {
+                fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
+                    #[allow(unused_variables)]
+                    let Requests { $($request,)* } = self.requests();
+                    $(#[allow(unused_variables)]
+                    let $const: $const_ty = $crate::plan!(@scope $names [] $const_value);)*
+                    $(visit($crate::device::Entry::Setting(&mut self.$request));)*
+                    $($crate::plan!(@view self visit $names $view: $view_ty $($put)*);)*
+                    $(visit($crate::device::Entry::Setting(&mut self.$conflict));)?
+                }
+
+                fn publish(&self) {
+                    if let Ok(Plan { $($output,)* .. }) = Self::plan(&self.requests()) {
+                        $($target.publish($output);)*
+                    }
+                }
+
+                fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
+                    let moved = false $(| $source
+                        .try_take()
+                        .is_some_and(|value| to.set(&mut self.$moved, value).is_ok()))*;
+                    let planned = Self::plan(&self.requests());
+                    if let Ok(Plan { $($view,)* $($output,)* }) = planned {
+                        $(let _ = to.set(&mut self.$view, $view);)*
+                        $($crate::plan!(@share $kind $target, $output);)*
+                    }
+                    $(let _ = to.set(
+                        &mut self.$conflict,
+                        planned.map_or_else(|refusal| refusal.why, |_| ""),
+                    );)?
+                    if moved {
+                        $crate::device::Group::publish(self);
+                    }
+                }
+
+                fn $fails(&self) -> Result<(), $crate::device::Refusal> {
+                    Self::plan(&self.requests()).map(|Plan { $($output,)* .. }| {
+                        $($crate::plan!(@share $kind $target, $output);)*
+                    })
+                }
+            }
+
+            impl $crate::declare::Counted for $name {
+                const ENTRIES: usize = [$(stringify!($request),)* $(stringify!($view),)*
+                    $(stringify!($conflict))?].len();
+            }
+        };
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident as $prefix:literal $policy:ident { $($body:tt)* }
+    ) => {
+        $crate::plan!(@policy $policy [[$(#[$meta])*] $vis $name $prefix] $($body)*);
+    };
+}
+
+/// Declares a subsystem's state as read-only settings; see [the module](crate::declare).
+///
+/// `as "prefix" [0, 1]` declares the fields once for each of those ports, `prefix0.field` first,
+/// each source a function of the port.
+///
+/// ```
+/// use twinleaf_device::device::Group;
+///
+/// twinleaf_device::report! {
+///     /// Each port's link.
+///     pub struct Links as "port" [0, 1] {
+///         /// Whether a peer answers.
+///         up: bool = |port| port == 1,
+///         /// Its baud rate.
+///         rate: u32 = |port| 115_200 * (port as u32 + 1),
+///     }
+/// }
+///
+/// let mut names = Vec::new();
+/// Links::new().entries(&mut |entry| names.push(entry.spec().name));
+/// assert_eq!(names, ["port0.up", "port0.rate", "port1.up", "port1.rate"]);
+/// ```
+#[macro_export]
+macro_rules! report {
+    (@setting $prefix:literal $field:ident, $value:expr) => {
+        $crate::rpc::Setting::new(concat!($prefix, ".", stringify!($field)), $value).read_only()
+    };
+    (@setting $prefix:literal $field:ident $rpc:literal, $value:expr) => {
+        $crate::rpc::Setting::new(concat!($prefix, ".", $rpc), $value).read_only()
+    };
+    (@setting $prefix:literal $port:literal $field:ident, $value:expr) => {
+        $crate::rpc::Setting::new(concat!($prefix, $port, ".", stringify!($field)), $value)
+            .read_only()
+    };
+    (@ports [$($port:literal),+]) => { [$($port),+].len() };
+    (@each $prefix:literal [$($port:literal),+] $fields:tt $then:tt) => {
+        $($crate::report!(@port $prefix $port $fields $then);)+
+    };
+    (@port $prefix:literal $port:literal [$($field:ident)*] [$self:ident entries $visit:ident]) => {
+        $($visit($crate::device::Entry::Setting(
+            &mut $crate::report!(@setting $prefix $port $field, $self.$field[$port]),
+        ));)*
+    };
+    (@port $prefix:literal $port:literal [$($field:ident)*] [$self:ident refresh $to:ident $next:ident]) => {
+        $(let _ = $to.set(
+            &mut $crate::report!(@setting $prefix $port $field, $self.$field[$port]),
+            $next.$field[$port],
+        );)*
+    };
+    (@group $name:ident $prefix:literal [$($field:ident $($rpc:literal)?),*]) => {
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $crate::device::Group for $name {
+            fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
+                $(visit($crate::device::Entry::Setting(
+                    &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
+                ));)*
+            }
+
+            fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
+                let next = Self::new();
+                $(let _ = to.set(
+                    &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
+                    next.$field,
+                );)*
+                *self = next;
+            }
+        }
+
+        impl $crate::declare::Counted for $name {
+            const ENTRIES: usize = [$(stringify!($field)),*].len();
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident as $prefix:literal from $from:path {
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq)]
+        $vis struct $name {
+            $($(#[$field_meta])* $field: $ty,)*
+        }
+
+        impl $name {
+            /// What the function behind it now returns.
+            pub fn new() -> Self {
+                $from()
+            }
+        }
+
+        $crate::report!(@group $name $prefix [$($field $($rpc)?),*]);
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident as $prefix:literal {
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty = $source:expr),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq)]
+        $vis struct $name {
+            $($(#[$field_meta])* $field: $ty,)*
+        }
+
+        impl $name {
+            /// What each field's source now holds.
+            pub fn new() -> Self {
+                Self {
+                    $($field: $crate::declare::Source::<$ty, _>::read(&$source),)*
+                }
+            }
+        }
+
+        $crate::report!(@group $name $prefix [$($field $($rpc)?),*]);
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident as $prefix:literal $ports:tt {
+            $($(#[$field_meta:meta])* $field:ident: $ty:ty = $source:expr),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq)]
+        $vis struct $name {
+            $($(#[$field_meta])* $field: [$ty; $crate::report!(@ports $ports)],)*
+        }
+
+        impl $name {
+            /// What each field's source now holds at each port.
+            pub fn new() -> Self {
+                Self {
+                    $($field: ::core::array::from_fn($source),)*
+                }
+            }
+        }
+
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $crate::device::Group for $name {
+            fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
+                $crate::report!(@each $prefix $ports [$($field)*] [self entries visit]);
+            }
+
+            fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
+                let next = Self::new();
+                $crate::report!(@each $prefix $ports [$($field)*] [self refresh to next]);
+                *self = next;
+            }
+        }
+
+        impl $crate::declare::Counted for $name {
+            const ENTRIES: usize =
+                $crate::report!(@ports $ports) * [$(stringify!($field)),*].len();
+        }
+    };
+}
+
+/// Declares a subsystem's developer counters as probes; see [the module](crate::declare).
+#[macro_export]
+macro_rules! diagnostics {
+    (@name $prefix:literal $field:ident) => {
+        concat!($prefix, ".", stringify!($field))
+    };
+    (@name $prefix:literal $field:ident $rpc:literal) => {
+        concat!($prefix, ".", $rpc)
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident as $prefix:literal {
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty = $source:expr),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $($(#[$field_meta])* $field: $crate::device::Probe<$ty>,)*
+        }
+
+        impl $name {
+            /// A probe over each field's source.
+            pub const fn new() -> Self {
+                Self {
+                    $($field: $crate::device::Probe::new(
+                        $crate::diagnostics!(@name $prefix $field $($rpc)?),
+                        {
+                            fn source() -> $ty {
+                                $crate::declare::Source::<$ty, _>::read(&$source)
+                            }
+                            source
+                        },
+                    ),)*
+                }
+            }
+        }
+
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $crate::device::Group for $name {
+            fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
+                $($crate::device::Group::entries(&mut self.$field, visit);)*
+            }
+        }
+
+        impl $crate::declare::Counted for $name {
+            const ENTRIES: usize = [$(stringify!($field)),*].len();
+        }
+    };
+}
