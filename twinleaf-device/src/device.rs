@@ -1588,13 +1588,13 @@ mod tests {
         fn publish(&self) {}
     }
 
-    /// A count a host writes directly or through `board.field`, the twice-as-large view of it.
-    struct Coil {
+    /// A count a host writes directly or through `board.twice`, the twice-as-large view of it.
+    struct Twice {
         counter: Counter,
-        field: Setting<u32>,
+        twice: Setting<u32>,
     }
 
-    impl Coil {
+    impl Twice {
         fn new() -> Self {
             Self {
                 counter: Counter {
@@ -1605,7 +1605,7 @@ mod tests {
                         },
                     ),
                 },
-                field: Setting::new("board.field", 10).read_only(),
+                twice: Setting::new("board.twice", 10).read_only(),
             }
         }
 
@@ -1619,18 +1619,18 @@ mod tests {
         }
     }
 
-    impl Group for Coil {
+    impl Group for Twice {
         fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
             Group::entries(&mut self.counter, visit);
             visit(Entry::View(&mut Writable::new(
-                &self.field,
+                &self.twice,
                 &mut self.counter.value,
-                |field: u32| field / 2,
+                |twice: u32| twice / 2,
             )));
         }
 
         fn refresh(&mut self, to: &mut Announcer<'_>) {
-            let _ = to.set(&mut self.field, 2 * self.counter.value.get());
+            let _ = to.set(&mut self.twice, 2 * self.counter.value.get());
         }
 
         fn check(&self) -> Result<(), Refusal> {
@@ -1638,33 +1638,33 @@ mod tests {
         }
     }
 
-    /// A pump inside a period, which holds a pump that outlasts it: the window and what the
-    /// task runs stay at the last plan that ran, and `shot.conflict` says why.
-    struct Shot {
-        period: Setting<u32>,
-        pump: Setting<u32>,
-        window: Setting<u32>,
+    /// A part inside a total, which holds a part that exceeds it: the room and what the
+    /// task runs stay at the last plan that ran, and `budget.conflict` says why.
+    struct Budget {
+        total: Setting<u32>,
+        part: Setting<u32>,
+        room: Setting<u32>,
         conflict: Setting<&'static str>,
         running: &'static AtomicU32,
     }
 
-    impl Shot {
+    impl Budget {
         fn new() -> Self {
             Self {
-                period: Setting::new("shot.period", 10).persistent(),
-                pump: Setting::new("shot.pump", 4).persistent(),
-                window: Setting::new("shot.window", 6).read_only(),
-                conflict: Setting::new("shot.conflict", "").read_only(),
+                total: Setting::new("budget.total", 10).persistent(),
+                part: Setting::new("budget.part", 4).persistent(),
+                room: Setting::new("budget.room", 6).read_only(),
+                conflict: Setting::new("budget.conflict", "").read_only(),
                 running: Box::leak(Box::new(AtomicU32::new(6))),
             }
         }
 
-        /// The window its requests leave, or the constraint they break.
+        /// The room its requests leave, or the constraint they break.
         fn plan(&self) -> Result<u32, Refusal> {
-            self.period
+            self.total
                 .get()
-                .checked_sub(self.pump.get())
-                .ok_or("the pump outlasts the period".into())
+                .checked_sub(self.part.get())
+                .ok_or("the part exceeds the total".into())
         }
 
         fn harness() -> Harness<Self> {
@@ -1677,24 +1677,24 @@ mod tests {
         }
     }
 
-    impl Group for Shot {
+    impl Group for Budget {
         fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
-            visit(Entry::Setting(&mut self.period));
-            visit(Entry::Setting(&mut self.pump));
-            visit(Entry::Setting(&mut self.window));
+            visit(Entry::Setting(&mut self.total));
+            visit(Entry::Setting(&mut self.part));
+            visit(Entry::Setting(&mut self.room));
             visit(Entry::Setting(&mut self.conflict));
         }
 
         fn publish(&self) {
-            if let Ok(window) = self.plan() {
-                self.running.store(window, Relaxed);
+            if let Ok(room) = self.plan() {
+                self.running.store(room, Relaxed);
             }
         }
 
         fn refresh(&mut self, to: &mut Announcer<'_>) {
             let planned = self.plan();
-            if let Ok(window) = planned {
-                let _ = to.set(&mut self.window, window);
+            if let Ok(room) = planned {
+                let _ = to.set(&mut self.room, room);
             }
             let _ = to.set(
                 &mut self.conflict,
@@ -1820,7 +1820,7 @@ mod tests {
     }
 
     /// The developer password the tests' board names.
-    const PASSWORD: &str = "895895";
+    const PASSWORD: &str = "test-password";
 
     fn identity() -> Identity {
         Identity::new(
@@ -2336,7 +2336,10 @@ mod tests {
     fn a_device_with_no_password_answers_the_state_error() {
         let mut device = harness();
         device.device = opened(identity(), table(Board::new()), Board::new(), "");
-        assert_eq!(device.ask("dev.priv", b"895895").error(), RpcError::State);
+        assert_eq!(
+            device.ask("dev.priv", PASSWORD.as_bytes()).error(),
+            RpcError::State
+        );
         assert_eq!(device.ask("dev.priv", &[]).value(), &[0]);
     }
 
@@ -2957,7 +2960,7 @@ mod tests {
     /// A write announces the cell, then the view it moved on the next version, then replies.
     #[test]
     fn a_write_announces_the_views_it_moved_ahead_of_the_reply() {
-        let mut device = Coil::harness();
+        let mut device = Twice::harness();
         let version = device.ask("settings.version", &[]).value().to_vec();
         let answered = device.ask("board.count", &7u32.to_le_bytes());
         let types: Vec<_> = answered
@@ -2977,7 +2980,7 @@ mod tests {
             answered.announced(),
             [
                 ("board.count".to_owned(), 7u32.to_le_bytes().to_vec()),
-                ("board.field".to_owned(), 14u32.to_le_bytes().to_vec()),
+                ("board.twice".to_owned(), 14u32.to_le_bytes().to_vec()),
             ]
         );
         assert_eq!(answered.value(), 7u32.to_le_bytes());
@@ -2992,18 +2995,18 @@ mod tests {
     /// replies with the view the request now gives.
     #[test]
     fn a_view_write_moves_its_request_and_replies_with_the_view() {
-        let mut device = Coil::harness();
-        assert_eq!(device.ask("board.field", &[]).value(), 10u32.to_le_bytes());
-        let answered = device.ask("board.field", &41u32.to_le_bytes());
+        let mut device = Twice::harness();
+        assert_eq!(device.ask("board.twice", &[]).value(), 10u32.to_le_bytes());
+        let answered = device.ask("board.twice", &41u32.to_le_bytes());
         assert_eq!(
             answered.announced(),
             [
                 ("board.count".to_owned(), 20u32.to_le_bytes().to_vec()),
-                ("board.field".to_owned(), 40u32.to_le_bytes().to_vec()),
+                ("board.twice".to_owned(), 40u32.to_le_bytes().to_vec()),
             ]
         );
         assert_eq!(answered.value(), 40u32.to_le_bytes());
-        let unchanged = device.ask("board.field", &40u32.to_le_bytes());
+        let unchanged = device.ask("board.twice", &40u32.to_le_bytes());
         assert_eq!(unchanged.announced(), []);
         assert_eq!(unchanged.value(), 40u32.to_le_bytes());
     }
@@ -3012,26 +3015,26 @@ mod tests {
     /// leaves the request where it was and announces nothing.
     #[test]
     fn a_refused_view_write_changes_nothing() {
-        let mut device = Coil::harness();
-        for field in [400u32, 2000] {
-            let refused = device.ask("board.field", &field.to_le_bytes());
-            assert_eq!(refused.error(), RpcError::Range, "{field}");
-            assert_eq!(refused.announced(), [], "{field}");
+        let mut device = Twice::harness();
+        for twice in [400u32, 2000] {
+            let refused = device.ask("board.twice", &twice.to_le_bytes());
+            assert_eq!(refused.error(), RpcError::Range, "{twice}");
+            assert_eq!(refused.announced(), [], "{twice}");
         }
         assert_eq!(device.ask("board.count", &[]).value(), 5u32.to_le_bytes());
-        assert_eq!(device.ask("board.field", &[]).value(), 10u32.to_le_bytes());
+        assert_eq!(device.ask("board.twice", &[]).value(), 10u32.to_le_bytes());
         assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
     }
 
     /// An action announces what it moved, then the views that follow it.
     #[test]
     fn an_action_announces_the_views_it_moved() {
-        let mut device = Coil::harness();
+        let mut device = Twice::harness();
         assert_eq!(
             device.ask("board.rewind", &[]).announced(),
             [
                 ("board.count".to_owned(), 0u32.to_le_bytes().to_vec()),
-                ("board.field".to_owned(), 0u32.to_le_bytes().to_vec()),
+                ("board.twice".to_owned(), 0u32.to_le_bytes().to_vec()),
             ]
         );
     }
@@ -3040,13 +3043,13 @@ mod tests {
     /// is, and never saved: its request is.
     #[test]
     fn a_view_is_listed_writable_and_saved_only_through_its_request() {
-        let mut device = Coil::harness();
+        let mut device = Twice::harness();
         let spec = device
             .table()
             .iter()
-            .find(|spec| spec.name == "board.field");
+            .find(|spec| spec.name == "board.twice");
         assert_eq!(spec.unwrap().access, Access::RW | Access::ANNOUNCED);
-        assert!(device.listing().contains(&"board.field".to_string()));
+        assert!(device.listing().contains(&"board.twice".to_string()));
         let view = Setting::new("board.view", 0u32).read_only();
         let mut request = Setting::new("board.request", 0u32).privileged();
         assert!(Writable::new(&view, &mut request, |view: u32| view)
@@ -3054,7 +3057,7 @@ mod tests {
             .access
             .is_privileged());
 
-        device.ask("board.field", &30u32.to_le_bytes());
+        device.ask("board.twice", &30u32.to_le_bytes());
         device.ask("dev.conf.save", &[]);
         let Some((_, Deferred::Flash(FlashOp::ConfSave(image)))) = device.deferred.take() else {
             panic!("a save carries the image");
@@ -3067,59 +3070,64 @@ mod tests {
         assert_eq!(stored, [(&b"board.count"[..], &15u32.to_le_bytes()[..])]);
     }
 
-    /// What a held shot reads back: its period, pump, window and conflict, and what its task runs.
-    fn shot(device: &mut Harness<Shot>) -> (Vec<Vec<u8>>, u32) {
-        let read = ["shot.period", "shot.pump", "shot.window", "shot.conflict"]
-            .map(|name| device.ask(name, &[]).value().to_vec());
+    /// What a held budget reads back: its total, part, room and conflict, and what its task runs.
+    fn budget(device: &mut Harness<Budget>) -> (Vec<Vec<u8>>, u32) {
+        let read = [
+            "budget.total",
+            "budget.part",
+            "budget.room",
+            "budget.conflict",
+        ]
+        .map(|name| device.ask(name, &[]).value().to_vec());
         (read.into(), device.device.settings().running.load(Relaxed))
     }
 
     /// A write the plan cannot run is kept and answered, announced with the conflict after it,
-    /// and the window and the task stay at the last plan that ran.
+    /// and the room and the task stay at the last plan that ran.
     #[test]
     fn a_held_write_is_kept_and_the_last_plan_keeps_running() {
-        let mut device = Shot::harness();
-        device.ask("shot.pump", &3u32.to_le_bytes());
-        let held = device.ask("shot.pump", &12u32.to_le_bytes());
+        let mut device = Budget::harness();
+        device.ask("budget.part", &3u32.to_le_bytes());
+        let held = device.ask("budget.part", &12u32.to_le_bytes());
         assert_eq!(held.value(), 12u32.to_le_bytes());
         assert_eq!(
             held.announced(),
             [
-                ("shot.pump".to_owned(), 12u32.to_le_bytes().to_vec()),
+                ("budget.part".to_owned(), 12u32.to_le_bytes().to_vec()),
                 (
-                    "shot.conflict".to_owned(),
-                    b"the pump outlasts the period".to_vec()
+                    "budget.conflict".to_owned(),
+                    b"the part exceeds the total".to_vec()
                 ),
             ]
         );
         assert_eq!(
-            shot(&mut device),
+            budget(&mut device),
             (
                 vec![
                     10u32.to_le_bytes().to_vec(),
                     12u32.to_le_bytes().to_vec(),
                     7u32.to_le_bytes().to_vec(),
-                    b"the pump outlasts the period".to_vec(),
+                    b"the part exceeds the total".to_vec(),
                 ],
                 7
             )
         );
     }
 
-    /// A write that lets held requests plan again applies them: the request, the window, then
+    /// A write that lets held requests plan again applies them: the request, the room, then
     /// the cleared conflict, on consecutive versions, ahead of the reply.
     #[test]
     fn a_write_that_clears_a_held_conflict_applies_its_plan() {
-        let mut device = Shot::harness();
-        device.ask("shot.pump", &12u32.to_le_bytes());
+        let mut device = Budget::harness();
+        device.ask("budget.part", &12u32.to_le_bytes());
         let version = device.ask("settings.version", &[]).value().to_vec();
-        let cleared = device.ask("shot.period", &20u32.to_le_bytes());
+        let cleared = device.ask("budget.total", &20u32.to_le_bytes());
         assert_eq!(
             cleared.announced(),
             [
-                ("shot.period".to_owned(), 20u32.to_le_bytes().to_vec()),
-                ("shot.window".to_owned(), 8u32.to_le_bytes().to_vec()),
-                ("shot.conflict".to_owned(), Vec::new()),
+                ("budget.total".to_owned(), 20u32.to_le_bytes().to_vec()),
+                ("budget.room".to_owned(), 8u32.to_le_bytes().to_vec()),
+                ("budget.conflict".to_owned(), Vec::new()),
             ]
         );
         assert_eq!(cleared.value(), 20u32.to_le_bytes());
@@ -3132,35 +3140,35 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// Whatever came before, the last period and pump decide the conflict in either order,
-        /// and the window and what runs whenever they plan.
+        /// Whatever came before, the last total and part decide the conflict in either order,
+        /// and the room and what runs whenever they plan.
         #[test]
         fn a_held_outcome_depends_only_on_the_last_requests(
             history in proptest::collection::vec((proptest::bool::ANY, 0u32..20), 0..8),
-            period in 0u32..20,
-            pump in 0u32..20,
-            pump_first in proptest::bool::ANY,
+            total in 0u32..20,
+            part in 0u32..20,
+            part_first in proptest::bool::ANY,
         ) {
-            let last = [("shot.period", period), ("shot.pump", pump)];
-            let [first, second] = match pump_first {
+            let last = [("budget.total", total), ("budget.part", part)];
+            let [first, second] = match part_first {
                 true => [last[1], last[0]],
                 false => last,
             };
-            let mut device = Shot::harness();
+            let mut device = Budget::harness();
             history
                 .iter()
-                .map(|&(is_pump, value)| (last[usize::from(is_pump)].0, value))
+                .map(|&(is_part, value)| (last[usize::from(is_part)].0, value))
                 .chain([first, second])
                 .for_each(|(name, value)| {
                     device.ask(name, &value.to_le_bytes());
                 });
-            let mut fresh = Shot::harness();
+            let mut fresh = Budget::harness();
             last.iter().for_each(|(name, value)| {
                 fresh.ask(name, &value.to_le_bytes());
             });
-            let (held, running) = shot(&mut device);
-            let (planned, ran) = shot(&mut fresh);
-            match pump <= period {
+            let (held, running) = budget(&mut device);
+            let (planned, ran) = budget(&mut fresh);
+            match part <= total {
                 true => proptest::prop_assert_eq!((held, running), (planned, ran)),
                 false => {
                     proptest::prop_assert_eq!(&held[..2], &planned[..2]);
@@ -3173,28 +3181,28 @@ mod tests {
     /// A restored pair the plan cannot run puts the group back at its defaults and says why.
     #[test]
     fn a_restored_conflict_resets_the_group_and_says_why() {
-        let mut device = Shot::harness();
+        let mut device = Budget::harness();
         let mut image = Entries::new();
-        let mut period = Setting::new("shot.period", 3u32).persistent();
-        let mut pump = Setting::new("shot.pump", 5u32).persistent();
-        conf::encode([&mut period as &mut dyn Persisted, &mut pump], &mut image).unwrap();
+        let mut total = Setting::new("budget.total", 3u32).persistent();
+        let mut part = Setting::new("budget.part", 5u32).persistent();
+        conf::encode([&mut total as &mut dyn Persisted, &mut part], &mut image).unwrap();
 
         device.drive(Input::Loaded(None, Ok(&image)), BOOT);
         assert_eq!(
             device.lanes.events.announced(),
             [
-                ("shot.period".to_owned(), 3u32.to_le_bytes().to_vec()),
-                ("shot.pump".to_owned(), 5u32.to_le_bytes().to_vec()),
-                ("shot.period".to_owned(), 10u32.to_le_bytes().to_vec()),
-                ("shot.pump".to_owned(), 4u32.to_le_bytes().to_vec()),
+                ("budget.total".to_owned(), 3u32.to_le_bytes().to_vec()),
+                ("budget.part".to_owned(), 5u32.to_le_bytes().to_vec()),
+                ("budget.total".to_owned(), 10u32.to_le_bytes().to_vec()),
+                ("budget.part".to_owned(), 4u32.to_le_bytes().to_vec()),
             ]
         );
         assert_eq!(
             device.logged,
-            [(LogLevel::WARNING, "the pump outlasts the period")]
+            [(LogLevel::WARNING, "the part exceeds the total")]
         );
         assert_eq!(
-            shot(&mut device),
+            budget(&mut device),
             (
                 vec![
                     10u32.to_le_bytes().to_vec(),

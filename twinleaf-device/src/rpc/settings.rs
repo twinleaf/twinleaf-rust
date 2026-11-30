@@ -476,8 +476,8 @@ mod tests {
 
     #[test]
     fn a_text_cell_holds_as_much_as_it_is_given() {
-        let mut password = Setting::new("dev.priv.password", Text::<16>::from("895895"));
-        assert_eq!(password.get().as_bytes(), b"895895");
+        let mut password = Setting::new("dev.priv.password", Text::<16>::from("test-password"));
+        assert_eq!(password.get().as_bytes(), b"test-password");
         assert_eq!(
             answer(&mut password, b"hunter2"),
             Ok((Changed::Changed, b"hunter2".to_vec()))
