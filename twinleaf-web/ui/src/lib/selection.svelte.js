@@ -37,6 +37,7 @@
 
 import { SvelteSet } from 'svelte/reactivity';
 import * as clock from './clock.js';
+import { pickBy } from './pick.js';
 
 /** What a press keeps the selection in. */
 export const KEEPS = '.leaf, [data-keeps-selection], [data-slot$=-content], [role=menu], [role=dialog], [role=listbox]';
@@ -184,18 +185,14 @@ export class Selection {
     const order = (this.rowOrder?.() ?? []).filter(like);
     // A signal's click leaves the plots selected, the last signal dropped too.
     if (!isSignal(key)) this.#setPlots([], null);
-    if (shiftKey && order.includes(this.#anchor) && order.includes(key)) {
-      const [a, b] = [order.indexOf(this.#anchor), order.indexOf(key)].sort((x, y) => x - y);
-      this.#setRows(order.slice(a, b + 1));
-    } else {
-      if (ctrlKey || metaKey) {
-        const next = new Set(this.#picked.filter(like));
-        if (!next.delete(key)) next.add(key);
-        this.#setRows([...next]);
-      } else if (clicks && !shiftKey && isSignal(key) && this.#picked.length > 1 && this.#picked.includes(key)) {
-        if (clicks === 1) this.#rowNarrowing = clock.after(DOUBLE_CLICK_MS, () => this.#setRows([key]));
-      } else this.#setRows([key]);
+    const plain = !shiftKey && !ctrlKey && !metaKey;
+    if (plain && clicks && isSignal(key) && this.#picked.length > 1 && this.#picked.includes(key)) {
+      if (clicks === 1) this.#rowNarrowing = clock.after(DOUBLE_CLICK_MS, () => this.#setRows([key]));
       this.#anchor = key;
+    } else {
+      const next = pickBy(order, { picked: this.#picked.filter(like), anchor: this.#anchor }, key, { shiftKey, ctrlKey, metaKey });
+      this.#setRows(next.picked);
+      this.#anchor = next.anchor;
     }
     this.#at = key;
   }

@@ -102,9 +102,10 @@ export function logMessage(row, named) {
 }
 /** The divider of an outage of the link to the device `label` names: how long it lasted, `back` seconds, once the link is back. */
 export const outageText = (label, back) => (back === undefined ? `link to ${label} down` : `link to ${label} down ${back.toFixed(1)} s`);
-/** The drawer's button that keeps the newest line in view, and the one that copies the lines shown. */
+/** The drawer's button that keeps the newest line in view, and the one that copies the lines shown, or the `n` picked while any is. */
 export const FOLLOW = 'Follow';
 export const COPY_LINES = 'Copy the lines shown';
+export const copyPicked = (n) => `Copy the ${n === 1 ? 'line' : `${n.toLocaleString()} lines`} picked`;
 /** Why a row has no moment to show on the plots. */
 export const NO_MOMENT = 'No samples of this device had arrived';
 /** What Show on plots says on a tab with no time plot. */

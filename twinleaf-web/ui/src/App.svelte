@@ -56,6 +56,7 @@
   import { WINDOW_LIMITS } from './lib/window.js';
   import StatusBar from './lib/StatusBar.svelte';
   import LogDrawer from './lib/LogDrawer.svelte';
+  import Separator from './lib/Separator.svelte';
   import { SIZE as LOG_SIZE } from './lib/log.svelte.js';
   import HistorySettings from './lib/HistorySettings.svelte';
   import CommandPalette from './lib/CommandPalette.svelte';
@@ -322,13 +323,29 @@
             : [],
       );
 
-  // The log drawer, under the docks and the tiles while it is open
-  // (log.svelte.js): a pane of its own below theirs, its height a share of
-  // the two, dragged at its edge or moved with the arrows there, and kept
-  // for the next visit with whether it is open. A double-click puts the
-  // height back.
+  // The log drawer, over the foot of the docks and the tiles while it is
+  // open (log.svelte.js): it lies on top of them, and nothing under it moves
+  // or changes size as it opens, closes or is resized. Its height is a share
+  // of theirs, dragged at its top edge, where Escape puts back the height
+  // the drag began at, and kept for the next visit with whether it is open.
+  // A double-click on the edge puts the height back.
   const log = hub.log;
-  let logPane = $state(null);
+  let pageSplit = $state(null);
+  /** The drawer's height as a drag began, to put back if the drag is called off. */
+  let logFrom = null;
+  /** The share of the page above the drawer's top edge, which a drag of that edge moves. */
+  const logEdge = $derived({ dir: 'col', ratio: 1 - log.size / 100 });
+  /** Makes the drawer as tall as leaves its top edge at `ratio`, within the heights it may have. */
+  const logTo = (ratio) => log.resize(Math.max(LOG_SIZE.min, Math.min(LOG_SIZE.max, (1 - ratio) * 100)));
+  /** A drag of the drawer's top edge to `ratio`; null as the drag ends, which puts back the height it began at, for a drag let go to set again. */
+  function dragLog(ratio) {
+    if (ratio === null) {
+      if (logFrom !== null) log.resize(logFrom);
+      return void (logFrom = null);
+    }
+    logFrom ??= log.size;
+    logTo(ratio);
+  }
   /** Opens the drawer on every line, or closes it: focus that was in it goes to the status bar's Log item. */
   function toggleLog() {
     if (!log.open) return log.show();
@@ -1112,8 +1129,7 @@
       </Popover.Root>
     </header>
 
-    <Resizable.PaneGroup direction="vertical" class="page-split {log.open ? 'with-log' : ''}">
-    <Resizable.Pane id="page-main" order={1} class="flex min-h-0 min-w-0">
+    <div class="page-split" bind:this={pageSplit}>
     {#key narrow.current}
     <div class="docked" class:narrow={narrow.current}>
     <Resizable.PaneGroup direction={narrow.current ? 'vertical' : 'horizontal'} class="layout" bind:ref={dockGroup} onLayoutChange={docksResized}>
@@ -1144,19 +1160,23 @@
     </Resizable.PaneGroup>
     </div>
     {/key}
-    </Resizable.Pane>
     {#if log.open}
-      <Resizable.Handle
-        aria-label="Log height"
-        title={prefs.hints ? 'Drag to resize; double-click resets' : undefined}
-        class="{HANDLE} log-handle"
-        ondblclick={() => logPane?.resize(LOG_SIZE.default)}
-      />
-      <Resizable.Pane id="log" order={2} bind:this={logPane} defaultSize={log.size} minSize={LOG_SIZE.min} maxSize={LOG_SIZE.max} onResize={(size) => log.resize(size)} class="log-pane flex min-h-0 min-w-0">
+      <div class="log-pane" style:height="{log.size}%">
+        <Separator
+          class="log-handle"
+          aria-label="Log height"
+          title={prefs.hints ? 'Drag to resize; double-click resets' : undefined}
+          gap={logEdge}
+          layout={null}
+          measure={() => ({ ...logEdge, split: { h: pageSplit.clientHeight }, h: 0 })}
+          onMove={dragLog}
+          onSet={logTo}
+          ondblclick={() => log.resize(LOG_SIZE.default)}
+        />
         <LogDrawer {log} session={hub.session} />
-      </Resizable.Pane>
+      </div>
     {/if}
-    </Resizable.PaneGroup>
+    </div>
 
     <StatusBar {hub} {hud} onKeys={() => (keysOpen = true)} />
   </div>

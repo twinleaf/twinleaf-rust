@@ -140,6 +140,11 @@ export const KEYMAP = [
     entries: [
       { show: ['↑', '↓'], keys: ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'], action: 'move', what: 'Move through the lines; Home, End, Page Up, Page Down' },
       { show: ['Enter'], keys: ['Enter'], action: 'show', what: 'Show the line on the plots' },
+      { show: ['Click'], what: 'Pick a line; with Ctrl or Shift, as rows are picked' },
+      { show: ['Drag'], what: 'Pick a run of lines' },
+      { show: ['Shift', '↑', '↓'], what: 'Extend the pick' },
+      { show: ['Ctrl', 'A'], keys: ['a'], ctrl: true, action: 'pickAll', what: 'Pick every line shown' },
+      { show: ['Ctrl', 'C'], keys: ['c'], ctrl: true, action: 'copy', what: 'Copy the lines picked' },
       { show: ['Click'], on: 'the loss mark', what: 'The lines of lost data' },
     ],
   },

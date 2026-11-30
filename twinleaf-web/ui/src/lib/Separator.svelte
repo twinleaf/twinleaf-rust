@@ -1,5 +1,6 @@
 <script>
-  // The gap between the two sides of a split, which a drag moves. While it is
+  // The gap between the two sides of a split, or the edge of what lies over
+  // the page, as the log drawer, which a drag moves. While it is
   // dragged, `onMove(ratio)` gives the ratio under the pointer, for the tiles
   // to show; letting go gives it to `onSet(ratio)`, once. Escape, a
   // cancelled pointer, or a change to the layout it was dragged in, as an
@@ -13,9 +14,10 @@
   /**
    * gap: the split's gap as layout.js `gutters` gives it; measure(): the
    * same in px of the page, as the tiles are now. layout: the tree it is a
-   * gap of. style: where it is drawn.
+   * gap of. style: where it is drawn. class: what else it is, to the
+   * stylesheet. Anything more is the element's own, as its label.
    */
-  let { gap, layout, measure, style, onMove, onSet } = $props();
+  let { gap, layout, measure, style = undefined, onMove, onSet, class: more = '', ...rest } = $props();
 
   let dragging = $state(false);
   let end = null;
@@ -66,7 +68,8 @@
 </script>
 
 <div
-  class="separator"
+  {...rest}
+  class="separator {more}"
   class:active={dragging}
   data-dir={gap.dir}
   role="separator"

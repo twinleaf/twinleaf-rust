@@ -3,7 +3,8 @@
   // RPC name, merged and grouped as properties.js says, of the channels a
   // panel shows, with an edit bar under it for the rows picked, or the row
   // the arrows are on (editbar.js), under the panel the arrows are in. A
-  // cell's tooltip holds its whole value, which the column may cut short.
+  // cell's tooltip holds its whole value, which the column may cut short,
+// and a name's its whole name, over its type and access.
   // A panel of actions alone is a row of buttons instead: a click runs its
   // action on every checked device that has it, and Ctrl or Shift picks it
   // as a row, each picked button numbered in the order it runs. Running
@@ -283,7 +284,7 @@
 {#snippet nameCell({ row })}
   {@const starred = favorites.has(row.name)}
   <button class="star" class:on={starred} tabindex="-1" aria-pressed={starred} aria-label="{starred ? 'Remove' : 'Add'} {row.name} {starred ? 'from' : 'to'} Favorites" title={starred ? 'Remove from Favorites' : 'Add to Favorites'} onclick={(e) => (e.stopPropagation(), starClicked(row.name))}><RiStar /></button>
-  <span class="pname" title="{row.rpc.type ?? 'no type'} · {row.rpc.access.join('/') || 'action'}{row.rpc.persistent ? ' · persistent' : ''}">
+  <span class="pname" title="{row.name}&#10;{row.rpc.type ?? 'no type'} · {row.rpc.access.join('/') || 'action'}{row.rpc.persistent ? ' · persistent' : ''}">
     {row.name}{#if mixed(row)}<b class="mark" title="The devices differ">≠</b>{/if}{#if row.differs}<b class="mark warn" title="The devices declare it differently">!</b>{/if}
   </span>
 {/snippet}

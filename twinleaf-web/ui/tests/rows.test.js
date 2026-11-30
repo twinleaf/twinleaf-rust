@@ -9,7 +9,11 @@
 // one undo step, and so does dragging a row or an action onto Favorites,
 // which carries the picked rows with it when it is one of them; a drop
 // anywhere else, or Escape, changes nothing, and a panel's header still
-// drags the panel. In a table, the table's keys act on its rows, the page's
+// drags the panel. A row's star has no room of its own: it lies over the
+// end of the name's cell, shown under the pointer and once starred, and the
+// name fades out under it while it shows, so nothing moves. A name's tooltip
+// holds the whole name. A device not at the root heads its column by its
+// route and its name. In a table, the table's keys act on its rows, the page's
 // keys act as anywhere, and the plots' keys do nothing. Every press is the
 // real mouse's.
 import { describe, expect, it } from 'vitest';
@@ -306,6 +310,54 @@ describe('a property row', () => {
       page.dispose();
     }
   }, 600_000);
+});
+
+describe('a table of property rows', () => {
+  it('gives a row’s star no room: the name starts at the cell’s edge and has the cell to its end, the star shows over that end under the pointer and once starred, the name fading out under it, and nothing moves; a name’s tooltip holds the whole name; and the column of a device not at the root is headed by its route and name', async () => {
+    const page = await mountPage(KEYS, 'columns', 0, SIGNALS, [{ name: 'a.long.name.that.runs.past.the.end.of.its.cell', channel: 'setting' }, ...RPCS], { routes: ['/', '/0'], saved: { [DOCKS_KEY]: DOCKS } });
+    try {
+      page.hub.names.set('/', 'VMR 0412').set('/0', 'OMG 0077');
+      page.hub.presence('/', 'alive');
+      page.hub.presence('/0', 'alive');
+      await settle();
+      const table = () => rowEl('settings:gain').closest('table');
+      expect([...table().querySelectorAll('th')].map((th) => th.textContent.trim())).toEqual(['Property', 'VMR 0412', '/0 OMG 0077']);
+      const box = (el) => el.getBoundingClientRect();
+      const parts = (key) => ({ row: rowEl(key), cell: rowEl(key).querySelector('td'), name: rowEl(key).querySelector('.pname'), star: rowEl(key).querySelector('button.star') });
+      for (const key of ['settings:gain', 'settings:a.long.name.that.runs.past.the.end.of.its.cell']) {
+        const { row, cell, name, star } = parts(key);
+        const pad = parseFloat(getComputedStyle(cell).paddingLeft);
+        expect(box(name).left, `${key} starts at its cell’s edge`).toBe(box(cell).left + pad);
+        expect([box(star).right, box(star).top, box(star).bottom], `the star of ${key} is the end of its cell`).toEqual([box(cell).right, box(cell).top, box(cell).bottom]);
+        /** Where the name is and how wide, which nothing changes. */
+        const place = (n) => [box(n).left, box(n).width];
+        const fades = (n) => getComputedStyle(n).maskImage !== 'none';
+        const at = place(name);
+        expect(at, 'the name has the cell from edge to edge, but its padding').toEqual([box(cell).left + pad, box(cell).width - 2 * pad]);
+        expect(name.title.split('\n')[0], 'its tooltip starts with the whole name').toBe(nameOf(key));
+        expect([getComputedStyle(star).opacity, fades(name)], 'away from the pointer the star is unseen, and the name whole').toEqual(['0', false]);
+        // Under the pointer it shows, faint, the name fading out under it, and the name stays where it is.
+        await commands.mouse([['move', ...centre(row.querySelector('td:last-child'))]]);
+        await frames(2);
+        expect(+getComputedStyle(star).opacity).toBeGreaterThan(0);
+        expect(+getComputedStyle(star).opacity).toBeLessThan(1);
+        expect([fades(name), place(name)]).toEqual([true, at]);
+        expect(getComputedStyle(star).backgroundColor, 'it has no fill to cut the name off').toBe('rgba(0, 0, 0, 0)');
+        // Starred, it shows away from the pointer too, and the name ends short of it.
+        await clickOn(star);
+        await commands.mouse([['move', ...centre(rowEl('settings:offset').querySelector('td:last-child'))]]);
+        await frames(2);
+        const now = parts(key);
+        expect(getComputedStyle(now.star).opacity).toBe('1');
+        expect([fades(now.name), place(now.name)], 'the name fades under its star, where it was').toEqual([true, at]);
+      }
+      // The long name is one its cell cuts short, so its tooltip is where it reads whole.
+      const long = parts('settings:a.long.name.that.runs.past.the.end.of.its.cell');
+      expect(long.name.scrollWidth).toBeGreaterThan(long.name.clientWidth);
+    } finally {
+      page.dispose();
+    }
+  });
 });
 
 describe('a row or an action dragged', () => {

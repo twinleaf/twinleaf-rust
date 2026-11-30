@@ -1,7 +1,8 @@
 // The hub's log on the page: the Log item of the status bar, and the
-// drawer it opens under the docks and the plots.
+// drawer it opens over the foot of the docks and the plots.
 // - The Log item counts the warnings and errors that arrive while the
-//   drawer is closed, and none once it is open.
+//   drawer is closed, and none once it is open. It shows its key, is as
+//   wide as what it says, and ends where it did as its count grows.
 // - The drawer lists the hub's lines, lines in a row that say the same as
 //   one row that counts them; each level's toggle, the toggle of lost
 //   data, the source and the filter show the rows they say, for any
@@ -14,20 +15,25 @@
 //   which says how long it lasted once the link is back.
 // - A row's button puts X1 at the line's moment on every time plot of the
 //   tab, as one undo step.
-// - The drawer is dragged taller and shorter, closed and opened again as
-//   tall, and kept for the next visit.
+// - The drawer lies over the docks and the plots: nothing under it moves
+//   or changes size as it opens, is resized or closes. It is dragged taller
+//   and shorter, Escape calls a drag off, and it is closed and opened again
+//   as tall, and kept for the next visit.
 // - The keys open it, reach each of its controls and its rows, show a row
 //   on the plots, and close it.
 // - At 900 by 600 nothing of it overlaps or is cut off, and it is drawn at
 //   its neighbours' sizes.
 // - While lines stream, no control of the drawer changes but its counts,
-//   which only grow.
+//   which only grow, and none moves but as a count gains a figure.
+// - Its lines are picked as a sheet's rows are, by clicks, a drag and the
+//   keys, for any run of them by a model, and Copy and Ctrl+C copy the
+//   lines picked, or with none picked Copy copies every row shown.
 // The hub here is the stub, which sends lines and losses as the server
 // does (harness/page.js `stubHub`).
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { page as browser, commands } from 'vitest/browser';
 import fc from 'fast-check';
-import { centre, clickOn, closeAll, feed, focusPage, frames, mountPage, pressKey, settle, typeInto, until, wait, withExamples } from './harness/page.js';
+import { centre, clearNotices, clickOn, closeAll, feed, focusPage, frames, mountPage, pressKey, settle, typeInto, until, wait, withExamples } from './harness/page.js';
 import { axisPopover } from './harness/menus.js';
 import { plotIds } from '../src/lib/layout.js';
 import { cursorOf } from '../src/lib/focus.js';
@@ -68,7 +74,7 @@ async function twoDevices(saved = {}) {
 const bar = () => document.querySelector('.status-bar');
 const logItem = () => bar().querySelector('.log');
 /** The Log item's count of what is unseen, as it reads. */
-const unseen = () => logItem().querySelector('.num').textContent.trim();
+const unseen = () => logItem().querySelector('.num')?.textContent.trim() ?? '';
 const drawer = () => document.querySelector('.log-frame');
 const list = () => drawer().querySelector('.log-list');
 const viewport = () => drawer().querySelector('.log-rows [data-slot=scroll-area-viewport]');
@@ -84,7 +90,7 @@ const sourceSelect = () => drawer().querySelector('.log-source');
 const filterField = () => drawer().querySelector('.log-filter');
 const followButton = () => drawer().querySelector('.log-follow');
 const pressed = (button) => button.getAttribute('aria-pressed') === 'true';
-const countOn = (button) => button.querySelector('.num').textContent.trim();
+const countOn = (button) => button.querySelector('.num')?.textContent.trim() ?? '';
 /** How far the list is from scrolled to its end, in px. */
 const fromEnd = () => viewport().scrollHeight - viewport().scrollTop - viewport().clientHeight;
 
@@ -180,9 +186,14 @@ const EVERY = { error: true, warn: true, info: true, debug: true };
 const START = { levels: { ...EVERY, debug: false }, lossOnly: false, source: '', query: '' };
 
 describe('the Log item', () => {
-  it('counts the warnings and errors that arrive while the drawer is closed, in the error’s colour once one is an error, and none once it is open', async () => {
+  it('counts the warnings and errors that arrive while the drawer is closed, in the error’s colour once one is an error, and none once it is open; shows its key; and is as wide as what it says, ending where it did', async () => {
     page = await twoDevices();
     expect([unseen(), pressed(logItem())]).toEqual(['', false]);
+    // With nothing unseen it reads as Keys does, its word and its key, with no room kept for a count.
+    const said = () => [...logItem().childNodes].filter((n) => n.nodeType === Node.TEXT_NODE || n.matches?.('.num, kbd')).map((n) => n.textContent.trim()).filter(Boolean);
+    expect(said()).toEqual(['Log', '`']);
+    const box = () => logItem().getBoundingClientRect();
+    const bare = box().width, keysAt = bar().querySelector('.keys').getBoundingClientRect().left;
     page.hub.line('info', 'field lock acquired');
     page.hub.line('debug', 'pll phase error');
     await settle();
@@ -192,7 +203,9 @@ describe('the Log item', () => {
     await settle();
     const number = logItem().querySelector('.num');
     expect([unseen(), number.classList.contains('error')]).toEqual(['2', false]);
-    const [left, width] = [logItem().getBoundingClientRect().left, logItem().getBoundingClientRect().width];
+    expect(said()).toEqual(['Log', '2', '`']);
+    const right = box().right, two = box().width;
+    expect(two).toBeGreaterThan(bare);
     page.hub.linkDown('/0');
     await settle();
     expect([unseen(), number.classList.contains('error')]).toEqual(['3', true]);
@@ -200,7 +213,8 @@ describe('the Log item', () => {
     for (let i = 0; i < 200; i++) page.hub.line('warn', `warning ${i}`);
     await settle();
     expect(unseen()).toBe('203');
-    expect([logItem().getBoundingClientRect().left, logItem().getBoundingClientRect().width], 'the item keeps its place and its width').toEqual([left, width]);
+    expect(box().width, 'it is wider by its count’s figures alone').toBeGreaterThan(two);
+    expect([box().right, bar().querySelector('.keys').getBoundingClientRect().left], 'the item ends where it did, and Keys stays put').toEqual([right, keysAt]);
     await open();
     expect([unseen(), pressed(logItem())]).toEqual(['', true]);
     page.hub.line('error', 'heater current over limit');
@@ -421,18 +435,38 @@ describe('the log drawer', () => {
     expect(x1()).toEqual([null, null]);
   });
 
-  it('is dragged taller, closed by its button and opened again as tall, and is as it was left on the next visit', async () => {
+  it('lies over the docks and the plots, which stay as they are while it opens, is dragged taller and closes; a drag called off by Escape leaves it as tall; and it is opened again as tall, and is as it was left on the next visit', async () => {
     page = await twoDevices();
+    /** Where everything under the drawer is, and how large: each dock, the tiles and each plot. */
+    const under = () => [...document.querySelectorAll('.dock-frame:not(.log-frame), .tiles, .tiles .leaf')].map((el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].join(' '); });
+    const still = under();
+    expect(still.length).toBeGreaterThanOrEqual(5);
     await open();
+    expect(under(), 'nothing under it moved as it opened').toEqual(still);
     const height = () => drawer().getBoundingClientRect().height;
     const tiles = () => document.querySelector('.tiles').getBoundingClientRect();
-    const start = height(), plots = tiles().height;
+    const start = height();
+    // It covers the foot of the tiles and of each dock, and what the pointer finds there is the drawer's.
+    for (const el of document.querySelectorAll('.dock-frame:not(.log-frame), .tiles')) {
+      const r = el.getBoundingClientRect(), top = drawer().getBoundingClientRect().top;
+      expect(r.bottom, 'its foot is under the drawer').toBeGreaterThan(top);
+      expect(drawer().contains(document.elementFromPoint(r.left + r.width / 2, Math.max(top, r.bottom - 20))), 'the drawer is on top').toBe(true);
+    }
     expect(JSON.parse(localStorage.getItem(KEY))).toEqual({ open: true, size: SIZE.default });
     const handle = document.querySelector('.log-handle'), from = centre(handle);
     await commands.mouse([['move', ...from], ['down'], ['move', from[0], from[1] - 40], ['move', from[0], from[1] - 90], ['up']]);
     await settle();
     expect(Math.abs(height() - start - 90)).toBeLessThanOrEqual(2);
-    expect(Math.abs(plots - tiles().height - 90), 'the plots give it the room').toBeLessThanOrEqual(2);
+    expect(under(), 'nothing under it moved as it grew').toEqual(still);
+    // A drag that Escape calls off leaves it as tall as it was.
+    const grown = height(), edge = centre(document.querySelector('.log-handle'));
+    await commands.mouse([['move', ...edge], ['down'], ['move', edge[0], edge[1] + 60]]);
+    await settle();
+    expect(Math.abs(grown - height() - 60)).toBeLessThanOrEqual(2);
+    await pressKey('Escape');
+    await commands.mouse([['up']]);
+    await settle();
+    expect(height()).toBe(grown);
     const tall = height(), saved = JSON.parse(localStorage.getItem(KEY));
     expect(saved.open).toBe(true);
     expect(saved.size).toBeGreaterThan(SIZE.default);
@@ -440,7 +474,8 @@ describe('the log drawer', () => {
     await clickOn(drawer().querySelector('.dock-button'));
     expect(await until(() => !drawer()), 'the drawer closes').toBe(true);
     await settle();
-    expect(tiles().height, 'the plots have all the room again').toBeGreaterThan(plots);
+    expect(under(), 'nothing under it moved as it closed').toEqual(still);
+    expect(document.elementFromPoint(tiles().left + tiles().width / 2, tiles().bottom - 20)?.closest('.tiles'), 'the plots’ foot is theirs again').toBeTruthy();
     expect(JSON.parse(localStorage.getItem(KEY))).toEqual({ ...saved, open: false });
     await open();
     expect(Math.abs(height() - tall)).toBeLessThanOrEqual(1);
@@ -520,7 +555,10 @@ describe('the log drawer', () => {
     await pressKey('Enter');
     await settle();
     expect(ids.map((id) => page.ws.plots[id].cursors?.x?.a ?? null)).toEqual([15, 15]);
-    // Escape goes out of the list to the drawer, and the key closes it: focus goes to the Log item.
+    // Escape lets go of the line the arrows picked, then goes out of the list to the drawer, and the key closes it: focus goes to the Log item.
+    await pressKey('Escape');
+    await settle(1);
+    expect([current(), document.activeElement]).toEqual([[], list()]);
     await pressKey('Escape');
     await settle(1);
     expect(cursorOf(document.activeElement)).toBe(drawer());
@@ -565,10 +603,10 @@ describe('the log drawer', () => {
       expect(row.querySelector('.msg').title).toBe(cell(row, 'msg'));
     }
     expect(viewport().scrollWidth, 'the list does not scroll sideways').toBeLessThanOrEqual(viewport().clientWidth);
-    // The drawer is above the status bar, under the docks and the tiles, and the status bar's items are clear of each other.
+    // The drawer is above the status bar, its foot a dock's foot, and the status bar's items are clear of each other.
     expect(box(drawer()).bottom).toBeLessThanOrEqual(box(bar()).top);
     const frames = [...document.querySelectorAll('.dock-frame:not(.log-frame)')];
-    for (const f of [...frames, document.querySelector('.tiles')]) expect(box(f).bottom).toBeLessThanOrEqual(box(drawer()).top);
+    for (const f of frames) expect(box(f).bottom).toBe(box(drawer()).bottom);
     const items = [...bar().querySelectorAll('.item')];
     for (const a of items) {
       expect(inside(a, bar()), `${a.textContent.trim()} inside the bar`).toBe(true);
@@ -580,8 +618,6 @@ describe('the log drawer', () => {
     const FRAME = ['borderTopWidth', 'borderTopColor', 'borderTopLeftRadius', 'backgroundColor', 'paddingTop', 'paddingLeft'];
     expect(look(drawer(), ...FRAME)).toEqual(look(left, ...FRAME));
     expect([box(drawer()).left, box(drawer()).right]).toEqual([box(left).left, box(right).right]);
-    const gap = box(document.querySelector('.tiles')).left - box(left).right;
-    expect(box(drawer()).top - box(left).bottom, 'as far under the docks as the tiles are beside them').toBe(gap);
     const liveButton = [...document.querySelectorAll('.top-bar button')].find((b) => b.textContent.trim() === 'Live');
     const heights = [drawer().querySelector('.seg'), lossToggle().parentElement, sourceSelect(), filterField(), followButton(), drawer().querySelector('.log-copy')].map((el) => box(el).height);
     expect(heights).toEqual(heights.map(() => box(liveButton).height));
@@ -600,15 +636,16 @@ describe('the log drawer', () => {
   it('changes no control but its counts, which only grow, at any frame while lines stream', async () => {
     page = await twoDevices();
     await open();
-    /** Each control of the drawer's bar, as it looks: where it is, its classes and what it says, its count apart. */
+    /** Each control of the drawer's bar, as it looks: its classes and what it says; where it is; and its count apart, with how many characters it is written in. */
     const looks = () =>
       [...drawer().querySelector('.log-bar').children, drawer().querySelector('.dock-button')].flatMap((c) => (c.classList.contains('seg') ? [...c.children] : [c])).map((c) => {
         const r = c.getBoundingClientRect(), num = c.querySelector('.num');
         const words = [...c.childNodes].filter((n) => n !== num).map((n) => n.textContent.trim()).join(' ');
-        return { look: `${r.left} ${r.top} ${r.width} ${r.height} ${c.className} ${c.getAttribute('aria-pressed')} ${words}`, count: num ? Number(num.textContent.trim() || 0) : null };
+        const text = num?.textContent.trim() ?? '';
+        return { look: `${r.top} ${r.height} ${c.className} ${c.getAttribute('aria-pressed')} ${words}`, place: `${r.left} ${r.width}`, count: c.querySelector('.num') || c.matches('.log-follow') ? Number(text || 0) : null, figures: text.length };
       });
     const step = fc.record({ level: fc.constantFrom('error', 'warn', 'info', 'debug'), lines: fc.integer({ min: 0, max: 3 }), loss: fc.boolean(), frames: fc.integer({ min: 1, max: 4 }) });
-    let changed = 0;
+    let changed = 0, held = 0;
     await fc.assert(
       fc.asyncProperty(fc.array(step, { minLength: 4, maxLength: 12 }), fc.boolean(), async (steps, scrolledUp) => {
         // Enough rows to scroll, then following or not.
@@ -626,6 +663,11 @@ describe('the log drawer', () => {
             const now = looks();
             expect(now.map((c) => c.look), `after ${JSON.stringify(s)}`).toEqual(before.map((c) => c.look));
             now.forEach((c, i) => c.count !== null && expect(c.count, c.look).toBeGreaterThanOrEqual(before[i].count));
+            // A control is where it was and as wide, unless a count is written in more characters than it was.
+            if (now.every((c, i) => c.figures === before[i].figures)) {
+              expect(now.map((c) => c.place), `after ${JSON.stringify(s)}`).toEqual(before.map((c) => c.place));
+              if (now.some((c, i) => c.count !== before[i].count)) held++;
+            }
             if (now.some((c, i) => c.count !== before[i].count)) changed++;
             before = now;
           }
@@ -634,7 +676,155 @@ describe('the log drawer', () => {
       withExamples([[[{ level: 'warn', lines: 3, loss: true, frames: 2 }, { level: 'debug', lines: 2, loss: false, frames: 1 }, { level: 'error', lines: 1, loss: false, frames: 3 }, { level: 'info', lines: 3, loss: true, frames: 1 }], true]]),
     );
     expect(changed, 'frames at which a count grew').toBeGreaterThan(0);
+    expect(held, 'frames at which a count grew in as many figures, and nothing moved').toBeGreaterThan(0);
   }, 180_000);
+
+  it('picks its lines as a sheet’s rows are picked, by clicks, a drag and the keys, for any run of them, and copies the lines picked, or every row shown with none picked', async () => {
+    await browser.viewport(1200, 900);
+    page = await twoDevices();
+    const N = 7;
+    for (let i = 0; i < N; i++) page.hub.line(i % 3 ? 'info' : 'warn', `line ${i}`);
+    await open();
+    expect(rowEls()).toHaveLength(N);
+    // Every line is in view, so a press at any of them lands on it.
+    const inView = (row) => row.getBoundingClientRect().top >= viewport().getBoundingClientRect().top && row.getBoundingClientRect().bottom <= viewport().getBoundingClientRect().bottom;
+    expect(rowEls().every(inView)).toBe(true);
+    const marked = () => rowEls().flatMap((row, i) => (row.getAttribute('aria-selected') === 'true' ? [i] : []));
+    const copyButton = () => drawer().querySelector('.log-copy');
+    const write = navigator.clipboard.writeText, copied = [];
+    navigator.clipboard.writeText = (text) => (copied.push(text), Promise.resolve());
+    /** The messages of the lines the last copy wrote, in the order written. */
+    const lastCopy = () => copied.at(-1).trimEnd().split('\n').map((line) => line.split('\t')[3]);
+    const seen = { run: 0, drag: 0, dropped: 0, all: 0, none: 0, keys: 0 };
+    try {
+      const act = fc.oneof(
+        { weight: 5, arbitrary: fc.record({ t: fc.constantFrom('click', 'ctrl', 'ctrl', 'shift', 'shift'), at: fc.nat({ max: N - 1 }) }) },
+        { weight: 2, arbitrary: fc.record({ t: fc.constant('drag'), at: fc.nat({ max: N - 1 }), to: fc.nat({ max: N - 1 }) }) },
+        { weight: 2, arbitrary: fc.record({ t: fc.constant('arrow'), down: fc.boolean(), shift: fc.boolean() }) },
+        fc.record({ t: fc.constantFrom('all', 'escape') }),
+      );
+      await fc.assert(
+        fc.asyncProperty(fc.array(act, { minLength: 1, maxLength: 8 }), fc.boolean(), async (acts, byKey) => {
+          // The model: the lines picked, the line a Shift pick runs from and the line the arrows are on, by their place in the list.
+          let picks = [], anchor = 0, at = 0;
+          const click = (i, how) => {
+            if (how === 'shift') picks = Array.from({ length: Math.abs(i - anchor) + 1 }, (_, k) => Math.min(i, anchor) + k);
+            else {
+              picks = how === 'ctrl' ? (picks.includes(i) ? picks.filter((p) => p !== i) : [...picks, i]) : [i];
+              anchor = i;
+            }
+            at = i;
+          };
+          // Each case starts with no line picked, from the first line: a click picks it, and Escape lets go of it.
+          await clickOn(rowEls()[0].querySelector('.msg'));
+          await pressKey('Escape');
+          await settle(1);
+          expect(marked()).toEqual([]);
+          for (const a of acts) {
+            if (a.t === 'drag') {
+              const from = centre(rowEls()[a.at].querySelector('.msg')), to = centre(rowEls()[a.to].querySelector('.msg'));
+              await commands.mouse([['move', ...from], ['down'], ['move', from[0], (from[1] + to[1]) / 2], ['move', ...to], ['up']]);
+              click(a.at, '');
+              click(a.to, 'shift');
+              if (a.at !== a.to) seen.drag++;
+            } else if (a.t === 'arrow') {
+              list().focus();
+              await pressKey(`${a.shift ? 'Shift+' : ''}${a.down ? 'ArrowDown' : 'ArrowUp'}`);
+              click(Math.max(0, Math.min(N - 1, at + (a.down ? 1 : -1))), a.shift ? 'shift' : '');
+              seen.keys++;
+            } else if (a.t === 'all') {
+              list().focus();
+              await pressKey('Control+a');
+              picks = Array.from({ length: N }, (_, i) => i);
+              seen.all++;
+            } else if (a.t === 'escape') {
+              // With no line picked Escape goes out of the list, which is another test's.
+              if (!picks.length) continue;
+              list().focus();
+              await pressKey('Escape');
+              picks = [];
+            } else {
+              await clickOn(rowEls()[a.at].querySelector('.msg'), { ctrl: a.t === 'ctrl', shift: a.t === 'shift' });
+              if (a.t === 'ctrl' && picks.includes(a.at)) seen.dropped++;
+              if (a.t === 'shift' && anchor !== a.at) seen.run++;
+              click(a.at, a.t === 'click' ? '' : a.t);
+            }
+            await settle(1);
+            expect(marked(), JSON.stringify(a)).toEqual([...picks].sort((x, y) => x - y));
+          }
+          // Copy writes the lines picked, in the list's order, and says how many its press copies; with none picked, every row.
+          const want = (picks.length ? [...picks].sort((x, y) => x - y) : Array.from({ length: N }, (_, i) => i)).map((i) => `line ${i}`);
+          const before = copied.length;
+          expect(copyButton().getAttribute('aria-label')).toBe(picks.length === 0 ? 'Copy the lines shown' : picks.length === 1 ? 'Copy the line picked' : `Copy the ${picks.length} lines picked`);
+          if (byKey && picks.length) {
+            list().focus();
+            await pressKey('Control+c');
+          } else await clickOn(copyButton());
+          expect(await until(() => copied.length > before), 'a copy').toBe(true);
+          expect(lastCopy()).toEqual(want);
+          expect(marked(), 'a copy keeps the pick').toEqual([...picks].sort((x, y) => x - y));
+          await clearNotices();
+          if (!picks.length) seen.none++;
+        }),
+        withExamples([
+          [[{ t: 'click', at: 1 }, { t: 'shift', at: 4 }, { t: 'ctrl', at: 2 }, { t: 'ctrl', at: 6 }], false],
+          [[{ t: 'drag', at: 5, to: 2 }, { t: 'shift', at: 6 }], true],
+          [[{ t: 'click', at: 3 }, { t: 'arrow', down: false, shift: true }, { t: 'arrow', down: false, shift: true }, { t: 'arrow', down: true, shift: false }], true],
+          [[{ t: 'all' }, { t: 'ctrl', at: 0 }], false],
+          [[{ t: 'click', at: 2 }, { t: 'escape' }], false],
+        ]),
+      );
+    } finally {
+      navigator.clipboard.writeText = write;
+    }
+    for (const [what, n] of Object.entries(seen)) expect(n, what).toBeGreaterThan(0);
+    // A line picked that a filter hides is not picked while it is hidden, nor copied.
+    await clickOn(rowEls()[0].querySelector('.msg'));
+    await clickOn(rowEls()[2].querySelector('.msg'), { shift: true });
+    await settle(1);
+    expect(marked()).toEqual([0, 1, 2]);
+    await clickOn(levelToggle('warn'));
+    await settle();
+    expect(rows().map((r) => r[2])).toEqual(['line 1', 'line 2', 'line 4', 'line 5']);
+    expect(marked()).toEqual([0, 1]);
+    expect(drawer().querySelector('.log-copy').getAttribute('aria-label')).toBe('Copy the 2 lines picked');
+  }, 240_000);
+
+  it('scrolls under a drag held past its edge and picks on to the lines that come into view, and holds still under a drag while lines come', async () => {
+    await browser.viewport(1200, 900);
+    page = await twoDevices();
+    await open();
+    for (let i = 0; i < 60; i++) page.hub.line('info', `line ${i}`);
+    await settle();
+    const marked = () => rowEls().flatMap((row, i) => (row.getAttribute('aria-selected') === 'true' ? [i] : []));
+    const box = () => viewport().getBoundingClientRect();
+    const firstInView = () => rowEls().findIndex((row) => row.getBoundingClientRect().bottom > box().top + 1);
+    expect(fromEnd()).toBeLessThanOrEqual(1);
+    const top = firstInView(), from = centre(rowEls()[57].querySelector('.msg'));
+    expect(top).toBeGreaterThan(20);
+    // Pressed on a line, with lines coming: the list stays where it is, and follows again once let go.
+    await commands.mouse([['move', ...from], ['down']]);
+    const held = viewport().scrollTop;
+    for (let i = 0; i < 5; i++) page.hub.line('info', `later ${i}`);
+    await settle();
+    expect([viewport().scrollTop, marked()]).toEqual([held, [57]]);
+    // Held above the list's top edge: it scrolls up frame by frame, and the pick reaches the first line in view.
+    await commands.mouse([['move', from[0], box().top - 30]]);
+    await frames(12);
+    expect(viewport().scrollTop).toBeLessThan(held);
+    expect(firstInView()).toBeLessThan(top);
+    expect(marked()).toEqual(Array.from({ length: 57 - firstInView() + 1 }, (_, k) => firstInView() + k));
+    // Back inside, it scrolls no further, and the pick ends at the line under the pointer.
+    await commands.mouse([['move', ...centre(rowEls()[firstInView() + 2].querySelector('.msg'))]]);
+    await frames(2);
+    const rested = viewport().scrollTop, under = firstInView() + 2;
+    await frames(6);
+    expect(viewport().scrollTop).toBe(rested);
+    await commands.mouse([['up']]);
+    await settle();
+    expect(marked()).toEqual(Array.from({ length: 57 - under + 1 }, (_, k) => under + k));
+    expect(pressed(followButton()), 'scrolled up, it follows no more').toBe(false);
+  });
 });
 
 describe('the log, to look at', () => {

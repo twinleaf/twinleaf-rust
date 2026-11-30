@@ -4,10 +4,13 @@
   // holds, what is missing of the data, and the frame rate. The log, and
   // the keys and mouse gestures, are a click away.
   //
-  // The Log item, beside Keys, opens the log drawer and closes it
+  // The Log item opens the log drawer and closes it
   // (commands.js `showLog`), and counts the warnings and errors that
   // arrived unseen (log.svelte.js), in the error's colour while one of
-  // them is an error.
+  // them is an error. It shows its key, as Keys does, and is as wide as
+  // what it says: its count takes room only while there is one. It is the
+  // first item after the bar's free room, which it grows into, so the frame
+  // rate and Keys after it stay put.
   //
   // The loss mark is there only while something is missing. While a
   // device's link is down, it says so and for how long, in the error's
@@ -18,8 +21,8 @@
   // colour. Its tooltip is one line of what the page counts lost since it
   // opened, and a press opens the log on the lines of lost data. It comes
   // after History, the last item before the bar's free room, and each
-  // item of the bar has the room of the longest it says, so nothing moves
-  // as the mark comes, goes or counts.
+  // item before that room has the room of the longest it says, so nothing
+  // moves as the mark comes, goes or counts.
   import { getContext } from 'svelte';
   import RiKeys from '@lucide/svelte/icons/keyboard';
   import RiWarn from '@lucide/svelte/icons/triangle-alert';
@@ -105,14 +108,14 @@
     </Tip>
   {/if}
   <span class="spacer"></span>
-  <span class="item" title="GPU: {hud.gpu || 'unknown'}"><span class="fit" data-room="000 fps"><span>{hud.fps.toFixed(0)} fps</span></span></span>
-  <Tip text={logRow.label} keys={logRow.show ?? []}>
+  <Tip text={logRow.label}>
     {#snippet children(tip)}
       <button {...tip} class="item log" class:on={log.open} aria-pressed={log.open} data-command="showLog" onclick={() => commands.run('showLog', { from: 'button' })}>
-        <logRow.icon /><span class="fit" data-room="Log {MOST_UNSEEN}+"><span>Log <span class="num" class:error={log.unseen.error > 0} aria-label="{unseen} unseen warnings and errors">{unseen > MOST_UNSEEN ? `${MOST_UNSEEN}+` : unseen || ''}</span></span></span>
+        <logRow.icon />Log{#if unseen}<span class="num" class:error={log.unseen.error > 0} aria-label="{unseen} unseen warnings and errors">{unseen > MOST_UNSEEN ? `${MOST_UNSEEN}+` : unseen}</span>{/if}{#each logRow.show ?? [] as key}<kbd data-hint>{key}</kbd>{/each}
       </button>
     {/snippet}
   </Tip>
+  <span class="item" title="GPU: {hud.gpu || 'unknown'}"><span class="fit" data-room="000 fps"><span>{hud.fps.toFixed(0)} fps</span></span></span>
   <Tip text="Every key and mouse gesture">
     {#snippet children(tip)}<button {...tip} class="item keys" onclick={onKeys}><RiKeys />Keys<kbd data-hint>?</kbd></button>{/snippet}
   </Tip>

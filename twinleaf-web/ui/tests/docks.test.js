@@ -492,7 +492,8 @@ describe('what a dock shows', () => {
   function things(dock) {
     const out = [], whole = dock.parentElement;
     const add = (what, el, at) => some(at) && out.push({ what, el, at });
-    for (const el of whole.querySelectorAll(PRESSED)) add(`${el.tagName.toLowerCase()} "${(el.getAttribute('aria-label') ?? el.textContent).trim().slice(0, 30)}"`, el, shown(el, box(el.getBoundingClientRect()), dock));
+    // A button not drawn until the pointer is on its row, as a property's star, is not there to overlap.
+    for (const el of [...whole.querySelectorAll(PRESSED)].filter((el) => getComputedStyle(el).opacity !== '0')) add(`${el.tagName.toLowerCase()} "${(el.getAttribute('aria-label') ?? el.textContent).trim().slice(0, 30)}"`, el, shown(el, box(el.getBoundingClientRect()), dock));
     const walk = document.createTreeWalker(whole, NodeFilter.SHOW_TEXT);
     for (let node; (node = walk.nextNode()); ) {
       if (!node.data.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue;

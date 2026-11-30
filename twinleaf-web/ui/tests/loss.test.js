@@ -171,8 +171,8 @@ describe('the status bar', () => {
 
   it('moves nothing else as the mark comes, counts and goes, whatever is lost and logged, keeps the mark as wide, and leaves no item a hole inside what it says', async () => {
     const seen = { came: 0, went: 0, counted: 0 };
-    /** Every item of the bar but the mark, each as where it is and how wide. */
-    const others = () => [...bar().querySelectorAll('.item:not(.loss)')].map((el) => [el.className, el.getBoundingClientRect().left, el.getBoundingClientRect().width].join(' '));
+    /** Every item of the bar but the mark, each as where it is and how wide; the Log item, which grows into the bar's free room as it counts, as where it ends. */
+    const others = () => [...bar().querySelectorAll('.item:not(.loss)')].map((el) => (el.matches('.log') ? [el.className, el.getBoundingClientRect().right] : [el.className, el.getBoundingClientRect().left, el.getBoundingClientRect().width]).join(' '));
     const step = fc.oneof(
       fc.record({ t: fc.constant('lose'), cause: fc.constantFrom('skipped', 'proxy', 'hub'), n: fc.integer({ min: 1, max: 500_000 }) }),
       fc.record({ t: fc.constant('line'), level: fc.constantFrom('error', 'warn', 'info') }),

@@ -84,4 +84,4 @@ export function writersOf(row, devices) {
 export const byRoute = (a, b) => a.route.localeCompare(b.route, undefined, { numeric: true });
 
 /** A device as the table and the list name it: its name at the root, else its route and name. */
-export const deviceLabel = (d) => (d.route === '/' ? (d.name ?? 'device') : `${d.route.slice(1)} ${d.name ?? ''}`.trim());
+export const deviceLabel = (d) => (d.route === '/' ? (d.name ?? 'device') : `${d.route} ${d.name ?? ''}`.trim());

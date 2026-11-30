@@ -25,10 +25,22 @@
   // place 'log'), puts X1 at the line's moment on every time plot of the
   // open tab (commands.js `x1At`). A line with no moment on the plots'
   // clock has no button to press.
+  //
+  // Lines are picked as a sheet's rows are (pick.js), to copy: a click picks
+  // one, Shift the run to it from the line a pick started at, Ctrl or ⌘ adds
+  // or drops one, and a drag picks the run from the line pressed to the one
+  // the pointer is over, the list scrolling as the pointer passes its edge.
+  // The arrows pick the line they move to, with Shift the run to it, and
+  // Ctrl+A picks every line shown. Ctrl+C, and Copy while any line is
+  // picked, copies the lines picked; with none picked, Copy copies every row
+  // shown. A line picked that a filter hides is not picked while it is
+  // hidden. Escape lets go of them. The list holds still under a drag.
   import { getContext, onDestroy, tick } from 'svelte';
+  import * as clock from './clock.js';
   import { claim } from './keyrouter.js';
   import { escapeTyped } from './keys.js';
   import { LEVELS, PART, matches } from './log.svelte.js';
+  import { pickBy } from './pick.js';
   import { timeAxis } from './plot.js';
   import { byRoute } from './properties.js';
   import { toast } from './toast.svelte.js';
@@ -53,6 +65,8 @@
   const PAGE = 10;
   /** How near its end the list counts as scrolled to it, in px. */
   const END_SLOP = 4;
+  /** The least and the most a drag past the list's edge scrolls it, in px a frame. */
+  const DRAG_SCROLL = [4, 40];
   /** The Select's value for every source, which the Log names ''. */
   const ALL = 'all';
 
@@ -94,9 +108,11 @@
   /** Where the list was scrolled to as it was last heard. */
   let lastTop = 0;
   const toEnd = () => viewport && (viewport.scrollTop = lastTop = viewport.scrollHeight);
+  /** Whether a drag over the lines is under way, which holds the list still. */
+  let dragging = $state(false);
   $effect(() => {
     void items;
-    if (following) toEnd();
+    if (following && !dragging) toEnd();
   });
   $effect(() => {
     const el = viewport;
@@ -129,6 +145,71 @@
   let at = $state(null);
   const current = $derived(lines.find((row) => row.id === at) ?? null);
   let list = $state(null);
+
+  // The lines picked, by id, in the order picked, shown or not, and the
+  // line a Shift pick runs from.
+  let picks = $state.raw([]);
+  let anchor = null;
+  const order = $derived(lines.map((row) => row.id));
+  /** The lines picked that the list shows. */
+  const picked = $derived.by(() => {
+    const shown = new Set(order);
+    return new Set(picks.filter((id) => shown.has(id)));
+  });
+  /** Picks line `id` as a click with `mods`' keys does (pick.js), and puts the arrows on it. */
+  function pick(id, mods) {
+    ({ picked: picks, anchor } = pickBy(order, { picked: [...picked], anchor }, id, mods));
+    at = id;
+  }
+  /** Ends the drag under way, if one is. */
+  let endDrag = null;
+  onDestroy(() => endDrag?.());
+  /**
+   * A press on line `row`: it picks the line as a click does, and a drag
+   * from there picks the run to the line the pointer is over, or the
+   * nearest to it in view once the pointer is past the list's edge, which
+   * scrolls the list that way.
+   */
+  function press(row, e) {
+    if (e.button !== 0 || e.target.closest('.go')) return;
+    pick(row.id, e);
+    let point = [e.clientX, e.clientY], frame = null;
+    /** Picks the run to the line at the pointer, or at the point of the list nearest to it. */
+    const reach = () => {
+      const box = viewport.getBoundingClientRect();
+      const x = Math.max(box.left + 1, Math.min(box.right - 1, point[0])), y = Math.max(box.top + 1, Math.min(box.bottom - 1, point[1]));
+      const over = document.elementFromPoint(x, y)?.closest?.('.log-row');
+      const to = over && list.contains(over) ? lines.find((line) => String(line.id) === over.dataset.id) : null;
+      if (to && to.id !== at) pick(to.id, { shiftKey: true });
+    };
+    /** A frame of the drag: the list scrolls while the pointer is past its edge, and the pick reaches to the pointer. */
+    const step = () => {
+      frame = null;
+      const box = viewport.getBoundingClientRect();
+      const past = point[1] < box.top ? point[1] - box.top : point[1] > box.bottom ? point[1] - box.bottom : 0;
+      if (past) viewport.scrollTop += Math.sign(past) * Math.max(DRAG_SCROLL[0], Math.min(DRAG_SCROLL[1], Math.abs(past)));
+      reach();
+      if (past) frame = clock.frame(step);
+    };
+    const move = (ev) => {
+      point = [ev.clientX, ev.clientY];
+      frame ??= clock.frame(step);
+    };
+    endDrag = (ev) => {
+      // A release before the frame its last move asked for still reaches to where it let go.
+      if (ev?.type === 'pointerup' && frame !== null) reach();
+      clock.cancel(frame);
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+      endDrag = null;
+      dragging = false;
+    };
+    dragging = true;
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+  }
   /** Puts X1 at `row`'s moment on the tab's time plots, or says why it cannot. */
   function showOnPlots(row) {
     if (row.time === null) return void toast.warning(words.NO_MOMENT);
@@ -145,23 +226,29 @@
           // From no row, a move starts at the newest; Home at the oldest.
           const steps = { ArrowDown: 1, ArrowUp: -1, PageDown: PAGE, PageUp: -PAGE };
           const to = e.key === 'Home' ? 0 : e.key === 'End' || i < 0 ? n - 1 : i + steps[e.key];
-          at = lines[Math.max(0, Math.min(n - 1, to))].id;
+          // The arrows pick the line they move to; with Shift they pick the run to it.
+          pick(lines[Math.max(0, Math.min(n - 1, to))].id, { shiftKey: e.shiftKey });
           tick().then(() => document.getElementById(`log-row-${at}`)?.scrollIntoView({ block: 'nearest' }));
         },
         show: () => (current ? void showOnPlots(current) : false),
+        pickAll: () => (lines.length ? void ((picks = order), (at ??= order.at(-1))) : false),
+        copy: () => (picked.size ? void copy() : false),
       },
     }),
   );
+  // Escape in the list lets go of the lines picked, before it goes out of the list.
+  onDestroy(claim('deselect', { when: (e, on) => picked.size > 0 && !!list?.contains(on), on: { escape: () => void (picks = []) } }));
 
   /** Escape in the filter clears what is typed, before it does anything else. */
   const filterKey = (e) => escapeTyped(e, log.query, '', () => log.setQuery(''));
 
-  /** Copies the rows shown, a line each as the list writes it, tabs between its parts. */
+  /** A line as a copy writes it: its parts as the list shows them, tabs between. */
+  const lineText = (row) => [timeOf(row), words.LEVEL_NAMES[row.level].toUpperCase(), sourceOf(row), messageOf(row), ...(row.count > 1 ? [`×${row.count}`] : [])].join('\t');
+  /** Copies the lines picked, in the list's order, or with none picked every row shown, the dividers among them. */
   function copy() {
-    const text = items.flatMap(({ row, line, cut }) => [
-      ...(line ? [[timeOf(row), words.LEVEL_NAMES[row.level].toUpperCase(), sourceOf(row), messageOf(row), ...(row.count > 1 ? [`×${row.count}`] : [])].join('\t')] : []),
-      ...(cut ? [`— ${words.outageText(named(row.route), row.back)} —`] : []),
-    ]);
+    const text = picked.size
+      ? lines.filter((row) => picked.has(row.id)).map(lineText)
+      : items.flatMap(({ row, line, cut }) => [...(line ? [lineText(row)] : []), ...(cut ? [`— ${words.outageText(named(row.route), row.back)} —`] : [])]);
     navigator.clipboard.writeText(`${text.join('\n')}\n`).then(
       () => toast.success(words.copiedLines(text.length)),
       (error) => toast.error(`Could not copy: ${error.message}`),
@@ -201,16 +288,16 @@
     </Select.Root>
     <Input class="log-filter h-6 flex-1 text-xs" type="search" placeholder="Filter" aria-label="Filter the lines by the words they hold" bind:value={() => log.query, (value) => log.setQuery(value)} onkeydown={filterKey} />
     <Button size="xs" variant={following ? 'outline' : 'default'} class="log-follow" aria-pressed={following} onclick={toggleFollow}>
-      <RiFollow />{words.FOLLOW}<span class="num" style="--digits: 3">{fresh ? words.countText(fresh) : ''}</span>
+      <RiFollow />{words.FOLLOW}{#if fresh}<span class="num">{words.countText(fresh)}</span>{/if}
     </Button>
-    <IconButton icon={RiCopy} label={words.COPY_LINES} class="log-copy" onclick={copy} />
+    <IconButton icon={RiCopy} label={picked.size ? words.copyPicked(picked.size) : words.COPY_LINES} class="log-copy" onclick={copy} />
   </div>
   <ScrollArea class="log-rows" type="auto" bind:viewportRef={viewport}>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <div class="log-list" role="listbox" tabindex="0" data-focus-own aria-label="Log lines: arrows move, Enter shows the line on the plots" aria-activedescendant={current ? `log-row-${current.id}` : undefined} bind:this={list}>
+    <div class="log-list" role="listbox" aria-multiselectable="true" tabindex="0" data-focus-own aria-label="Log lines: arrows move, Enter shows the line on the plots" aria-activedescendant={current ? `log-row-${current.id}` : undefined} bind:this={list}>
       {#each items as { row, line, cut } (row.id)}
         {#if line}
-          <div class="log-row" id="log-row-{row.id}" role="option" tabindex="-1" data-level={row.level} data-loss={row.loss ? row.loss.cause : undefined} aria-selected={row.id === at} onclick={() => ((at = row.id), list?.focus())}>
+          <div class="log-row" class:at={row.id === at} id="log-row-{row.id}" role="option" tabindex="-1" data-id={row.id} data-level={row.level} data-loss={row.loss ? row.loss.cause : undefined} aria-selected={picked.has(row.id)} onpointerdown={(e) => press(row, e)} onclick={() => list?.focus()}>
             <span class="t">{timeOf(row)}</span>
             <span class="lv">{words.LEVEL_NAMES[row.level].toUpperCase()}</span>
             <span class="src" title={sourceOf(row)}>{sourceOf(row)}</span>

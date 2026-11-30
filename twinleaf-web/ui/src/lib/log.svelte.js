@@ -82,7 +82,7 @@ export class Log {
   /** What the drawer's filter holds. */
   query = $state('');
   /** The drawer's height, as a share of SIZE's. */
-  size = SIZE.default;
+  size = $state(SIZE.default);
 
   /** The id of the hub the lines are of. */
   #hub = null;
