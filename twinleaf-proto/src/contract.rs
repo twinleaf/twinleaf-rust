@@ -2,9 +2,9 @@
 //! which finds the packets of a trace that break them.
 //!
 //! A device sends each packet on the lane [`lane_of`] names. Each lane keeps its write order and
-//! lanes keep none between them, so each law reads one lane of one route, its control or one
-//! stream's data, and takes from control only what a device fixes for a session, the sample size
-//! of a stream's record and the stream count of its device record.
+//! lanes keep none between them, so each law reads one lane of one route, its control or its
+//! data, one stream's or every stream's, and takes from control only what a device fixes for a
+//! session, the sample size of a stream's record and the stream count of its device record.
 //!
 //! A trace is every packet a host exchanged with a tree of devices since it
 //! first heard them, in the order it saw them. A row is a sample packet, and
@@ -14,8 +14,9 @@
 //! before the segment issues lands on it. A stream is checked from its first record, as a trace
 //! may begin mid-stream, and a record without [`SegmentFlags::VALID`] is none. Each route is
 //! checked alone. Its control starts over at its first heartbeat and at each naming a new session, as what came before may be of another, and each stream's
-//! data at a [`SegmentFlags::START`] record opening another segment, as each begins its lane
-//! afresh while the other lanes may still carry what came before. A device keeps the laws of the [`Law::revision`] its record declares and those before.
+//! data, and the rows compared across its streams, at a [`SegmentFlags::START`] record opening
+//! another segment, as each begins its lane afresh while the other lanes may still carry what came
+//! before. A device keeps the laws of the [`Law::revision`] its record declares and those before.
 //! A packet whose payload does not parse is not checked, except against [`Law::F2`], which reads
 //! only its header and payload length.
 
@@ -24,9 +25,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::num::NonZeroU16;
+use core::time::Duration;
 
 use crate::data::{self, FilterType, Metadata, Samples, SegmentFlags, MIN_SAMPLE_PAYLOAD};
-use crate::heartbeat::{Heartbeat, SESSION_PAYLOAD_SIZE, SETTINGS_PAYLOAD_SIZE};
+use crate::heartbeat::{self, Heartbeat, SESSION_PAYLOAD_SIZE, SETTINGS_PAYLOAD_SIZE};
 use crate::packet::{lane_of, Header, Lane, PacketType, PacketView};
 use crate::rpc::{ErrorReply, Reply, Request};
 use crate::settings::Setting;
@@ -97,6 +99,11 @@ pub enum Law {
     /// A record opening a segment while its stream has none open carries [`SegmentFlags::START`],
     /// and one with it while a segment is open ends that segment unclosed.
     D3,
+    /// A row ends when its output period does, so row n of a segment ends n + 1 output periods
+    /// after the segment's start. Of two rows a device sends on one time reference, the one sent
+    /// later ends no earlier than the other's end, less its own output period and one heartbeat
+    /// period.
+    T1,
     /// Every stream a record or a row names is numbered at most the `n_streams` of the device's
     /// latest device record.
     M1,
@@ -117,6 +124,7 @@ impl Law {
             | Self::D1
             | Self::D2
             | Self::D3
+            | Self::T1
             | Self::M1 => 1,
         }
     }
@@ -296,6 +304,16 @@ fn s6(stream: &Stream, record: &Record) -> bool {
         || u64::from(last) < u64::from(seconds) * u64::from(rate) / u64::from(decimation)
 }
 
+fn t1(before: &End, after: &End) -> bool {
+    let (second, beat) = (
+        Duration::from_secs(1).as_nanos(),
+        heartbeat::PERIOD.as_nanos(),
+    );
+    before.segment.time_reference() != after.segment.time_reference()
+        || (after.at + after.decimation) * before.rate * second + beat * after.rate * before.rate
+            >= before.at * after.rate * second
+}
+
 fn m1(n_streams: Option<u8>, stream: StreamId) -> bool {
     n_streams.is_none_or(|n_streams| stream.value() <= n_streams)
 }
@@ -361,6 +379,25 @@ struct Row {
     last: u32,
 }
 
+impl Row {
+    fn named(self, stream: StreamId) -> String {
+        let (stream, id) = (stream.value(), self.segment.value());
+        format!(
+            "stream {stream} segment {id} rows {}..={}",
+            self.first, self.last
+        )
+    }
+}
+
+/// When a row ends, `at / rate` seconds from its segment's time reference, `decimation / rate`
+/// after the row before it.
+struct End {
+    segment: Segment,
+    at: u128,
+    rate: u128,
+    decimation: u128,
+}
+
 /// What a stream's segment records and rows have said so far, with the sample size its record set.
 #[derive(Default)]
 struct Stream {
@@ -393,7 +430,11 @@ impl Stream {
         self.runs.get(segment).copied().flatten()
     }
 
-    fn recorded(&mut self, record: data::Segment<'_>) -> Option<(Law, String)> {
+    fn recorded(
+        &mut self,
+        record: data::Segment<'_>,
+        ended: &mut Option<(StreamId, End)>,
+    ) -> Option<(Law, String)> {
         if !record.is_populated() {
             return None;
         }
@@ -421,6 +462,7 @@ impl Stream {
                 sample_size: self.sample_size,
                 ..Self::default()
             };
+            *ended = None;
         }
         let broken = [
             (Law::D2, d2(self, &record)),
@@ -446,17 +488,8 @@ impl Stream {
         broken.map(|law| (law, what))
     }
 
-    fn row(&mut self, samples: Samples<'_>) -> Option<(Law, String)> {
+    fn row(&mut self, stream: StreamId, row: Row) -> Option<(Law, String)> {
         self.latest.as_ref()?;
-        let count = self
-            .sample_size
-            .map_or(1, |size| samples.data.len() / usize::from(size.get()));
-        let first = samples.first.value();
-        let row = Row {
-            segment: samples.segment_id,
-            first,
-            last: first + count.saturating_sub(1) as u32,
-        };
         let laws = [
             (Law::S1, s1 as fn(&Stream, Row) -> bool),
             (Law::S2, s2),
@@ -471,13 +504,7 @@ impl Stream {
         if let Some(segment) = &self.last_row {
             self.runs.insert(segment.clone(), Some(row.last));
         }
-        broken.map(|(law, _)| {
-            let (stream, id) = (samples.stream_id.value(), row.segment.value());
-            (
-                law,
-                format!("stream {stream} segment {id} rows {first}..={}", row.last),
-            )
-        })
+        broken.map(|(law, _)| (law, row.named(stream)))
     }
 }
 
@@ -537,11 +564,13 @@ impl Control {
     }
 }
 
-/// What one route has said so far, on its control lane and on each stream's data.
+/// What one route has said so far, on its control lane and on each stream's data, with the stream
+/// of its data lane's last row that has an end and that end.
 #[derive(Default)]
 struct Route {
     control: Control,
     streams: BTreeMap<StreamId, Stream>,
+    ended: Option<(StreamId, End)>,
 }
 
 impl Route {
@@ -609,7 +638,7 @@ impl Route {
                         .streams
                         .entry(record.stream_id)
                         .or_default()
-                        .recorded(record);
+                        .recorded(record, &mut self.ended);
                     named.or(broken)
                 }
                 Metadata::Device(_) | Metadata::Stream(_) | Metadata::Column(_) => None,
@@ -617,12 +646,43 @@ impl Route {
             _ => {
                 let samples = Samples::parse(packet.header, packet.payload)?;
                 let named = self.control.named(samples.stream_id);
-                let broken = self
-                    .streams
-                    .entry(samples.stream_id)
-                    .or_default()
-                    .row(samples);
-                named.or(broken)
+                let stream = self.streams.entry(samples.stream_id).or_default();
+                let first = samples.first.value();
+                let count = stream
+                    .sample_size
+                    .map(|size| samples.data.len() / usize::from(size.get()));
+                let row = Row {
+                    segment: samples.segment_id,
+                    first,
+                    last: first + count.unwrap_or(1).saturating_sub(1) as u32,
+                };
+                let end = count.and(stream.segment(row)).and_then(|segment| {
+                    let (rate, decimation) = stream.periods.get(segment).copied()?;
+                    (rate != 0 && decimation != 0).then(|| End {
+                        at: u128::from(segment.start_time) * u128::from(rate)
+                            + (u128::from(row.last) + 1) * u128::from(decimation),
+                        rate: rate.into(),
+                        decimation: decimation.into(),
+                        segment: segment.clone(),
+                    })
+                });
+                let broken = stream.row(samples.stream_id, row);
+                let late = end.and_then(|end| {
+                    let late = self
+                        .ended
+                        .as_ref()
+                        .filter(|(_, before)| !t1(before, &end))
+                        .map(|(before, _)| {
+                            let what = row.named(samples.stream_id);
+                            (
+                                Law::T1,
+                                format!("{what} ending out of step with stream {}", before.value()),
+                            )
+                        });
+                    self.ended = Some((samples.stream_id, end));
+                    late
+                });
+                named.or(broken).or(late)
             }
         }
     }
@@ -677,11 +737,11 @@ mod tests {
         device(written(|buf| beat.write(buf)))
     }
 
-    /// The device record of a device that keeps protocol revision `protocol`.
+    /// The device record of a device of two streams that keeps protocol revision `protocol`.
     fn declare(protocol: u8) -> Step {
         let record = Metadata::Device(data::Device {
             session: SessionId::new(1),
-            n_streams: 1,
+            n_streams: 2,
             name: "d",
             serial: "S",
             firmware: "f",
@@ -836,7 +896,26 @@ mod tests {
             .collect()
     }
 
-    /// Rows 0 to 29 of a segment at 10 rows a second from second 100, then `next`, and its row 0.
+    /// The record of stream `stream`'s segment 0 from second 100 at 10 samples a second decimated
+    /// by `decimation`, on the time reference of session `reference`, with `flags`.
+    fn timed(stream: u8, decimation: u32, reference: u32, flags: SegmentFlags) -> Step {
+        let record = Metadata::Segment(data::Segment {
+            stream_id: StreamId::new(stream),
+            decimation,
+            ..segment_record(Epoch::UNIX, 0, 100, reference, flags)
+        });
+        device(written(|buf| record.write(MetadataFlags::UPDATE, buf)))
+    }
+
+    /// Streams 1 and 2 started at second 100 at 10 and 1 samples a second, then `rows`.
+    fn paced(rows: &[Step]) -> Vec<Step> {
+        let started = SegmentFlags::VALID | SegmentFlags::ACTIVE | SegmentFlags::START;
+        let streams = [stream_of(1), stream_of(2)];
+        let records = [timed(1, 1, 3, started), timed(2, 10, 3, started)];
+        [&[declare(1)], &streams[..], &records[..], rows].concat()
+    }
+
+    /// Rows 0 to 29 of a segment at 10 rows a second from second 100, then `next`, and its row 8.
     fn held(next: Step) -> Vec<Step> {
         vec![
             declare(1),
@@ -845,7 +924,7 @@ mod tests {
             row(0, 0),
             row(0, 28),
             next,
-            row(1, 0),
+            row(1, 8),
         ]
     }
 
@@ -1111,30 +1190,42 @@ mod tests {
                 held(segment_in(
                     Epoch::SYSTIME,
                     1,
-                    99,
+                    102,
                     3,
                     SegmentFlags::VALID | SegmentFlags::ACTIVE,
                 )),
-                held(record(1, 99)),
+                held(record(1, 102)),
                 5,
+            ),
+            (
+                Law::T1,
+                paced(&[row_of(1, 0, 18), row_of(2, 0, 0), row_of(1, 0, 20)]),
+                paced(&[row_of(1, 0, 18), row_of(2, 0, 1), row_of(1, 0, 20)]),
+                7,
+            ),
+            (
+                Law::T1,
+                paced(&[row_of(1, 0, 58), row_of(2, 0, 4)]),
+                paced(&[row_of(1, 0, 58), row_of(2, 0, 0)]),
+                6,
             ),
             (
                 Law::M1,
                 vec![
-                    row_of(2, 0, 0),
-                    stream_of(2),
+                    row_of(3, 0, 0),
+                    stream_of(3),
                     v1(),
                     stream(),
                     record(0, 100),
                     row(0, 0),
                 ],
-                vec![v1(), stream_of(2)],
+                vec![v1(), stream_of(3)],
                 1,
             ),
             (
                 Law::M1,
-                vec![row_of(2, 0, 0), v1(), record(0, 100), row(0, 0)],
-                vec![v1(), record(0, 100), row_of(2, 0, 0)],
+                vec![row_of(3, 0, 0), v1(), record(0, 100), row(0, 0)],
+                vec![v1(), record(0, 100), row_of(3, 0, 0)],
                 2,
             ),
         ];
@@ -1150,6 +1241,41 @@ mod tests {
                 "{law:?} fires where it is broken"
             );
         }
+    }
+
+    /// `T1` compares no rows on two time references, none of a segment unpopulated or unknown or
+    /// of an unknown sample size, none across a start, and a lone stream's rows with nothing.
+    #[test]
+    fn rows_are_compared_only_on_one_time_reference_and_known_segments() {
+        let started = SegmentFlags::VALID | SegmentFlags::ACTIVE | SegmentFlags::START;
+        let behind = |second: &[Step]| {
+            let first = [declare(1), stream_of(1), timed(1, 1, 3, started)];
+            broken(&[&first[..], second, &[row_of(1, 0, 58), row_of(2, 0, 0)]].concat())
+        };
+        let unpopulated = SegmentFlags::ACTIVE | SegmentFlags::START;
+        assert_eq!(
+            behind(&[stream_of(2), timed(2, 10, 3, started)]),
+            [(Law::T1, 6)]
+        );
+        assert_eq!(behind(&[stream_of(2), timed(2, 10, 4, started)]), []);
+        assert_eq!(behind(&[stream_of(2), timed(2, 10, 3, unpopulated)]), []);
+        assert_eq!(behind(&[stream_of(2)]), []);
+        assert_eq!(behind(&[timed(2, 10, 3, started)]), []);
+        let restarted = paced(&[
+            row_of(1, 0, 58),
+            timed(2, 10, 3, SegmentFlags::VALID | SegmentFlags::START),
+            timed(2, 10, 3, started),
+            row_of(2, 0, 0),
+        ]);
+        assert_eq!(broken(&restarted), []);
+        let alone = [
+            declare(1),
+            stream(),
+            timed(1, 1, 3, started),
+            row(0, 0),
+            row(0, 500),
+        ];
+        assert_eq!(broken(&alone), []);
     }
 
     /// A device that declares no revision, as C firmware, is held only to the laws of revision 0.
