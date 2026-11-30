@@ -286,11 +286,11 @@ pub enum End {
     Output(&'static str),
 }
 
-/// A dependency a group states: a change to the entry `from` changes `to`.
+/// A dependency a group states: a change to `from` changes `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
-    /// The name of the entry that changes first.
-    pub from: &'static str,
+    /// What changes first: an entry, or the output of another group it reads.
+    pub from: End,
     /// What changes with it.
     pub to: End,
 }
@@ -441,7 +441,7 @@ impl<'a> Walk<'a> {
         let mut left = limit;
         (self.groups)(&mut |group| {
             for edge in group.edges {
-                let ends = self.end(End::Entry(edge.from)).zip(self.end(edge.to));
+                let ends = self.end(edge.from).zip(self.end(edge.to));
                 if let (Some((from, to)), true) = (ends, left > 0) {
                     left -= 1;
                     visit(wire::Edge { from, to });

@@ -1607,15 +1607,15 @@ pub(crate) mod tests {
     static BOARD: GroupFacts = GroupFacts::new("board").edges(
         &[
             Edge {
-                from: "board.first",
+                from: End::Entry("board.first"),
                 to: End::Entry("board.secret"),
             },
             Edge {
-                from: "board.second",
+                from: End::Entry("board.second"),
                 to: End::Output("timer"),
             },
             Edge {
-                from: "board.second",
+                from: End::Entry("board.second"),
                 to: End::Entry("board.absent"),
             },
         ],
@@ -2104,7 +2104,7 @@ pub(crate) mod tests {
         }
 
         /// Every name `rpc.list` enumerates for this session.
-        fn listing(&mut self) -> Vec<String> {
+        pub(crate) fn listing(&mut self) -> Vec<String> {
             let mut names = Vec::new();
             for at in 0..self.listed() as u16 {
                 let name = self.ask("rpc.list", &at.to_le_bytes()).value().to_vec();
@@ -2250,7 +2250,7 @@ pub(crate) mod tests {
 
     /// The description a session reads through `rpc.description`, block after block, which is
     /// as long as the call with no argument says.
-    fn described<S: Group>(device: &mut Harness<S>) -> Vec<u8> {
+    pub(crate) fn described<S: Group>(device: &mut Harness<S>) -> Vec<u8> {
         let length = device.ask("rpc.description", &[]).value().to_vec();
         let mut bytes = Vec::new();
         loop {
@@ -2266,7 +2266,7 @@ pub(crate) mod tests {
     }
 
     /// The listed id of `name`.
-    fn id_of<S: Group>(device: &mut Harness<S>, name: &str) -> u16 {
+    pub(crate) fn id_of<S: Group>(device: &mut Harness<S>, name: &str) -> u16 {
         let listing = device.listing();
         listing.iter().position(|listed| listed == name).unwrap() as u16
     }

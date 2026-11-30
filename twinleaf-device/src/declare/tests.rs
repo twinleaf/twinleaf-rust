@@ -9,10 +9,13 @@ use std::vec::Vec;
 use proptest::prelude::*;
 use twinleaf_proto::rpc::RpcError;
 
+use twinleaf_proto::description::{Description, End, Range, Relation, Target};
+
 use super::Counted;
-use crate::device::tests::{harnessed, identity, opened, table, Harness, BOOT, PASSWORD};
+use crate::device::tests::{described, harnessed, id_of, identity, opened, table};
+use crate::device::tests::{Harness, BOOT, PASSWORD};
 use crate::device::{Entries, Group, Input};
-use crate::rpc::{Persisted, Setting};
+use crate::rpc::{Persisted, Role, Setting};
 use crate::storage::conf;
 
 /// This thread's cell of `T`, which a test running beside it never sees.
@@ -71,15 +74,15 @@ crate::plan! {
         const fixed: u32 = 3;
 
         /// The whole.
-        request total: u32 = 100, 10..=1000, persistent;
+        request total: u32 ["ms"] = 100, 10..=1000, persistent;
         /// The first part.
-        request first: u32 = 20, 0..=1000, persistent;
+        request first: u32 ["ms"] = 20, 0..=1000, persistent;
         /// The second part.
-        request second: u32 = 30, 0..=1000, persistent;
+        request second: u32 ["ms"] = 30, 0..=1000, persistent;
         /// What is held back ahead of the rest.
-        request head: u32 = 5, 0..=100, privileged;
+        request head: u32 ["ms"] = 5, 0..=100, privileged;
         /// What is held back after it.
-        request tail: u32 = 0, 0..=100, privileged;
+        request tail: u32 ["ms"] = 0, 0..=100, privileged;
 
         parts (first, second; fixed) = first + second + fixed;
         margins (head, tail) = head + tail;
@@ -93,7 +96,7 @@ crate::plan! {
         view share as "first.share": f32 (first, total) = first as f32 / total as f32,
             put first (total) = |share| (share * total as f32).round() as u32;
         /// What the parts leave.
-        view left as "rest": u32 (rest) = rest;
+        view left as "rest": u32 ["ms"] (rest) = rest;
 
         /// The split a task runs.
         output split: Split (parts, margins, rest, blocks) => cell::<Split>();
@@ -142,7 +145,8 @@ crate::plan! {
 crate::plan! {
     /// A part drawn from the total [`Pool`] shares.
     pub struct Draw as "draw" hold {
-        const pooled: Pooled = cell::<Pooled>().lock().unwrap().unwrap_or(Pooled { total: 0 });
+        const pooled as "pool.pooled": Pooled =
+            cell::<Pooled>().lock().unwrap().unwrap_or(Pooled { total: 0 });
         /// The part.
         request part: u32 = 4;
         room (part; pooled) = pooled.total.checked_sub(part).ok_or("the part exceeds the pool")?;
@@ -404,4 +408,158 @@ proptest! {
             prop_assert_eq!(taken::<Split>(), Some(plan.split));
         }
     }
+}
+
+crate::plan! {
+    /// A level a task moves while it is enabled, between two bounds a host sets.
+    pub struct Limits as "limits" refuse {
+        /// Whether the task moves the level.
+        request enable: bool [confirm always] = false;
+        /// The level.
+        request level: u32 ["V", owned by "limits.enable"] = 0, 0..=10;
+        /// The most the level takes.
+        request most: u32 ["V", caps level] = 8, 0..=10;
+        /// The least it takes.
+        request least: u32 ["V", floors level] = 0, 0..=10;
+        /// How fast it moves.
+        request pace: u8 [choice("still", "slow", "fast")] = 0, 0..=2;
+        /// Whether its output is live.
+        request live: bool [confirm true] = false;
+    }
+}
+
+/// Every edge `device` describes, each end by the name it is listed or the output it names.
+fn edges<S: Group>(device: &mut Harness<S>) -> Vec<(String, String)> {
+    let (bytes, listing) = (described(device), device.listing());
+    let read = Description::parse(&bytes).unwrap();
+    let outputs: Vec<&str> = read.outputs().collect();
+    let name = |end| match end {
+        End::Entry(id) => listing[usize::from(id)].clone(),
+        End::Output(at) => outputs[usize::from(at)].to_owned(),
+        End::Hidden => "hidden".to_owned(),
+    };
+    read.edges()
+        .map(|edge| (name(edge.from), name(edge.to)))
+        .collect()
+}
+
+/// A budget describes its group, each entry's role, unit and range, the request its writable
+/// view moves, and an edge from every request a view or output reads through its nodes.
+#[test]
+fn a_budget_describes_its_facts_and_the_edges_its_inputs_make() {
+    let mut device = serving(Budget::new);
+    let first = id_of(&mut device, "budget.first");
+    let bytes = described(&mut device);
+    let read = Description::parse(&bytes).unwrap();
+    assert_eq!(
+        read.groups().map(|group| group.name).collect::<Vec<_>>(),
+        ["budget"]
+    );
+    assert_eq!(
+        read.groups().next().unwrap().reason,
+        Some(Target::Entry(id_of(&mut device, "budget.conflict")))
+    );
+    let listing = device.listing();
+    let entry = |name: &str| {
+        let at = listing.iter().position(|listed| listed == name).unwrap();
+        read.entries().nth(at).unwrap()
+    };
+    let total_entry = entry("budget.total");
+    assert_eq!(
+        (total_entry.kind, total_entry.unit, total_entry.group),
+        (Role::Request, "ms", Some(0))
+    );
+    assert_eq!(
+        total_entry.range,
+        Some(Range::Uint {
+            size: 4,
+            min: 10,
+            max: 1000,
+            step: None
+        })
+    );
+    let share = entry("budget.first.share");
+    assert_eq!(
+        (share.kind, share.relation),
+        (Role::View, Relation::ViewOf(Target::Entry(first)))
+    );
+    assert_eq!(entry("budget.rest").unit, "ms");
+    assert_eq!(entry("budget.conflict").kind, Role::Reason);
+    assert!(read.outputs().eq(["budget.split", "budget.tracked"]));
+
+    let parts = ["total", "first", "second", "head", "tail"];
+    let from = |names: &[&str], to: &str| {
+        names
+            .iter()
+            .map(|name| (format!("budget.{name}"), to.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        edges(&mut device),
+        [
+            from(&["total", "first"], "budget.first.share"),
+            from(&parts, "budget.rest"),
+            from(&parts, "budget.split"),
+            from(&["total", "first.share"], "budget.tracked"),
+        ]
+        .concat()
+    );
+}
+
+/// What one group shares is an output its edges reach, and the group that reads it draws
+/// edges from that output.
+#[test]
+fn a_share_another_group_reads_joins_their_edges() {
+    let mut device = serving(Pair::new);
+    let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+    assert_eq!(
+        edges(&mut device),
+        [
+            pair("pool.total", "pool.pooled"),
+            pair("draw.part", "draw.room"),
+            pair("pool.pooled", "draw.room"),
+            pair("draw.part", "draw.drawn"),
+            pair("pool.pooled", "draw.drawn"),
+        ]
+    );
+}
+
+/// A request's marks, choice names and relations to the requests it bounds or that own it.
+#[test]
+fn a_request_describes_its_marks_names_and_relations() {
+    let mut device = serving(Limits::new);
+    let (enable, level) = (
+        id_of(&mut device, "limits.enable"),
+        id_of(&mut device, "limits.level"),
+    );
+    let bytes = described(&mut device);
+    let read = Description::parse(&bytes).unwrap();
+    let listing = device.listing();
+    let entry = |name: &str| {
+        let at = listing.iter().position(|listed| listed == name).unwrap();
+        read.entries().nth(at).unwrap()
+    };
+    let marks = |name| {
+        let marks = entry(name).marks;
+        (marks.confirm_true, marks.confirm_false, marks.choice)
+    };
+    assert_eq!(marks("limits.enable"), (true, true, false));
+    assert_eq!(marks("limits.live"), (true, false, false));
+    assert_eq!(marks("limits.pace"), (false, false, true));
+    assert!(entry("limits.pace")
+        .names
+        .iter()
+        .eq(["still", "slow", "fast"]));
+    assert_eq!(
+        (entry("limits.level").unit, entry("limits.level").relation),
+        ("V", Relation::OwnedBy(Target::Entry(enable)))
+    );
+    assert_eq!(
+        entry("limits.most").relation,
+        Relation::UpperLimitOf(Target::Entry(level))
+    );
+    assert_eq!(
+        entry("limits.least").relation,
+        Relation::LowerLimitOf(Target::Entry(level))
+    );
 }
