@@ -425,6 +425,7 @@ crate::plan! {
         request pace: u8 [choice("still", "slow", "fast")] = 0, 0..=2;
         /// Whether its output is live.
         request live: bool [confirm true] = false;
+        input cell::<u32>() => level;
     }
 }
 
@@ -562,4 +563,29 @@ fn a_request_describes_its_marks_names_and_relations() {
         entry("limits.least").relation,
         Relation::LowerLimitOf(Target::Entry(level))
     );
+}
+
+/// While its owner is true a host's write to the level is refused naming the owner and a read
+/// gives what the task last moved it to; once the owner is false a host's write stands.
+#[test]
+fn a_request_its_owner_holds_refuses_a_host_write() {
+    let mut device = serving(Limits::new);
+    device.ask("limits.level", &5u32.to_le_bytes());
+    assert_eq!(read(&mut device, "limits.level"), 5u32.to_le_bytes());
+
+    device.ask("limits.enable", &[1]);
+    cell::<u32>().lock().unwrap().replace(7);
+    let refused = device.ask("limits.level", &3u32.to_le_bytes());
+    assert_eq!(
+        (refused.error(), refused.why()),
+        (RpcError::ReadOnly, b"limits.enable".to_vec())
+    );
+    assert_eq!(read(&mut device, "limits.level"), 7u32.to_le_bytes());
+
+    device.ask("limits.enable", &[0]);
+    assert_eq!(
+        device.ask("limits.level", &3u32.to_le_bytes()).value(),
+        3u32.to_le_bytes()
+    );
+    assert_eq!(read(&mut device, "limits.level"), 3u32.to_le_bytes());
 }

@@ -26,7 +26,7 @@ use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::metadata::{self, Streams};
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
-use crate::rpc::{describe, finite, hash_with, Atomic, Changed, GroupFacts, Persisted};
+use crate::rpc::{describe, finite, hash_with, Atomic, Changed, GroupFacts, Persisted, Relation};
 use crate::rpc::{Scalar, Setting, Text, REPLY_MAX, UID_SIZE};
 use crate::storage::conf::{self, Image};
 use crate::Sink;
@@ -757,9 +757,46 @@ impl<S: Group> Device<S> {
         Ok(())
     }
 
+    /// The entry that owns the board entry at `position`, or the request a view of it moves,
+    /// when that entry is true: the device moves it then, and refuses a host's write.
+    fn owner(&mut self, position: usize) -> Option<&'static str> {
+        let named = |name| self.table.iter().find(|spec| spec.name == name);
+        let spec = self.table.get(STANDARD.len() + position)?;
+        let written = match spec.facts.relation {
+            Relation::ViewOf(request) => named(request)?,
+            Relation::None
+            | Relation::UpperLimitOf(_)
+            | Relation::LowerLimitOf(_)
+            | Relation::OwnedBy(_) => spec,
+        };
+        let owner = match written.facts.relation {
+            Relation::OwnedBy(owner) => owner,
+            Relation::None
+            | Relation::ViewOf(_)
+            | Relation::UpperLimitOf(_)
+            | Relation::LowerLimitOf(_) => return None,
+        };
+        let at = self.table.iter().position(|spec| spec.name == owner)?;
+        let mut value = Reply::new();
+        nth(
+            &mut self.settings,
+            at.checked_sub(STANDARD.len())?,
+            &mut |entry| {
+                let _ = match entry {
+                    Entry::Setting(cell) => cell.rpc(&[], &mut value).map(drop),
+                    Entry::View(view) => view.read(&mut value),
+                    Entry::Diagnostic(diagnostic) => diagnostic.read(&mut value),
+                    Entry::Action(_) => Ok(()),
+                };
+            },
+        );
+        (value == [1]).then_some(owner)
+    }
+
     /// Answer the board's own entry at `position`, announcing a write and then the reports it
     /// moved to the asking port ahead of its reply. `None` is a position it does not reach.
-    /// A write the group's rule refuses is taken back before anyone sees it.
+    /// A write the group's rule refuses is taken back before anyone sees it, and a write to an
+    /// entry its owner holds is refused naming the owner.
     fn entry(
         &mut self,
         position: usize,
@@ -768,6 +805,16 @@ impl<S: Group> Device<S> {
         out: &mut Reply,
         lanes: &mut (impl Lanes + ?Sized),
     ) -> Option<Result<(), Refusal>> {
+        let owned = match args {
+            [] => None,
+            _ => self.owner(position),
+        };
+        if let Some(owner) = owned {
+            return Some(Err(Refusal {
+                error: RpcError::ReadOnly,
+                why: owner,
+            }));
+        }
         let Self {
             settings,
             settings_version,
@@ -1852,6 +1899,18 @@ pub(crate) mod tests {
 
         pub(crate) fn error(&self) -> RpcError {
             self.answer().expect_err("an error, not a reply")
+        }
+
+        /// The reason the last packet's error gives.
+        pub(crate) fn why(&self) -> Vec<u8> {
+            let [.., refused] = &self.0[..] else {
+                panic!("nothing was answered");
+            };
+            let header = Header::parse_prefix(refused).unwrap();
+            match Answer::parse(header.ptype, &refused[header.payload_range()]) {
+                Some(Answer::Error(error)) => error.message.to_vec(),
+                Some(Answer::Reply(_)) | None => panic!("an error, not a reply"),
+            }
         }
 
         /// The settings announced, in order.
@@ -3185,14 +3244,8 @@ pub(crate) mod tests {
     fn a_refused_write_is_taken_back_and_says_why() {
         let mut device = harness();
         let refused = device.ask("board.count", &101u32.to_le_bytes());
-        let header = Header::parse_prefix(&refused.0[0]).unwrap();
-        let Some(Answer::Error(error)) =
-            Answer::parse(header.ptype, &refused.0[0][header.payload_range()])
-        else {
-            panic!("an error, not a reply");
-        };
-        assert_eq!(error.error(), RpcError::Range);
-        assert_eq!(error.message, b"board.count is at most 100");
+        assert_eq!(refused.error(), RpcError::Range);
+        assert_eq!(refused.why(), b"board.count is at most 100");
         assert_eq!(refused.announced(), []);
         assert_eq!(device.device.settings().published.get(), 0);
         assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
