@@ -12,10 +12,18 @@ use crate::{ColumnArray, ColumnOp, Continuity};
 ///
 /// It reads the column in windows of [`ratio`](Self::ratio) samples. Each
 /// window emits the earlier of its minimum and maximum and carries the later
-/// one forward. When consecutive windows keep the same kind of extreme, the
+/// one forward. A window whose samples and the point carried into it are one
+/// number among NaNs emits that number and carries nothing. When consecutive windows keep the same kind of extreme, the
 /// point carried forward is emitted between them, and a fast oscillation
-/// keeps every extreme. A NaN passes through in time order, as a gap, and a
-/// sample earlier than the last point emitted is dropped.
+/// keeps every extreme. A sample earlier than the last point emitted is
+/// dropped.
+///
+/// A run of NaN samples is one gap. It reaches the output as one NaN, at the
+/// time of the run's first sample and in time order, and two points of the
+/// output have a NaN between them when the samples between them held one.
+/// The output never holds two NaNs in a row, so a column of NaN costs a
+/// window no more than a column of numbers does. A ratio of one passes every
+/// sample through, each NaN among them.
 ///
 /// Its output is `(time, value)` points in time order. The same column
 /// decimates the same way however its batches split.
@@ -29,8 +37,11 @@ pub struct Fpcs {
     min_point: Option<(f64, f64)>,
     max_point: Option<(f64, f64)>,
     counter: usize,
-    /// Held in time order, reinserted around the extremum when the window closes.
+    /// The first NaN of each gap not yet emitted, in time order, reinserted
+    /// around the extremum when the window closes.
     pending_nans: Vec<(f64, f64)>,
+    /// Whether the last sample was a NaN, whose gap has its NaN already.
+    in_gap: bool,
     /// Extremum deferred by the previous close, awaiting possible compensation.
     potential_point: Option<(f64, f64)>,
     /// Kind the previous window retained (min = `true`), for compensation.
@@ -54,6 +65,7 @@ impl Fpcs {
             max_point: None,
             counter: 0,
             pending_nans: Vec::new(),
+            in_gap: false,
             potential_point: None,
             previous_min_retained: None,
         }
@@ -117,6 +129,15 @@ impl Fpcs {
         self.out.push(p);
     }
 
+    /// Emits `nan`, a gap's NaN, unless the last point emitted is a NaN,
+    /// which is the same gap to a plot.
+    fn push_gap(&mut self, nan: (f64, f64)) {
+        if self.out.last().is_some_and(|last| last.1.is_nan()) {
+            return;
+        }
+        self.push_out(nan);
+    }
+
     fn add_point(&mut self, x: f64, y: f64) {
         if self.ratio == 1 {
             self.push_out((x, y));
@@ -124,13 +145,18 @@ impl Fpcs {
         }
 
         if y.is_nan() {
-            self.pending_nans.push((x, y));
+            // A run of NaNs is one gap, which its first NaN stands for.
+            if !self.in_gap {
+                self.pending_nans.push((x, y));
+                self.in_gap = true;
+            }
             self.counter += 1;
             if self.counter >= self.ratio {
                 self.close_window();
             }
             return;
         }
+        self.in_gap = false;
 
         let Some(max_point) = self.max_point else {
             // Seed both extrema with the window's first non-NaN sample.
@@ -158,11 +184,24 @@ impl Fpcs {
             // Only NaNs this window: flush them and keep waiting.
             let nans = std::mem::take(&mut self.pending_nans);
             for nan in nans {
-                self.push_out(nan);
+                self.push_gap(nan);
             }
             self.counter = 0;
             return;
         };
+
+        if min_point == max_point {
+            // One number among NaNs, the window's own or the one carried
+            // into it. It is emitted here, so nothing is carried on, and the
+            // next window starts as the first did.
+            self.emit_window_points(min_point);
+            self.min_point = None;
+            self.max_point = None;
+            self.potential_point = None;
+            self.previous_min_retained = None;
+            self.counter = 0;
+            return;
+        }
 
         let (retained, deferred, min_retained) = if min_point.0 < max_point.0 {
             (min_point, max_point, true)
@@ -199,11 +238,11 @@ impl Fpcs {
         let nans = std::mem::take(&mut self.pending_nans);
         let insert_at = nans.partition_point(|p| p.0 <= retained.0);
         for &nan in &nans[..insert_at] {
-            self.push_out(nan);
+            self.push_gap(nan);
         }
         self.push_out(retained);
         for &nan in &nans[insert_at..] {
-            self.push_out(nan);
+            self.push_gap(nan);
         }
     }
 
@@ -248,6 +287,7 @@ impl ColumnOp for Fpcs {
         self.max_point = None;
         self.counter = 0;
         self.pending_nans.clear();
+        self.in_gap = false;
         self.potential_point = None;
         self.previous_min_retained = None;
     }
@@ -264,6 +304,7 @@ impl ColumnOp for Fpcs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     /// Feed one span of `f64` samples.
     fn push(op: &mut Fpcs, ts: &[f64], vals: &[f64]) {
@@ -401,6 +442,76 @@ mod tests {
         push(&mut op, &ts, &vals);
         assert!(op.output().iter().any(|&(t, v)| t == 1.0 && v.is_nan()));
         assert!(is_monotonic(op.output()));
+    }
+
+    /// Samples at times 0, 1, 2 and on, each a number or a NaN, in runs.
+    fn runs_of_samples() -> impl Strategy<Value = Vec<f64>> {
+        let run = (any::<bool>(), 1usize..40, -100i32..100);
+        proptest::collection::vec(run, 1..30).prop_map(|runs| {
+            let mut values = Vec::new();
+            for (gap, len, base) in runs {
+                for i in 0..len {
+                    let wave = ((values.len() * 7 + i * 13) % 23) as f64;
+                    values.push(if gap { f64::NAN } else { base as f64 + wave });
+                }
+            }
+            values
+        })
+    }
+
+    proptest! {
+        /// A plot of the output breaks where the samples do. Every point is
+        /// a sample. Two numbers next to each other in the output have no
+        /// NaN among the samples between them, and two with a NaN between
+        /// them have one, which is the first of its run. No two NaNs are
+        /// next to each other, so the NaNs are no more than the numbers and
+        /// one.
+        #[test]
+        fn the_output_breaks_where_the_samples_do(
+            values in runs_of_samples(),
+            ratio in 2usize..40,
+            chunk in 1usize..50,
+        ) {
+            let ts: Vec<f64> = (0..values.len()).map(|i| i as f64).collect();
+            let mut op = Fpcs::new(ratio, 0.0);
+            for (tc, vc) in ts.chunks(chunk).zip(values.chunks(chunk)) {
+                push(&mut op, tc, vc);
+            }
+            let out = op.output().clone();
+            prop_assert!(out.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            let sample = |t: f64| values[t as usize];
+            for &(t, v) in &out {
+                prop_assert!(v == sample(t) || (v.is_nan() && sample(t).is_nan()), "{t} is no sample");
+                // A gap's NaN is the first of its run.
+                prop_assert!(!v.is_nan() || t == 0.0 || !sample(t - 1.0).is_nan(), "{t} is inside a run");
+            }
+            let gap_between = |from: f64, to: f64| ((from as usize + 1)..(to as usize)).any(|i| values[i].is_nan());
+            for pair in out.windows(2) {
+                prop_assert!(!(pair[0].1.is_nan() && pair[1].1.is_nan()), "two NaNs at {} and {}", pair[0].0, pair[1].0);
+                if !pair[0].1.is_nan() && !pair[1].1.is_nan() {
+                    prop_assert!(!gap_between(pair[0].0, pair[1].0), "a gap is lost between {} and {}", pair[0].0, pair[1].0);
+                }
+            }
+            for three in out.windows(3) {
+                if !three[0].1.is_nan() && three[1].1.is_nan() && !three[2].1.is_nan() {
+                    prop_assert!(three[0].0 < three[1].0 && three[1].0 < three[2].0);
+                }
+            }
+            let nans = out.iter().filter(|point| point.1.is_nan()).count();
+            prop_assert!(nans <= out.len() - nans + 1);
+        }
+
+        /// What a column of NaN leaves in a decimator does not grow with the
+        /// column. However many samples it reads, it holds one NaN, the
+        /// first.
+        #[test]
+        fn a_column_of_nan_is_one_point(rows in 1usize..5000, ratio in 2usize..2000) {
+            let ts: Vec<f64> = (0..rows).map(|i| i as f64).collect();
+            let mut op = Fpcs::new(ratio, 0.0);
+            push(&mut op, &ts, &vec![f64::NAN; rows]);
+            prop_assert!(op.pending_nans.len() + op.output().len() == 1);
+            prop_assert!(op.pending_nans.iter().chain(op.output()).all(|point| point.0 == 0.0));
+        }
     }
 
     #[test]
