@@ -320,7 +320,7 @@ impl<T: Scalar> Setting<T> {
     /// Take `value` through the check and the range its facts state, saying whether it moved.
     pub(crate) fn put(&mut self, value: T) -> Result<Changed, RpcError> {
         let value = (self.check)(value)?;
-        if self.facts.range.is_some_and(|range| !value.within(&range)) {
+        if self.facts.range.is_some_and(|range| !value.within(range)) {
             return Err(RpcError::Range);
         }
         if value == self.value {
@@ -506,8 +506,8 @@ mod tests {
     #[test]
     fn a_described_setting_takes_only_what_its_range_holds() {
         use crate::rpc::Role;
-        static WHOLE: Facts = Facts::new(Role::Request).range(Range::int(2, 5));
-        static REAL: Facts = Facts::new(Role::Request).range(Range::float(-1.5, 1.5));
+        static WHOLE: Facts = Facts::new(Role::Request).range(&Range::int(2, 5));
+        static REAL: Facts = Facts::new(Role::Request).range(&Range::float(-1.5, 1.5));
 
         let mut whole = Setting::new("test.whole", 3u8).described(&WHOLE);
         for (value, taken) in [(1u8, false), (2, true), (5, true), (6, false)] {

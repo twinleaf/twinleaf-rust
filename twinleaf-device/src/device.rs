@@ -1674,7 +1674,7 @@ mod tests {
         fn publish(&self) {}
     }
 
-    static COUNT: Facts = Facts::new(Role::Request).range(Range::int(0, 500));
+    static COUNT: Facts = Facts::new(Role::Request).range(&Range::int(0, 500));
     static TWICE: Facts = Facts::new(Role::View).relation(Relation::ViewOf("board.count"));
 
     /// A count a host writes directly or through `board.twice`, the twice-as-large view of it.

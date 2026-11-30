@@ -84,7 +84,7 @@ impl Range {
 
     /// The range as a description writes it for a value of `kind`, or `None`
     /// for a kind that is no number.
-    fn written(self, kind: Kind) -> Option<wire::Range> {
+    fn written(&self, kind: Kind) -> Option<wire::Range> {
         let size = match kind {
             Kind::Uint(size) | Kind::Int(size) | Kind::Float(size) => u8::try_from(size).ok()?,
             Kind::Any | Kind::Void | Kind::String | Kind::Bool | Kind::Bytes(_) => return None,
@@ -92,7 +92,7 @@ impl Range {
         // A bound below zero is zero to an unsigned value, and a bound that
         // is no whole number is cut to one for an integer.
         let unsigned = |value: i64| value.max(0) as u64;
-        Some(match (kind, self) {
+        Some(match (kind, *self) {
             (Kind::Uint(_), Self::Int { min, max, step }) => wire::Range::Uint {
                 size,
                 min: unsigned(min),
@@ -212,7 +212,7 @@ pub struct Facts {
     /// The unit of its value, empty for none.
     pub unit: &'static str,
     /// The values it takes, which a setting checks each write against.
-    pub range: Option<Range>,
+    pub range: Option<&'static Range>,
     /// How it stands to one other entry.
     pub relation: Relation,
     /// Which of its writes a host asks a person about first.
@@ -246,7 +246,7 @@ impl Facts {
     }
 
     /// The same facts, its value within `range`.
-    pub const fn range(self, range: Range) -> Self {
+    pub const fn range(self, range: &'static Range) -> Self {
         Self {
             range: Some(range),
             ..self
