@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
 import { Detail, Points, Trace } from './session.svelte.js';
 import { scaleLinear, scaleLog } from 'd3-scale';
-import { axisSlots, blurred, F_AUTO, laneTicks, onPixelGrid, pickLevel, pickSource, PlotView, rowCounts, tickTexts, timeAxis, View, Y_AUTO } from './plot.js';
+import { axisSlots, blurred, F_AUTO, followY, laneTicks, onPixelGrid, pickLevel, pickSource, PlotView, rowCounts, tickTexts, timeAxis, View, Y_AUTO, Y_FOLLOW } from './plot.js';
 import { axisFormat, formOf, numberText, si, tickText } from './units.js';
 import { Colors } from './colors.svelte.js';
 import { reply } from '../../tests/fixtures/hub.js';
@@ -455,13 +455,82 @@ describe('A plot switched between kinds', () => {
   it('keeps each kind’s y ranges apart, so a spectrum never reads a time plot’s as log10', () => {
     const cfg = { kind: 'time' };
     const pv = Object.assign(Object.create(PlotView.prototype), { config: () => cfg, view: new View({ now: () => 0 }) });
-    expect(pv.yRange('shared', -1, 1, true)).toEqual([-1.16, 1.16]);
+    expect(pv.yRange('shared', -1, 1, 0)).toEqual([-1.16, 1.16]);
     cfg.kind = 'spectrum';
-    const [lo, hi] = pv.yRange('shared', -4, 0, false);
+    const [lo, hi] = pv.yRange('shared', -4, 0, 0);
     expect(lo).toBeLessThan(-4);
     expect(hi).toBeGreaterThan(0);
     cfg.kind = 'time';
-    expect(pv.yRange('shared', -5, 5, true)).toEqual([-1.16, 1.16]);
+    expect(pv.yRange('shared', -1, 1, 0)).toEqual([-1.16, 1.16]);
+  });
+});
+
+describe('a y range that fits itself', () => {
+  const FRAME = 16;
+  /** The range fitted to values from lo to hi, as `fitted` gives it. */
+  const want = (lo, hi) => [lo - 0.08 * (hi - lo), hi + 0.08 * (hi - lo)];
+  /** The ranges of a frame every FRAME ms through `extents`, [lo, hi] of each frame, from a range new at the first. */
+  const through = (extents) => {
+    const st = { range: null, auto: true };
+    return extents.map(([lo, hi], i) => (followY(st, lo, hi, i * FRAME), [...st.range]));
+  };
+  const thousandth = (min, max) => fc.integer({ min: Math.round(min * 1000), max: Math.round(max * 1000) }).map((n) => n / 1000);
+
+  it('holds all its plot shows, whatever that does', () => {
+    const extent = fc.tuple(thousandth(-50, 50), thousandth(0.001, 50)).map(([lo, by]) => [lo, lo + by]);
+    fc.assert(
+      fc.property(fc.array(fc.tuple(extent, fc.integer({ min: 1, max: 400 })), { minLength: 1, maxLength: 80 }), (steps) => {
+        // Each extent shown for a run of frames, so bounds come loose, come in and are passed again.
+        const extents = steps.flatMap(([e, frames]) => Array(frames).fill(e));
+        through(extents).forEach(([a, b], i) => {
+          const [lo, hi] = extents[i];
+          expect(a <= lo && b >= hi, `frame ${i}: ${a} to ${b} of ${lo} to ${hi}`).toBe(true);
+        });
+      }),
+      { numRuns: 40 },
+    );
+  });
+
+  it('does not move while what it shows stays within it and leaves neither bound loose', () => {
+    // Noise about -1 to 1: every extent reaches within a fifth of the range of each bound.
+    const extent = fc.tuple(thousandth(-1, -0.6), thousandth(0.6, 1));
+    fc.assert(
+      fc.property(fc.array(extent, { minLength: 1, maxLength: 400 }), (noise) => {
+        for (const range of through([[-1, 1], ...noise])) expect(range).toEqual([-1.16, 1.16]);
+      }),
+      { numRuns: 40 },
+    );
+  });
+
+  it('moves a bound out once for a burst and in once after it, no sooner than the settling time after the burst left, and moves no other bound', () => {
+    fc.assert(
+      fc.property(thousandth(0.17, 20), fc.integer({ min: 1, max: 300 }), fc.boolean(), (by, frames, up) => {
+        // The steady signal, a burst `by` past it, which is past its bound, for `frames` frames, then the steady signal for the settling time and two seconds.
+        const burst = up ? [-1, 1 + by] : [-1 - by, 1], side = up ? 1 : 0, other = 1 - side;
+        const after = Math.ceil((Y_FOLLOW.settleMs + 2000) / FRAME);
+        const ranges = through([[-1, 1], ...Array(frames).fill(burst), ...Array(after).fill([-1, 1])]);
+        const out = want(...burst)[side] + (up ? 1 : -1) * Y_FOLLOW.room * 1.16 * (2 + by);
+        const settled = Math.ceil(Y_FOLLOW.settleMs / FRAME);
+        ranges.forEach((range, i) => {
+          expect(range[other], `frame ${i}: the other bound`).toBe(want(-1, 1)[other]);
+          if (i === 0) expect(range[side]).toBe(want(-1, 1)[side]);
+          else if (i <= frames + settled) expect(range[side], `frame ${i}: out, and still`).toBeCloseTo(out, 9);
+        });
+        // Loose, it came all the way in; not loose, it stayed.
+        const loose = Math.abs(out - want(-1, 1)[side]) > Y_FOLLOW.slack * Math.abs(out - want(-1, 1)[other]);
+        expect(ranges.at(-1)[side]).toBeCloseTo(loose ? want(-1, 1)[side] : out, 9);
+        // It came in one way only.
+        const tail = ranges.slice(frames + settled).map((r) => (up ? 1 : -1) * r[side]);
+        expect(tail.every((v, i) => i === 0 || v <= tail[i - 1])).toBe(true);
+      }),
+      { numRuns: 60 },
+    );
+  });
+
+  it('keeps a bound that the data come back to before the settling time', () => {
+    // Loose for a second, steady for a frame, loose for a second more: never loose for the settling time on end.
+    const second = Array(Math.round(1000 / FRAME)).fill([-1, 0.2]);
+    for (const range of through([[-1, 1], ...second, [-1, 1], ...second])) expect(range).toEqual([-1.16, 1.16]);
   });
 });
 
@@ -539,15 +608,20 @@ describe('A plot’s view', () => {
     const of = (kind, captures = false) => Object.assign(plot({ kind, captures, keys: [stream.key, capture.key, 'gone.signal'] }, null), { hub }).traces();
     expect([of('time'), of('spectrum'), of('capture', true), of('spectrum', true)]).toEqual([[stream], [stream], [capture], [capture]]);
   });
-  it('fits a time plot’s y at once to what its last frame showed, so a fit is a change made then', () => {
+  it('fits a plot’s y at once to what its last frame showed, and leaves it fitting itself, so a fit of a range set by hand is a change made then', () => {
     const view = new View({ now: () => 0 }), pv = plot({ kind: 'time' }, view);
     pv.setYBounds(['shared'], 5, 6);
+    expect(view.state().yRanges).toEqual({ time: { shared: [5, 6] } });
     pv.extents = new Map([['shared', [-1, 1]]]);
     pv.fit(['shared']);
     expect(pv.yBounds('shared')).toEqual([-1.16, 1.16]);
+    expect(view.state().yRanges).toEqual({});
     pv.setYBounds(['shared'], 5, 6);
     pv.autoscale();
-    expect(view.state().yRanges).toEqual({ time: { shared: [-1.16, 1.16] } });
+    expect(pv.yBounds('shared')).toEqual([-1.16, 1.16]);
+    expect(view.state().yRanges).toEqual({});
+    // It follows from there: the next frame's data, past it, move it.
+    expect(pv.yRange('shared', -1, 3, 16)[1]).toBeGreaterThan(3);
   });
   it('holds no cursor: a view’s state says nothing of them, and following live changes none', () => {
     const view = new View({ now: () => 0 });

@@ -874,28 +874,17 @@ export class PlotView {
   }
 
   /**
-   * The y range of `key`, given the extent [lo, hi] of what it shows now.
-   *
-   * With `hold`, as a time plot asks, the range fits that extent once, when
-   * it first has data, and again at each `refit`. Between fits it
-   * holds, as a scope's vertical scale does, so zooming, panning and a
-   * passing burst never rescale it. Without, as a spectrum asks, whose first
-   * estimates are rough, it follows the extent, growing at once and
-   * shrinking only when far too big. A range set by hand holds either way.
+   * The y range of `key` at page time `perf`, given the extent [lo, hi]
+   * of what it shows now. A range set by hand holds. Any other fits itself:
+   * it is fitted to the extent when it first has data and at each `refit`,
+   * and between them follows it (`followY`).
    */
-  yRange(key, lo, hi, hold) {
+  yRange(key, lo, hi, perf) {
     let st = this.y.get(key);
     if (!st) this.y.set(key, (st = { range: null, auto: true }));
     if (!st.auto && st.range) return st.range;
-    const want = fitted(lo, hi), cur = st.range;
-    if (!want) return st.range ?? [-1, 1];
-    if (hold) {
-      st.range = want;
-      st.auto = false;
-    } else if (!cur || want[0] < cur[0] || want[1] > cur[1] || want[1] - want[0] < 0.5 * (cur[1] - cur[0])) {
-      const extra = (want[1] - want[0]) * 0.1;
-      st.range = [want[0] - extra, want[1] + extra];
-    }
+    if (!fitted(lo, hi)) return st.range ?? [-1, 1];
+    followY(st, lo, hi, perf);
     return st.range;
   }
 
@@ -937,7 +926,7 @@ export class PlotView {
     const geo = this.geometry(body, cfg, traces.length);
     this.geo = geo;
     this.publishFrame(body, geo.plot);
-    if (isSlice(cfg.kind)) this.drawSlice(cfg, traces, geo, body);
+    if (isSlice(cfg.kind)) this.drawSlice(cfg, traces, geo, body, perf);
     else this.drawTime(cfg, traces, geo, body, perf);
     this.placeReadout(body, cfg.readoutAt ?? null);
   }
@@ -1054,7 +1043,7 @@ export class PlotView {
       ext.set(k, [Math.min(e[0], p.lo), Math.max(e[1], p.hi)]);
     }
     this.extents = ext;
-    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, true)]));
+    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, perf)]));
     plans.forEach((p) => {
       const lane = geo.lanes[this.laneOf(cfg, p.index)];
       const [y0, y1] = ranges.get(this.rangeKey(cfg, p.t));
@@ -1090,7 +1079,7 @@ export class PlotView {
   }
 
   /** Draws a spectrum plot or a capture plot: of each signal the slice it shows (`sliceOf`), over the shots an overlay draws beneath it. */
-  drawSlice(cfg, traces, geo, body) {
+  drawSlice(cfg, traces, geo, body, perf) {
     const slice = this.sliceAxes(cfg);
     // Each axis is log or linear: a log axis's GL coordinates are log10.
     const lx = slice.log.x ? Math.log10 : (v) => v, ly = slice.log.y ? Math.log10 : (v) => v;
@@ -1117,7 +1106,8 @@ export class PlotView {
       const k = this.rangeKey(cfg, p.t), e = ext.get(k) ?? [Infinity, -Infinity];
       ext.set(k, [Math.min(e[0], p.lo), Math.max(e[1], p.hi)]);
     }
-    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, false)]));
+    this.extents = ext;
+    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, perf)]));
     // The frequencies shown: those the plot was set to, or every bin.
     const [f0, f1] = cfg.fRange ?? [fmin, fmax];
     const lx0 = lx(f0), lx1 = lx(f1);
@@ -2333,14 +2323,13 @@ export class PlotView {
   }
 
   /**
-   * Fits `st`, the y range of key `k`: a time plot's at once, to what it
-   * showed at the last frame, or on the next before it has shown any; a
-   * spectrum's to follow what it shows.
+   * Fits `st`, the y range of key `k`, at once to what the plot showed
+   * of it at the last frame, or on the next before it has shown any. The
+   * range fits itself from then on (`followY`).
    */
   refit(k, st) {
-    const e = this.config().kind === 'time' ? this.extents?.get(k) : null, want = e && fitted(...e);
-    if (want) Object.assign(st, { range: want, auto: false });
-    else st.auto = true;
+    const e = this.extents?.get(k);
+    Object.assign(st, { range: (e && fitted(...e)) ?? null, auto: true, goal: null, loose: null });
   }
 
   /** The y axis band (x, y) is over, {side, slot, x0, x1, keys}, or null. */
@@ -2723,6 +2712,52 @@ const LABEL = { up: 9, down: 2 };
 const X_LABEL_GAP = 8;
 /** How far into the plot, in px, a signal dropped beside an axis still joins that side's axes. */
 const AXIS_DROP = 48;
+
+/**
+ * How a y range that fits itself follows what its plot shows: the `room`
+ * a bound takes past the data that moved it, as a share of their extent,
+ * so the next sample a little further does not move it again; the `slack`
+ * the data leave at a bound before it is loose, as a share of the range;
+ * how long a bound stays loose before it comes in, `settleMs`; and the
+ * time constant it comes in with, `easeMs`.
+ */
+export const Y_FOLLOW = { room: 0.1, slack: 0.25, settleMs: 2000, easeMs: 120 };
+
+/**
+ * Moves `st`, a y range that fits itself, after the values from `lo` to
+ * `hi` that its plot shows at page time `perf`. A range with none yet
+ * is fitted to them.
+ *
+ * The range holds all the plot shows, and each bound moves alone. A bound
+ * the values pass moves out at once, to where a fit would put it and
+ * Y_FOLLOW.room further. A bound that a fit would put more than
+ * Y_FOLLOW.slack of the range inside of where it is, is loose, and one
+ * loose for Y_FOLLOW.settleMs without a break comes in to the fit. So a
+ * steady signal's range does not move, a burst moves a bound out once and
+ * it comes back once, after the burst has left the plot, and a signal that
+ * drifts is followed a step at a time.
+ */
+export function followY(st, lo, hi, perf) {
+  const want = fitted(lo, hi), shown = [lo, hi];
+  const dt = Math.min(100, perf - (st.at ?? perf));
+  st.at = perf;
+  if (!st.range || !st.goal) Object.assign(st, { range: st.range ?? [...want], loose: [null, null] }), (st.goal = [...st.range]);
+  const span = st.goal[1] - st.goal[0], room = Y_FOLLOW.room * (want[1] - want[0]);
+  const ease = reducedMotion?.matches ? 1 : 1 - Math.exp(-dt / Y_FOLLOW.easeMs);
+  for (const i of [0, 1]) {
+    // The way out of the range at this bound, and how far inside it a fit would be.
+    const out = i ? 1 : -1, past = (want[i] - st.goal[i]) * out;
+    if ((shown[i] - st.goal[i]) * out > 0) {
+      st.goal[i] = st.range[i] = want[i] + out * room;
+      st.loose[i] = null;
+    } else if (-past > Y_FOLLOW.slack * span) {
+      st.loose[i] ??= perf;
+      if (perf - st.loose[i] >= Y_FOLLOW.settleMs) (st.goal[i] = want[i]), (st.loose[i] = null);
+    } else st.loose[i] = null;
+    const left = st.goal[i] - st.range[i];
+    st.range[i] = Math.abs(left) <= 1e-3 * span ? st.goal[i] : st.range[i] + left * ease;
+  }
+}
 
 /** A y range fitted to values from `lo` to `hi`, with room above and below, or null when they are not numbers. */
 function fitted(lo, hi) {
