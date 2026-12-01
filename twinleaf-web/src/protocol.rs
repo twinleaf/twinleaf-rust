@@ -24,8 +24,9 @@
 //!   trace as each is estimated, a [`Message::Trace`] as a new column
 //!   appears, a device's message as the proxy learns more of it, a
 //!   [`Message::Log`] as a line of the log is taken, or
-//!   [`Message::Clear`] when the decimation or a trace's rate changes,
-//!   followed by the history again and a [`Message::Config`]. A message of
+//!   [`Message::Clear`] when the decimation or a trace's rate changes or
+//!   a trace's times start over, followed by the history again and a
+//!   [`Message::Config`]. A message of
 //!   a snapshot carries no number and a binary frame of one carries 0.
 //!
 //! The server sends a snapshot as a page connects, and again in place of the
@@ -159,8 +160,10 @@ pub(crate) enum Message {
     /// A trace, one float column of a stream, which points and spectra name
     /// by its id.
     Trace { trace: TraceInfo },
-    /// Every trace's points are dropped. The points of the levels a new
-    /// decimation or a trace's new rate names follow.
+    /// Every trace's points are dropped. What a page that joins now is
+    /// sent of them follows: the points of the levels a new decimation or a
+    /// trace's new rate names, or those of a trace whose times started
+    /// over.
     Clear,
     /// The decimation: `pps` points per second per trace asked of the finest
     /// level, and the seconds a page keeps each level, finest first.

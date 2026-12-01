@@ -185,6 +185,9 @@ struct Sent {
     last: f64,
     /// Whether the next chunk sent follows a break.
     broken: bool,
+    /// The time of the newest point a page may hold of the level, or
+    /// negative infinity for none.
+    newest: f64,
 }
 
 impl Sent {
@@ -196,6 +199,7 @@ impl Sent {
         next: 0,
         last: f64::NEG_INFINITY,
         broken: false,
+        newest: f64::NEG_INFINITY,
     };
 
     /// Where the pages are once sent every point `level` has emitted.
@@ -205,6 +209,7 @@ impl Sent {
             next,
             last,
             broken: false,
+            newest: last,
         }
     }
 }
@@ -232,10 +237,19 @@ impl Trace {
     /// the one asked, it lost points unread or started over, so the next
     /// chunk of it sent, in this flush or a later one, follows a break, and
     /// no gap is looked for before it.
-    fn unsent(&mut self, history: &History) -> Vec<Chunk> {
+    ///
+    /// The flag is whether its times started over: a level's new points
+    /// begin before the newest point a page may hold of it. A page's points
+    /// of a level are in time order, so the pages are then to be sent the
+    /// trace again, and every level is taken as holding no more than the
+    /// points this call read of it.
+    fn unsent(&mut self, history: &History) -> (Vec<Chunk>, bool) {
         let breaks = gap_times(history.run(&self.key.stream_key()));
         let levels = history.levels(&self.key).unwrap_or_default();
         let mut chunks = Vec::new();
+        let mut started_over = false;
+        // The levels this call read points of, a bit each.
+        let mut read = 0u32;
         for level in 0..LEVELS {
             let Some(points) = self.level(levels, level) else {
                 continue;
@@ -250,12 +264,22 @@ impl Trace {
             let Some(&(newest, _)) = new.last() else {
                 continue;
             };
+            started_over |= new[0].0 < sent.newest;
+            read |= 1 << level;
+            sent.newest = newest;
             let mut parts = split_at_gaps(sent.last, new, &breaks);
             parts[0].0 |= std::mem::take(&mut sent.broken);
             sent.last = newest;
             chunks.extend(level_chunks(self.info.id, level, parts));
         }
-        chunks
+        if started_over {
+            for (level, sent) in self.sent.iter_mut().enumerate() {
+                if read & (1 << level) == 0 {
+                    sent.newest = f64::NEG_INFINITY;
+                }
+            }
+        }
+        (chunks, started_over)
     }
 
     /// Every point sent of each of its levels that a page keeps and the
@@ -922,11 +946,12 @@ impl Hub {
     /// gap on, and sent from now on at the levels the new rate and the
     /// setting name, each taken as sent to its end. Every page is then sent
     /// `clear`, what a page that joins now is sent, and the config, in place
-    /// of the new points.
+    /// of the new points. So is it where a trace's times started over, as a
+    /// device's do when it restarts with a clock that counts from its start.
     fn flush(&mut self) {
         self.history.catch_up();
         let mut chunks = Vec::new();
-        let mut rated = false;
+        let mut again = false;
         for trace in &mut self.traces {
             let Some(run) = self.history.run(&trace.key.stream_key()) else {
                 continue;
@@ -941,11 +966,13 @@ impl Hub {
                 trace.spectrum.op_mut().configure(welch_window(rate), rate);
                 trace.spectrum.invalidate();
                 trace.send_from_end(&self.history, self.points_per_second);
-                rated = true;
+                again = true;
             }
-            chunks.extend(trace.unsent(&self.history));
+            let (unsent, started_over) = trace.unsent(&self.history);
+            chunks.extend(unsent);
+            again |= started_over;
         }
-        if rated {
+        if again {
             self.send_again();
         } else if !chunks.is_empty() {
             self.feed.binary(|seq| encode(&chunks, seq));
@@ -2851,10 +2878,32 @@ pub(crate) mod tests {
             }
         }
 
-        fn hear(&mut self, rx: &mut broadcast::Receiver<Arc<Frame>>) {
+        /// Takes every frame waiting on `rx`, and says whether a `clear`
+        /// was among them.
+        fn hear(&mut self, rx: &mut broadcast::Receiver<Arc<Frame>>) -> bool {
+            let mut cleared = false;
             while let Ok(frame) = rx.try_recv() {
+                cleared |= matches!(&*frame, Frame::Text(_)) && kind(&frame) == "clear";
                 self.take(&frame);
             }
+            cleared
+        }
+
+        /// Checks that the times of what page `page` holds of each level
+        /// never go back, which a page's points, held in time order, need.
+        fn in_time_order(&self, page: usize) -> Result<(), TestCaseError> {
+            for (level, chunks) in &self.levels {
+                let times: Vec<f64> = (chunks.iter())
+                    .flat_map(|chunk| chunk.points.iter().map(|point| point.0))
+                    .collect();
+                prop_assert!(
+                    times.windows(2).all(|pair| pair[0] <= pair[1]),
+                    "page {} level {}: its times go back",
+                    page,
+                    level
+                );
+            }
+            Ok(())
         }
 
         /// The points of page level `j`, cut into parts at each chunk marked
@@ -3189,16 +3238,19 @@ pub(crate) mod tests {
 
         /// What a page has been sent of a level, in order, is that level's
         /// emitted points, each once, with a break marked wherever points
-        /// are missing or the level started over. A page lacks only the
-        /// points older than it keeps, those the level dropped unread, and
-        /// those of a run's end that no flush read. The rows a stream
-        /// delivers after a run's last flush, when the next run starts
-        /// before another flush, are sent at no level. The points a hold or
-        /// a window read made the pyramid emit of them go with them. A
-        /// break is marked only between two runs, where points are missing
-        /// or at a gap of the run. So for the page there from the start and
-        /// each page that joined, whatever the hub did, as `Heard::check`
-        /// holds it against the test's own model.
+        /// are missing or the level started over. The times of what a page
+        /// holds of a level never go back: where a run's times start over,
+        /// a flush that reads it sends every page `clear` and what a page
+        /// that joins then is sent, and no other flush does. A page lacks
+        /// only the points older than it keeps, those the level dropped
+        /// unread, and those of a run's end that no flush read. The rows a
+        /// stream delivers after a run's last flush, when the next run
+        /// starts before another flush, are sent at no level. The points a
+        /// hold or a window read made the pyramid emit of them go with
+        /// them. A break is marked only between two runs, where points are
+        /// missing or at a gap of the run. So for the page there from the
+        /// start and each page that joined, whatever the hub did, as
+        /// `Heard::check` holds it against the test's own model.
         #[test]
         fn a_page_is_sent_each_emitted_point_of_a_level_once(
             steps in prop::collection::vec(step(), 1..24),
@@ -3207,6 +3259,9 @@ pub(crate) mod tests {
             let mut pages = vec![(Heard::default(), hub.feed.subscribe().1, None)];
             let mut parser = parser_at(100);
             let (mut next, mut session, mut held) = (0u32, 1u32, false);
+            // Whether a run's times started over since a flush last sent
+            // the trace again.
+            let mut ran_over = false;
             let stream = StreamKey::new(DeviceRoute::root(), StreamId::new(1));
             let mut model = Model::new(ColumnKey::new(stream.route, stream.stream_id, ColumnId::new(0)));
             for step in steps {
@@ -3230,12 +3285,26 @@ pub(crate) mod tests {
                         session += 1;
                         describe_session(&mut parser, session);
                         next = ingest(&mut hub, &mut parser, 0, n);
+                        ran_over = true;
                     }
                     Step::Flush => {
                         hub.flush();
                         model.catch_up(&hub);
                         model.sent = model.now(&hub);
                         model.flushes.extend(model.sent.clone());
+                        // A flush sends the trace again only where its
+                        // times started over, and each page then begins as
+                        // one that joins.
+                        let mut cleared = false;
+                        for (page, (heard, rx, joined)) in pages.iter_mut().enumerate() {
+                            if heard.hear(rx) {
+                                cleared = true;
+                                *joined = Some(model.join(&hub));
+                            }
+                            heard.in_time_order(page)?;
+                        }
+                        prop_assert!(!cleared || ran_over, "a flush cleared the pages");
+                        ran_over &= !cleared;
                     }
                     Step::Hold => {
                         held = !held;
@@ -3285,8 +3354,12 @@ pub(crate) mod tests {
                 return Ok(());
             }
             for (page, (heard, rx, joined)) in pages.iter_mut().enumerate() {
-                heard.hear(rx);
+                if heard.hear(rx) {
+                    prop_assert!(ran_over, "a flush cleared the pages");
+                    *joined = Some(model.join(&hub));
+                }
                 heard.check(&hub, &model, joined.as_ref(), page)?;
+                heard.in_time_order(page)?;
             }
         }
     }

@@ -354,7 +354,7 @@ export class Session {
   /** How many times every window was dropped, for the page to read them again. */
   detailsDropped = $state(0);
   reads = new Map(); // plot id -> {detail, overview}: each layer's {flying, waiting, sent}, see `fetchWindow`
-  latest = -Infinity; // device time of the newest point
+  latest = -Infinity; // device time of the newest point since the hub last sent its history
   offset = null; // device time minus page time, in seconds
   arrivals = []; // [page ms, device time minus page time in s] of each batch that moved `latest`, the last CLOCK_WINDOW_MS
   tickedAt = null; // page ms of the last tick
@@ -421,8 +421,13 @@ export class Session {
         return;
       }
       case 'clear':
-        // The server re-decimated its history; a fresh copy follows.
+        // The hub sends its history again: at a new decimation, or of a
+        // device whose times started over. The newest point is then of the
+        // copy that follows, and the clock moves to it (`tick`), at once
+        // where the times started over.
         for (const t of this.traces.values()) t.clear();
+        this.latest = -Infinity;
+        this.arrivals = [];
         this.clearAllWindows();
         this.detailsDropped++;
         return;

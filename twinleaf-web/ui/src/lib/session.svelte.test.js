@@ -137,6 +137,30 @@ describe('a session', () => {
     expect(s.now(100)).toBe(50);
   });
 
+  it('takes its time from the history the hub sends again, at once where its times started over or jumped on, and evenly where they ran on', () => {
+    // The newest point before, in ms, how long later the hub sends again, in ms, and where the newest point then is, in ms: earlier, the same clock, or later.
+    const moved = fc.oneof(fc.integer({ min: -3_000_000, max: -1000 }), fc.constant(0), fc.integer({ min: 1000, max: 3_000_000 }));
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 3_000_000 }), fc.integer({ min: 1, max: 5000 }), moved, (before, later, by) => {
+        const s = new Session('h');
+        s.text(traced(0, 'sine.a', 'sine', 'a'));
+        const old = before / 1000 + 3000, fresh = old + later / 1000 + by / 1000;
+        s.apply(decodeFrame(pointsFrame(0, [[0, false, [old - 1, old], [0, 0]]])), 0);
+        s.tick(0);
+        expect(s.now(0)).toBe(old);
+        s.text(message('clear'));
+        s.apply(decodeFrame(pointsFrame(0, [[0, false, [fresh - 1, fresh], [0, 0]]])), later);
+        s.tick(later);
+        // The same clock runs on with no step; another is taken at once.
+        expect(s.now(later)).toBeCloseTo(fresh, by === 0 ? 2 : 6);
+        expect(s.latest).toBe(fresh);
+        // The trace holds the copy alone, in time order.
+        const t = s.traces.get(0);
+        expect([t.length, t.xAt(t.absStart), t.xAt(t.absEnd - 1)]).toEqual([2, fresh - 1, fresh]);
+      }),
+    );
+  });
+
   it('keeps each level of a trace apart, each for as long as the hub says', () => {
     const s = new Session('h');
     s.text(traced(0, 'sine.a', 'sine', 'a'));
