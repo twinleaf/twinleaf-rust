@@ -678,6 +678,21 @@ describe('the level a plot draws', () => {
     expect(at(ls, 4, 0)).toBe(0);
     expect(at(ls, 8, 0)).toBe(1);
   });
+
+  it('keeps enough points a pixel where the levels are of one history, each begun within a point of its own of the finest, however far back the view starts', () => {
+    // Times in thousandths, spread evenly: the finest level's start, each coarser level's lead on it as a share of its point, and the span.
+    const share = fc.nat(1000).map((n) => n / 1000);
+    fc.assert(
+      fc.property(fc.nat(95000), share, share, fc.integer({ min: 1000, max: 100000 }), fc.nat(2), (start, lag1, lag2, wide, was) => {
+        const t0 = start / 1000, span = wide / 1000;
+        const ls = levels([t0, t0 - lag1 * 0.04, t0 - lag2 * 0.16]);
+        const k = at(ls, span, was);
+        const points = ls[k].lowerBound(100) - ls[k].lowerBound(100 - span);
+        expect(k === 0 || points >= 400, `level ${k} with ${points} points`).toBe(true);
+      }),
+      { numRuns: 60 },
+    );
+  });
 });
 
 describe('what a paused plot draws from', () => {

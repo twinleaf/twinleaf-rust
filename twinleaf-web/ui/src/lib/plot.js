@@ -312,8 +312,8 @@ export function onPixelGrid(x0, x1, width) {
  * The level of `levels`, finest first, that a plot `width` px wide draws
  * [x0, x1] from, given the level it drew last, `was`: the coarsest with at
  * least LEVEL_FLOOR points a pixel, held within LEVEL_BAND. A level that
- * does not reach back to x0, while a coarser one holds points before it,
- * gives way to the coarser one.
+ * does not reach back to x0, while a coarser one holds more history
+ * (`holdsMore`), gives way to the coarser one.
  */
 export function pickLevel(levels, x0, x1, width, was = 0) {
   const count = (k) => levels[k].lowerBound(x1) - levels[k].lowerBound(x0);
@@ -321,8 +321,26 @@ export function pickLevel(levels, x0, x1, width, was = 0) {
   let k = Math.min(Math.max(was, 0), levels.length - 1);
   while (k + 1 < levels.length && count(k + 1) >= LEVEL_FLOOR * LEVEL_BAND * width) k++;
   while (k > 0 && count(k) < LEVEL_FLOOR * width) k--;
-  while (k + 1 < levels.length && !reaches(k) && levels[k + 1].length && levels[k + 1].xAt(levels[k + 1].absStart) < levels[k].xAt(levels[k].absStart)) k++;
+  while (k + 1 < levels.length && !reaches(k) && holdsMore(levels[k + 1], levels[k])) k++;
   return k;
+}
+
+/**
+ * How many of its own points earlier than a finer level a level must begin
+ * to hold more history than it. A level's points come a window of rows
+ * apart, about, and it closes a window after the finer level closed its
+ * last, so two levels of one history begin within a point or so of the
+ * coarser one's. Further apart than this, the coarser one kept what the
+ * finer one dropped.
+ */
+export const LEVEL_REACH = 2;
+
+/** Whether level `coarse` holds history from before level `fine` begins: it begins earlier by more than LEVEL_REACH of its points. A level of one point holds none. */
+function holdsMore(coarse, fine) {
+  if (coarse.length < 2) return false;
+  if (fine.length === 0) return true;
+  const start = coarse.xAt(coarse.absStart), apart = (coarse.xAt(coarse.absEnd - 1) - start) / (coarse.length - 1);
+  return fine.xAt(fine.absStart) - start > LEVEL_REACH * apart;
 }
 
 /** The trace's point nearest time t, or null outside the points it keeps. */
