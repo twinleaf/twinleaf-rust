@@ -15,8 +15,9 @@
 //!   sample packets it sends, and the `dev.metadata` records describing it.
 //! - [`sync`] — the reference timeline: pulse tracking, the oscillator servo,
 //!   and the acquisition scheduler, free of any counter peripheral.
-//! - [`timeline`] — when each point of a shot happens: time in timer clocks
-//!   and the clauses deriving one period from another.
+//! - [`timeline`] — when each point of a shot happens: time in timer clocks,
+//!   the clauses deriving one period from another, and the solver placing
+//!   each point on its raster.
 //! - [`hub`] — the child-facing half: routing, presence, and the table of
 //!   requests still waiting for an answer.
 //! - [`storage`] — what outlives a boot: the configuration image and the
