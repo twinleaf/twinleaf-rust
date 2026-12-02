@@ -203,7 +203,7 @@ impl<'a> Request<'a> {
 /// Returns [`WriteError::NameTooLong`] if the method name is longer than
 /// [`NAMELEN_MASK`] bytes, [`WriteError::BufferTooSmall`] if the packet does
 /// not fit `buf`, and [`WriteError::PayloadTooLarge`] if the payload exceeds
-/// [`Packet::MAX_PAYLOAD`], in that order.
+/// [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD), in that order.
 pub fn write_request(
     buf: &mut [u8],
     id: RpcRequestId,
@@ -1027,7 +1027,7 @@ mod tests {
         }
 
         /// A request is written when its name is at most [`NAMELEN_MASK`]
-        /// bytes, its payload at most [`Packet::MAX_PAYLOAD`] bytes, and the
+        /// bytes, its payload at most [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD) bytes, and the
         /// buffer holds the packet. The payload alone is written when the name
         /// is at most [`NAMELEN_MASK`] bytes and the buffer holds the payload.
         #[test]
@@ -1141,7 +1141,7 @@ mod tests {
         }
 
         /// A reply or an error is written when its payload is at most
-        /// [`Packet::MAX_PAYLOAD`] bytes and the buffer holds the packet. The
+        /// [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD) bytes and the buffer holds the packet. The
         /// payload alone is written when the buffer holds it.
         #[test]
         fn an_answer_is_written_only_when_it_fits(

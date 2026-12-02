@@ -71,7 +71,7 @@ impl<'a> Heartbeat<'a> {
     /// # Errors
     ///
     /// Returns [`WriteError::PayloadTooLarge`] if the payload exceeds
-    /// [`Packet::MAX_PAYLOAD`], and [`WriteError::BufferTooSmall`] if `buf`
+    /// [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD), and [`WriteError::BufferTooSmall`] if `buf`
     /// cannot hold the packet.
     pub fn write(&self, buf: &mut [u8]) -> Result<usize, WriteError> {
         match self {
@@ -192,7 +192,7 @@ mod tests {
         }
 
         /// A heartbeat is written when its payload is at most
-        /// [`Packet::MAX_PAYLOAD`] bytes and the buffer holds the whole
+        /// [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD) bytes and the buffer holds the whole
         /// packet, and refused otherwise.
         #[test]
         fn a_heartbeat_is_written_only_when_it_fits(payload in any_length(), slack in slack()) {

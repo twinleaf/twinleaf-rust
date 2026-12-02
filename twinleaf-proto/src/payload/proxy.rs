@@ -239,7 +239,7 @@ impl<'a> ProxyRx<'a> {
     /// # Errors
     ///
     /// Returns [`WriteError::PayloadTooLarge`] if the payload exceeds
-    /// [`Packet::MAX_PAYLOAD`], and [`WriteError::BufferTooSmall`] if the
+    /// [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD), and [`WriteError::BufferTooSmall`] if the
     /// packet does not fit `buf`.
     pub fn write(&self, buf: &mut [u8]) -> Result<usize, WriteError> {
         let header = Header::for_payload(PacketType::PROXY_RX, self.payload_len())?;
