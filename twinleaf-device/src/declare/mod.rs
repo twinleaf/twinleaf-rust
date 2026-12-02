@@ -401,10 +401,7 @@ macro_rules! settings {
             fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
                 #[allow(unused_imports)]
                 use $crate::declare::Take as _;
-                $($(if let Some(value) = $source.try_take() {
-                    let _ = to.set(&mut self.$input, value);
-                    $crate::device::Group::publish(&self.$input);
-                })*)?
+                $($(let _ = $source.try_take().map(|value| to.input(&mut self.$input, value));)*)?
                 $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
                 $($(let _ = to.set(&mut self.$view, $value);)*)?
             }
@@ -671,6 +668,7 @@ macro_rules! plan {
         $vis struct $name {
             $($($request_doc)* $request: $crate::rpc::Setting<$request_ty>,)*
             $($($view_doc)* $view: $crate::rpc::Setting<$view_ty>,)*
+            $($($output_doc)* $output: $($output_ty)*,)*
             $($conflict: $crate::rpc::Setting<&'static str>,)?
         }
 
@@ -777,6 +775,7 @@ macro_rules! plan {
                             .described(&const {
                                 $crate::rpc::Facts::new($crate::rpc::Role::Reason).group(&GROUP)
                             }),)?
+                        $($output: plan.$output,)*
                     }
                 }
 
@@ -829,21 +828,17 @@ macro_rules! plan {
 
                 #[allow(unused_variables)]
                 fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
-                    let moved = false $(| $source
-                        .try_take()
-                        .is_some_and(|value| to.set(&mut self.$moved, value).is_ok()))*;
+                    $(let _ = $source.try_take().map(|value| to.input(&mut self.$moved, value));)*
                     let planned = Self::plan(&self.requests());
                     if let Ok(Plan { $($view,)* $($output,)* }) = planned {
                         $(let _ = to.set(&mut self.$view, $view);)*
                         $($crate::plan!(@share $kind $target, $output);)*
+                        $(to.keep(&mut self.$output, $output);)*
                     }
                     $(let _ = to.set(
                         &mut self.$conflict,
                         planned.map_or_else(|refusal| refusal.why, |_| ""),
                     );)?
-                    if moved {
-                        $crate::device::Group::publish(self);
-                    }
                 }
 
                 fn $fails(&self) -> Result<(), $crate::device::Refusal> {

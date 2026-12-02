@@ -2,7 +2,7 @@
 
 use core::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::vec::Vec;
 
@@ -31,6 +31,19 @@ fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
             .or_insert_with(|| Box::leak(Box::new(Mutex::new(None::<T>))));
         made.downcast_ref().expect("a cell is keyed by its type")
     })
+}
+
+/// A task that counts, on this thread, each time it is handed a plan.
+struct Handed;
+
+thread_local! {
+    static HANDED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+impl<T> crate::rpc::Publish<T> for Handed {
+    fn publish(&self, _: T) {
+        HANDED.set(HANDED.get() + 1);
+    }
 }
 
 /// What the cell of `T` last took, taken.
@@ -187,6 +200,8 @@ crate::plan! {
         view left as "room": u32 (room) = room;
         /// What the part's task runs.
         output shifted: Shifted (room) => cell::<Shifted>();
+        /// The same, to a task that counts it.
+        output handed: Shifted (room) => &Handed;
     }
 }
 
@@ -361,6 +376,7 @@ fn a_request_a_task_moves_is_announced_and_its_plan_published() {
         ]
     );
     assert_eq!(taken::<Shifted>(), Some(Shifted { room: 7 }));
+    assert_eq!(HANDED.get(), 1, "the commit publishes once");
     cell::<u32>().lock().unwrap().replace(9);
     assert_eq!(read(&mut device, "moved.part"), 3u32.to_le_bytes());
     assert_eq!(
@@ -368,6 +384,29 @@ fn a_request_a_task_moves_is_announced_and_its_plan_published() {
         None,
         "a value the request refuses moves nothing"
     );
+    assert_eq!(HANDED.get(), 1);
+}
+
+crate::plan! {
+    /// A ratio of two requests, no number when both are zero.
+    pub struct Ratio as "ratio" hold {
+        /// The numerator.
+        request num: u32 = 1;
+        /// The denominator.
+        request den: u32 = 1;
+        /// Their ratio.
+        view ratio as "value": f32 (num, den) = num as f32 / den as f32;
+    }
+}
+
+#[test]
+fn a_view_that_is_no_number_settles_and_is_announced_once() {
+    let mut device = serving(Ratio::new);
+    device.ask("ratio.num", &0u32.to_le_bytes());
+    let announced = names(wrote(&mut device, "ratio.den", &0u32.to_le_bytes()));
+    assert_eq!(announced, ["ratio.den", "ratio.value"]);
+    let value = read(&mut device, "ratio.value");
+    assert!(f32::from_le_bytes(value.try_into().unwrap()).is_nan());
 }
 
 proptest! {
@@ -588,4 +627,258 @@ fn a_request_its_owner_holds_refuses_a_host_write() {
         3u32.to_le_bytes()
     );
     assert_eq!(read(&mut device, "limits.level"), 3u32.to_le_bytes());
+}
+
+/// What [`Source`] shares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Level {
+    /// The whole.
+    total: u32,
+}
+
+/// What [`Relay`] shares, planned on [`Level`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Relayed {
+    /// The level, scaled.
+    scaled: u32,
+}
+
+/// What [`Sink`] runs, planned on [`Relayed`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seen {
+    /// The relayed value as the sink sees it.
+    seen: u32,
+}
+
+/// What [`NearSink`] runs, planned on [`Level`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Near {
+    /// The level as the near sink sees it.
+    near: u32,
+}
+
+crate::plan! {
+    /// The head of a chain, which a host writes or a task moves.
+    pub struct Source as "source" hold {
+        /// The whole.
+        request total: u32 = 10, 1..=100;
+        input cell::<u32>() => total;
+        /// The whole, for the next group.
+        share level: Level (total) => cell::<Level>();
+    }
+}
+
+crate::plan! {
+    /// A group no host writes that plans on [`Source`] and shares what it plans.
+    pub struct Relay as "relay" hold {
+        const level as "source.level": Level =
+            cell::<Level>().lock().unwrap().unwrap_or(Level { total: 0 });
+        /// The scale.
+        request gain: u32 = 2;
+        scaled (gain; level) = level.total * gain;
+        /// The scaled level.
+        view relayed as "scaled": u32 (scaled) = scaled;
+        /// The scaled level, for the next group.
+        share relayed_out: Relayed (scaled) => cell::<Relayed>();
+    }
+}
+
+crate::plan! {
+    /// The end of a chain, two groups from the host's write.
+    pub struct Sink as "sink" hold {
+        const relayed as "relay.relayed_out": Relayed =
+            cell::<Relayed>().lock().unwrap().unwrap_or(Relayed { scaled: 0 });
+        /// An offset.
+        request offset: u32 = 0;
+        seen (offset; relayed) = relayed.scaled + offset;
+        /// What the sink sees.
+        view seen_view as "seen": u32 (seen) = seen;
+        /// What the sink's task runs.
+        output seen_out: Seen (seen) => cell::<Seen>();
+    }
+}
+
+crate::plan! {
+    /// A group one hop from the host's write.
+    pub struct NearSink as "near" hold {
+        const level as "source.level": Level =
+            cell::<Level>().lock().unwrap().unwrap_or(Level { total: 0 });
+        /// An offset.
+        request offset: u32 = 0;
+        near (offset; level) = level.total + offset;
+        /// What the near sink sees.
+        view near_view as "seen": u32 (near) = near;
+        /// What its task runs.
+        output near_out: Near (near) => cell::<Near>();
+    }
+}
+
+crate::settings! {
+    /// A chain in the order its shares flow.
+    pub struct Ordered {
+        /// The head.
+        source: Source = Source::new(),
+        /// The middle.
+        relay: Relay = Relay::new(),
+        /// The end.
+        sink: Sink = Sink::new(),
+    }
+}
+
+crate::settings! {
+    /// A group listed before the one whose share it reads.
+    pub struct NearFirst {
+        /// The reader.
+        near: NearSink = NearSink::new(),
+        /// The head.
+        source: Source = Source::new(),
+    }
+}
+
+crate::settings! {
+    /// A chain listed against the order its shares flow.
+    pub struct Reversed {
+        /// The end.
+        sink: Sink = Sink::new(),
+        /// The middle.
+        relay: Relay = Relay::new(),
+        /// The head.
+        source: Source = Source::new(),
+    }
+}
+
+/// The names `sent` announced.
+fn names(announced: Vec<(String, Vec<u8>)>) -> Vec<String> {
+    announced.into_iter().map(|(name, _)| name).collect()
+}
+
+#[test]
+fn a_write_settles_a_chain_listed_in_the_order_it_shares() {
+    let mut device = serving(Ordered::new);
+    taken::<Seen>();
+    let announced = names(wrote(&mut device, "source.total", &20u32.to_le_bytes()));
+    assert_eq!(announced, ["source.total", "relay.scaled", "sink.seen"]);
+    assert_eq!(taken::<Seen>(), Some(Seen { seen: 40 }));
+    assert_eq!(
+        names(device.ask("source.total", &[]).announced()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_write_settles_a_group_listed_before_the_share_it_reads() {
+    let mut device = serving(NearFirst::new);
+    taken::<Near>();
+    let announced = names(wrote(&mut device, "source.total", &20u32.to_le_bytes()));
+    assert_eq!(
+        announced,
+        ["source.total", "near.seen"],
+        "the write announces its consequence"
+    );
+    assert_eq!(taken::<Near>(), Some(Near { near: 20 }));
+    let later = names(device.ask("source.total", &[]).announced());
+    assert_eq!(
+        later,
+        Vec::<String>::new(),
+        "a read with no write announces nothing"
+    );
+}
+
+#[test]
+fn a_write_settles_a_chain_listed_against_the_order_it_shares() {
+    let mut device = serving(Reversed::new);
+    taken::<Seen>();
+    let announced = names(wrote(&mut device, "source.total", &20u32.to_le_bytes()));
+    assert_eq!(announced, ["source.total", "relay.scaled", "sink.seen"]);
+    assert_eq!(
+        taken::<Seen>(),
+        Some(Seen { seen: 40 }),
+        "the task runs the plan the write made"
+    );
+    let later = names(device.ask("source.total", &[]).announced());
+    assert_eq!(
+        later,
+        Vec::<String>::new(),
+        "a read with no write announces nothing"
+    );
+}
+
+#[test]
+fn a_request_a_task_moves_settles_the_group_that_reads_its_share() {
+    let mut device = serving(NearFirst::new);
+    taken::<Near>();
+    cell::<u32>().lock().unwrap().replace(20);
+    let read_back = device.ask("near.seen", &[]);
+    assert_eq!(read_back.value(), 20u32.to_le_bytes());
+    assert_eq!(names(read_back.announced()), ["source.total", "near.seen"]);
+    assert_eq!(taken::<Near>(), Some(Near { near: 20 }));
+}
+
+proptest! {
+    /// The same writes leave the same views and output, each announcing the same entries,
+    /// whichever order the chain's groups are listed in.
+    #[test]
+    fn a_chain_settles_the_same_in_any_table_order(
+        total in 1u32..=100,
+        gain in 0u32..=5,
+        offset in 0u32..=50,
+    ) {
+        type Settled = (Vec<BTreeSet<String>>, Vec<Vec<u8>>, Option<Seen>);
+        fn settled<S: Group>(new: fn() -> S, writes: &[(&str, u32)]) -> Settled {
+            let mut device = serving(new);
+            taken::<Seen>();
+            let announced = writes
+                .iter()
+                .map(|&(name, value)| {
+                    names(wrote(&mut device, name, &value.to_le_bytes())).into_iter().collect()
+                })
+                .collect();
+            let views = ["relay.scaled", "sink.seen"].map(|name| read(&mut device, name));
+            (announced, views.to_vec(), taken::<Seen>())
+        }
+        let writes = [("source.total", total), ("relay.gain", gain), ("sink.offset", offset)];
+        prop_assert_eq!(settled(Ordered::new, &writes), settled(Reversed::new, &writes));
+    }
+}
+
+crate::plan! {
+    /// A group that plans on what [`Echo`] shares and shares it plus a step.
+    pub struct Call as "call" hold {
+        const relayed as "echo.relayed": Relayed =
+            cell::<Relayed>().lock().unwrap().unwrap_or(Relayed { scaled: 0 });
+        /// What it adds.
+        request step: u32 = 1;
+        total (step; relayed) = relayed.scaled + step;
+        /// The echo plus the step, for the echo.
+        share level: Level (total) => cell::<Level>();
+    }
+}
+
+crate::plan! {
+    /// A group that plans on what [`Call`] shares and shares it back.
+    pub struct Echo as "echo" hold {
+        const level as "call.level": Level =
+            cell::<Level>().lock().unwrap().unwrap_or(Level { total: 0 });
+        scaled (; level) = level.total;
+        /// The call's level.
+        view echoed as "level": u32 (scaled) = scaled;
+        /// The call's level, for the call.
+        share relayed: Relayed (scaled) => cell::<Relayed>();
+    }
+}
+
+crate::settings! {
+    /// Two groups that share into each other.
+    pub struct Cycle {
+        /// The one that adds.
+        call: Call = Call::new(),
+        /// The one that answers.
+        echo: Echo = Echo::new(),
+    }
+}
+
+#[test]
+#[should_panic(expected = "cycle")]
+fn groups_that_share_into_each_other_never_settle() {
+    serving(Cycle::new);
 }

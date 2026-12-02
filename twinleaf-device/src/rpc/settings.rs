@@ -29,6 +29,12 @@ pub trait Scalar: Copy + PartialEq + Send + Sync + 'static {
         let _ = range;
         true
     }
+
+    /// Whether `other` is the value it holds; a number is the same as an equal one or its own
+    /// bits, so a NaN stays the same NaN.
+    fn same(self, other: Self) -> bool {
+        self == other
+    }
 }
 
 macro_rules! number {
@@ -47,6 +53,10 @@ macro_rules! number {
 
             fn within(self, range: &Range) -> bool {
                 range.$holds(self as $wide)
+            }
+
+            fn same(self, other: Self) -> bool {
+                self == other || self.to_le_bytes() == other.to_le_bytes()
             }
         }
     )*};
@@ -323,7 +333,7 @@ impl<T: Scalar> Setting<T> {
         if self.facts.range.is_some_and(|range| !value.within(range)) {
             return Err(RpcError::Range);
         }
-        if value == self.value {
+        if value.same(self.value) {
             return Ok(Changed::Unchanged);
         }
         self.value = value;

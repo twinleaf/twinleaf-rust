@@ -522,12 +522,15 @@ impl<S: Group> Device<S> {
         match input {
             Input::Loaded(pending, image) => {
                 let outcome = image.and_then(|image| self.restore(image, lanes));
-                let repaired = self.settings.repair(&mut Announcer {
+                let mut announcer = Announcer {
                     version: &mut self.settings_version,
                     dirty: &mut false,
                     events: &mut announcements(&mut *lanes),
-                });
-                self.settings.publish();
+                    moved: false,
+                    publishes: true,
+                };
+                let repaired = self.settings.repair(&mut announcer);
+                announcer.settle(&mut self.settings, self.table.len());
                 actions.log = Some(match (outcome, repaired) {
                     (Ok(()), Err(Refusal { why: "", .. })) => (
                         LogLevel::WARNING,
@@ -818,6 +821,7 @@ impl<S: Group> Device<S> {
         let Self {
             settings,
             settings_version,
+            table,
             ..
         } = self;
         let mut before = Reply::new();
@@ -852,32 +856,44 @@ impl<S: Group> Device<S> {
                     version: settings_version,
                     dirty: &mut dirty,
                     events: &mut lane,
+                    moved: false,
+                    publishes: false,
                 }));
             }
         });
+        let mut refused = Ok(());
         if let Some((name, access)) = wrote {
-            if let Err(refusal) = settings.check() {
-                let mut restored = Ok(Changed::Unchanged);
-                nth(settings, position, &mut |entry| match entry {
-                    Entry::Setting(cell) => restored = cell.load(&before, &mut Reply::new()),
-                    Entry::View(view) => {
-                        restored = view.request().load(&before, &mut Reply::new());
-                    }
-                    Entry::Diagnostic(_) | Entry::Action(_) => {}
-                });
-                return Some(restored.map_err(Refusal::from).and(Err(refusal)));
+            match settings.check() {
+                Err(refusal) => {
+                    let mut restored = Ok(Changed::Unchanged);
+                    nth(settings, position, &mut |entry| match entry {
+                        Entry::Setting(cell) => restored = cell.load(&before, &mut Reply::new()),
+                        Entry::View(view) => {
+                            restored = view.request().load(&before, &mut Reply::new());
+                        }
+                        Entry::Diagnostic(_) | Entry::Action(_) => {}
+                    });
+                    refused = restored.map_err(Refusal::from).and(Err(refusal));
+                }
+                Ok(()) => {
+                    moved = true;
+                    dirty |= access.contains(Access::PERSISTENT);
+                    announce(settings_version, &mut announcements(&mut *lanes), name, out);
+                }
             }
-            moved = true;
-            dirty |= access.contains(Access::PERSISTENT);
-            announce(settings_version, &mut announcements(&mut *lanes), name, out);
         }
-        if moved {
-            settings.refresh(&mut Announcer {
+        if moved || refused.is_err() {
+            Announcer {
                 version: settings_version,
                 dirty: &mut dirty,
                 events: &mut announcements(&mut *lanes),
-            });
-            settings.publish();
+                moved: false,
+                publishes: moved,
+            }
+            .settle(settings, table.len());
+        }
+        if let Err(refusal) = refused {
+            return Some(Err(refusal));
         }
         if found == Some(Ok(())) {
             nth(settings, position, &mut |entry| {
@@ -1092,7 +1108,7 @@ impl<S: Group> Device<S> {
             .min(self.carousel.deadline(self.pass_ns()))
     }
 
-    /// Bring the reports up to date, announcing into `out` what moved.
+    /// Bring the reports up to date, announcing into `out` what moved and publishing it.
     fn refresh(&mut self, now_ns: u64, out: &mut dyn Sink) {
         let hours = u32::try_from(now_ns.saturating_sub(self.booted_ns) / NANOS_PER_HOUR)
             .unwrap_or(u32::MAX)
@@ -1101,8 +1117,10 @@ impl<S: Group> Device<S> {
             version: &mut self.settings_version,
             dirty: &mut false,
             events: out,
+            moved: false,
+            publishes: false,
         };
-        self.settings.refresh(&mut to);
+        to.settle(&mut self.settings, self.table.len());
         let _ = to.set(&mut self.lifetime, hours);
         let _ = to.set(&mut self.sync_status, self.time_status);
     }
@@ -1228,8 +1246,8 @@ pub trait Group {
     /// Hand every task that reads one of these what they now say.
     fn publish(&self) {}
 
-    /// Move the read-only settings to what the tasks behind them now say,
-    /// announcing each that moved.
+    /// Move the read-only settings to what the tasks and shares behind them now say, announcing
+    /// each that moved; a device repeats it until a pass moves nothing, then publishes.
     fn refresh(&mut self, to: &mut Announcer<'_>) {
         let _ = to;
     }
@@ -1499,6 +1517,8 @@ pub struct Announcer<'a> {
     version: &'a mut u32,
     dirty: &'a mut bool,
     events: &'a mut dyn Sink,
+    moved: bool,
+    publishes: bool,
 }
 
 impl Announcer<'_> {
@@ -1508,6 +1528,7 @@ impl Announcer<'_> {
             let mut announced = Reply::new();
             setting.get().encode(&mut announced)?;
             *self.dirty |= Setting::spec(setting).access.contains(Access::PERSISTENT);
+            self.moved = true;
             announce(self.version, &mut self.events, setting.name(), &announced);
         }
         Ok(())
@@ -1518,11 +1539,56 @@ impl Announcer<'_> {
         let mut announced = Reply::new();
         if cell.reset(&mut announced)? == Changed::Changed {
             *self.dirty |= cell.spec().access.contains(Access::PERSISTENT);
+            self.moved = true;
             announce(self.version, &mut self.events, cell.name(), &announced);
         }
         Ok(())
     }
+
+    /// Move a request to what a task signalled, as [`Announcer::set`] does, so that the commit
+    /// publishes if it moved.
+    pub fn input<T: Scalar>(&mut self, setting: &mut Setting<T>, value: T) -> Result<(), RpcError> {
+        let held = setting.get();
+        self.set(setting, value)?;
+        self.publishes |= !held.same(setting.get());
+        Ok(())
+    }
+
+    /// Keep `value` as what a group last shared or output, which no announcement carries but
+    /// moves the commit, and publishes it, when it differs.
+    pub fn keep<T: PartialEq>(&mut self, kept: &mut T, value: T) {
+        let moved = *kept != value;
+        (self.moved, self.publishes) = (self.moved | moved, self.publishes | moved);
+        *kept = value;
+    }
+
+    /// Refresh `settings` until a pass moves nothing, then publish once if the commit wrote or
+    /// moved what a task reads. Settings still moving after `passes` share in a cycle, logged.
+    fn settle(&mut self, settings: &mut impl Group, passes: usize) {
+        let quiet = (0..passes).position(|_| {
+            settings.refresh(self);
+            !core::mem::take(&mut self.moved)
+        });
+        if self.publishes {
+            settings.publish();
+        }
+        match quiet {
+            Some(_) => {}
+            None if cfg!(test) => panic!("{CYCLE}"),
+            None => {
+                let log = LogMessage {
+                    level: LogLevel::ERROR,
+                    data: 0,
+                    message: CYCLE.as_bytes(),
+                };
+                send(&mut self.events, &[], |buf| log.write(buf));
+            }
+        }
+    }
 }
+
+/// Why settings stopped refreshing before they settled.
+const CYCLE: &str = "settings share in a cycle and never settle";
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3510,7 +3576,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A move is published to the tasks that read it, and a read is not.
+    /// A move is published to the tasks that read it, and a read or a report a task moved is not.
     #[test]
     fn a_move_publishes_the_group_and_a_read_does_not() {
         let mut device = harness();
@@ -3521,6 +3587,17 @@ pub(crate) mod tests {
         assert_eq!(published(&device), 1);
         device.ask("board.rewind", &[]);
         assert_eq!(published(&device), 2);
+        LIVE.set(5);
+        let report = device.ask("board.live", &[]).announced();
+        assert_eq!(
+            report,
+            [("board.live".to_owned(), 5u32.to_le_bytes().to_vec())]
+        );
+        assert_eq!(
+            published(&device),
+            2,
+            "a report a task moved publishes nothing"
+        );
         device.ask("board.second", &9u32.to_le_bytes());
         assert_eq!(device.device.settings().taken.load(Relaxed), 9);
     }
