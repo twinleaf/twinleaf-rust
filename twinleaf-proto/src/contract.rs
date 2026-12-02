@@ -30,7 +30,7 @@ use core::time::Duration;
 use crate::data::{self, FilterType, Metadata, Samples, SegmentFlags, MIN_SAMPLE_PAYLOAD};
 use crate::heartbeat::{self, Heartbeat, SESSION_PAYLOAD_SIZE, SETTINGS_PAYLOAD_SIZE};
 use crate::packet::{lane_of, Header, Lane, PacketType, PacketView};
-use crate::rpc::{ErrorReply, Reply, Request};
+use crate::rpc::{ErrorReply, Method, Reply, Request};
 use crate::settings::Setting;
 use crate::sync::Epoch;
 use crate::{DeviceRoute, RpcRequestId, SegmentId, SessionId, StreamId};
@@ -73,6 +73,9 @@ pub enum Law {
     /// Each numbered announcement of a session numbers past the one before it, so a device opens
     /// a session with its heartbeat before it announces anything.
     A2,
+    /// A reply to a request by name carries the value of that entry's latest announcement before
+    /// it, a write's included, unless the settings sequence heard since skips a number.
+    A3,
     /// A segment's first row comes while its stream's latest record is that
     /// segment's.
     S1,
@@ -115,6 +118,7 @@ impl Law {
         match self {
             Self::F1 | Self::I1 | Self::A1 | Self::A2 => 0,
             Self::F2
+            | Self::A3
             | Self::S1
             | Self::S2
             | Self::S3
@@ -201,6 +205,10 @@ fn a1(answered: Option<u32>, seq: u32) -> bool {
 
 fn a2(numbered: Option<u32>, seq: u32) -> bool {
     numbered.is_none_or(|last| (seq.wrapping_sub(last) as i32) > 0)
+}
+
+fn a3(announced: Option<&Vec<u8>>, value: &[u8]) -> bool {
+    announced.is_none_or(|announced| announced == value)
 }
 
 fn s1(stream: &Stream, row: Row) -> bool {
@@ -518,12 +526,14 @@ struct Control {
     n_streams: Option<u8>,
     /// The highest settings sequence the device has shown.
     shown: Option<u32>,
-    /// Requests not yet answered, with the sequence shown before each.
-    asked: BTreeMap<RpcRequestId, Option<u32>>,
+    /// Requests not yet answered, with the sequence shown before each and the name it asks by.
+    asked: BTreeMap<RpcRequestId, (Option<u32>, Option<Vec<u8>>)>,
     /// The highest sequence shown before a request that has been replied.
     answered: Option<u32>,
     /// The number of the session's last numbered announcement.
     numbered: Option<u32>,
+    /// Each entry's latest announced value, since the settings sequence heard last skipped.
+    values: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl Control {
@@ -532,7 +542,11 @@ impl Control {
             return;
         }
         if let Some(request) = Request::parse(packet.payload) {
-            self.asked.insert(request.id, self.shown);
+            let name = match request.method {
+                Method::ByName(name) => Some(name.to_vec()),
+                Method::ById(_) => None,
+            };
+            self.asked.insert(request.id, (self.shown, name));
         }
     }
 
@@ -545,10 +559,34 @@ impl Control {
         .into_iter()
         .find_map(|(law, holds)| (!holds).then_some(law));
         self.numbered = Some(seq);
-        self.shown = self.shown.max(Some(seq));
+        self.show(seq, 1);
+        self.values
+            .insert(setting.name.to_vec(), setting.reply.to_vec());
         broken.map(|law| {
             let name = String::from_utf8_lossy(setting.name);
             (law, format!("{name} announced as setting {seq}"))
+        })
+    }
+
+    /// Takes `seq` as shown `step` past the last, forgetting every value when the host missed one.
+    fn show(&mut self, seq: u32, step: u32) {
+        if self
+            .shown
+            .is_some_and(|shown| shown.wrapping_add(step) != seq)
+        {
+            self.values.clear();
+        }
+        self.shown = self.shown.max(Some(seq));
+    }
+
+    /// Whether a reply to a request by `name` breaks [`Law::A3`].
+    fn replied(&self, name: &[u8], value: &[u8]) -> Option<(Law, String)> {
+        (!a3(self.values.get(name), value)).then(|| {
+            let name = String::from_utf8_lossy(name);
+            (
+                Law::A3,
+                format!("a reply to {name} other than its announcement"),
+            )
         })
     }
 
@@ -616,9 +654,9 @@ impl Route {
             },
             PacketType::RPC_REP => {
                 let reply = Reply::parse(packet.payload)?;
-                let shown = self.control.asked.remove(&reply.req_id)?;
+                let (shown, name) = self.control.asked.remove(&reply.req_id)?;
                 self.control.answered = self.control.answered.max(shown);
-                None
+                self.control.replied(&name?, reply.value)
             }
             PacketType::RPC_ERROR => {
                 let error = ErrorReply::parse(packet.payload)?;
@@ -700,7 +738,9 @@ impl Route {
             }
         }
         self.control.session = Some(session);
-        self.control.shown = self.control.shown.max(settings);
+        if let Some(settings) = settings {
+            self.control.show(settings, 0);
+        }
     }
 }
 
@@ -858,15 +898,15 @@ mod tests {
         device(written(|buf| setting.write(buf)))
     }
 
-    fn ask(id: u16, name: &str) -> Step {
+    fn ask(id: u16, name: &str, args: &[u8]) -> Step {
         let method = Method::ByName(name.as_bytes());
-        let packet = written(|buf| rpc::write_request(buf, RpcRequestId::new(id), method, &[]));
+        let packet = written(|buf| rpc::write_request(buf, RpcRequestId::new(id), method, args));
         (DeviceRoute::root(), Sender::Host, packet)
     }
 
-    fn reply(id: u16) -> Step {
+    fn reply(id: u16, value: &[u8]) -> Step {
         device(written(|buf| {
-            rpc::write_reply(buf, RpcRequestId::new(id), &[])
+            rpc::write_reply(buf, RpcRequestId::new(id), value)
         }))
     }
 
@@ -950,14 +990,14 @@ mod tests {
                 vec![
                     announce("dev.name", 1, b"a"),
                     session(1, 1),
-                    ask(1, "dev.name"),
-                    reply(1),
+                    ask(1, "dev.name", b""),
+                    reply(1, b""),
                     announce("dev.name", 2, b"b"),
                 ],
                 vec![
                     session(1, 2),
-                    ask(1, "dev.name"),
-                    reply(1),
+                    ask(1, "dev.name", b""),
+                    reply(1, b""),
                     announce("dev.name", 2, b"b"),
                 ],
                 3,
@@ -977,6 +1017,30 @@ mod tests {
                     session(2, 0),
                 ],
                 2,
+            ),
+            (
+                Law::A3,
+                vec![
+                    session(1, 0),
+                    v1(),
+                    announce("dev.name", 1, b"a"),
+                    ask(1, "dev.name", b""),
+                    reply(1, b"a"),
+                    ask(2, "dev.name", b"b"),
+                    announce("dev.name", 2, b"b"),
+                    reply(2, b"b"),
+                    ask(3, "dev.desc", b""),
+                    reply(3, b"d"),
+                ],
+                vec![
+                    session(1, 0),
+                    v1(),
+                    announce("dev.name", 1, b"a"),
+                    ask(1, "dev.name", b""),
+                    announce("dev.name", 2, b"b"),
+                    reply(1, b"a"),
+                ],
+                5,
             ),
             (
                 Law::S1,
@@ -1344,6 +1408,39 @@ mod tests {
             announce("dev.name", 1, b"b"),
         ];
         assert_eq!(broken(&steps), []);
+    }
+
+    /// A reply comes on the lane of the announcements written before it, so one carrying a value
+    /// announced only after it breaks `A3`.
+    #[test]
+    fn a_reply_ahead_of_the_announcement_of_its_value_breaks_a3() {
+        let steps = [
+            session(1, 0),
+            declare(1),
+            announce("dev.name", 1, b"a"),
+            ask(1, "dev.name", b"b"),
+            reply(1, b"b"),
+            announce("dev.name", 2, b"b"),
+        ];
+        assert_eq!(broken(&steps), [(Law::A3, 4)]);
+    }
+
+    /// `A3` judges a reply only against the session's announcements, all heard since the value's,
+    /// and not from a device of revision 0.
+    #[test]
+    fn a3_judges_a_reply_only_by_what_the_trace_heard_of_its_session() {
+        let stale = |declared: &[Step], between: &[Step]| {
+            let first = [&[session(1, 0)], declared, &[announce("dev.name", 1, b"a")]];
+            let asked = [ask(1, "dev.name", b""), reply(1, b"b")];
+            broken(&[&first.concat()[..], between, &asked[..]].concat())
+        };
+        assert_eq!(stale(&[declare(1)], &[]), [(Law::A3, 4)]);
+        assert_eq!(stale(&[declare(1)], &[session(1, 1)]), [(Law::A3, 5)]);
+        assert_eq!(stale(&[declare(1)], &[session(1, 2)]), []);
+        assert_eq!(stale(&[declare(1)], &[announce("dev.desc", 3, b"d")]), []);
+        assert_eq!(stale(&[declare(1)], &[session(2, 0), declare(1)]), []);
+        assert_eq!(stale(&[declare(0)], &[]), []);
+        assert_eq!(stale(&[], &[]), []);
     }
 
     /// A segment's record sent again before its first row, with the start a

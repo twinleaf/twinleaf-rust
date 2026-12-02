@@ -4577,6 +4577,7 @@ pub(crate) mod tests {
 
         fn step() -> impl Strategy<Value = Step> {
             let control = || prop::sample::select(&["dev.start", "dev.stop", "dev.restart"][..]);
+            let read = || prop::sample::select(&["board.first", "board.count", "board.live"][..]);
             let at = || (0..4usize, 0..3usize);
             prop_oneof![
                 4 => (0..3usize, 1..30u32).prop_map(|(at, count)| Step::Sample(at, count)),
@@ -4584,6 +4585,7 @@ pub(crate) mod tests {
                 4 => (at(), control()).prop_map(|((port, at), name)| Step::Ask(port, at, name, Vec::new())),
                 2 => (at(), control()).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
                 2 => (0..4usize).prop_map(Step::Deliver),
+                2 => (at(), read()).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
                 1 => (at(), 2..6usize).prop_map(|((port, at), count)| Step::Restarts(port, at, count)),
                 1 => (at(), any::<u32>()).prop_map(|((port, at), value)| {
                     Step::Ask(port, at, "board.first", value.to_le_bytes().to_vec())
