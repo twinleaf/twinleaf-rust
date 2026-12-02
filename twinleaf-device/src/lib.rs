@@ -15,6 +15,8 @@
 //!   sample packets it sends, and the `dev.metadata` records describing it.
 //! - [`sync`] — the reference timeline: pulse tracking, the oscillator servo,
 //!   and the acquisition scheduler, free of any counter peripheral.
+//! - [`timeline`] — when each point of a shot happens: time in timer clocks
+//!   and the clauses deriving one period from another.
 //! - [`hub`] — the child-facing half: routing, presence, and the table of
 //!   requests still waiting for an answer.
 //! - [`storage`] — what outlives a boot: the configuration image and the
@@ -51,6 +53,7 @@ pub mod rpc;
 
 pub mod data;
 pub mod sync;
+pub mod timeline;
 
 pub mod hub;
 pub mod storage;
