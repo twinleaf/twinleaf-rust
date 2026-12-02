@@ -2191,8 +2191,17 @@ pub(crate) mod tests {
             self.ask_at(name, args, BOOT)
         }
 
+        /// Ask at `now_ns`, and check that the commit settled: one more refresh announces nothing.
         fn ask_at(&mut self, name: &str, args: &[u8], now_ns: u64) -> &Sent {
-            self.send(&asking(Method::ByName(name.as_bytes()), args, &[]), now_ns)
+            self.send(&asking(Method::ByName(name.as_bytes()), args, &[]), now_ns);
+            let mut again = Sent::default();
+            self.device.refresh(now_ns, &mut again);
+            assert_eq!(
+                again.announced(),
+                [],
+                "a refresh after asking {name} announces nothing"
+            );
+            &self.lanes.to
         }
 
         /// Hand the device one packet, and collect what came back on the
