@@ -292,6 +292,42 @@ fn events<L: Lanes + ?Sized>(lanes: &mut L) -> Lane<'_, L> {
     }
 }
 
+/// The standard settings a host writes, kept beside the board's own and committed as theirs are.
+struct Standard {
+    /// Seconds after boot the acquisition starts on its own, or never at zero.
+    autostart: Setting<u8>,
+    loglevel: Setting<u8>,
+    /// Nanoseconds the wire carrying a parent's PPS delays it.
+    sync_delay: Setting<f32>,
+    /// Milliseconds the carousel takes for a pass, or never at zero.
+    broadcast_period: Setting<u16>,
+}
+
+impl Standard {
+    /// Each at the value a boot starts from.
+    fn new() -> Self {
+        Self {
+            autostart: Setting::new("dev.autostart", DEFAULT_AUTOSTART).persistent(),
+            loglevel: Setting::new("dev.loglevel", DEFAULT_LOGLEVEL.value()),
+            sync_delay: Setting::new("sync.delay", 0.0).checked(finite).persistent(),
+            broadcast_period: Setting::new(
+                "dev.metadata.broadcast.period",
+                DEFAULT_BROADCAST_PERIOD,
+            )
+            .persistent(),
+        }
+    }
+}
+
+impl Group for Standard {
+    fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
+        visit(Entry::Setting(&mut self.autostart));
+        visit(Entry::Setting(&mut self.loglevel));
+        visit(Entry::Setting(&mut self.sync_delay));
+        visit(Entry::Setting(&mut self.broadcast_period));
+    }
+}
+
 /// The one owner of a device and its settings.
 pub struct Device<S: Group> {
     /// Who the device is.
@@ -304,12 +340,7 @@ pub struct Device<S: Group> {
     privileged: bool,
     /// The password `dev.priv` takes, which is never announced or broadcast.
     password: Setting<Text<PASSWORD_MAX>>,
-    /// Seconds after boot the acquisition starts on its own, or never at zero.
-    autostart: Setting<u8>,
-    /// Nanoseconds the wire carrying a parent's PPS delays it.
-    sync_delay: Setting<f32>,
-    /// Milliseconds the carousel takes for a pass, or never at zero.
-    broadcast_period: Setting<u16>,
+    standard: Standard,
     carousel: metadata::Carousel,
     settings: S,
     next_beat: u64,
@@ -320,7 +351,6 @@ pub struct Device<S: Group> {
     lifetime_hours: u32,
     /// `dev.lifetime`, moved to the restored hours plus this boot's at each refresh.
     lifetime: Setting<u32>,
-    loglevel: Setting<u8>,
     settings_version: u32,
     /// When a persistent cell last moved with no save since.
     dirty_since: Option<u64>,
@@ -361,20 +391,13 @@ impl<S: Group> Device<S> {
             table,
             privileged: false,
             password: Setting::new("dev.priv.password", Text::from(password)).persistent(),
-            autostart: Setting::new("dev.autostart", DEFAULT_AUTOSTART).persistent(),
-            sync_delay: Setting::new("sync.delay", 0.0).checked(finite).persistent(),
-            broadcast_period: Setting::new(
-                "dev.metadata.broadcast.period",
-                DEFAULT_BROADCAST_PERIOD,
-            )
-            .persistent(),
+            standard: Standard::new(),
             carousel: metadata::Carousel::default(),
             settings,
             next_beat: 0,
             booted_ns: now_ns,
             lifetime_hours: 0,
             lifetime: Setting::new("dev.lifetime", 0).read_only(),
-            loglevel: Setting::new("dev.loglevel", DEFAULT_LOGLEVEL.value()),
             settings_version: 0,
             dirty_since: None,
             time_status: 0,
@@ -449,17 +472,17 @@ impl<S: Group> Device<S> {
 
     /// The threshold `dev.loglevel` holds, for a runtime that gates its own logging on it.
     pub fn loglevel(&self) -> LogLevel {
-        LogLevel::new(self.loglevel.get())
+        LogLevel::new(self.standard.loglevel.get())
     }
 
     /// `dev.autostart`, for the platform's acquisition to wait out.
     pub fn autostart(&self) -> u8 {
-        self.autostart.get()
+        self.standard.autostart.get()
     }
 
     /// `sync.delay`, for the platform's synchronizer to take off a parent's edges.
     pub fn sync_delay_ns(&self) -> f32 {
-        self.sync_delay.get()
+        self.standard.sync_delay.get()
     }
 
     /// Publish what this device's own time is now worth, for `sync.status`
@@ -522,15 +545,16 @@ impl<S: Group> Device<S> {
         match input {
             Input::Loaded(pending, image) => {
                 let outcome = image.and_then(|image| self.restore(image, lanes));
-                let mut announcer = Announcer {
-                    version: &mut self.settings_version,
-                    dirty: &mut false,
-                    events: &mut announcements(&mut *lanes),
-                    moved: false,
-                    publishes: true,
-                };
-                let repaired = self.settings.repair(&mut announcer);
-                announcer.settle(&mut self.settings, self.table.len());
+                let repaired = self.commit(
+                    now_ns,
+                    &mut announcements(&mut *lanes),
+                    |settings, _, to| {
+                        (to.publishes, to.owes) = (true, false);
+                        let repaired = settings.repair(to);
+                        to.settle(settings);
+                        repaired
+                    },
+                );
                 actions.log = Some(match (outcome, repaired) {
                     (Ok(()), Err(Refusal { why, .. })) => match why.pieces().next() {
                         None => (
@@ -620,14 +644,21 @@ impl<S: Group> Device<S> {
                     actions.log = Some((LogLevel::INFO, "reboot requested"));
                     Ok(())
                 }
-                Std::Loglevel => write(
-                    &mut self.settings_version,
-                    &mut self.loglevel,
-                    args,
-                    &mut reply,
-                    &mut announcements(lanes),
-                )
-                .map(drop),
+                Std::Loglevel | Std::Autostart | Std::SyncDelay | Std::BroadcastPeriod => self
+                    .commit(now_ns, &mut announcements(lanes), |_, standard, to| {
+                        let named =
+                            &mut |standard: &mut Standard, visit: &mut dyn FnMut(&mut dyn Cell)| {
+                                standard.entries(&mut |entry| match entry {
+                                    Entry::Setting(cell) if cell.name() == spec.name => visit(cell),
+                                    Entry::Setting(_)
+                                    | Entry::View(_)
+                                    | Entry::Diagnostic(_)
+                                    | Entry::Action(_) => {}
+                                })
+                            };
+                        to.write(standard, named, args, &mut reply)
+                    })
+                    .map_err(|Refusal { error, .. }| error),
                 Std::Name => read(&mut reply, args, self.identity.name.as_bytes()),
                 Std::Model => declared(&mut reply, args, self.identity.model.map(str::as_bytes)),
                 Std::Uid => declared(&mut reply, args, self.identity.uid.map(|uid| &uid[..])),
@@ -677,42 +708,6 @@ impl<S: Group> Device<S> {
                 Std::RpcMatch => table::match_name(table, self.privileged, args, &mut reply),
                 Std::RpcHash => read(&mut reply, args, &self.hash().to_le_bytes()),
                 Std::Description => self.description(args, &mut reply),
-                Std::Autostart => write(
-                    &mut self.settings_version,
-                    &mut self.autostart,
-                    args,
-                    &mut reply,
-                    &mut announcements(lanes),
-                )
-                .map(|changed| {
-                    if changed == Changed::Changed {
-                        self.dirty_since = Some(now_ns);
-                    }
-                }),
-                Std::SyncDelay => write(
-                    &mut self.settings_version,
-                    &mut self.sync_delay,
-                    args,
-                    &mut reply,
-                    &mut announcements(lanes),
-                )
-                .map(|changed| {
-                    if changed == Changed::Changed {
-                        self.dirty_since = Some(now_ns);
-                    }
-                }),
-                Std::BroadcastPeriod => write(
-                    &mut self.settings_version,
-                    &mut self.broadcast_period,
-                    args,
-                    &mut reply,
-                    &mut announcements(lanes),
-                )
-                .map(|changed| {
-                    if changed == Changed::Changed {
-                        self.dirty_since = Some(now_ns);
-                    }
-                }),
                 Std::Start => return actions.defer(pending, Deferred::Acquire(SyncRequest::Start)),
                 Std::Stop => return actions.defer(pending, Deferred::Acquire(SyncRequest::Stop)),
                 Std::Restart => {
@@ -820,120 +815,73 @@ impl<S: Group> Device<S> {
                 why: owner.into(),
             }));
         }
-        let Self {
-            settings,
-            settings_version,
-            table,
-            ..
-        } = self;
-        let mut before = Reply::new();
-        let mut found = None;
-        let mut wrote = None;
-        let mut moved = false;
-        let mut dirty = false;
-        nth(settings, position, &mut |entry| match entry {
-            Entry::Setting(cell) => {
-                found = Some(stage(cell, args, &mut before, out).map(|staged| wrote = staged));
-            }
-            Entry::View(view) => {
-                let mut request = Reply::new();
-                found = Some(match args {
-                    [] => Ok(()),
-                    _ => view
-                        .put(args, &mut request)
-                        .and_then(|()| stage(view.request(), &request, &mut before, out))
-                        .map(|staged| wrote = staged),
+        let mut staged = Reply::new();
+        let committed = self.commit(now_ns, &mut announcements(lanes), |settings, _, to| {
+            let mut found = None;
+            nth(settings, position, &mut |entry| {
+                found = Some(match entry {
+                    Entry::Setting(_) => put(&mut staged, args).map(|()| true),
+                    Entry::View(view) => match args {
+                        [] => Ok(false),
+                        _ => view.put(args, &mut staged).map(|()| true),
+                    },
+                    Entry::Diagnostic(diagnostic) => match args {
+                        [] => diagnostic.read(out).map(|()| false),
+                        _ => Err(RpcError::ReadOnly),
+                    },
+                    Entry::Action(action) => {
+                        to.publishes = true;
+                        action.run(to).map(|()| false)
+                    }
                 });
+            });
+            let committed = match found? {
+                Ok(true) => to.write(
+                    settings,
+                    &mut |settings, visit| {
+                        nth(settings, position, &mut |entry| match entry {
+                            Entry::Setting(cell) => visit(cell),
+                            Entry::View(view) => visit(view.request()),
+                            Entry::Diagnostic(_) | Entry::Action(_) => {}
+                        })
+                    },
+                    &staged,
+                    out,
+                ),
+                Ok(false) => Ok(()),
+                Err(error) => Err(Refusal::from(error)),
+            };
+            if to.publishes || committed.is_err() {
+                to.settle(settings);
             }
-            Entry::Diagnostic(diagnostic) => {
-                found = Some(match args {
-                    [] => diagnostic.read(out),
-                    _ => Err(RpcError::ReadOnly),
-                });
-            }
-            Entry::Action(action) => {
-                moved = true;
-                let mut lane = announcements(&mut *lanes);
-                found = Some(action.run(&mut Announcer {
-                    version: settings_version,
-                    dirty: &mut dirty,
-                    events: &mut lane,
-                    moved: false,
-                    publishes: false,
-                }));
+            Some(committed)
+        })?;
+        let mut read = Ok(());
+        nth(&mut self.settings, position, &mut |entry| {
+            if let Entry::View(view) = entry {
+                out.clear();
+                read = view.read(out);
             }
         });
-        let mut refused = Ok(());
-        if let Some((name, access)) = wrote {
-            match settings.check() {
-                Err(refusal) => {
-                    let mut restored = Ok(Changed::Unchanged);
-                    nth(settings, position, &mut |entry| match entry {
-                        Entry::Setting(cell) => restored = cell.load(&before, &mut Reply::new()),
-                        Entry::View(view) => {
-                            restored = view.request().load(&before, &mut Reply::new());
-                        }
-                        Entry::Diagnostic(_) | Entry::Action(_) => {}
-                    });
-                    refused = restored.map_err(Refusal::from).and(Err(refusal));
-                }
-                Ok(()) => {
-                    moved = true;
-                    dirty |= access.contains(Access::PERSISTENT);
-                    announce(settings_version, &mut announcements(&mut *lanes), name, out);
-                }
-            }
-        }
-        if moved || refused.is_err() {
-            Announcer {
-                version: settings_version,
-                dirty: &mut dirty,
-                events: &mut announcements(&mut *lanes),
-                moved: false,
-                publishes: moved,
-            }
-            .settle(settings, table.len());
-        }
-        if let Err(refusal) = refused {
-            return Some(Err(refusal));
-        }
-        if found == Some(Ok(())) {
-            nth(settings, position, &mut |entry| {
-                if let Entry::View(view) = entry {
-                    out.clear();
-                    found = Some(view.read(out));
-                }
-            });
-        }
-        if dirty {
-            self.dirty_since = Some(now_ns);
-        }
-        found.map(|result| result.map_err(Refusal::from))
+        Some(committed.and(read.map_err(Refusal::from)))
     }
 
     /// Every persistent cell, as `dev.conf.save` hands them to the flash.
     fn save(&mut self, image: &mut Entries) -> Result<(), RpcError> {
-        let mut outcome = conf::encode(
-            [
-                &mut self.password as &mut dyn Persisted,
-                &mut self.autostart,
-                &mut self.loglevel,
-                &mut self.sync_delay,
-                &mut self.broadcast_period,
-            ],
-            image,
-        );
-        self.settings.entries(&mut |entry| {
+        let mut outcome = conf::encode([&mut self.password as &mut dyn Persisted], image);
+        let mut keep = |entry: Entry<'_>, every: bool| {
             let Entry::Setting(cell) = entry else {
                 return;
             };
-            if !cell.spec().access.contains(Access::PERSISTENT) {
+            if !every && !cell.spec().access.contains(Access::PERSISTENT) {
                 return;
             }
             if let Err(error) = conf::encode([cell as &mut dyn Persisted], image) {
                 outcome = Err(error);
             }
-        });
+        };
+        self.standard.entries(&mut |entry| keep(entry, true));
+        self.settings.entries(&mut |entry| keep(entry, false));
         outcome
     }
 
@@ -942,33 +890,13 @@ impl<S: Group> Device<S> {
     fn restore(&mut self, image: &[u8], lanes: &mut (impl Lanes + ?Sized)) -> Result<(), RpcError> {
         let Self {
             settings,
+            standard,
             settings_version,
             password,
-            autostart,
-            loglevel,
-            sync_delay,
-            broadcast_period,
             ..
         } = self;
-        let mut outcome =
-            conf::load([password as &mut dyn Persisted], image, |_, _| {}).and(conf::load(
-                [
-                    autostart as &mut dyn Persisted,
-                    loglevel,
-                    sync_delay,
-                    broadcast_period,
-                ],
-                image,
-                |name, reply| {
-                    announce(
-                        settings_version,
-                        &mut announcements(&mut *lanes),
-                        name,
-                        reply,
-                    )
-                },
-            ));
-        settings.entries(&mut |entry| {
+        let mut outcome = conf::load([password as &mut dyn Persisted], image, |_, _| {});
+        let mut load = |entry: Entry<'_>| {
             let Entry::Setting(cell) = entry else {
                 return;
             };
@@ -979,7 +907,9 @@ impl<S: Group> Device<S> {
             if loaded.is_err() {
                 outcome = loaded;
             }
-        });
+        };
+        standard.entries(&mut load);
+        settings.entries(&mut load);
         outcome
     }
 
@@ -987,7 +917,7 @@ impl<S: Group> Device<S> {
     /// threshold `dev.loglevel` holds. A message too long for one packet is
     /// truncated at a character boundary.
     pub fn log(&self, level: LogLevel, data: u32, message: &str, out: &mut impl Sink) {
-        if level.value() > self.loglevel.get() {
+        if level.value() > self.standard.loglevel.get() {
             return;
         }
         let end = (0..=message.len().min(MAX_MESSAGE_SIZE))
@@ -1002,15 +932,24 @@ impl<S: Group> Device<S> {
         send(out, &[], |buf| entry.write(buf));
     }
 
-    /// Answer a setting's RPC, announcing and counting the value a write left.
+    /// Answer a setting's RPC at `now_ns`, committing a write as a board entry's is.
     pub fn apply<T: Scalar>(
         &mut self,
         setting: &mut Setting<T>,
         args: &[u8],
+        now_ns: u64,
         out: &mut impl Sink,
     ) -> Result<Reply, RpcError> {
         let mut reply = Reply::new();
-        write(&mut self.settings_version, setting, args, &mut reply, out)?;
+        self.commit(now_ns, out, |_, _, to| {
+            to.write(
+                setting,
+                &mut |setting, visit| visit(setting),
+                args,
+                &mut reply,
+            )
+        })
+        .map_err(|Refusal { error, .. }| error)?;
         Ok(reply)
     }
 
@@ -1025,11 +964,8 @@ impl<S: Group> Device<S> {
     ) {
         self.session = session;
         self.booted_ns = now_ns;
-        self.loglevel.reset();
         self.password.reset();
-        self.autostart.reset();
-        self.sync_delay.reset();
-        self.broadcast_period.reset();
+        self.standard = Standard::new();
         self.privileged = false;
         self.settings_version = 0;
         self.dirty_since = None;
@@ -1055,7 +991,7 @@ impl<S: Group> Device<S> {
 
     /// Nanoseconds the carousel takes for a pass, or zero for none.
     fn pass_ns(&self) -> u64 {
-        u64::from(self.broadcast_period.get()) * NANOS_PER_MILLI
+        u64::from(self.standard.broadcast_period.get()) * NANOS_PER_MILLI
     }
 
     /// Send whatever is due at `now_ns`, the reports that moved as announcements, a heartbeat
@@ -1112,19 +1048,34 @@ impl<S: Group> Device<S> {
 
     /// Bring the reports up to date, announcing into `out` what moved and publishing it.
     fn refresh(&mut self, now_ns: u64, out: &mut dyn Sink) {
+        self.commit(now_ns, out, |settings, _, to| to.settle(settings));
+    }
+
+    /// Carry out `change` on the settings through an announcer into `out`, owing a save for a
+    /// persistent entry it moves, then bring the device's own reports up to date.
+    fn commit<R>(
+        &mut self,
+        now_ns: u64,
+        out: &mut dyn Sink,
+        change: impl FnOnce(&mut S, &mut Standard, &mut Announcer<'_>) -> R,
+    ) -> R {
         let hours = u32::try_from(now_ns.saturating_sub(self.booted_ns) / NANOS_PER_HOUR)
             .unwrap_or(u32::MAX)
             .saturating_add(self.lifetime_hours);
         let mut to = Announcer {
             version: &mut self.settings_version,
-            dirty: &mut false,
+            dirty_since: &mut self.dirty_since,
+            now_ns,
+            passes: self.table.len(),
             events: out,
             moved: false,
             publishes: false,
+            owes: true,
         };
-        to.settle(&mut self.settings, self.table.len());
+        let changed = change(&mut self.settings, &mut self.standard, &mut to);
         let _ = to.set(&mut self.lifetime, hours);
         let _ = to.set(&mut self.sync_status, self.time_status);
+        changed
     }
 
     fn beat(&mut self, now_ns: u64, out: &mut impl Sink) {
@@ -1167,23 +1118,6 @@ fn nth(group: &mut (impl Group + ?Sized), position: usize, visit: &mut dyn FnMut
 /// A read-only property a platform may not have.
 fn declared(out: &mut Reply, args: &[u8], value: Option<&[u8]>) -> Result<(), RpcError> {
     read(out, args, value.ok_or(RpcError::State)?)
-}
-
-/// Answer a setting's RPC, announcing the value a write left and counting it
-/// in `settings.version`.
-fn write<T: Scalar>(
-    version: &mut u32,
-    setting: &mut Setting<T>,
-    args: &[u8],
-    reply: &mut Reply,
-    out: &mut impl Sink,
-) -> Result<Changed, RpcError> {
-    let changed = setting.rpc(args, reply)?;
-    match changed {
-        Changed::Unchanged => {}
-        Changed::Changed => announce(version, out, setting.name(), reply),
-    }
-    Ok(changed)
 }
 
 /// Answer a cell's RPC, keeping what it held in `before`, and name it and its
@@ -1612,10 +1546,14 @@ pub trait Action {
 /// drains, because one call may move a whole group.
 pub struct Announcer<'a> {
     version: &'a mut u32,
-    dirty: &'a mut bool,
+    dirty_since: &'a mut Option<u64>,
+    now_ns: u64,
+    passes: usize,
     events: &'a mut dyn Sink,
     moved: bool,
     publishes: bool,
+    /// Whether a persistent move owes a save, which the repair of a restore does not.
+    owes: bool,
 }
 
 impl Announcer<'_> {
@@ -1624,9 +1562,7 @@ impl Announcer<'_> {
         if setting.put(value)? == Changed::Changed {
             let mut announced = Reply::new();
             setting.get().encode(&mut announced)?;
-            *self.dirty |= Setting::spec(setting).access.contains(Access::PERSISTENT);
-            self.moved = true;
-            announce(self.version, &mut self.events, setting.name(), &announced);
+            self.announce(setting.name(), Setting::spec(setting).access, &announced);
         }
         Ok(())
     }
@@ -1635,20 +1571,30 @@ impl Announcer<'_> {
     pub fn reset(&mut self, cell: &mut dyn Cell) -> Result<(), RpcError> {
         let mut announced = Reply::new();
         if cell.reset(&mut announced)? == Changed::Changed {
-            *self.dirty |= cell.spec().access.contains(Access::PERSISTENT);
-            self.moved = true;
-            announce(self.version, &mut self.events, cell.name(), &announced);
+            self.announce(cell.name(), cell.spec().access, &announced);
         }
         Ok(())
     }
 
-    /// Move a request to what a task signalled, as [`Announcer::set`] does, so that the commit
-    /// publishes if it moved.
-    pub fn input<T: Scalar>(&mut self, setting: &mut Setting<T>, value: T) -> Result<(), RpcError> {
-        let held = setting.get();
-        self.set(setting, value)?;
-        self.publishes |= !held.same(setting.get());
-        Ok(())
+    /// Commit what a task signalled to the request `at` reaches in `group` as a host's write is
+    /// committed, logging why once when the request or the group's rule refuses it.
+    pub fn input<G: Group + ?Sized, T: Scalar>(
+        &mut self,
+        group: &mut G,
+        at: fn(&mut G) -> &mut Setting<T>,
+        value: T,
+    ) {
+        let mut args = Reply::new();
+        let _ = value.encode(&mut args);
+        let at_request =
+            &mut |group: &mut G, visit: &mut dyn FnMut(&mut dyn Cell)| visit(at(group));
+        if let Err(Refusal { why, .. }) = self.write(group, at_request, &args, &mut Reply::new()) {
+            let named = match why {
+                Reason::NONE => at(group).name().into(),
+                why => why,
+            };
+            self.log(LogLevel::WARNING, named);
+        }
     }
 
     /// Keep `value` as what a group last shared or output, which no announcement carries but
@@ -1659,10 +1605,60 @@ impl Announcer<'_> {
         *kept = value;
     }
 
+    /// Write `args` to the cell `at` reaches in `group`, replying what it holds into `out`, and
+    /// announce it if the group's rule takes it, or put it back and refuse.
+    fn write<G: Group + ?Sized>(
+        &mut self,
+        group: &mut G,
+        at: &mut Reach<'_, G>,
+        args: &[u8],
+        out: &mut Reply,
+    ) -> Result<(), Refusal> {
+        let mut before = Reply::new();
+        let mut staged = Ok(None);
+        at(group, &mut |cell| {
+            staged = stage(cell, args, &mut before, out)
+        });
+        let Some((name, access)) = staged? else {
+            return Ok(());
+        };
+        if let Err(refusal) = group.check() {
+            let mut restored = Ok(Changed::Unchanged);
+            at(group, &mut |cell| {
+                restored = cell.load(&before, &mut Reply::new())
+            });
+            return restored.map_err(Refusal::from).and(Err(refusal));
+        }
+        self.publishes = true;
+        self.announce(name, access, out);
+        Ok(())
+    }
+
+    /// Count and announce that `name` moved to `reply`, owing a save if `access` persists it.
+    fn announce(&mut self, name: &str, access: Access, reply: &[u8]) {
+        if self.owes && access.contains(Access::PERSISTENT) {
+            *self.dirty_since = Some(self.now_ns);
+        }
+        self.moved = true;
+        announce(self.version, &mut self.events, name, reply);
+    }
+
+    /// Send `why` as a LOG packet where every port hears it.
+    fn log(&mut self, level: LogLevel, why: Reason) {
+        let mut message = Reply::new();
+        let _ = why.encode(&mut message);
+        let log = LogMessage {
+            level,
+            data: 0,
+            message: &message,
+        };
+        send(&mut self.events, &[], |buf| log.write(buf));
+    }
+
     /// Refresh `settings` until a pass moves nothing, then publish once if the commit wrote or
-    /// moved what a task reads. Settings still moving after `passes` share in a cycle, logged.
-    fn settle(&mut self, settings: &mut impl Group, passes: usize) {
-        let quiet = (0..passes).position(|_| {
+    /// moved what a task reads. Settings still moving after a pass per entry share in a cycle, logged.
+    fn settle(&mut self, settings: &mut impl Group) {
+        let quiet = (0..self.passes).position(|_| {
             settings.refresh(self);
             !core::mem::take(&mut self.moved)
         });
@@ -1672,17 +1668,13 @@ impl Announcer<'_> {
         match quiet {
             Some(_) => {}
             None if cfg!(test) => panic!("{CYCLE}"),
-            None => {
-                let log = LogMessage {
-                    level: LogLevel::ERROR,
-                    data: 0,
-                    message: CYCLE.as_bytes(),
-                };
-                send(&mut self.events, &[], |buf| log.write(buf));
-            }
+            None => self.log(LogLevel::ERROR, CYCLE.into()),
         }
     }
 }
+
+/// How a write reaches one cell of `G`, handing it to the visitor, once to stage and once to undo.
+type Reach<'a, G> = dyn FnMut(&mut G, &mut dyn FnMut(&mut dyn Cell)) + 'a;
 
 /// Why settings stopped refreshing before they settled.
 const CYCLE: &str = "settings share in a cycle and never settle";
@@ -2036,7 +2028,7 @@ pub(crate) mod tests {
     }
 
     impl Sent {
-        fn views(&self) -> Vec<PacketView<'_>> {
+        pub(crate) fn views(&self) -> Vec<PacketView<'_>> {
             self.0
                 .iter()
                 .map(|packet| PacketView::parse_prefix(packet).unwrap().0)
@@ -2346,7 +2338,7 @@ pub(crate) mod tests {
 
         /// Drive the clock to `now_ns` and store what the device decided to
         /// save on its own account, as a platform whose flash took it does.
-        fn tick(&mut self, now_ns: u64) -> Option<Entries> {
+        pub(crate) fn tick(&mut self, now_ns: u64) -> Option<Entries> {
             let image =
                 self.device
                     .tick(now_ns, &self.streams[..], &mut OneLane(Sent::default()))?;
@@ -3093,11 +3085,17 @@ pub(crate) mod tests {
         let mut gain = Setting::new("app.gain", 1u8);
         let mut sent = Sent::default();
 
-        let reply = device.device.apply(&mut gain, &[], &mut sent).unwrap();
+        let reply = device
+            .device
+            .apply(&mut gain, &[], BOOT, &mut sent)
+            .unwrap();
         assert_eq!(reply.as_slice(), [1]);
         assert!(sent.0.is_empty());
 
-        let reply = device.device.apply(&mut gain, &[9], &mut sent).unwrap();
+        let reply = device
+            .device
+            .apply(&mut gain, &[9], BOOT, &mut sent)
+            .unwrap();
         assert_eq!(reply.as_slice(), [9]);
         assert_eq!(gain.get(), 9);
         assert_eq!(
@@ -4109,6 +4107,19 @@ pub(crate) mod tests {
         let pending = Pending::local(RpcRequestId::new(7));
         device.drive(Input::Loaded(Some(pending), Ok(&image)), later);
         assert!(device.tick(later + 2 * AUTOSAVE_INTERVAL).is_none());
+    }
+
+    /// A restore whose group broke its rule repairs it in memory and owes no save.
+    #[test]
+    fn a_repaired_restore_owes_no_save() {
+        let mut device = harness();
+        let mut image = Entries::new();
+        let mut count = Setting::new("board.count", 500u32).persistent();
+        conf::encode([&mut count as &mut dyn Persisted], &mut image).unwrap();
+
+        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        assert_eq!(device.ask("board.count", &[]).value(), &5u32.to_le_bytes());
+        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
     }
 
     /// A read leaves `Changed::Unchanged`, so it owes no save.

@@ -401,7 +401,7 @@ macro_rules! settings {
             fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
                 #[allow(unused_imports)]
                 use $crate::declare::Take as _;
-                $($(let _ = $source.try_take().map(|value| to.input(&mut self.$input, value));)*)?
+                $($(let _ = $source.try_take().map(|value| to.input(self, |group| &mut group.$input, value));)*)?
                 $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
                 $($(let _ = to.set(&mut self.$view, $value);)*)?
             }
@@ -831,7 +831,7 @@ macro_rules! plan {
 
                 #[allow(unused_variables)]
                 fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
-                    $(let _ = $source.try_take().map(|value| to.input(&mut self.$moved, value));)*
+                    $(let _ = $source.try_take().map(|value| to.input(self, |group| &mut group.$moved, value));)*
                     let planned = Self::plan(&self.requests());
                     if let Ok(Plan { $($view,)* $($output,)* }) = planned {
                         $(let _ = to.set(&mut self.$view, $view);)*

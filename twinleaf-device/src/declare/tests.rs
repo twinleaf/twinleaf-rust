@@ -14,10 +14,12 @@ use twinleaf_proto::description::{Description, End, Range, Relation, Target};
 use super::Counted;
 use crate::device::tests::{described, harnessed, id_of, identity, opened, table};
 use crate::device::tests::{Harness, BOOT, PASSWORD};
-use crate::device::{Entries, Group, Input, Reason};
+use crate::device::{Entries, Group, Input, Reason, AUTOSAVE_INTERVAL};
 use crate::rpc::{Persisted, Role, Setting};
 use crate::storage::conf;
 use crate::timeline::clock::{self, Clocks};
+use twinleaf_proto::log::LogMessage;
+use twinleaf_proto::packet::PacketType;
 
 /// This thread's cell of `T`, which a test running beside it never sees.
 fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
@@ -206,6 +208,29 @@ crate::plan! {
     }
 }
 
+/// What [`Nudged`]'s task runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Nudge {
+    /// What the part leaves.
+    room: u16,
+}
+
+crate::plan! {
+    /// A stored part a task moves, refused when it exceeds its total.
+    pub struct Nudged as "nudged" refuse {
+        /// The whole.
+        request total: u16 = 10;
+        /// The part.
+        request part: u16 = 4, 0..=100, persistent;
+        input cell::<u16>() => part;
+        room (total, part) = total.checked_sub(part).ok_or("the part exceeds the total")?;
+        /// What the part leaves.
+        view left as "room": u16 (room) = room;
+        /// What the part's task runs.
+        output handed: Nudge (room) => &Handed;
+    }
+}
+
 /// A device serving the group `new` makes, unlocked so the margins are reachable.
 fn serving<S: Group>(new: fn() -> S) -> Harness<S> {
     let mut device = harnessed(opened(identity(), table(new()), new(), PASSWORD));
@@ -386,6 +411,78 @@ fn a_request_a_task_moves_is_announced_and_its_plan_published() {
         "a value the request refuses moves nothing"
     );
     assert_eq!(HANDED.get(), 1);
+}
+
+/// Every message `device` logged where every port hears it, forgotten once read.
+fn logs<S: Group>(device: &mut Harness<S>) -> Vec<Vec<u8>> {
+    let logged = device
+        .lanes
+        .events
+        .views()
+        .iter()
+        .filter(|view| view.header.ptype == PacketType::LOG)
+        .map(|view| LogMessage::parse(view.payload).unwrap().message.to_vec())
+        .collect();
+    device.lanes.events = Default::default();
+    logged
+}
+
+#[test]
+fn a_task_input_a_refusing_rule_breaks_is_taken_back_and_logged_once() {
+    let mut device = serving(Nudged::new);
+    logs(&mut device);
+    let handed = HANDED.get();
+    cell::<u16>().lock().unwrap().replace(12);
+    let read_back = device.ask("nudged.part", &[]);
+    assert_eq!(read_back.value(), 4u16.to_le_bytes());
+    assert_eq!(read_back.announced(), []);
+    assert_eq!(read(&mut device, "nudged.room"), 6u16.to_le_bytes());
+    assert_eq!(logs(&mut device), [b"the part exceeds the total".to_vec()]);
+    assert_eq!(HANDED.get(), handed, "nothing is published");
+}
+
+#[test]
+fn a_stored_request_a_task_moves_owes_the_save_a_write_of_it_does() {
+    let saves = |moved: fn(&mut Harness<Nudged>)| {
+        let mut device = serving(Nudged::new);
+        moved(&mut device);
+        let early = device.tick(BOOT + AUTOSAVE_INTERVAL - 1);
+        (early, device.tick(BOOT + AUTOSAVE_INTERVAL))
+    };
+    let by_task = saves(|device| {
+        cell::<u16>().lock().unwrap().replace(6);
+        device.ask("nudged.room", &[]);
+    });
+    let by_host = saves(|device| {
+        device.ask("nudged.part", &6u16.to_le_bytes());
+    });
+    assert!(by_task.1.is_some(), "the task's move is saved");
+    assert_eq!(by_task, by_host);
+}
+
+#[test]
+fn a_task_input_a_holding_plan_cannot_run_is_kept_and_held_once() {
+    let mut device = serving(Moved::new);
+    device.ask("moved.total", &6u32.to_le_bytes());
+    taken::<Shifted>();
+    let handed = HANDED.get();
+    cell::<u32>().lock().unwrap().replace(8);
+    let read_back = device.ask("moved.part", &[]);
+    assert_eq!(read_back.value(), 8u32.to_le_bytes());
+    assert_eq!(
+        read_back.announced(),
+        [
+            ("moved.part".to_owned(), 8u32.to_le_bytes().to_vec()),
+            (
+                "moved.conflict".to_owned(),
+                b"the part exceeds the total".to_vec()
+            ),
+        ]
+    );
+    assert_eq!(read(&mut device, "moved.room"), 2u32.to_le_bytes());
+    assert_eq!(taken::<Shifted>(), None, "the task keeps its last plan");
+    assert_eq!(HANDED.get(), handed);
+    assert_eq!(logs(&mut device), Vec::<Vec<u8>>::new());
 }
 
 crate::plan! {
