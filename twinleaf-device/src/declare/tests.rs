@@ -247,6 +247,23 @@ crate::plan! {
     }
 }
 
+crate::plan! {
+    /// A privileged margin inside a public total, refused when it does not fit through a node
+    /// named as the total, and a privileged lock that holds the total.
+    pub struct Fenced as "fenced" refuse {
+        /// Whether a task holds the total, for developers.
+        request lock: bool = false, privileged;
+        /// The whole.
+        request total: u32 [owned by "fenced.lock"] = 10;
+        /// What is held back, for developers.
+        request margin: u32 = 2, privileged;
+        total (total, margin) = total.checked_sub(margin).ok_or("fenced.margin exceeds the total")?;
+        room (total) = total;
+        /// What the margin leaves, as its task runs it.
+        output drawn: Drawn (room) => cell::<Drawn>();
+    }
+}
+
 /// A device serving [`Guarded`], locked.
 fn guarded() -> Harness<Guarded> {
     harnessed(opened(
@@ -1221,4 +1238,77 @@ fn a_locked_session_logs_a_privileged_refusal_without_its_name() {
     cell::<u32>().lock().unwrap().replace(9);
     device.ask("guarded.total", &[]);
     assert_eq!(logs(&mut device), [b"guarded.margin".to_vec()]);
+}
+
+/// A locked session reads a conflict, a refusal or a repair that depends on a privileged request
+/// as one naming nothing, and an unlock announces the conflict in full, ahead of its reply.
+#[test]
+fn a_locked_session_reads_a_privileged_conflict_without_its_names() {
+    let mut device = guarded();
+    let held = device.ask("guarded.total", &1u32.to_le_bytes());
+    assert_eq!(
+        held.announced()[1],
+        (
+            "guarded.conflict".to_owned(),
+            PRIVILEGED.as_bytes().to_vec()
+        )
+    );
+    assert_eq!(read(&mut device, "guarded.conflict"), PRIVILEGED.as_bytes());
+
+    let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
+    assert_eq!(
+        unlocked.announced(),
+        [
+            ("guarded.margin".to_owned(), 2u32.to_le_bytes().to_vec()),
+            (
+                "guarded.margin.half".to_owned(),
+                1u32.to_le_bytes().to_vec()
+            ),
+            (
+                "guarded.conflict".to_owned(),
+                b"guarded.margin exceeds the total".to_vec()
+            ),
+        ]
+    );
+    assert_eq!(unlocked.value(), b"", "the reply comes after");
+    let locked = device.ask("dev.priv.lock", &[]);
+    assert_eq!(
+        locked.announced(),
+        [(
+            "guarded.conflict".to_owned(),
+            PRIVILEGED.as_bytes().to_vec()
+        )]
+    );
+
+    let mut image = Entries::new();
+    let mut total = Setting::new("guarded.total", 1u32);
+    conf::encode([&mut total as &mut dyn Persisted], &mut image).unwrap();
+    device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+    assert_eq!(device.logged.pop().map(|(_, why)| why), Some(PRIVILEGED));
+
+    let mut fenced = harnessed(opened(
+        identity(),
+        table(Fenced::new()),
+        Fenced::new(),
+        PASSWORD,
+    ));
+    assert_eq!(
+        fenced.ask("fenced.total", &1u32.to_le_bytes()).why(),
+        PRIVILEGED.as_bytes()
+    );
+    fenced.ask("dev.priv", PASSWORD.as_bytes());
+    assert_eq!(
+        fenced.ask("fenced.total", &1u32.to_le_bytes()).why(),
+        b"fenced.margin exceeds the total"
+    );
+    fenced.ask("fenced.lock", &[1]);
+    assert_eq!(
+        fenced.ask("fenced.total", &5u32.to_le_bytes()).why(),
+        b"fenced.lock"
+    );
+    fenced.ask("dev.priv.lock", &[]);
+    assert_eq!(
+        fenced.ask("fenced.total", &5u32.to_le_bytes()).why(),
+        PRIVILEGED.as_bytes()
+    );
 }

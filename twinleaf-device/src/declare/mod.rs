@@ -60,7 +60,7 @@
 //! assert_eq!(Settings::ENTRIES, 4);
 //! ```
 
-use crate::device::{Group, NoSettings, Probe};
+use crate::device::{Group, NoSettings, Probe, Refusal};
 use crate::rpc::{Atomic, Edge, End, Scalar, Setting};
 
 #[cfg(test)]
@@ -169,6 +169,19 @@ pub const fn edges<const N: usize>(from: &[Option<End>], to: &[(u64, End)]) -> (
         at += 1;
     }
     (edges, made)
+}
+
+/// What a [`plan!`](crate::plan) item computes, its refusal depending on a privileged request
+/// when it reads one.
+#[doc(hidden)]
+pub fn planned<T>(
+    privileged: bool,
+    value: impl FnOnce() -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    value().map_err(|refusal| Refusal {
+        privileged: refusal.privileged | privileged,
+        ..refusal
+    })
 }
 
 /// What a [`plan!`](crate::plan) expression finds in place of a node its inputs do not name.
@@ -403,7 +416,14 @@ macro_rules! settings {
 
             fn check(&self) -> ::core::result::Result<(), $crate::device::Refusal> {
                 $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
-                $($(($test).map_err(|error| $crate::device::Refusal { error, why: $why.into() })?;)*)?
+                #[allow(unused_variables)]
+                let privileged = false
+                    $(|| $crate::device::Cell::spec(&self.$field).access.is_privileged())*;
+                $($(($test).map_err(|error| $crate::device::Refusal {
+                    error,
+                    why: $why.into(),
+                    privileged,
+                })?;)*)?
                 Ok(())
             }
         }
@@ -449,7 +469,8 @@ macro_rules! settings {
 /// the plan it makes. An expression reads only the inputs it lists, constants after a `;`, and may
 /// fail with `?` on a reason. `Name::plan` gives the views and outputs, and the policy, `refuse` or
 /// `hold`, what a write does when it fails: hold keeps the write and the last plan, reported as
-/// `prefix.conflict`.
+/// `prefix.conflict`. A locked session reads the reason of an item that reads a privileged request
+/// as [`PRIVILEGED`](crate::device::PRIVILEGED).
 ///
 /// A request's or view's type may be followed by its facts, `[…]`, comma separated: a unit such as
 /// `"mW"`, `caps request` or `floors request` for a request that bounds another, `owned by
@@ -526,6 +547,8 @@ macro_rules! plan {
     (@policy hold $head:tt $($body:tt)*) => {
         $crate::plan!(@munch [$head hold [conflict]] [] [] [] [] [] [] [] $($body)*);
     };
+    (@privileged privileged) => { true };
+    (@privileged $flag:ident) => { false };
     (@share output $target:expr, $value:expr) => {
         let _ = $value;
     };
@@ -682,6 +705,22 @@ macro_rules! plan {
                 $(const $view: &'static str = $crate::diagnostics!(@name $prefix $view $($view_rpc)?);)*
             }
 
+            /// Whether each node and then each view reads a privileged request, in their order.
+            #[allow(dead_code, unused_variables, unused_assignments, unused_mut)]
+            const PRIVILEGED: &[bool] = &{
+                $(let $request = false $(|| $crate::plan!(@privileged $flag))*;)*
+                $(let $const = false;)*
+                let mut reads = [false; <[&str]>::len(&[$(stringify!($node),)* $(stringify!($view),)*])];
+                let mut at = 0;
+                $(let $node = false $(|| $node_input)*;
+                reads[at] = $node;
+                at += 1;)*
+                $(let $view = false $(|| $view_input)*;
+                reads[at] = $view;
+                at += 1;)*
+                reads
+            };
+
             /// The group, the edges from each entry or share its views and outputs read, and the outputs.
             static GROUP: $crate::rpc::GroupFacts = {
                 #[allow(non_camel_case_types)]
@@ -783,13 +822,19 @@ macro_rules! plan {
                 }
 
                 /// What `requests` run, or the constraint they break.
+                #[allow(unused_mut, unused_assignments, unused_variables)]
                 pub fn plan(requests: &Requests) -> Result<Plan, $crate::device::Refusal> {
-                    #[allow(unused_variables)]
                     let Requests { $($request,)* } = *requests;
                     $(let $const: $const_ty = $crate::plan!(@scope $names [] $const_value);)*
-                    $(let $node = $crate::plan!(@scope $names [$($node_input)*] $node_value);)*
-                    $(let $view: $view_ty =
-                        $crate::plan!(@scope $names [$($view_input)*] $view_value);)*
+                    let mut at = 0;
+                    $(let $node = $crate::declare::planned(PRIVILEGED[at], || {
+                        Ok($crate::plan!(@scope $names [$($node_input)*] $node_value))
+                    })?;
+                    at += 1;)*
+                    $(let $view: $view_ty = $crate::declare::planned(PRIVILEGED[at], || {
+                        Ok($crate::plan!(@scope $names [$($view_input)*] $view_value))
+                    })?;
+                    at += 1;)*
                     $(let $output = $crate::plan!(
                         @scope $names [$($output_input)*] $($output_ty)* { $($output_input),* }
                     );)*
@@ -833,10 +878,10 @@ macro_rules! plan {
                         $($crate::plan!(@share $kind $target, $output);)*
                         $(to.keep(&mut self.$output, $output);)*
                     }
-                    $(let _ = to.set(
-                        &mut self.$conflict,
-                        planned.map_or_else(|refusal| refusal.why, |_| $crate::device::Reason::NONE),
-                    );)?
+                    $(let why = planned.err().map_or($crate::device::Reason::NONE, |refusal| {
+                        to.shown(refusal)
+                    });
+                    let _ = to.set(&mut self.$conflict, why);)?
                 }
 
                 fn $fails(&self) -> Result<(), $crate::device::Refusal> {

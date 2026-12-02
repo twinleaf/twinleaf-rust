@@ -353,10 +353,7 @@ impl Group for Board {
     fn check(&self) -> Result<(), Refusal> {
         match self.lo.get() <= self.hi.get() {
             true => Ok(()),
-            false => Err(Refusal {
-                error: RpcError::Range,
-                why: "test.lo is above test.hi".into(),
-            }),
+            false => Err("test.lo is above test.hi".into()),
         }
     }
 }

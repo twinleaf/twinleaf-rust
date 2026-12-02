@@ -838,7 +838,7 @@ impl<S: Group> Device<S> {
     /// Answer the board's own entry at `position`, announcing a write and then the reports it
     /// moved to the asking port ahead of its reply. `None` is a position it does not reach.
     /// A write the group's rule refuses is taken back before anyone sees it, and a write to an
-    /// entry its owner holds is refused naming the owner.
+    /// entry its owner holds is refused naming the owner, if the session hears it.
     fn entry(
         &mut self,
         position: usize,
@@ -854,7 +854,8 @@ impl<S: Group> Device<S> {
         if let Some(owner) = owned {
             return Some(Err(Refusal {
                 error: RpcError::ReadOnly,
-                why: owner.into(),
+                why: named(self.table, self.privileged, owner),
+                privileged: false,
             }));
         }
         let mut staged = Reply::new();
@@ -1163,7 +1164,7 @@ pub fn answer(pending: Pending<'_>, result: Result<&[u8], impl Into<Refusal>>, t
         Ok(value) => send(to, pending.routing, |buf| {
             rpc::write_reply(buf, pending.id, value)
         }),
-        Err(Refusal { error, why }) => {
+        Err(Refusal { error, why, .. }) => {
             let mut text = Reply::new();
             let _ = why.encode(&mut text);
             send(to, pending.routing, |buf| {
@@ -1318,7 +1319,12 @@ fn repair(group: &mut dyn Group, to: &mut Announcer<'_>) -> Result<(), Refusal> 
             }
         });
     }
-    refused.and(reset.map_err(Refusal::from))
+    refused
+        .map_err(|refusal| Refusal {
+            why: to.shown(refusal),
+            ..refusal
+        })
+        .and(reset.map_err(Refusal::from))
 }
 
 /// How many names a [`Reason`] holds, the last a mark if it left some out.
@@ -1327,7 +1333,8 @@ pub const REASON_NAMES: usize = 6;
 /// The mark in a [`Reason`]'s last place when it left names out.
 pub const MORE: &str = "\u{2026}";
 
-/// What a locked session reads in place of a privileged name.
+/// What a locked session reads in place of a privileged name or a [`Refusal`] that depends on a
+/// privileged request.
 pub const PRIVILEGED: &str = "a privileged setting";
 
 /// Why settings break a constraint: its name, or the names of constraints that contradict each
@@ -1412,6 +1419,9 @@ pub struct Refusal {
     pub error: RpcError,
     /// The reason a host shows beside it, naming the settings that limit it.
     pub why: Reason,
+    /// Whether the reason depends on a privileged request, which a locked session reads as
+    /// [`PRIVILEGED`].
+    pub privileged: bool,
 }
 
 impl From<RpcError> for Refusal {
@@ -1419,6 +1429,7 @@ impl From<RpcError> for Refusal {
         Self {
             error,
             why: Reason::NONE,
+            privileged: false,
         }
     }
 }
@@ -1429,6 +1440,7 @@ impl From<Reason> for Refusal {
         Self {
             error: RpcError::Range,
             why,
+            privileged: false,
         }
     }
 }
@@ -1705,6 +1717,15 @@ impl Announcer<'_> {
         }
     }
 
+    /// What this session reads of why `refusal` refuses: [`PRIVILEGED`] for one that depends on
+    /// a privileged request, locked.
+    pub fn shown(&self, refusal: Refusal) -> Reason {
+        match refusal.privileged && !self.unlocked {
+            true => PRIVILEGED.into(),
+            false => refusal.why,
+        }
+    }
+
     /// Keep `value` as what a group last shared or output, which no announcement carries but
     /// moves the commit, and publishes it, when it differs.
     pub fn keep<T: PartialEq>(&mut self, kept: &mut T, value: T) {
@@ -1735,7 +1756,10 @@ impl Announcer<'_> {
             at(group, &mut |cell| {
                 restored = cell.load(&before, &mut Reply::new())
             });
-            return restored.map_err(Refusal::from).and(Err(refusal));
+            let why = self.shown(refusal);
+            return restored
+                .map_err(Refusal::from)
+                .and(Err(Refusal { why, ..refusal }));
         }
         self.publishes = true;
         self.announce(name, access, out);
@@ -1838,10 +1862,7 @@ pub(crate) mod tests {
         fn check(&self) -> Result<(), Refusal> {
             match self.value.get() {
                 0..=100 => Ok(()),
-                _ => Err(Refusal {
-                    error: RpcError::Range,
-                    why: "board.count is at most 100".into(),
-                }),
+                _ => Err("board.count is at most 100".into()),
             }
         }
     }
@@ -2235,7 +2256,7 @@ pub(crate) mod tests {
         pub(crate) lanes: Both,
         reboot: bool,
         deferred: Option<(RpcRequestId, Deferred)>,
-        logged: Vec<(LogLevel, &'static str)>,
+        pub(crate) logged: Vec<(LogLevel, &'static str)>,
         loglevel: LogLevel,
     }
 
