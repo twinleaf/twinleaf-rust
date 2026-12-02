@@ -14,9 +14,10 @@ use twinleaf_proto::description::{Description, End, Range, Relation, Target};
 use super::Counted;
 use crate::device::tests::{described, harnessed, id_of, identity, opened, table};
 use crate::device::tests::{Harness, BOOT, PASSWORD};
-use crate::device::{Entries, Group, Input};
+use crate::device::{Entries, Group, Input, Reason};
 use crate::rpc::{Persisted, Role, Setting};
 use crate::storage::conf;
+use crate::timeline::clock::{self, Clocks};
 
 /// This thread's cell of `T`, which a test running beside it never sees.
 fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
@@ -290,7 +291,7 @@ fn an_infeasible_budget_is_held_and_reported_while_the_last_plan_runs() {
     (requests.total, requests.second) = (200, 190);
     assert_eq!(
         Budget::plan(&requests).unwrap_err().why,
-        "the parts and margins exceed the total"
+        "the parts and margins exceed the total".into()
     );
 
     assert_eq!(
@@ -440,7 +441,8 @@ proptest! {
         let read_back: Vec<Vec<u8>> = writes.iter().map(|(name, _)| read(&mut device, name)).collect();
         prop_assert_eq!(read_back, writes.map(|(_, value)| value.to_le_bytes().to_vec()));
         let conflict = read(&mut device, "budget.conflict");
-        prop_assert_eq!(conflict, planned.map_or_else(|refusal| refusal.why, |_| "").as_bytes());
+        let why = planned.map_or_else(|refusal| refusal.why, |_| Reason::NONE);
+        prop_assert_eq!(conflict, why.pieces().collect::<String>().into_bytes());
         if let Ok(plan) = planned {
             prop_assert_eq!(read(&mut device, "budget.first.share"), plan.share.to_le_bytes());
             prop_assert_eq!(read(&mut device, "budget.rest"), plan.left.to_le_bytes());
@@ -881,4 +883,177 @@ crate::settings! {
 #[should_panic(expected = "cycle")]
 fn groups_that_share_into_each_other_never_settle() {
     serving(Cycle::new);
+}
+
+crate::timeline! {
+    /// Two segments a host sizes, inside a rest another group sizes, and what is left after them.
+    pub struct Shot (first: Clocks, second: Clocks, rest: Clocks) {
+        first:  from start + Clocks(1), lasting first;
+        rest:   ends end, lasting rest;
+        second: within first, after Clocks(1), before rest, lasting second;
+        tail:   from second.end, to end, fills;
+    }
+}
+
+/// What [`Timed`]'s task runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Planned {
+    /// The solved shot.
+    schedule: Shot,
+}
+
+/// The rest's length [`Tailed`] shares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tail {
+    /// The length.
+    rest: Clocks,
+}
+
+crate::plan! {
+    /// The length of a shot's rest, for the group that times it.
+    pub struct Tailed as "tail" hold {
+        /// The rest's length, in clocks.
+        request rest as "length": Clocks = Clocks(5);
+        /// The length, as the shot reads it.
+        share tail: Tail (rest) => cell::<Tail>();
+    }
+}
+
+crate::plan! {
+    /// A shot each period: two segments a host sizes, inside a rest [`Tailed`] sizes.
+    pub struct Timed as "shot" hold {
+        const tail as "tail.tail": Tail =
+            cell::<Tail>().lock().unwrap().unwrap_or(Tail { rest: Clocks(0) });
+        /// Shots per second.
+        request rate: u32 ["Hz"] = 1000, 1..=20000;
+        /// The first segment's length, in clocks.
+        request first: Clocks = Clocks(6);
+        /// The second segment's length, in clocks.
+        request second: Clocks = Clocks(4);
+        period (rate) = clock::exact(Clocks(20_000), rate).map_err(|_| "period.exact")?;
+        schedule (period, first, second; tail) = Shot::solve(period, first, second, tail.rest)?;
+        /// When the second segment starts, in clocks.
+        view second_start as "second.start": i32 (schedule) = schedule.second.start.0;
+        /// When the rest starts, in clocks.
+        view rest_start as "rest.start": i32 (schedule) = schedule.rest.start.0;
+        /// The schedule the task runs.
+        output planned: Planned (schedule) => cell::<Planned>();
+        /// The same, to a task that counts it.
+        output handed: Planned (schedule) => &Handed;
+    }
+}
+
+crate::settings! {
+    /// The rest's group listed before the shot that reads it.
+    pub struct TailFirst {
+        /// The rest's length.
+        tail: Tailed = Tailed::new(),
+        /// The shot.
+        shot: Timed = Timed::new(),
+    }
+}
+
+crate::settings! {
+    /// The shot listed before the rest's group it reads.
+    pub struct ShotFirst {
+        /// The shot.
+        shot: Timed = Timed::new(),
+        /// The rest's length.
+        tail: Tailed = Tailed::new(),
+    }
+}
+
+#[test]
+fn a_timeline_node_solves_its_shot_into_views_and_a_schedule() {
+    let mut device = serving(TailFirst::new);
+    assert_eq!(read(&mut device, "shot.second.start"), 2i32.to_le_bytes());
+    assert_eq!(read(&mut device, "shot.rest.start"), 15i32.to_le_bytes());
+    let announced = names(wrote(&mut device, "shot.rate", &500u32.to_le_bytes()));
+    assert_eq!(announced, ["shot.rate", "shot.rest.start"]);
+    let rest = taken::<Planned>().map(|planned| planned.schedule.rest);
+    assert_eq!(
+        rest.map(|rest| (rest.start, rest.end)),
+        Some((Clocks(35), Clocks(40)))
+    );
+    device.ask("shot.rate", &3000u32.to_le_bytes());
+    assert_eq!(read(&mut device, "shot.conflict"), b"period.exact");
+    let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+    assert!(edges(&mut device).contains(&pair("tail.tail", "shot.planned")));
+}
+
+#[test]
+fn an_infeasible_shot_is_held_on_the_clause_it_breaks_until_a_write_fixes_it() {
+    let mut device = serving(TailFirst::new);
+    device.ask("shot.first", &16u32.to_le_bytes());
+    let last = taken::<Planned>();
+    HANDED.set(0);
+
+    let held = device.ask("shot.second", &14u32.to_le_bytes());
+    assert_eq!(held.value(), 14u32.to_le_bytes());
+    assert_eq!(
+        held.announced(),
+        [
+            ("shot.second".to_owned(), 14u32.to_le_bytes().to_vec()),
+            (
+                "shot.conflict".to_owned(),
+                b"first.from + rest.ends + rest.for + second.before + second.for + second.after \
+                  exceed the shot"
+                    .to_vec()
+            ),
+        ]
+    );
+    assert_eq!((taken::<Planned>(), HANDED.get()), (None, 0));
+    assert_eq!(read(&mut device, "shot.second.start"), 2i32.to_le_bytes());
+
+    assert_eq!(
+        wrote(&mut device, "shot.second", &13u32.to_le_bytes()),
+        [
+            ("shot.second".to_owned(), 13u32.to_le_bytes().to_vec()),
+            ("shot.conflict".to_owned(), Vec::new()),
+        ]
+    );
+    let fixed = taken::<Planned>().map(|planned| planned.schedule);
+    assert_eq!(fixed.map(|shot| shot.second.length()), Some(Clocks(13)));
+    assert_ne!(fixed, last.map(|planned| planned.schedule));
+    assert_eq!(HANDED.get(), 1);
+}
+
+#[test]
+fn a_shared_length_settles_the_shot_in_the_same_write_in_either_table_order() {
+    fn settled<S: Group>(new: fn() -> S) -> (Vec<String>, Option<Planned>) {
+        cell::<Tail>().lock().unwrap().take();
+        let mut device = serving(new);
+        taken::<Planned>();
+        let announced = names(wrote(&mut device, "tail.length", &8u32.to_le_bytes()));
+        (announced, taken::<Planned>())
+    }
+    let (announced, planned) = settled(TailFirst::new);
+    assert_eq!(announced, ["tail.length", "shot.rest.start"]);
+    assert_eq!(
+        planned.map(|planned| planned.schedule.rest.start),
+        Some(Clocks(12))
+    );
+    let (reversed, replanned) = settled(ShotFirst::new);
+    assert_eq!(
+        (reversed.into_iter().collect::<BTreeSet<_>>(), replanned),
+        (announced.into_iter().collect(), planned)
+    );
+}
+
+#[test]
+fn a_reason_joins_its_names_once_each_and_marks_those_it_leaves_out() {
+    let text = |reason: Reason| reason.pieces().collect::<String>();
+    assert_eq!(text(Reason::NONE), "");
+    assert_eq!(
+        text("the part exceeds the total".into()),
+        "the part exceeds the total"
+    );
+    assert_eq!(
+        text(Reason::of(["a.x", "b.y", "a.x"], "conflict")),
+        "a.x + b.y conflict"
+    );
+    assert_eq!(
+        text(Reason::of(["a", "b", "c", "d", "e", "f", "g"], "conflict")),
+        "a + b + c + d + e + \u{2026} conflict"
+    );
 }

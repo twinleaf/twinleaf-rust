@@ -408,7 +408,7 @@ macro_rules! settings {
 
             fn check(&self) -> ::core::result::Result<(), $crate::device::Refusal> {
                 $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
-                $($(($test).map_err(|error| $crate::device::Refusal { error, why: $why })?;)*)?
+                $($(($test).map_err(|error| $crate::device::Refusal { error, why: $why.into() })?;)*)?
                 Ok(())
             }
         }
@@ -503,7 +503,7 @@ macro_rules! settings {
 /// let mut requests = budget.requests();
 /// assert_eq!(Budget::plan(&requests).map(|plan| plan.left), Ok(12));
 /// requests.part = 12;
-/// assert_eq!(Budget::plan(&requests).unwrap_err().why, "the part exceeds the total");
+/// assert_eq!(Budget::plan(&requests).unwrap_err().why, "the part exceeds the total".into());
 /// budget.publish();
 /// assert_eq!(ROOM.0.lock().unwrap().take(), Some(Room { room: 6 }));
 /// ```
@@ -669,7 +669,7 @@ macro_rules! plan {
             $($($request_doc)* $request: $crate::rpc::Setting<$request_ty>,)*
             $($($view_doc)* $view: $crate::rpc::Setting<$view_ty>,)*
             $($($output_doc)* $output: $($output_ty)*,)*
-            $($conflict: $crate::rpc::Setting<&'static str>,)?
+            $($conflict: $crate::rpc::Setting<$crate::device::Reason>,)?
         }
 
         /// The group's requests and their plan, named only through it.
@@ -770,7 +770,10 @@ macro_rules! plan {
                                     $crate::rpc::Facts::new($crate::rpc::Role::View).group(&GROUP)
                                 ] $($put)*)] $($view_fact)*)
                             }),)*
-                        $($conflict: $crate::rpc::Setting::new(concat!($prefix, ".conflict"), "")
+                        $($conflict: $crate::rpc::Setting::new(
+                            concat!($prefix, ".conflict"),
+                            $crate::device::Reason::NONE,
+                        )
                             .read_only()
                             .described(&const {
                                 $crate::rpc::Facts::new($crate::rpc::Role::Reason).group(&GROUP)
@@ -837,7 +840,7 @@ macro_rules! plan {
                     }
                     $(let _ = to.set(
                         &mut self.$conflict,
-                        planned.map_or_else(|refusal| refusal.why, |_| ""),
+                        planned.map_or_else(|refusal| refusal.why, |_| $crate::device::Reason::NONE),
                     );)?
                 }
 

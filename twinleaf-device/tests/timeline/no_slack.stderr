@@ -1,0 +1,12 @@
+error[E0080]: evaluation panicked: a timeline says where its slack goes: `fills` on one segment, or `idle` after its parameters
+ --> tests/timeline/no_slack.rs:1:1
+  |
+1 | / twinleaf_device::timeline! {
+2 | |     /// A shot.
+3 | |     pub struct Shot (length: twinleaf_device::timeline::clock::Clocks) {
+4 | |         first: from start, lasting length;
+5 | |     }
+6 | | }
+  | |_^ evaluation of `_` failed here
+  |
+  = note: this error originates in the macro `$crate::panic::panic_2021` which comes from the expansion of the macro `twinleaf_device::timeline` (in Nightly builds, run with -Z macro-backtrace for more info)

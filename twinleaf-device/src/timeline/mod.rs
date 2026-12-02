@@ -3,6 +3,7 @@
 //! schedule with every point on its raster and the slack given to one segment or left idle.
 
 pub mod clock;
+pub mod segment;
 #[cfg(test)]
 mod tests;
 

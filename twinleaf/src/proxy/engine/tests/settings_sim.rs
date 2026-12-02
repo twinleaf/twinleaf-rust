@@ -354,7 +354,7 @@ impl Group for Board {
             true => Ok(()),
             false => Err(Refusal {
                 error: RpcError::Range,
-                why: "test.lo is above test.hi",
+                why: "test.lo is above test.hi".into(),
             }),
         }
     }

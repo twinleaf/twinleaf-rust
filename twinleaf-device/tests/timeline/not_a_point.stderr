@@ -1,0 +1,12 @@
+error: expected a point, `start`, `end`, `segment.start` or `segment.end`, each optionally `+ length` or `- length`; found `start.middle`
+ --> tests/timeline/not_a_point.rs:1:1
+  |
+1 | / twinleaf_device::timeline! {
+2 | |     /// A shot.
+3 | |     pub struct Shot (length: twinleaf_device::timeline::clock::Clocks) {
+4 | |         first: from start.middle, fills;
+5 | |     }
+6 | | }
+  | |_^
+  |
+  = note: this error originates in the macro `$crate::timeline` which comes from the expansion of the macro `twinleaf_device::timeline` (in Nightly builds, run with -Z macro-backtrace for more info)

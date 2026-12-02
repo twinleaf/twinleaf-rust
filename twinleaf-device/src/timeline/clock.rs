@@ -1,9 +1,30 @@
 //! Time in timer clocks, the one unit a timeline counts in, ticks of a coarser clock, and the
 //! clauses that derive one period from another.
 
+use twinleaf_proto::rpc::RpcError;
+
+use crate::rpc::{Kind, Range, Reply, Scalar};
+
 /// A count of timer clocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Clocks(pub i32);
+
+/// Clocks a host reads and writes, as an `i32`.
+impl Scalar for Clocks {
+    const KIND: Kind = i32::KIND;
+
+    fn decode(args: &[u8]) -> Result<Self, RpcError> {
+        i32::decode(args).map(Self)
+    }
+
+    fn encode(self, out: &mut Reply) -> Result<(), RpcError> {
+        self.0.encode(out)
+    }
+
+    fn within(self, range: &Range) -> bool {
+        self.0.within(range)
+    }
+}
 
 /// A count of ticks `CLOCKS` timer clocks long, which meets [`Clocks`] only through a named rounding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

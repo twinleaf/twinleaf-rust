@@ -532,11 +532,13 @@ impl<S: Group> Device<S> {
                 let repaired = self.settings.repair(&mut announcer);
                 announcer.settle(&mut self.settings, self.table.len());
                 actions.log = Some(match (outcome, repaired) {
-                    (Ok(()), Err(Refusal { why: "", .. })) => (
-                        LogLevel::WARNING,
-                        "a saved group broke its rule and is back at its defaults",
-                    ),
-                    (Ok(()), Err(Refusal { why, .. })) => (LogLevel::WARNING, why),
+                    (Ok(()), Err(Refusal { why, .. })) => match why.pieces().next() {
+                        None => (
+                            LogLevel::WARNING,
+                            "a saved group broke its rule and is back at its defaults",
+                        ),
+                        Some(first) => (LogLevel::WARNING, first),
+                    },
                     (Ok(()), Ok(())) => (LogLevel::INFO, "restored the saved configuration"),
                     (Err(RpcError::State), _) => (
                         LogLevel::INFO,
@@ -815,7 +817,7 @@ impl<S: Group> Device<S> {
         if let Some(owner) = owned {
             return Some(Err(Refusal {
                 error: RpcError::ReadOnly,
-                why: owner,
+                why: owner.into(),
             }));
         }
         let Self {
@@ -1141,9 +1143,13 @@ pub fn answer(pending: Pending<'_>, result: Result<&[u8], impl Into<Refusal>>, t
         Ok(value) => send(to, pending.routing, |buf| {
             rpc::write_reply(buf, pending.id, value)
         }),
-        Err(Refusal { error, why }) => send(to, pending.routing, |buf| {
-            rpc::write_error_with(buf, pending.id, error, why.as_bytes())
-        }),
+        Err(Refusal { error, why }) => {
+            let mut text = Reply::new();
+            let _ = why.encode(&mut text);
+            send(to, pending.routing, |buf| {
+                rpc::write_error_with(buf, pending.id, error, &text)
+            })
+        }
     }
 }
 
@@ -1279,28 +1285,119 @@ pub trait Group {
     }
 }
 
+/// How many names a [`Reason`] holds, the last a mark if it left some out.
+pub const REASON_NAMES: usize = 6;
+
+/// The mark in a [`Reason`]'s last place when it left names out.
+pub const MORE: &str = "\u{2026}";
+
+/// Why settings break a constraint: its name, or the names of constraints that contradict each
+/// other and what they do, joined into one text only as it is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reason {
+    /// The names, each once, then `None`s.
+    names: [Option<&'static str>; REASON_NAMES],
+    /// What the names do together, such as `"conflict"`, empty after a single name.
+    then: &'static str,
+}
+
+impl Reason {
+    /// Nothing broken.
+    pub const NONE: Self = Self {
+        names: [None; REASON_NAMES],
+        then: "",
+    };
+
+    /// The `names` that break together, in order, each once, empty ones left out, and what they do.
+    pub fn of(names: impl IntoIterator<Item = &'static str>, then: &'static str) -> Self {
+        names.into_iter().filter(|name| !name.is_empty()).fold(
+            Self { then, ..Self::NONE },
+            |reason, name| {
+                if reason.names.contains(&Some(name)) {
+                    return reason;
+                }
+                let mut names = reason.names;
+                match names.iter().position(Option::is_none) {
+                    Some(free) => names[free] = Some(name),
+                    None => names[REASON_NAMES - 1] = Some(MORE),
+                }
+                Self { names, ..reason }
+            },
+        )
+    }
+
+    /// Its text in pieces: the names joined, then what they do.
+    pub fn pieces(self) -> impl Iterator<Item = &'static str> {
+        self.names
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .flat_map(|(at, name)| {
+                [(at > 0).then_some(" + "), Some(name)]
+                    .into_iter()
+                    .flatten()
+            })
+            .chain(
+                (!self.then.is_empty())
+                    .then_some([" ", self.then])
+                    .into_iter()
+                    .flatten(),
+            )
+    }
+}
+
+impl From<&'static str> for Reason {
+    fn from(name: &'static str) -> Self {
+        Self::of([name], "")
+    }
+}
+
+/// A reason a host only reads, such as a held conflict's.
+impl Scalar for Reason {
+    const KIND: Kind = Kind::String;
+
+    fn decode(_: &[u8]) -> Result<Self, RpcError> {
+        Err(RpcError::ReadOnly)
+    }
+
+    fn encode(self, out: &mut Reply) -> Result<(), RpcError> {
+        self.pieces()
+            .try_for_each(|piece| put(out, piece.as_bytes()))
+    }
+}
+
 /// Why a write was refused, as its error reply carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The code a host matches on.
     pub error: RpcError,
-    /// The reason a host shows beside it, naming the setting that limits it.
-    pub why: &'static str,
+    /// The reason a host shows beside it, naming the settings that limit it.
+    pub why: Reason,
 }
 
 impl From<RpcError> for Refusal {
     fn from(error: RpcError) -> Self {
-        Self { error, why: "" }
+        Self {
+            error,
+            why: Reason::NONE,
+        }
     }
 }
 
-/// A constraint the settings break, named: out of range together.
-impl From<&'static str> for Refusal {
-    fn from(why: &'static str) -> Self {
+/// Constraints the settings break, named: out of range together.
+impl From<Reason> for Refusal {
+    fn from(why: Reason) -> Self {
         Self {
             error: RpcError::Range,
             why,
         }
+    }
+}
+
+/// A constraint the settings break, named.
+impl From<&'static str> for Refusal {
+    fn from(why: &'static str) -> Self {
+        Reason::from(why).into()
     }
 }
 
@@ -1640,7 +1737,7 @@ pub(crate) mod tests {
                 0..=100 => Ok(()),
                 _ => Err(Refusal {
                     error: RpcError::Range,
-                    why: "board.count is at most 100",
+                    why: "board.count is at most 100".into(),
                 }),
             }
         }
@@ -1845,7 +1942,7 @@ pub(crate) mod tests {
         total: Setting<u32>,
         part: Setting<u32>,
         room: Setting<u32>,
-        conflict: Setting<&'static str>,
+        conflict: Setting<Reason>,
         running: &'static AtomicU32,
     }
 
@@ -1855,7 +1952,7 @@ pub(crate) mod tests {
                 total: Setting::new("budget.total", 10).persistent(),
                 part: Setting::new("budget.part", 4).persistent(),
                 room: Setting::new("budget.room", 6).read_only(),
-                conflict: Setting::new("budget.conflict", "")
+                conflict: Setting::new("budget.conflict", Reason::NONE)
                     .read_only()
                     .described(&CONFLICT),
                 running: Box::leak(Box::new(AtomicU32::new(6))),
@@ -1908,7 +2005,7 @@ pub(crate) mod tests {
             }
             let _ = to.set(
                 &mut self.conflict,
-                planned.map_or_else(|refusal| refusal.why, |_| ""),
+                planned.map_or_else(|refusal| refusal.why, |_| Reason::NONE),
             );
         }
 

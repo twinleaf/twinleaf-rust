@@ -1,0 +1,13 @@
+error[E0428]: the name `first` is defined multiple times
+ --> tests/timeline/declared_twice.rs:1:1
+  |
+1 | / twinleaf_device::timeline! {
+2 | |     /// A shot.
+3 | |     pub struct Shot (length: twinleaf_device::timeline::clock::Clocks) {
+4 | |         first: from start, lasting length, fills;
+... |
+7 | | }
+  | |_^ `first` redefined here
+  |
+  = note: `first` must be defined only once in the type namespace of this enum
+  = note: this error originates in the macro `$crate::timeline` which comes from the expansion of the macro `twinleaf_device::timeline` (in Nightly builds, run with -Z macro-backtrace for more info)
