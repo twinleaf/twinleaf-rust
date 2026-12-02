@@ -251,6 +251,7 @@ use twinleaf_device::device::{
     Lanes, Probe, Refusal,
 };
 use twinleaf_device::rpc::{finite, Channel, RpcSpec, Setting, Std, STANDARD};
+use twinleaf_device::storage::conf;
 use twinleaf_device::{Device, Sink};
 
 const MS: u64 = 1_000_000;
@@ -1385,13 +1386,18 @@ impl<'c> World<'c> {
         self.schedule(self.now + downtime, Wake::Boot);
     }
 
+    /// Merge what a save hands the flash into what it stores.
+    fn store(&mut self, image: &[u8]) {
+        conf::merge(self.stored.get_or_insert_default(), image).expect("the board's settings fit");
+    }
+
     fn tick(&mut self) {
         if self.off || self.now != self.tick_at {
             return;
         }
         let mut out = Out::default();
         if let Some(image) = self.device.tick(self.now, &(), &mut out) {
-            self.stored = Some(image);
+            self.store(&image);
             self.device.saved();
         }
         self.refreshed |= out.0.iter().any(|(_, packet)| {
@@ -1450,7 +1456,7 @@ impl<'c> World<'c> {
         match deferred {
             None => {}
             Some((pending, Deferred::Flash(FlashOp::ConfSave(image)))) => {
-                self.stored = Some(image);
+                self.store(&image);
                 device::answer(pending, done, out);
             }
             Some((pending, Deferred::Flash(FlashOp::ConfLoad))) => {

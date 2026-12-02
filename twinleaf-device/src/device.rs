@@ -56,6 +56,12 @@ pub const PASSWORD_MAX: usize = 16;
 /// The bytes a stored configuration is built in and read back into.
 pub type Entries = Image<IMAGE_MAX>;
 
+/// As many entries as a device's table holds, each a bit of what moved since boot.
+pub const TABLE_MAX: usize = 512;
+
+/// A bit for each table entry a host or task moved since boot.
+type Moved = [u32; TABLE_MAX / 32];
+
 /// Nanoseconds in the second `dev.uptime` counts.
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// Nanoseconds in the millisecond `dev.metadata.broadcast.period` counts.
@@ -154,7 +160,7 @@ pub enum FlashOp {
     Upgrade,
     /// `dev.firmware.abort`.
     Abort,
-    /// `dev.conf.save`, with the image the settings encoded to.
+    /// `dev.conf.save`, with the image the flash is to store.
     ConfSave(Entries),
     /// `dev.conf.load`, answered with [`Input::Loaded`].
     ConfLoad,
@@ -354,6 +360,8 @@ pub struct Device<S: Group> {
     settings_version: u32,
     /// When a persistent cell last moved with no save since.
     dirty_since: Option<u64>,
+    /// The persistent entries a host or task moved since boot.
+    stores: Moved,
     /// What the platform last published for `sync.status`.
     time_status: u8,
     /// `sync.status`, moved to what the platform published at each refresh.
@@ -385,6 +393,10 @@ impl<S: Group> Device<S> {
             streams.ids().map(usize::from).eq(1..=streams.ids().count()),
             "a device's streams are numbered 1 to their count, in order"
         );
+        assert!(
+            table.len() <= TABLE_MAX,
+            "a device's table has room for its entries"
+        );
         let mut device = Self {
             identity,
             session,
@@ -400,6 +412,7 @@ impl<S: Group> Device<S> {
             lifetime: Setting::new("dev.lifetime", 0).read_only(),
             settings_version: 0,
             dirty_since: None,
+            stores: [0; TABLE_MAX / 32],
             time_status: 0,
             sync_status: Setting::new("sync.status", 0).read_only(),
         };
@@ -550,7 +563,8 @@ impl<S: Group> Device<S> {
                     &mut announcements(&mut *lanes),
                     |settings, _, to| {
                         (to.publishes, to.owes) = (true, false);
-                        let repaired = settings.repair(to);
+                        let mut repaired = Ok(());
+                        settings.leaves(&mut |leaf| repaired = repaired.and(repair(leaf, to)));
                         to.settle(settings);
                         repaired
                     },
@@ -671,17 +685,13 @@ impl<S: Group> Device<S> {
                 Std::Mcu => declared(&mut reply, args, self.identity.mcu.map(str::as_bytes)),
                 Std::FirmwareSerial => read(&mut reply, args, self.identity.firmware.as_bytes()),
                 Std::ConfLoad => return actions.defer(pending, Deferred::Flash(FlashOp::ConfLoad)),
-                Std::ConfSave => {
-                    let mut image = Entries::new();
-                    match self.save(&mut image) {
-                        Ok(()) => {
-                            self.dirty_since = None;
-                            return actions
-                                .defer(pending, Deferred::Flash(FlashOp::ConfSave(image)));
-                        }
-                        Err(error) => Err(error),
+                Std::ConfSave => match self.save() {
+                    Ok(image) => {
+                        self.dirty_since = None;
+                        return actions.defer(pending, Deferred::Flash(FlashOp::ConfSave(image)));
                     }
-                }
+                    Err(error) => Err(error),
+                },
                 Std::ConfReset => {
                     return actions.defer(pending, Deferred::Flash(FlashOp::ConfReset))
                 }
@@ -725,14 +735,18 @@ impl<S: Group> Device<S> {
                 }
                 Std::PrivPassword => match args {
                     [] => Err(RpcError::WriteOnly),
-                    _ => match self.password.rpc(args, &mut Reply::new()) {
-                        Ok(Changed::Changed) => {
-                            self.dirty_since = Some(now_ns);
-                            Ok(())
+                    _ => {
+                        let mut value = Reply::new();
+                        match self.password.rpc(args, &mut value) {
+                            Ok(Changed::Changed) => {
+                                self.dirty_since = Some(now_ns);
+                                mark(&mut self.stores, self.table, self.password.name());
+                                Ok(())
+                            }
+                            Ok(Changed::Unchanged) => Ok(()),
+                            Err(error) => Err(error),
                         }
-                        Ok(Changed::Unchanged) => Ok(()),
-                        Err(error) => Err(error),
-                    },
+                    }
                 },
             }
             .map_err(Refusal::from),
@@ -866,23 +880,44 @@ impl<S: Group> Device<S> {
         Some(committed.and(read.map_err(Refusal::from)))
     }
 
-    /// Every persistent cell, as `dev.conf.save` hands them to the flash.
-    fn save(&mut self, image: &mut Entries) -> Result<(), RpcError> {
-        let mut outcome = conf::encode([&mut self.password as &mut dyn Persisted], image);
-        let mut keep = |entry: Entry<'_>, every: bool| {
-            let Entry::Setting(cell) = entry else {
-                return;
-            };
-            if !every && !cell.spec().access.contains(Access::PERSISTENT) {
+    /// What `dev.conf.save` hands the flash to merge into what it stores: the standard settings,
+    /// and every persistent cell of each group a host or task moved a cell of since boot.
+    fn save(&mut self) -> Result<Entries, RpcError> {
+        let Self {
+            password,
+            standard,
+            settings,
+            stores,
+            table,
+            ..
+        } = self;
+        let mut image = Entries::new();
+        let mut outcome = Ok(());
+        let mut store = |group: &mut dyn Group, every: bool| {
+            let mut moved = every;
+            group.entries(&mut |entry| match entry {
+                Entry::Setting(cell) => {
+                    let at = table.iter().position(|spec| spec.name == cell.name());
+                    moved |= at.is_some_and(|at| stores[at / 32] & 1 << (at % 32) != 0);
+                }
+                Entry::View(_) | Entry::Diagnostic(_) | Entry::Action(_) => {}
+            });
+            if !moved {
                 return;
             }
-            if let Err(error) = conf::encode([cell as &mut dyn Persisted], image) {
-                outcome = Err(error);
-            }
+            group.entries(&mut |entry| match entry {
+                Entry::Setting(cell)
+                    if every || cell.spec().access.contains(Access::PERSISTENT) =>
+                {
+                    outcome = outcome.and(conf::encode([cell as &mut dyn Persisted], &mut image));
+                }
+                Entry::Setting(_) | Entry::View(_) | Entry::Diagnostic(_) | Entry::Action(_) => {}
+            });
         };
-        self.standard.entries(&mut |entry| keep(entry, true));
-        self.settings.entries(&mut |entry| keep(entry, false));
-        outcome
+        store(password, false);
+        store(standard, true);
+        settings.leaves(&mut |leaf| store(leaf, false));
+        outcome.map(|()| image)
     }
 
     /// Give every setting the value `image` stores under its name, announcing
@@ -969,6 +1004,7 @@ impl<S: Group> Device<S> {
         self.privileged = false;
         self.settings_version = 0;
         self.dirty_since = None;
+        self.stores = [0; TABLE_MAX / 32];
         self.open(now_ns, streams, lanes);
     }
 
@@ -1020,9 +1056,8 @@ impl<S: Group> Device<S> {
         if now_ns < self.dirty_since? + AUTOSAVE_INTERVAL {
             return None;
         }
-        let mut image = Entries::new();
-        match self.save(&mut image) {
-            Ok(()) => Some(image),
+        match self.save() {
+            Ok(image) => Some(image),
             Err(_) => {
                 self.dirty_since = Some(now_ns);
                 None
@@ -1065,8 +1100,9 @@ impl<S: Group> Device<S> {
         let mut to = Announcer {
             version: &mut self.settings_version,
             dirty_since: &mut self.dirty_since,
+            stores: &mut self.stores,
             now_ns,
-            passes: self.table.len(),
+            table: self.table,
             events: out,
             moved: false,
             publishes: false,
@@ -1133,6 +1169,13 @@ fn stage(
         Changed::Changed => Some((cell.name(), cell.spec().access)),
         Changed::Unchanged => None,
     })
+}
+
+/// Mark the entry of `table` called `name` as moved.
+fn mark(stores: &mut Moved, table: &[RpcSpec], name: &str) {
+    if let Some(at) = table.iter().position(|spec| spec.name == name) {
+        stores[at / 32] |= 1 << (at % 32);
+    }
 }
 
 /// Count a change and send it as a SETTING packet numbered with the count,
@@ -1203,20 +1246,28 @@ pub trait Group {
         Ok(())
     }
 
-    /// Put a group whose restored settings its rule refuses or holds back at its defaults.
-    /// A group of groups repairs each child, so one broken rule resets only its own.
-    fn repair(&mut self, to: &mut Announcer<'_>) -> Result<(), Refusal> {
-        let refused = self.check().and(self.hold());
-        let mut reset = Ok(());
-        if refused.is_err() {
-            self.entries(&mut |entry| {
-                if let Entry::Setting(cell) = entry {
-                    reset = reset.and(to.reset(cell));
-                }
-            });
-        }
-        refused.and(reset.map_err(Refusal::from))
+    /// Visit each group whose rule holds on its own, the unit a restore repairs and a save stores
+    /// whole. A group of groups visits each child's, so one broken rule resets only its own.
+    fn leaves(&mut self, visit: &mut dyn FnMut(&mut dyn Group))
+    where
+        Self: Sized,
+    {
+        visit(self)
     }
+}
+
+/// Put a group whose restored settings its rule refuses or holds back at its defaults.
+fn repair(group: &mut dyn Group, to: &mut Announcer<'_>) -> Result<(), Refusal> {
+    let refused = group.check().and(group.hold());
+    let mut reset = Ok(());
+    if refused.is_err() {
+        group.entries(&mut |entry| {
+            if let Entry::Setting(cell) = entry {
+                reset = reset.and(to.reset(cell));
+            }
+        });
+    }
+    refused.and(reset.map_err(Refusal::from))
 }
 
 /// How many names a [`Reason`] holds, the last a mark if it left some out.
@@ -1547,8 +1598,9 @@ pub trait Action {
 pub struct Announcer<'a> {
     version: &'a mut u32,
     dirty_since: &'a mut Option<u64>,
+    stores: &'a mut Moved,
     now_ns: u64,
-    passes: usize,
+    table: &'static [RpcSpec],
     events: &'a mut dyn Sink,
     moved: bool,
     publishes: bool,
@@ -1638,6 +1690,7 @@ impl Announcer<'_> {
     fn announce(&mut self, name: &str, access: Access, reply: &[u8]) {
         if self.owes && access.contains(Access::PERSISTENT) {
             *self.dirty_since = Some(self.now_ns);
+            mark(self.stores, self.table, name);
         }
         self.moved = true;
         announce(self.version, &mut self.events, name, reply);
@@ -1658,7 +1711,7 @@ impl Announcer<'_> {
     /// Refresh `settings` until a pass moves nothing, then publish once if the commit wrote or
     /// moved what a task reads. Settings still moving after a pass per entry share in a cycle, logged.
     fn settle(&mut self, settings: &mut impl Group) {
-        let quiet = (0..self.passes).position(|_| {
+        let quiet = (0..self.table.len()).position(|_| {
             settings.refresh(self);
             !core::mem::take(&mut self.moved)
         });
@@ -1858,12 +1911,16 @@ pub(crate) mod tests {
             self.counter.check()
         }
 
-        fn repair(&mut self, to: &mut Announcer<'_>) -> Result<(), Refusal> {
-            self.counter.repair(to)
+        fn leaves(&mut self, visit: &mut dyn FnMut(&mut dyn Group)) {
+            self.first.leaves(visit);
+            self.second.leaves(visit);
+            self.counter.leaves(visit);
+            self.secret.leaves(visit);
+            self.live.leaves(visit);
         }
     }
 
-    /// More settings than an image holds, for the save that cannot encode.
+    /// More settings than an image holds, for the save that cannot encode their changes.
     struct Fat(Vec<Setting<u32>>);
 
     impl Group for Fat {
@@ -2707,10 +2764,7 @@ pub(crate) mod tests {
             device.ask("dev.autostart", &[0]).announced(),
             [("dev.autostart".to_owned(), vec![0])]
         );
-        device.ask("dev.conf.save", &[]);
-        let Some((_, Deferred::Flash(FlashOp::ConfSave(image)))) = device.deferred.take() else {
-            panic!("a save carries the image");
-        };
+        let image = saved(&mut device);
 
         device.boot(SessionId::new(2), BOOT);
         assert_eq!(device.device.autostart(), DEFAULT_AUTOSTART);
@@ -2748,10 +2802,7 @@ pub(crate) mod tests {
             device.ask("sync.delay", &delay).announced(),
             [("sync.delay".to_owned(), delay.to_vec())]
         );
-        device.ask("dev.conf.save", &[]);
-        let Some((_, Deferred::Flash(FlashOp::ConfSave(image)))) = device.deferred.take() else {
-            panic!("a save carries the image");
-        };
+        let image = saved(&mut device);
 
         device.boot(SessionId::new(2), BOOT);
         assert_eq!(device.device.sync_delay_ns(), 0.0);
@@ -2770,10 +2821,7 @@ pub(crate) mod tests {
         let mut device = harness();
         device.ask("dev.priv", PASSWORD.as_bytes());
         assert_eq!(device.ask("dev.priv.password", b"hunter2").value(), b"");
-        device.ask("dev.conf.save", &[]);
-        let Some((_, Deferred::Flash(FlashOp::ConfSave(image)))) = device.deferred.take() else {
-            panic!("a save carries the image");
-        };
+        let image = saved(&mut device);
 
         device.boot(SessionId::new(2), BOOT);
         assert_eq!(device.ask("dev.priv", &[]).value(), &[0], "a boot locks");
@@ -3523,16 +3571,10 @@ pub(crate) mod tests {
             .is_privileged());
 
         device.ask("board.twice", &30u32.to_le_bytes());
-        device.ask("dev.conf.save", &[]);
-        let Some((_, Deferred::Flash(FlashOp::ConfSave(image)))) = device.deferred.take() else {
-            panic!("a save carries the image");
-        };
-        let stored: Vec<(&[u8], &[u8])> = conf::entries(&image)
-            .map(|entry| entry.unwrap())
-            .map(|entry| (entry.name, entry.value))
-            .filter(|(name, _)| name.starts_with(b"board."))
-            .collect();
-        assert_eq!(stored, [(&b"board.count"[..], &15u32.to_le_bytes()[..])]);
+        assert_eq!(
+            stored(&saved(&mut device)),
+            [(&b"board.count"[..], &15u32.to_le_bytes()[..])]
+        );
     }
 
     /// What a held budget reads back: its total, part, room and conflict, and what its task runs.
@@ -3677,6 +3719,27 @@ pub(crate) mod tests {
                 ],
                 6
             )
+        );
+    }
+
+    /// A write to one setting of a group its restore repaired stores the whole group as it now
+    /// stands, never half what was stored and half what was written.
+    #[test]
+    fn a_write_to_a_repaired_group_stores_the_whole_group() {
+        let mut device = Budget::harness();
+        let mut image = Entries::new();
+        let mut total = Setting::new("budget.total", 3u32).persistent();
+        let mut part = Setting::new("budget.part", 5u32).persistent();
+        conf::encode([&mut total as &mut dyn Persisted, &mut part], &mut image).unwrap();
+        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+
+        device.ask("budget.part", &2u32.to_le_bytes());
+        assert_eq!(
+            stored(&merged(image.clone(), &saved(&mut device))),
+            [
+                (&b"budget.total"[..], &10u32.to_le_bytes()[..]),
+                (b"budget.part", &2u32.to_le_bytes()),
+            ]
         );
     }
 
@@ -3871,35 +3934,170 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn dev_conf_save_hands_the_flash_every_persistent_value() {
-        let mut device = harness();
-        device.ask("board.second", &42u32.to_le_bytes());
-        device.ask("dev.conf.save", &[]);
+    /// The entries of a stored image the standard table does not name, as names and values.
+    fn stored(image: &[u8]) -> Vec<(&[u8], &[u8])> {
+        conf::entries(image)
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.name, entry.value))
+            .filter(|(name, _)| !STANDARD.iter().any(|spec| spec.name.as_bytes() == *name))
+            .collect()
+    }
 
+    /// `device`'s `dev.conf.save`, as it reaches the flash.
+    fn saved<S: Group>(device: &mut Harness<S>) -> Entries {
+        device.ask("dev.conf.save", &[]);
         let Some((_, Deferred::Flash(FlashOp::ConfSave(image)))) = device.deferred.take() else {
             panic!("a save carries the image");
         };
-        let stored: Vec<(&[u8], &[u8])> = conf::entries(&image)
-            .map(|entry| entry.unwrap())
-            .map(|entry| (entry.name, entry.value))
+        image
+    }
+
+    /// `flash` with `saved` merged in, as the flash stores a save.
+    fn merged(mut flash: Entries, saved: &[u8]) -> Entries {
+        conf::merge(&mut flash, saved).unwrap();
+        flash
+    }
+
+    #[test]
+    fn dev_conf_save_hands_the_flash_the_standard_settings_and_what_moved() {
+        let mut device = harness();
+        device.ask("board.second", &42u32.to_le_bytes());
+        let image = saved(&mut device);
+        let names: Vec<&[u8]> = conf::entries(&image)
+            .map(|entry| entry.unwrap().name)
             .collect();
-        let names: Vec<&[u8]> = stored.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
             [
-                &b"dev.priv.password"[..],
-                b"dev.autostart",
+                &b"dev.autostart"[..],
                 b"dev.loglevel",
                 b"sync.delay",
                 b"dev.metadata.broadcast.period",
-                b"board.first",
                 b"board.second",
-                b"board.count"
-            ],
-            "every persistent cell, in table order"
+            ]
         );
-        assert_eq!(stored[6].1, 42u32.to_le_bytes());
+        assert_eq!(
+            stored(&image),
+            [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
+        );
+    }
+
+    /// A save merged into the flash keeps each stored entry it did not move, a name this firmware
+    /// does not know and a group its restore repaired among them, and a restore by a firmware
+    /// that knows them takes them all.
+    #[test]
+    fn a_save_moves_only_what_changed_and_keeps_what_another_firmware_stored() {
+        let mut image = Entries::new();
+        let mut first = Setting::new("board.first", 1u32).persistent();
+        let mut second = Setting::new("board.second", 4096u32).persistent();
+        let mut count = Setting::new("board.count", 300u32).persistent();
+        let mut old = Setting::new("board.old", 2u32).persistent();
+        let listed: [&mut dyn Persisted; 4] = [&mut first, &mut second, &mut count, &mut old];
+        conf::encode(listed, &mut image).unwrap();
+
+        let mut device = harness();
+        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        assert_eq!(device.ask("board.count", &[]).value(), &5u32.to_le_bytes());
+        assert!(
+            device.tick(BOOT + AUTOSAVE_INTERVAL).is_none(),
+            "no save at boot"
+        );
+        let later = BOOT + 2 * AUTOSAVE_INTERVAL;
+        device.ask_at("board.second", &8192u32.to_le_bytes(), later);
+        let flash = merged(
+            image.clone(),
+            &device.tick(later + AUTOSAVE_INTERVAL).expect("the save"),
+        );
+        assert_eq!(
+            stored(&flash),
+            [
+                (&b"board.first"[..], &1u32.to_le_bytes()[..]),
+                (b"board.count", &300u32.to_le_bytes()),
+                (b"board.old", &2u32.to_le_bytes()),
+                (b"board.second", &8192u32.to_le_bytes()),
+            ]
+        );
+
+        let other = || {
+            Fat(["board.first", "board.second", "board.count", "board.old"]
+                .map(|name| Setting::new(name, 0u32).persistent())
+                .into())
+        };
+        let mut device = harnessed(opened(identity(), table(other()), other(), PASSWORD));
+        device.drive(Input::Loaded(None, Ok(&flash)), BOOT);
+        let read = ["board.first", "board.second", "board.count", "board.old"]
+            .map(|name| device.ask(name, &[]).value().to_vec());
+        assert_eq!(
+            read,
+            [1u32, 8192, 300, 2].map(|value| value.to_le_bytes().to_vec())
+        );
+    }
+
+    /// A stored name no setting takes survives every save merged into the flash, verbatim.
+    #[test]
+    fn a_stored_name_no_setting_takes_survives_every_save() {
+        let mut image = Entries::new();
+        let mut first = Setting::new("board.first", 7u32).persistent();
+        let mut old = Setting::new("board.old", 2u32).persistent();
+        conf::encode([&mut first as &mut dyn Persisted, &mut old], &mut image).unwrap();
+        let mut device = harness();
+        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+
+        let flash = (1..4u32).fold(image.clone(), |flash, value| {
+            device.ask("board.second", &value.to_le_bytes());
+            let flash = merged(flash, &saved(&mut device));
+            assert_eq!(&flash[..image.len()], &image[..], "save {value}");
+            assert_eq!(
+                stored(&flash).last(),
+                Some(&(&b"board.second"[..], &value.to_le_bytes()[..]))
+            );
+            flash
+        });
+        assert_eq!(stored(&flash).len(), 3);
+    }
+
+    /// `dev.conf.reset` erases the store, so the save after it stores what moved since boot and
+    /// none of what the store held.
+    #[test]
+    fn a_save_after_a_reset_writes_back_nothing_the_store_held() {
+        let mut image = Entries::new();
+        let mut first = Setting::new("board.first", 1u32).persistent();
+        let mut old = Setting::new("board.old", 2u32).persistent();
+        conf::encode([&mut first as &mut dyn Persisted, &mut old], &mut image).unwrap();
+        let mut device = harness();
+        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        device.ask("board.second", &42u32.to_le_bytes());
+
+        device.ask("dev.conf.reset", &[]);
+        let Some((_, Deferred::Flash(FlashOp::ConfReset))) = device.deferred.take() else {
+            panic!("a reset reaches the flash");
+        };
+        assert_eq!(
+            stored(&merged(Entries::new(), &saved(&mut device))),
+            [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
+        );
+    }
+
+    /// A store missing or unreadable restores the compiled defaults, and a save after it holds
+    /// only what moved.
+    #[test]
+    fn a_store_missing_or_unreadable_restores_defaults_and_saves_only_what_moved() {
+        let mut image = Entries::new();
+        let mut first = Setting::new("board.first", 9u32).persistent();
+        conf::encode([&mut first as &mut dyn Persisted], &mut image).unwrap();
+        image.push(3).unwrap();
+        [Err(RpcError::State), Ok(&image[..])]
+            .into_iter()
+            .for_each(|loaded| {
+                let mut device = harness();
+                device.drive(Input::Loaded(None, loaded), BOOT);
+                assert_eq!(device.ask("board.first", &[]).value(), &7u32.to_le_bytes());
+                device.ask("board.second", &42u32.to_le_bytes());
+                assert_eq!(
+                    stored(&saved(&mut device)),
+                    [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
+                );
+            });
     }
 
     /// The boot restore: every stored value is taken, announced where every
@@ -4027,11 +4225,10 @@ pub(crate) mod tests {
         );
 
         let image = device.tick(BOOT + AUTOSAVE_INTERVAL).expect("the save");
-        let stored: Vec<(&[u8], &[u8])> = conf::entries(&image)
-            .map(|entry| entry.unwrap())
-            .map(|entry| (entry.name, entry.value))
-            .collect();
-        assert_eq!(stored[6], (&b"board.second"[..], &42u32.to_le_bytes()[..]));
+        assert_eq!(
+            stored(&image),
+            [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
+        );
         assert!(
             device.tick(BOOT + 3 * AUTOSAVE_INTERVAL).is_none(),
             "one save, not a save every period"
@@ -4162,7 +4359,7 @@ pub(crate) mod tests {
             .is_none());
     }
 
-    /// A save that does not fit its image is owed for another period, and
+    /// A save whose changes do not fit its image is owed for another period, and
     /// tried again when that period ends.
     #[test]
     fn a_save_too_large_for_its_image_is_owed_for_another_period() {
@@ -4180,12 +4377,15 @@ pub(crate) mod tests {
             PASSWORD,
         );
 
-        let asked = asking(Method::ByName(b"board.filler000"), &1u32.to_le_bytes(), &[]);
-        let (view, _) = PacketView::parse_prefix(&asked).unwrap();
         let none: [DataStream<4>; 0] = [];
-        let mut lanes = Both::default();
-        device.handle(&none[..], Input::Packet(view), BOOT, &mut lanes);
-        assert_eq!(lanes.to.value(), &1u32.to_le_bytes(), "the write it owes");
+        (0..IMAGE_MAX / 16).for_each(|at| {
+            let name = format!("board.filler{at:03}");
+            let asked = asking(Method::ByName(name.as_bytes()), &1u32.to_le_bytes(), &[]);
+            let (view, _) = PacketView::parse_prefix(&asked).unwrap();
+            let mut lanes = Both::default();
+            device.handle(&none[..], Input::Packet(view), BOOT, &mut lanes);
+            assert_eq!(lanes.to.value(), &1u32.to_le_bytes(), "the write it owes");
+        });
 
         let mut sent = Sent::default();
         assert!(

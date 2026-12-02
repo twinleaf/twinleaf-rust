@@ -43,6 +43,37 @@ pub fn encode<'s, P: Persisted + ?Sized + 's, const N: usize>(
     Ok(())
 }
 
+/// Store each entry of `moved` in place of what `image` stores under its name, keeping every
+/// other entry as it is stored, so what a save hands the flash merges into what it holds.
+pub fn merge<const N: usize>(image: &mut Image<N>, moved: &[u8]) -> Result<(), RpcError> {
+    entries(moved).try_for_each(|entry| entry.and_then(|entry| put(image, entry.name, entry.value)))
+}
+
+/// Store `value` under `name` in place of what `image` stores there, keeping every other entry
+/// as it is stored, or leave `image` as it was and refuse an entry it has no room for.
+fn put<const N: usize>(image: &mut Image<N>, name: &[u8], value: &[u8]) -> Result<(), RpcError> {
+    let name_len = u8::try_from(name.len()).map_err(|_| RpcError::Save)?;
+    let value_len = u8::try_from(value.len()).map_err(|_| RpcError::Save)?;
+    let (start, len) = entries(image)
+        .map_while(Result::ok)
+        .scan(0, |end, entry| {
+            let start = *end;
+            *end += 2 + entry.name.len() + entry.value.len();
+            Some((start, *end - start, entry.name == name))
+        })
+        .find_map(|(start, len, named)| named.then_some((start, len)))
+        .unwrap_or((image.len(), 0));
+    if image.len() - len + 2 + name.len() + value.len() > N {
+        return Err(RpcError::NoBufs);
+    }
+    image[start..].rotate_left(len);
+    image.truncate(image.len() - len);
+    [&[name_len, value_len][..], name, value]
+        .into_iter()
+        .try_for_each(|bytes| image.extend_from_slice(bytes))
+        .map_err(|_| RpcError::NoBufs)
+}
+
 /// Give every setting the value `image` stores under its name, reporting each
 /// that moved as `changed(name, reply)`. A refused value leaves [`RpcError::Load`].
 pub fn load<'s, P: Persisted + ?Sized + 's>(
@@ -195,6 +226,56 @@ mod tests {
         let mut image = Image::<FLASH>::new();
         let listed = listed.iter_mut().map(|setting| &mut **setting);
         assert_eq!(encode(listed, &mut image), Err(RpcError::NoBufs));
+    }
+
+    #[test]
+    fn a_merge_replaces_each_entry_it_names_and_keeps_the_rest_as_stored() {
+        let mut gain = Setting::new("app.gain", 7u16).persistent();
+        let mut old = Setting::new("app.old", 3u8).persistent();
+        let mut stored = image(&mut [&mut gain, &mut old]);
+        let moved = image(&mut [&mut Setting::new("app.gain", 9u16).persistent()]);
+        merge(&mut stored, &moved).unwrap();
+        assert_eq!(
+            decoded(&stored),
+            [
+                Ok((b"app.old".to_vec(), vec![3])),
+                Ok((b"app.gain".to_vec(), 9u16.to_le_bytes().to_vec())),
+            ]
+        );
+        assert_eq!(merge(&mut stored, &[1]), Err(RpcError::Load));
+    }
+
+    #[test]
+    fn a_put_replaces_the_entry_it_names_and_keeps_every_other_as_stored() {
+        let mut gain = Setting::new("app.gain", 7u16).persistent();
+        let mut old = Setting::new("app.old", 3u8).persistent();
+        let mut image = image(&mut [&mut gain, &mut old]);
+        put(&mut image, b"app.gain", &[9]).unwrap();
+        put(&mut image, b"app.rate", &[1, 2]).unwrap();
+        assert_eq!(
+            decoded(&image),
+            [
+                Ok((b"app.old".to_vec(), vec![3])),
+                Ok((b"app.gain".to_vec(), vec![9])),
+                Ok((b"app.rate".to_vec(), vec![1, 2])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_put_with_no_room_leaves_the_image_as_it_was_and_counts_the_entry_it_replaces() {
+        let mut image = Image::<FLASH>::new();
+        ["app.one", "app.two", "app.six"]
+            .iter()
+            .for_each(|name| put(&mut image, name.as_bytes(), &[1; 250]).unwrap());
+        let held = image.clone();
+        assert_eq!(
+            put(&mut image, b"app.ten", &[2; 240]),
+            Err(RpcError::NoBufs)
+        );
+        assert_eq!(image, held);
+        assert_eq!(put(&mut image, b"app.two", &[2; 255]), Ok(()));
+        assert_eq!(decoded(&image)[2], Ok((b"app.two".to_vec(), vec![2; 255])));
     }
 
     #[test]

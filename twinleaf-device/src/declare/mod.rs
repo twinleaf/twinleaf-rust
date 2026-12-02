@@ -320,13 +320,8 @@ macro_rules! settings {
                 Ok(())
             }
 
-            fn repair(
-                &mut self,
-                to: &mut $crate::device::Announcer<'_>,
-            ) -> ::core::result::Result<(), $crate::device::Refusal> {
-                let repaired = Ok(());
-                $(let repaired = repaired.and($crate::device::Group::repair(&mut self.$field, to));)*
-                repaired
+            fn leaves(&mut self, visit: &mut dyn FnMut(&mut dyn $crate::device::Group)) {
+                $($crate::device::Group::leaves(&mut self.$field, visit);)*
             }
         }
 

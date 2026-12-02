@@ -22,6 +22,7 @@ use crate::device::{
     SyncRequest,
 };
 use crate::rpc::{Reply, RpcSpec};
+use crate::storage::conf;
 use crate::storage::update::{Package, Take, Upload};
 use crate::{Device, Sink};
 
@@ -303,12 +304,15 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// Sends what is due at `now_ns`, stores what an autosave hands back, and starts once
     /// `dev.autostart` has passed.
     pub fn tick(&mut self, now_ns: u64) {
-        if let Some(image) = self.device.tick(
-            now_ns,
-            &self.streams[..],
-            &mut Wires::new(&mut self.ports, &mut self.written, None),
-        ) {
-            self.stored = Some(image);
+        let stored = self
+            .device
+            .tick(
+                now_ns,
+                &self.streams[..],
+                &mut Wires::new(&mut self.ports, &mut self.written, None),
+            )
+            .map(|image| self.store(&image));
+        if stored == Some(Ok(())) {
             self.device.saved();
         }
         if self.autostart.is_some_and(|at| now_ns >= at) {
@@ -572,13 +576,18 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         call
     }
 
+    /// Merge what a save hands the flash into what it stores.
+    fn store(&mut self, image: &[u8]) -> Result<(), RpcError> {
+        let mut stored = self.stored.clone().unwrap_or_default();
+        conf::merge(&mut stored, image)?;
+        self.stored = Some(stored);
+        Ok(())
+    }
+
     /// What the flash answers, in memory.
     fn flash(&mut self, port: usize, id: RpcRequestId, op: FlashOp, now_ns: u64) {
         let answered: Result<Vec<u8>, RpcError> = match op {
-            FlashOp::ConfSave(image) => {
-                self.stored = Some(image);
-                Ok(Vec::new())
-            }
+            FlashOp::ConfSave(image) => self.store(&image).map(|()| Vec::new()),
             FlashOp::ConfReset => {
                 self.stored = None;
                 Ok(Vec::new())
