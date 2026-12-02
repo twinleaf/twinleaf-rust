@@ -231,6 +231,32 @@ crate::plan! {
     }
 }
 
+crate::plan! {
+    /// A privileged margin a task moves, inside a public total.
+    pub struct Guarded as "guarded" hold {
+        /// The whole.
+        request total: u32 = 10;
+        /// What is held back, for developers.
+        request margin: u32 = 2, 0..=8, privileged;
+        input cell::<u32>() => margin;
+        room (total, margin) = total.checked_sub(margin).ok_or("guarded.margin exceeds the total")?;
+        /// The margin in halves; a write moves it.
+        view half as "margin.half": u32 (margin) = margin / 2, put margin () = |half| half * 2;
+        /// What the margin leaves, as its task runs it.
+        output drawn: Drawn (room) => cell::<Drawn>();
+    }
+}
+
+/// A device serving [`Guarded`], locked.
+fn guarded() -> Harness<Guarded> {
+    harnessed(opened(
+        identity(),
+        table(Guarded::new()),
+        Guarded::new(),
+        PASSWORD,
+    ))
+}
+
 /// A device serving the group `new` makes, unlocked so the margins are reachable.
 fn serving<S: Group>(new: fn() -> S) -> Harness<S> {
     let mut device = harnessed(opened(identity(), table(new()), new(), PASSWORD));
@@ -1153,4 +1179,30 @@ fn a_reason_joins_its_names_once_each_and_marks_those_it_leaves_out() {
         text(Reason::of(["a", "b", "c", "d", "e", "f", "g"], "conflict")),
         "a + b + c + d + e + \u{2026} conflict"
     );
+}
+
+/// A locked session hears none of what a task moves of a privileged request or its view, and
+/// an unlock announces their values once, ahead of its reply.
+#[test]
+fn a_locked_session_hears_a_privileged_request_a_task_moves_only_once_unlocked() {
+    let mut device = guarded();
+    cell::<u32>().lock().unwrap().replace(6);
+    assert_eq!(
+        wrote(&mut device, "guarded.total", &12u32.to_le_bytes()),
+        [("guarded.total".to_owned(), 12u32.to_le_bytes().to_vec())]
+    );
+    assert_eq!(taken::<Drawn>(), Some(Drawn { room: 6 }));
+
+    let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
+    assert_eq!(
+        unlocked.announced(),
+        [
+            ("guarded.margin".to_owned(), 6u32.to_le_bytes().to_vec()),
+            (
+                "guarded.margin.half".to_owned(),
+                3u32.to_le_bytes().to_vec()
+            ),
+        ]
+    );
+    assert_eq!(unlocked.value(), b"", "the reply comes after");
 }

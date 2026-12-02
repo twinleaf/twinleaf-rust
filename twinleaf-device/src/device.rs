@@ -728,9 +728,10 @@ impl<S: Group> Device<S> {
                     read(&mut reply, args, &self.settings_version.to_le_bytes())
                 }
                 Std::SyncStatus => self.sync_status.rpc(args, &mut reply).map(drop),
-                Std::Priv => self.unlock(args, &mut reply),
+                Std::Priv => self.unlock(args, now_ns, &mut reply, lanes),
                 Std::PrivLock => {
                     self.privileged = false;
+                    self.refresh(now_ns, &mut announcements(lanes));
                     Ok(())
                 }
                 Std::PrivPassword => match args {
@@ -755,8 +756,15 @@ impl<S: Group> Device<S> {
     }
 
     /// `dev.priv`: a read says whether the session is unlocked, and a write
-    /// takes the password. A board that names no password opens no session.
-    fn unlock(&mut self, args: &[u8], out: &mut Reply) -> Result<(), RpcError> {
+    /// takes the password. A board that names no password opens no session. An unlock announces
+    /// every privileged entry's value, ahead of its reply.
+    fn unlock(
+        &mut self,
+        args: &[u8],
+        now_ns: u64,
+        out: &mut Reply,
+        lanes: &mut (impl Lanes + ?Sized),
+    ) -> Result<(), RpcError> {
         let password = self.password.get();
         if args.is_empty() {
             return put(out, &[u8::from(self.privileged)]);
@@ -767,7 +775,27 @@ impl<S: Group> Device<S> {
         if args != password.as_bytes() {
             return Err(RpcError::Invalid);
         }
-        self.privileged = true;
+        if core::mem::replace(&mut self.privileged, true) {
+            return Ok(());
+        }
+        let mut lane = announcements(&mut *lanes);
+        let version = &mut self.settings_version;
+        self.settings.entries(&mut |entry| {
+            let spec = entry.spec();
+            if !spec.access.is_privileged() || !spec.access.contains(Access::ANNOUNCED) {
+                return;
+            }
+            let mut value = Reply::new();
+            let read = match entry {
+                Entry::Setting(cell) => cell.rpc(&[], &mut value).map(drop),
+                Entry::View(view) => view.read(&mut value),
+                Entry::Diagnostic(_) | Entry::Action(_) => return,
+            };
+            if read.is_ok() {
+                announce(version, &mut lane, spec.name, &value);
+            }
+        });
+        self.refresh(now_ns, &mut announcements(lanes));
         Ok(())
     }
 
@@ -928,6 +956,8 @@ impl<S: Group> Device<S> {
             standard,
             settings_version,
             password,
+            table,
+            privileged,
             ..
         } = self;
         let mut outcome = conf::load([password as &mut dyn Persisted], image, |_, _| {});
@@ -937,7 +967,9 @@ impl<S: Group> Device<S> {
             };
             let mut lane = announcements(&mut *lanes);
             let loaded = conf::load([cell as &mut dyn Persisted], image, |name, reply| {
-                announce(settings_version, &mut lane, name, reply)
+                if heard(table, *privileged, name) {
+                    announce(settings_version, &mut lane, name, reply)
+                }
             });
             if loaded.is_err() {
                 outcome = loaded;
@@ -1103,6 +1135,7 @@ impl<S: Group> Device<S> {
             stores: &mut self.stores,
             now_ns,
             table: self.table,
+            unlocked: self.privileged,
             events: out,
             moved: false,
             publishes: false,
@@ -1176,6 +1209,15 @@ fn mark(stores: &mut Moved, table: &[RpcSpec], name: &str) {
     if let Some(at) = table.iter().position(|spec| spec.name == name) {
         stores[at / 32] |= 1 << (at % 32);
     }
+}
+
+/// Whether a session, `unlocked` or not, hears `name` announced: a privileged entry of `table`
+/// only once unlocked.
+fn heard(table: &[RpcSpec], unlocked: bool, name: &str) -> bool {
+    unlocked
+        || !table
+            .iter()
+            .any(|spec| spec.name == name && spec.access.is_privileged())
 }
 
 /// Count a change and send it as a SETTING packet numbered with the count,
@@ -1601,6 +1643,8 @@ pub struct Announcer<'a> {
     stores: &'a mut Moved,
     now_ns: u64,
     table: &'static [RpcSpec],
+    /// Whether the session hears privileged entries.
+    unlocked: bool,
     events: &'a mut dyn Sink,
     moved: bool,
     publishes: bool,
@@ -1693,7 +1737,9 @@ impl Announcer<'_> {
             mark(self.stores, self.table, name);
         }
         self.moved = true;
-        announce(self.version, &mut self.events, name, reply);
+        if heard(self.table, self.unlocked, name) {
+            announce(self.version, &mut self.events, name, reply);
+        }
     }
 
     /// Send `why` as a LOG packet where every port hears it.
@@ -2713,15 +2759,34 @@ pub(crate) mod tests {
             device.ask("board.secret", &[]).value(),
             &11u32.to_le_bytes()
         );
-        assert_eq!(
-            device.lanes.events.announced(),
-            [],
-            "unlocking announces nothing"
-        );
 
         assert_eq!(device.ask("dev.priv.lock", &[]).value(), b"");
         assert_eq!(device.ask("dev.priv", &[]).value(), &[0]);
         assert_eq!(device.ask("board.secret", &[]).error(), RpcError::NotFound);
+    }
+
+    /// A locked session hears no privileged value a restore moves, nor counts it, and an unlock
+    /// announces each privileged value once, ahead of its reply.
+    #[test]
+    fn a_locked_session_hears_a_privileged_value_only_once_unlocked() {
+        let mut device = harness();
+        let mut image = Entries::new();
+        let mut secret = Setting::new("board.secret", 12u32);
+        conf::encode([&mut secret as &mut dyn Persisted], &mut image).unwrap();
+        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        assert_eq!(device.lanes.events.announced(), []);
+        assert_eq!(
+            device.ask("settings.version", &[]).value(),
+            0u32.to_le_bytes()
+        );
+
+        let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
+        assert_eq!(
+            unlocked.announced(),
+            [("board.secret".to_owned(), 12u32.to_le_bytes().to_vec())]
+        );
+        assert_eq!(unlocked.value(), b"", "the reply comes after");
+        assert_eq!(device.ask("dev.priv", PASSWORD.as_bytes()).announced(), []);
     }
 
     /// An unlocked session writes a privileged setting as it writes any other.
