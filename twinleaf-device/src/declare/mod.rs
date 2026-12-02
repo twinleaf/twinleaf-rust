@@ -61,7 +61,7 @@
 //! ```
 
 use crate::device::{Group, NoSettings, Probe, Refusal};
-use crate::rpc::{Atomic, Edge, End, Scalar, Setting};
+use crate::rpc::{Atomic, Edge, End, Initial, Scalar, Setting};
 
 #[cfg(test)]
 mod tests;
@@ -76,7 +76,7 @@ impl Counted for NoSettings {
     const ENTRIES: usize = 0;
 }
 
-impl<T: Scalar> Counted for Setting<T> {
+impl<T: Scalar, I: Initial<T>> Counted for Setting<T, I> {
     const ENTRIES: usize = 1;
 }
 
@@ -368,7 +368,7 @@ macro_rules! settings {
         $vis struct $name {
             $($(#[$field_meta])* $field: $ty,)*
             $($($(#[$kept_meta])* $kept: $kept_ty,)*)?
-            $($($(#[$view_meta])* $view: $crate::rpc::Setting<$view_ty>,)*)?
+            $($($(#[$view_meta])* $view: $crate::rpc::Setting<$view_ty, $crate::rpc::Computed>,)*)?
         }
 
         impl $name {
@@ -685,9 +685,9 @@ macro_rules! plan {
         $($meta)*
         $vis struct $name {
             $($($request_doc)* $request: $crate::rpc::Setting<$request_ty>,)*
-            $($($view_doc)* $view: $crate::rpc::Setting<$view_ty>,)*
+            $($($view_doc)* $view: $crate::rpc::Setting<$view_ty, $crate::rpc::Computed>,)*
             $($($output_doc)* $output: $($output_ty)*,)*
-            $($conflict: $crate::rpc::Setting<$crate::device::Reason>,)?
+            $($conflict: $crate::rpc::Setting<$crate::device::Reason, $crate::rpc::Computed>,)?
         }
 
         /// The group's requests and their plan, named only through it.

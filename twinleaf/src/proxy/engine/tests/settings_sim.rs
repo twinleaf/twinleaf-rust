@@ -250,7 +250,7 @@ use twinleaf_device::device::{
     self, Action, Actions, Announcer, Deferred, Entries, Entry, FlashOp, Group, Identity, Input,
     Lanes, Probe, Refusal,
 };
-use twinleaf_device::rpc::{finite, Channel, RpcSpec, Setting, Std, STANDARD};
+use twinleaf_device::rpc::{finite, Channel, Computed, RpcSpec, Setting, Std, STANDARD};
 use twinleaf_device::storage::conf;
 use twinleaf_device::{Device, Sink};
 
@@ -290,8 +290,8 @@ struct Board {
     offset: Setting<f32>,
     mode: Setting<bool>,
     secret: Setting<u8>,
-    level: Setting<u8>,
-    temp: Setting<i16>,
+    level: Setting<u8, Computed>,
+    temp: Setting<i16, Computed>,
     probe: Probe<u8>,
     measured: (u8, i16),
 }

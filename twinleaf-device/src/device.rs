@@ -27,7 +27,7 @@ use twinleaf_proto::{RpcRequestId, SessionId};
 use crate::data::metadata::{self, Streams};
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
 use crate::rpc::{describe, finite, hash_with, Atomic, Changed, GroupFacts, Persisted, Relation};
-use crate::rpc::{Scalar, Setting, Text, REPLY_MAX, UID_SIZE};
+use crate::rpc::{Computed, Initial, Scalar, Setting, Text, REPLY_MAX, UID_SIZE};
 use crate::storage::conf::{self, Image};
 use crate::Sink;
 
@@ -356,7 +356,7 @@ pub struct Device<S: Group> {
     /// Whole powered-on hours restored once at boot.
     lifetime_hours: u32,
     /// `dev.lifetime`, moved to the restored hours plus this boot's at each refresh.
-    lifetime: Setting<u32>,
+    lifetime: Setting<u32, Computed>,
     settings_version: u32,
     /// When a persistent cell last moved with no save since.
     dirty_since: Option<u64>,
@@ -365,7 +365,7 @@ pub struct Device<S: Group> {
     /// What the platform last published for `sync.status`.
     time_status: u8,
     /// `sync.status`, moved to what the platform published at each refresh.
-    sync_status: Setting<u8>,
+    sync_status: Setting<u8, Computed>,
 }
 
 impl<S: Group> Device<S> {
@@ -1459,7 +1459,7 @@ impl Group for NoSettings {
     fn entries(&mut self, _visit: &mut dyn FnMut(Entry<'_>)) {}
 }
 
-impl<T: Scalar> Group for Setting<T> {
+impl<T: Scalar, I: Initial<T>> Group for Setting<T, I> {
     fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
         visit(Entry::Setting(self));
     }
@@ -1507,7 +1507,7 @@ pub trait Cell: Persisted {
     fn reset(&mut self, out: &mut Reply) -> Result<Changed, RpcError>;
 }
 
-impl<T: Scalar> Cell for Setting<T> {
+impl<T: Scalar, I: Initial<T>> Cell for Setting<T, I> {
     fn spec(&self) -> RpcSpec {
         Setting::spec(self)
     }
@@ -1545,14 +1545,14 @@ pub trait View {
 
 /// A view that reads what `view` holds, and gives `request` what `put` makes of a written value.
 pub struct Writable<'a, V: Scalar, R: Scalar, P> {
-    view: &'a Setting<V>,
+    view: &'a Setting<V, Computed>,
     request: &'a mut Setting<R>,
     put: P,
 }
 
 impl<'a, V: Scalar, R: Scalar, P: Fn(V) -> R> Writable<'a, V, R, P> {
     /// `view`, written through `request`.
-    pub fn new(view: &'a Setting<V>, request: &'a mut Setting<R>, put: P) -> Self {
+    pub fn new(view: &'a Setting<V, Computed>, request: &'a mut Setting<R>, put: P) -> Self {
         Self { view, request, put }
     }
 }
@@ -1678,7 +1678,11 @@ pub struct Announcer<'a> {
 
 impl Announcer<'_> {
     /// Move a setting, read-only or not, announcing it and counting it in `settings.version`.
-    pub fn set<T: Scalar>(&mut self, setting: &mut Setting<T>, value: T) -> Result<(), RpcError> {
+    pub fn set<T: Scalar, I: Initial<T>>(
+        &mut self,
+        setting: &mut Setting<T, I>,
+        value: T,
+    ) -> Result<(), RpcError> {
         if setting.put(value)? == Changed::Changed {
             let mut announced = Reply::new();
             setting.get().encode(&mut announced)?;
@@ -1903,7 +1907,7 @@ pub(crate) mod tests {
         counter: Counter,
         secret: Setting<u32>,
         /// What the board's own task last measured, which hosts only read.
-        live: Setting<u32>,
+        live: Setting<u32, Computed>,
         published: core::cell::Cell<u32>,
         /// Where `board.second` publishes, as a task's static would be.
         taken: &'static AtomicU32,
@@ -2018,7 +2022,7 @@ pub(crate) mod tests {
     /// A count a host writes directly or through `board.twice`, the twice-as-large view of it.
     struct Twice {
         counter: Counter,
-        twice: Setting<u32>,
+        twice: Setting<u32, Computed>,
     }
 
     impl Twice {
@@ -2069,8 +2073,8 @@ pub(crate) mod tests {
     struct Budget {
         total: Setting<u32>,
         part: Setting<u32>,
-        room: Setting<u32>,
-        conflict: Setting<Reason>,
+        room: Setting<u32, Computed>,
+        conflict: Setting<Reason, Computed>,
         running: &'static AtomicU32,
     }
 

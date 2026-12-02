@@ -221,11 +221,34 @@ pub trait Persisted {
     fn load(&mut self, value: &[u8], out: &mut Reply) -> Result<Changed, RpcError>;
 }
 
+/// What a setting keeps of the value a boot starts from.
+pub trait Initial<T>: Copy {
+    /// The value a reset goes back to, if it keeps one.
+    fn value(self) -> Option<T>;
+}
+
+/// A request keeps its initial value, to reset to it.
+impl<T: Scalar> Initial<T> for T {
+    fn value(self) -> Option<T> {
+        Some(self)
+    }
+}
+
+/// What a read-only setting keeps of its initial value: nothing, as the settle recomputes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Computed;
+
+impl<T: Scalar> Initial<T> for Computed {
+    fn value(self) -> Option<T> {
+        None
+    }
+}
+
 /// One value an RPC property reads and writes.
-pub struct Setting<T: Scalar> {
+pub struct Setting<T: Scalar, I: Initial<T> = T> {
     name: &'static str,
     value: T,
-    initial: T,
+    initial: I,
     access: Access,
     check: fn(T) -> Result<T, RpcError>,
     target: Option<&'static dyn Publish<T>>,
@@ -245,7 +268,9 @@ impl<T: Scalar> Setting<T> {
             facts: &Facts::UNSTATED,
         }
     }
+}
 
+impl<T: Scalar, I: Initial<T>> Setting<T, I> {
     /// The same setting, taking only the values `check` passes.
     pub const fn checked(self, check: fn(T) -> Result<T, RpcError>) -> Self {
         Self { check, ..self }
@@ -271,10 +296,15 @@ impl<T: Scalar> Setting<T> {
 
     /// The same setting, which a host only reads and the device moves through
     /// [`crate::device::Announcer::set`], announcing each change as a write is.
-    pub const fn read_only(self) -> Self {
-        Self {
+    pub const fn read_only(self) -> Setting<T, Computed> {
+        Setting {
+            name: self.name,
+            value: self.value,
+            initial: Computed,
             access: Access::READ,
-            ..self
+            check: self.check,
+            target: self.target,
+            facts: self.facts,
         }
     }
 
@@ -311,9 +341,11 @@ impl<T: Scalar> Setting<T> {
         self.value
     }
 
-    /// Go back to the value a boot starts from, stored or not.
+    /// Go back to the value a boot starts from, stored or not, if it keeps one.
     pub fn reset(&mut self) {
-        self.value = self.initial;
+        if let Some(initial) = self.initial.value() {
+            self.value = initial;
+        }
     }
 
     /// Answer its RPC: no argument reads, a value of its size writes, unless it is read-only.
@@ -348,7 +380,7 @@ impl<T: Scalar> Setting<T> {
     }
 }
 
-impl<T: Scalar> Persisted for Setting<T> {
+impl<T: Scalar, I: Initial<T>> Persisted for Setting<T, I> {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -390,6 +422,16 @@ mod tests {
         setting
             .rpc(args, &mut out)
             .map(|changed| (changed, out.to_vec()))
+    }
+
+    /// A read-only setting keeps no initial value, so a reset leaves what the device last set.
+    #[test]
+    fn a_read_only_setting_keeps_no_initial_value() {
+        let mut view = Setting::new("app.view", 3u32).read_only();
+        assert_eq!(view.put(5), Ok(Changed::Changed));
+        view.reset();
+        assert_eq!(view.get(), 5);
+        assert!(size_of::<Setting<u32, Computed>>() < size_of::<Setting<u32>>());
     }
 
     #[test]
