@@ -14,7 +14,7 @@ use twinleaf_proto::description::{Description, End, Range, Relation, Target};
 use super::Counted;
 use crate::device::tests::{described, harnessed, id_of, identity, opened, table};
 use crate::device::tests::{Harness, BOOT, PASSWORD};
-use crate::device::{Entries, Group, Input, Reason, AUTOSAVE_INTERVAL};
+use crate::device::{Entries, Group, Input, Reason, AUTOSAVE_INTERVAL, PRIVILEGED};
 use crate::rpc::{Persisted, Role, Setting};
 use crate::storage::conf;
 use crate::timeline::clock::{self, Clocks};
@@ -1205,4 +1205,20 @@ fn a_locked_session_hears_a_privileged_request_a_task_moves_only_once_unlocked()
         ]
     );
     assert_eq!(unlocked.value(), b"", "the reply comes after");
+}
+
+/// A locked session's log of a task's value a privileged request refuses names nothing, and an
+/// unlocked one's names the request.
+#[test]
+fn a_locked_session_logs_a_privileged_refusal_without_its_name() {
+    let mut device = guarded();
+    logs(&mut device);
+    cell::<u32>().lock().unwrap().replace(9);
+    device.ask("guarded.total", &[]);
+    assert_eq!(logs(&mut device), [PRIVILEGED.as_bytes().to_vec()]);
+
+    device.ask("dev.priv", PASSWORD.as_bytes());
+    cell::<u32>().lock().unwrap().replace(9);
+    device.ask("guarded.total", &[]);
+    assert_eq!(logs(&mut device), [b"guarded.margin".to_vec()]);
 }

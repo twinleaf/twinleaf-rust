@@ -1220,6 +1220,15 @@ fn heard(table: &[RpcSpec], unlocked: bool, name: &str) -> bool {
             .any(|spec| spec.name == name && spec.access.is_privileged())
 }
 
+/// `name` as a session, `unlocked` or not, reads it: [`PRIVILEGED`] for a privileged entry of
+/// `table`, locked.
+fn named(table: &[RpcSpec], unlocked: bool, name: &'static str) -> Reason {
+    match heard(table, unlocked, name) {
+        true => name.into(),
+        false => PRIVILEGED.into(),
+    }
+}
+
 /// Count a change and send it as a SETTING packet numbered with the count,
 /// carrying the value as the RPC of `name` replies it.
 fn announce(version: &mut u32, out: &mut impl Sink, name: &str, reply: &[u8]) {
@@ -1317,6 +1326,9 @@ pub const REASON_NAMES: usize = 6;
 
 /// The mark in a [`Reason`]'s last place when it left names out.
 pub const MORE: &str = "\u{2026}";
+
+/// What a locked session reads in place of a privileged name.
+pub const PRIVILEGED: &str = "a privileged setting";
 
 /// Why settings break a constraint: its name, or the names of constraints that contradict each
 /// other and what they do, joined into one text only as it is sent.
@@ -1686,7 +1698,7 @@ impl Announcer<'_> {
             &mut |group: &mut G, visit: &mut dyn FnMut(&mut dyn Cell)| visit(at(group));
         if let Err(Refusal { why, .. }) = self.write(group, at_request, &args, &mut Reply::new()) {
             let named = match why {
-                Reason::NONE => at(group).name().into(),
+                Reason::NONE => named(self.table, self.unlocked, at(group).name()),
                 why => why,
             };
             self.log(LogLevel::WARNING, named);
