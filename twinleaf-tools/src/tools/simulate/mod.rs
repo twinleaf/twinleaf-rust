@@ -45,6 +45,7 @@ macro_rules! terminal_eprintln {
     };
 }
 
+mod board;
 mod device;
 mod tree;
 
@@ -330,9 +331,9 @@ impl Simulator {
             device::FID_SAMPLES,
             device::FID_SAMPLE_RATE / 1e6,
             board.fid_frequency(),
-            board.fid_t2(),
-            board.fid_amplitude(),
-            board.fid_noise(),
+            board.decay().t2,
+            board.decay().amplitude,
+            board.decay().noise,
             device::FID_DELAY_NS as f64 / 1e6
         );
         terminal_println!(

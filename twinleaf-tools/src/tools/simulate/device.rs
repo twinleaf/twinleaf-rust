@@ -11,6 +11,7 @@
 //! at the same instant precess alike.
 
 use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
 
 use twinleaf::proto::capture::{CaptureMetadata, Selector, Status, METADATA_VERSION};
 use twinleaf::proto::data::DataType;
@@ -19,12 +20,13 @@ use twinleaf::proto::rpc::{RpcError, RpcMetaFlags};
 use twinleaf::proto::update::IMAGE_CHUNK_ENVELOPE;
 use twinleaf::proto::{BoardId, DeviceRoute, FirmwareMagic, HwRev, SessionId, StreamId};
 use twinleaf_device::data::{filter, ColumnDef, DataStream, Params, StreamDef};
-use twinleaf_device::device::{Action, Announcer, Entry, Group, Identity};
-use twinleaf_device::rpc::{Access, Capture, Reply, RpcSpec, Setting, STANDARD};
+use twinleaf_device::device::{Group, Identity};
+use twinleaf_device::rpc::{Access, Capture, Reply, RpcSpec, STANDARD};
 use twinleaf_device::sim::{self, Port, Sim, Slot};
 use twinleaf_device::storage::update::{Package, Upload};
 use twinleaf_device::Sink;
 
+use super::board::{Board, Decay, Ramping, DEVICES};
 use super::{unix_duration, GaussianRng};
 use crate::{SimulateCli, UploadKind};
 
@@ -136,132 +138,6 @@ static AUX: StreamDef = StreamDef {
     ],
 };
 
-/// The board's own entries after the standard table.
-pub(super) struct Board {
-    amplitude: Setting<f64>,
-    frequency: Setting<f64>,
-    noise: Setting<f64>,
-    status: Setting<u8>,
-    enable: Setting<bool>,
-    go: Go,
-    fid_frequency: Setting<f64>,
-    fid_t2: Setting<f64>,
-    fid_amplitude: Setting<f64>,
-    fid_noise: Setting<f64>,
-    samplerate: u32,
-}
-
-/// Refuses a value that is negative or not finite.
-fn nonnegative(value: f64) -> Result<f64, RpcError> {
-    match value.is_finite() && value >= 0.0 {
-        true => Ok(value),
-        false => Err(RpcError::Range),
-    }
-}
-
-/// Refuses a value that is not finite or not above zero.
-fn positive(value: f64) -> Result<f64, RpcError> {
-    match value.is_finite() && value > 0.0 {
-        true => Ok(value),
-        false => Err(RpcError::Range),
-    }
-}
-
-/// One shot's decay as the board's entries set it.
-#[derive(Clone, Copy)]
-struct Decay {
-    /// Volts at the start of the shot.
-    amplitude: f64,
-    /// Seconds the envelope takes to fall to 1/e.
-    t2: f64,
-    /// Volts of noise in each sample, one standard deviation.
-    noise: f64,
-}
-
-impl Decay {
-    /// The envelope `t` seconds into the shot, in volts.
-    fn envelope(&self, t: f64) -> f64 {
-        self.amplitude * (-t / self.t2).exp()
-    }
-}
-
-impl Board {
-    fn new(cli: &SimulateCli) -> Self {
-        Self {
-            amplitude: Setting::new("test.amplitude", cli.amplitude).checked(nonnegative),
-            frequency: Setting::new("test.frequency", cli.frequency).checked(nonnegative),
-            noise: Setting::new("test.noise", cli.noise).checked(nonnegative),
-            status: Setting::new("test.status", 0),
-            enable: Setting::new("test.enable", true),
-            go: Go,
-            fid_frequency: Setting::new("fid.frequency", cli.fid_frequency).checked(nonnegative),
-            fid_t2: Setting::new("fid.t2", cli.fid_t2).checked(positive),
-            fid_amplitude: Setting::new("fid.amplitude", cli.fid_amplitude).checked(nonnegative),
-            fid_noise: Setting::new("fid.noise", cli.fid_noise).checked(nonnegative),
-            samplerate: cli.samplerate,
-        }
-    }
-
-    /// The precession frequency the shots wander about, in Hz.
-    pub(super) fn fid_frequency(&self) -> f64 {
-        self.fid_frequency.get()
-    }
-
-    /// The decay time of a shot's envelope, in seconds.
-    pub(super) fn fid_t2(&self) -> f64 {
-        self.fid_t2.get()
-    }
-
-    /// A shot's amplitude as it starts, in volts.
-    pub(super) fn fid_amplitude(&self) -> f64 {
-        self.fid_amplitude.get()
-    }
-
-    /// The noise in each sample of a shot, in volts.
-    pub(super) fn fid_noise(&self) -> f64 {
-        self.fid_noise.get()
-    }
-
-    fn decay(&self) -> Decay {
-        Decay {
-            amplitude: self.fid_amplitude(),
-            t2: self.fid_t2(),
-            noise: self.fid_noise(),
-        }
-    }
-
-    pub(super) fn amplitude(&self) -> f64 {
-        self.amplitude.get()
-    }
-
-    pub(super) fn frequency(&self) -> f64 {
-        self.frequency.get()
-    }
-
-    pub(super) fn noise(&self) -> f64 {
-        self.noise.get()
-    }
-
-    pub(super) fn status(&self) -> u8 {
-        self.status.get()
-    }
-}
-
-impl Group for Board {
-    fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
-        visit(Entry::Setting(&mut self.amplitude));
-        visit(Entry::Setting(&mut self.frequency));
-        visit(Entry::Setting(&mut self.noise));
-        visit(Entry::Setting(&mut self.status));
-        visit(Entry::Setting(&mut self.enable));
-        visit(Entry::Action(&mut self.go));
-        visit(Entry::Setting(&mut self.fid_frequency));
-        visit(Entry::Setting(&mut self.fid_t2));
-        visit(Entry::Setting(&mut self.fid_amplitude));
-        visit(Entry::Setting(&mut self.fid_noise));
-    }
-}
-
 impl sim::Board<SEGMENTS> for Board {
     fn streams(&self) -> Vec<DataStream<SEGMENTS>> {
         let stream = |id: u8, def: &'static StreamDef, rate: u32| {
@@ -274,24 +150,10 @@ impl sim::Board<SEGMENTS> for Board {
             DataStream::new(StreamId::new(id), def, filter, params).expect("a sample fits a packet")
         };
         vec![
-            stream(1, &SINE, self.samplerate),
-            stream(2, &STATUS, self.samplerate),
+            stream(1, &SINE, self.samplerate()),
+            stream(2, &STATUS, self.samplerate()),
             stream(3, &AUX, AUX_SAMPLE_RATE),
         ]
-    }
-}
-
-/// `test.go`, which only says it ran.
-struct Go;
-
-impl Action for Go {
-    fn spec(&self) -> RpcSpec {
-        RpcSpec::action("test.go")
-    }
-
-    fn run(&mut self, _to: &mut Announcer<'_>) -> Result<(), RpcError> {
-        terminal_println!("test.go action invoked");
-        Ok(())
     }
 }
 
@@ -458,6 +320,7 @@ pub(super) struct SimDevice {
     wander: Wander,
     next_log_ns: u64,
     next_log_level: usize,
+    ramping: Ramping,
 }
 
 impl SimDevice {
@@ -469,6 +332,7 @@ impl SimDevice {
             ^ u64::from(cli.port).rotate_left(32)
             ^ (index as u64).rotate_left(48);
         let mut rng = GaussianRng::new(seed | 1);
+        DEVICES.fetch_add(1, Ordering::Relaxed);
         let serial = match index {
             0 => DEVICE_SERIAL.to_string(),
             _ => format!("SIM{:04}", index + 1),
@@ -511,6 +375,7 @@ impl SimDevice {
             },
             next_log_ns,
             next_log_level: 0,
+            ramping: Ramping::default(),
         };
         // Firmware waits `dev.autostart` seconds before it acquires; the
         // simulator acquires from boot.
@@ -702,6 +567,7 @@ impl SimDevice {
     /// a host needs.
     fn booted(&mut self, now_ns: u64) {
         self.captures = SHAPES.each_ref().map(Captured::idle);
+        self.ramping = Ramping::default();
         let _ = self.sim.start(now_ns);
         terminal_println!(
             "{}: rebooted; new session id {}",
@@ -735,6 +601,7 @@ impl SimDevice {
     /// Sends the heartbeat, log message and samples due at `now_ns`. A configuration left unsaved long
     /// enough is stored, as firmware's autosave does.
     pub(super) fn tick(&mut self, now_ns: u64, out: &mut impl Sink) {
+        self.ramping.run(self.sim.device.settings(), now_ns);
         self.sim.tick(now_ns);
         self.follow();
         self.update_captures(now_ns);
@@ -917,7 +784,9 @@ mod tests {
     use clap::Parser;
     use std::collections::BTreeMap;
     use twinleaf::data::{Boundary, Change, PacketParser};
+    use twinleaf::proto::description::{Description, End, Kind, Range, Relation, Target};
     use twinleaf::tio::packet::{Packet, Payload};
+    use twinleaf_device::device::PRIVILEGED;
 
     const TICK_NS: u64 = 100_000_000;
 
@@ -1304,5 +1173,201 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What `driven`'s session reads of `rpc.description`, block by block, and each name it is
+    /// listed, in id order.
+    fn described(driven: &mut Driven) -> (Vec<u8>, Vec<String>) {
+        let blocks = std::iter::successors(Some(Vec::new()), |read: &Vec<u8>| {
+            let offset = (read.len() as u32).to_le_bytes();
+            let block = driven.call("rpc.description", &offset).unwrap();
+            (!block.is_empty()).then(|| [&read[..], &block[..]].concat())
+        });
+        let bytes = blocks.last().unwrap();
+        let count = driven.call("rpc.list", &[]).unwrap().try_into().unwrap();
+        let listed = (0..u16::from_le_bytes(count))
+            .map(|at| driven.call("rpc.list", &at.to_le_bytes()).unwrap())
+            .map(|name| String::from_utf8(name).unwrap())
+            .collect();
+        (bytes, listed)
+    }
+
+    /// Every edge `read` holds, each end by the name `listed` or the outputs give it.
+    fn edges(read: &Description<'_>, listed: &[String]) -> Vec<(String, String)> {
+        let outputs: Vec<&str> = read.outputs().collect();
+        let name = |end| match end {
+            End::Entry(id) => listed[usize::from(id)].clone(),
+            End::Output(at) => outputs[usize::from(at)].to_owned(),
+            End::Hidden => "hidden".to_owned(),
+        };
+        read.edges()
+            .map(|edge| (name(edge.from), name(edge.to)))
+            .collect()
+    }
+
+    /// The description a host reads by offset decodes and names each fact the board declares, its
+    /// groups, roles, units, ranges, relations, confirms, choices, an output and edges. A locked
+    /// session is listed no privileged entry, and reads an edge from one as hidden.
+    #[test]
+    fn the_description_names_every_fact_the_board_declares() {
+        let mut driven = Driven::new();
+        let (locked_bytes, locked) = described(&mut driven);
+        driven.call("dev.priv", PASSWORD.as_bytes()).unwrap();
+        let (bytes, listed) = described(&mut driven);
+        let read = Description::parse(&bytes).unwrap();
+        let id = |name: &str| listed.iter().position(|listed| listed == name).unwrap();
+        let entry = |name: &str| read.entries().nth(id(name)).unwrap();
+        let target = |name: &str| Target::Entry(id(name) as u16);
+        let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+
+        let groups: Vec<_> = read.groups().collect();
+        assert_eq!(
+            groups.iter().map(|group| group.name).collect::<Vec<_>>(),
+            ["load", "ramp", "shot"]
+        );
+        assert_eq!(groups[2].reason, Some(target("shot.conflict")));
+        let current = entry("load.current");
+        assert_eq!(
+            (current.kind, current.unit, current.group, current.range),
+            (
+                Kind::Request,
+                "mA",
+                Some(0),
+                Some(Range::Float {
+                    size: 4,
+                    min: 0.0,
+                    max: 100.0,
+                    step: None
+                })
+            )
+        );
+        let power = entry("load.power");
+        assert_eq!(
+            (power.kind, power.unit, power.relation),
+            (Kind::View, "mW", Relation::ViewOf(target("load.current")))
+        );
+        let confirms = |name| {
+            let marks = entry(name).marks;
+            (marks.confirm_true, marks.confirm_false, marks.choice)
+        };
+        assert_eq!(confirms("ramp.enable"), (true, false, false));
+        let level = entry("ramp.level");
+        assert_eq!(
+            (level.unit, level.relation, level.range),
+            (
+                "V",
+                Relation::OwnedBy(target("ramp.enable")),
+                Some(Range::Uint {
+                    size: 4,
+                    min: 0,
+                    max: 10,
+                    step: None
+                })
+            )
+        );
+        assert_eq!(
+            (entry("ramp.most").relation, entry("ramp.least").relation),
+            (
+                Relation::UpperLimitOf(target("ramp.level")),
+                Relation::LowerLimitOf(target("ramp.level"))
+            )
+        );
+        assert_eq!(confirms("ramp.pace"), (false, false, true));
+        assert!(entry("ramp.pace")
+            .names
+            .iter()
+            .eq(["still", "slow", "fast"]));
+        assert_eq!(
+            (entry("shot.conflict").kind, entry("shot.rate").unit),
+            (Kind::Reason, "Hz")
+        );
+        assert_eq!(
+            (entry("ramp.turns").kind, entry("timer.rate").kind),
+            (Kind::Report, Kind::Report)
+        );
+        assert!(read.outputs().eq(["ramp.sweep"]));
+        let unlocked = edges(&read, &listed);
+        [
+            pair("load.resistance", "load.power"),
+            pair("ramp.pace", "ramp.sweep"),
+            pair("shot.gap", "shot.second.start"),
+        ]
+        .iter()
+        .for_each(|edge| assert!(unlocked.contains(edge), "{edge:?} of {unlocked:?}"));
+
+        let hidden: Vec<&String> = listed
+            .iter()
+            .filter(|name| !locked.contains(name))
+            .collect();
+        assert_eq!(
+            hidden,
+            [
+                "dev.priv.lock",
+                "dev.priv.password",
+                "shot.gap",
+                "sim.devices"
+            ]
+        );
+        let read = Description::parse(&locked_bytes).unwrap();
+        assert!(edges(&read, &locked).contains(&pair("hidden", "shot.second.start")));
+    }
+
+    /// Enabled, a device's ramp steps its level each second from the least to the most and back
+    /// and refuses a host's write of it, while a device beside it stays where its host left it. A
+    /// reboot leaves the level at its default. The device reports the turns of its own sweep.
+    #[test]
+    fn an_enabled_ramp_sweeps_the_level_of_its_own_device() {
+        let (mut swept, mut still) = (Driven::new(), Driven::new());
+        let level = |driven: &mut Driven| driven.call("ramp.level", &[]).unwrap()[0];
+        let turns = |driven: &mut Driven| driven.call("ramp.turns", &[]).unwrap()[0];
+        swept.call("ramp.enable", &[1]).unwrap();
+        let levels = (0..14).map(|_| {
+            swept.run(1);
+            still.run(1);
+            level(&mut swept)
+        });
+        assert_eq!(
+            levels.collect::<Vec<_>>(),
+            [2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 3]
+        );
+        let five = 5u32.to_le_bytes();
+        assert_eq!(swept.call("ramp.level", &five), Err(RpcError::ReadOnly));
+        assert_eq!(level(&mut still), 0);
+        assert_eq!((turns(&mut swept), turns(&mut still)), (2, 0));
+        swept.call("ramp.enable", &[0]).unwrap();
+        assert_eq!(swept.call("ramp.level", &five), Ok(five.to_vec()));
+        swept.run(2);
+        assert_eq!(level(&mut swept), 5);
+        swept.call("ramp.enable", &[1]).unwrap();
+        swept.run(8);
+        assert_eq!(turns(&mut swept), 1);
+        let mut out = Queue::default();
+        swept.sim.reboot(swept.now_ns, &mut out);
+        swept.parse(out);
+        swept.run(3);
+        assert_eq!((level(&mut swept), turns(&mut swept)), (0, 0));
+    }
+
+    /// A first pulse too long for its shot is kept and held, the last plan still read, and the
+    /// conflict names the clauses that collide until a write that fits clears it.
+    #[test]
+    fn a_pulse_too_long_for_its_shot_is_held_on_the_clauses_that_collide() {
+        let mut driven = Driven::new();
+        let conflict =
+            |driven: &mut Driven| String::from_utf8(driven.call("shot.conflict", &[]).unwrap());
+        let rest = |driven: &mut Driven| driven.call("shot.rest", &[]).unwrap();
+        assert_eq!(rest(&mut driven), 38i32.to_le_bytes());
+        let long = 90i32.to_le_bytes();
+        assert_eq!(driven.call("shot.first", &long), Ok(long.to_vec()));
+        assert_eq!(conflict(&mut driven).unwrap(), PRIVILEGED);
+        assert_eq!(rest(&mut driven), 38i32.to_le_bytes());
+        driven.call("dev.priv", PASSWORD.as_bytes()).unwrap();
+        assert_eq!(
+            conflict(&mut driven).unwrap(),
+            "first.for + second.within_shot + second.for + second.from exceed the shot"
+        );
+        driven.call("shot.first", &50i32.to_le_bytes()).unwrap();
+        assert_eq!(conflict(&mut driven).unwrap(), "");
+        assert_eq!(rest(&mut driven), 28i32.to_le_bytes());
     }
 }

@@ -111,7 +111,7 @@ describe('a value typed for an entry', () => {
     );
   });
   it('takes no minus sign for an unsigned type, not even of 0', () => {
-    for (const rpc of INTS) {
+    for (const rpc of INTS.filter((r) => r.min === '0')) {
       expect(typeProblem(rpc, '-0'), rpc.type).toContain('out of range');
       expect(typeProblem(rpc, '0'), rpc.type).toBe(null);
     }
