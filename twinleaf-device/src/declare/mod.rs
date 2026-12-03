@@ -479,6 +479,9 @@ macro_rules! settings {
 /// "group.output"` reads what that group shares, so the group's description carries the edges.
 /// The group describes itself: each entry's facts, and the edges its declared inputs make.
 ///
+/// `pub struct Name(cell: Type, …) as …` takes each `cell` in `new` and keeps it, a source or
+/// target its inputs, outputs and shares name, for a platform that runs several devices.
+///
 /// ```
 /// use std::sync::Mutex;
 /// use twinleaf_device::{device::Group, rpc::Publish};
@@ -547,6 +550,17 @@ macro_rules! plan {
     (@policy hold $head:tt $($body:tt)*) => {
         $crate::plan!(@munch [$head hold [conflict]] [] [] [] [] [] [] [] $($body)*);
     };
+    (@bind $self:ident [$($arg:ident)*]) => {
+        $(#[allow(unused_variables)] let $arg = &$self.$arg;)*
+    };
+    (@default $name:ident []) => {
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+    };
+    (@default $name:ident [$($arg:ident)+]) => {};
     (@privileged privileged) => { true };
     (@privileged $flag:ident) => { false };
     (@share output $target:expr, $value:expr) => {
@@ -670,7 +684,8 @@ macro_rules! plan {
             [$($node)* [$field [$($input)* $($($constant)*)?] [$value]]] $views $outputs $inputs
             $($rest)*);
     };
-    (@munch [[[$($meta:tt)*] $vis:vis $name:ident $prefix:literal] $fails:ident [$($conflict:ident)?]]
+    (@munch [[[$($meta:tt)*] $vis:vis $name:ident $prefix:literal [$([$arg:ident $arg_ty:ty])*] $bound:tt]
+            $fails:ident [$($conflict:ident)?]]
         $names:tt
         [$([$const:ident [$const_ty:ty] [$const_value:expr] [$($shared:literal)?]])*]
         [$([[$($request_doc:tt)*] $request:ident [$($request_rpc:literal)?] [$request_ty:ty]
@@ -684,6 +699,7 @@ macro_rules! plan {
     ) => {
         $($meta)*
         $vis struct $name {
+            $($arg: $arg_ty,)*
             $($($request_doc)* $request: $crate::rpc::Setting<$request_ty>,)*
             $($($view_doc)* $view: $crate::rpc::Setting<$view_ty, $crate::rpc::Computed>,)*
             $($($output_doc)* $output: $($output_ty)*,)*
@@ -776,7 +792,7 @@ macro_rules! plan {
                 /// # Panics
                 ///
                 /// If its defaults plan nothing.
-                pub fn new() -> Self {
+                pub fn new($($arg: $arg_ty),*) -> Self {
                     let ($($request,)*) = ($($crate::rpc::Setting::new(Names::$request, $default)
                         .described(&const {
                             $crate::plan!(@facts [
@@ -796,6 +812,7 @@ macro_rules! plan {
                         .expect("a group's defaults plan");
                     $($crate::plan!(@share $kind $target, plan.$output);)*
                     Self {
+                        $($arg,)*
                         $($request,)*
                         $($view: $crate::rpc::Setting::new(Names::$view, plan.$view)
                             .read_only()
@@ -842,11 +859,7 @@ macro_rules! plan {
                 }
             }
 
-            impl ::core::default::Default for $name {
-                fn default() -> Self {
-                    Self::new()
-                }
-            }
+            $crate::plan!(@default $name $bound);
 
             impl $crate::device::Group for $name {
                 fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
@@ -865,16 +878,22 @@ macro_rules! plan {
 
                 fn publish(&self) {
                     if let Ok(Plan { $($output,)* .. }) = Self::plan(&self.requests()) {
+                        $crate::plan!(@bind self $bound);
                         $($target.publish($output);)*
                     }
                 }
 
                 #[allow(unused_variables)]
                 fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
-                    $(let _ = $source.try_take().map(|value| to.input(self, |group| &mut group.$moved, value));)*
+                    $(let taken = {
+                        $crate::plan!(@bind self $bound);
+                        $source.try_take()
+                    };
+                    let _ = taken.map(|value| to.input(self, |group| &mut group.$moved, value));)*
                     let planned = Self::plan(&self.requests());
                     if let Ok(Plan { $($view,)* $($output,)* }) = planned {
                         $(let _ = to.set(&mut self.$view, $view);)*
+                        $crate::plan!(@bind self $bound);
                         $($crate::plan!(@share $kind $target, $output);)*
                         $(to.keep(&mut self.$output, $output);)*
                     }
@@ -886,6 +905,7 @@ macro_rules! plan {
 
                 fn $fails(&self) -> Result<(), $crate::device::Refusal> {
                     Self::plan(&self.requests()).map(|Plan { $($output,)* .. }| {
+                        $crate::plan!(@bind self $bound);
                         $($crate::plan!(@share $kind $target, $output);)*
                     })
                 }
@@ -899,9 +919,11 @@ macro_rules! plan {
     };
     (
         $(#[$meta:meta])*
-        $vis:vis struct $name:ident as $prefix:literal $policy:ident { $($body:tt)* }
+        $vis:vis struct $name:ident $(($($arg:ident: $arg_ty:ty),* $(,)?))?
+            as $prefix:literal $policy:ident { $($body:tt)* }
     ) => {
-        $crate::plan!(@policy $policy [[$(#[$meta])*] $vis $name $prefix] $($body)*);
+        $crate::plan!(@policy $policy
+            [[$(#[$meta])*] $vis $name $prefix [$($([$arg $arg_ty])*)?] [$($($arg)*)?]] $($body)*);
     };
 }
 

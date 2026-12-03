@@ -208,6 +208,20 @@ crate::plan! {
     }
 }
 
+crate::plan! {
+    /// A part a task moves inside its total, through cells each group is made with.
+    pub struct Held(moved: Mutex<Option<u32>>, runs: Mutex<Option<Shifted>>) as "held" hold {
+        /// The whole.
+        request total: u32 = 10;
+        /// The part.
+        request part: u32 = 4, 0..=8;
+        input moved => part;
+        room (total, part) = total.checked_sub(part).ok_or("the part exceeds the total")?;
+        /// What the part's task runs.
+        output shifted: Shifted (room) => runs;
+    }
+}
+
 /// What [`Nudged`]'s task runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Nudge {
@@ -454,6 +468,22 @@ fn a_request_a_task_moves_is_announced_and_its_plan_published() {
         "a value the request refuses moves nothing"
     );
     assert_eq!(HANDED.get(), 1);
+}
+
+/// Of two devices of one plan, the one whose cell a task signals moves and is handed its plan,
+/// and the other neither moves nor is handed anything.
+#[test]
+fn a_group_takes_and_publishes_through_the_cells_it_was_made_with() {
+    let held = || Held::new(Mutex::new(None), Mutex::new(None));
+    let (mut signalled, mut other) = (serving(held), serving(held));
+    let handed = |device: &Harness<Held>| device.device.settings().runs.lock().unwrap().take();
+    signalled.device.settings().moved.lock().unwrap().replace(3);
+    assert_eq!(read(&mut other, "held.part"), 4u32.to_le_bytes());
+    assert_eq!(read(&mut signalled, "held.part"), 3u32.to_le_bytes());
+    assert_eq!(
+        (handed(&signalled), handed(&other)),
+        (Some(Shifted { room: 7 }), None)
+    );
 }
 
 /// Every message `device` logged where every port hears it, forgotten once read.
