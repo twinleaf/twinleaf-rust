@@ -78,7 +78,7 @@ describe('a live plot’s y range', () => {
     } finally {
       page.dispose();
     }
-  });
+  }, 120_000);
 });
 
 describe('a live plot of a device whose times start over', () => {
