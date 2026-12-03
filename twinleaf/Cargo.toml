@@ -1,6 +1,6 @@
 [package]
 name = "twinleaf"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -43,9 +43,9 @@ test-util = ["twinleaf-data/test-util"]
 
 [dependencies]
 bytes = "1"
-twinleaf-proto = { version = "0.1.1", path = "../twinleaf-proto" }
-twinleaf-data = { version = "2.0.0", path = "../twinleaf-data", default-features = false }
-twinleaf-device = { version = "0.1", path = "../twinleaf-device" }
+twinleaf-proto = { version = "0.2.0", path = "../twinleaf-proto" }
+twinleaf-data = { version = "0.1.0", path = "../twinleaf-data", default-features = false }
+twinleaf-device = { version = "0.2", path = "../twinleaf-device" }
 crc = "3.2"
 log = "0.4"
 # TLS backend is chosen per platform below; `gzip` is the other ureq default.

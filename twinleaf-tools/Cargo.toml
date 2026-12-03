@@ -1,6 +1,6 @@
 [package]
 name = "twinleaf-tools"
-version = "2.4.1"
+version = "2.5.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -33,8 +33,8 @@ bytes = "1"
 ctrlc = { version = "3.5", features = ["termination"] }
 serialport = { version = "4.5", optional = true }
 toml_edit = {version = "0.25", features = ["parse"]}
-twinleaf = { version = "2.0.1", path = "../twinleaf", default-features = false, features = ["firmware-update", "json", "processing"] }
-twinleaf-device = { version = "0.1", path = "../twinleaf-device", features = ["sim"] }
+twinleaf = { version = "2.1.0", path = "../twinleaf", default-features = false, features = ["firmware-update", "json", "processing"] }
+twinleaf-device = { version = "0.2", path = "../twinleaf-device", features = ["sim"] }
 twinleaf-web = { version = "0.1", path = "../twinleaf-web", optional = true }
 # `tio mcp`: the SDK's stdio transport, which serves the host as a server
 # does, and its Streamable HTTP client, which

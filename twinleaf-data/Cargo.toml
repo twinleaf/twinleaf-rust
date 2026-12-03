@@ -1,6 +1,6 @@
 [package]
 name = "twinleaf-data"
-version = "2.0.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -30,7 +30,7 @@ processing = ["dep:rustfft"]
 test-util = []
 
 [dependencies]
-twinleaf-proto = { version = "0.1.1", path = "../twinleaf-proto" }
+twinleaf-proto = { version = "0.2.0", path = "../twinleaf-proto" }
 bytes = "1"
 glob = "0.3"
 log = "0.4"
