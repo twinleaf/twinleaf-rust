@@ -536,8 +536,7 @@ pub fn download(
 /// upload then reads the device's upload cursor and resumes from that chunk.
 /// It gives up after three resumptions in a row that leave the cursor where
 /// it was, each waiting longer than the last. After committing, it waits up
-/// to a minute for the device to come back in a new session, or for one
-/// whose heartbeats carry no session to be lost and come back, and reads what
+/// to a minute for the device to come back in a new session, and reads what
 /// it runs then. A commit the proxy answers with a timeout counts as taken
 /// once the device is lost or back, as the proxy answers so the calls a lost
 /// or restarted device left.
@@ -626,8 +625,8 @@ pub fn flash(
             Presence::Alive { session: now } => {
                 let restarted = match (session, now) {
                     (Some(old), Some(new)) => new != old,
-                    (None, None) => lost,
                     (Some(_), None) | (None, Some(_)) => true,
+                    (None, None) => false,
                 };
                 if restarted {
                     break true;
@@ -1362,9 +1361,8 @@ mod tests {
         /// Refuses it with this error, and stays.
         Refuse(wire_rpc::RpcError),
         /// Takes it and goes silent, so the proxy answers it with a timeout
-        /// and loses the device, which comes back if `back`. Its heartbeats
-        /// carry its session unless `sessionless`.
-        Lost { back: bool, sessionless: bool },
+        /// and loses the device, which comes back if `back`.
+        Lost { back: bool },
     }
 
     /// Run [`flash`] against a fake device that keeps the crate's own upload
@@ -1391,16 +1389,8 @@ mod tests {
             let mut fault = fault;
             let mut sent = Vec::new();
             let (mut watches, mut session) = (Watches::default(), 1);
-            let sessionless = matches!(
-                commit,
-                Commit::Lost {
-                    sessionless: true,
-                    ..
-                }
-            );
-            let alive = |session: u32| (!sessionless).then_some(session);
             while let Ok(request) = proxy.sent.recv_timeout(Duration::from_secs(5)) {
-                if watches.take(&proxy, &request, alive(session)) {
+                if watches.take(&proxy, &request, Some(session)) {
                     continue;
                 }
                 let now = booted.elapsed().as_nanos() as u64;
@@ -1425,7 +1415,7 @@ mod tests {
                                 Vec::new()
                             }));
                             session += 1;
-                            watches.tell(&proxy, Ok(alive(session)), None);
+                            watches.tell(&proxy, Ok(Some(session)), None);
                         }
                         Commit::Refuse(error) => answer(Err(error)),
                         Commit::Lost { back, .. } => {
@@ -1435,7 +1425,7 @@ mod tests {
                             watches.tell(&proxy, Err(Some(0)), LostCause::Disconnected.code());
                             if back {
                                 session += 1;
-                                watches.tell(&proxy, Ok(alive(session)), None);
+                                watches.tell(&proxy, Ok(Some(session)), None);
                             }
                         }
                     },
@@ -1613,17 +1603,7 @@ mod tests {
     /// session, and what it ran before and runs after are read.
     #[test]
     fn a_commit_is_followed_to_the_device_back_in_a_new_session() {
-        let commits = [
-            Commit::Restart,
-            Commit::Lost {
-                back: true,
-                sessionless: false,
-            },
-            Commit::Lost {
-                back: true,
-                sessionless: true,
-            },
-        ];
+        let commits = [Commit::Restart, Commit::Lost { back: true }];
         for commit in commits {
             let board = board();
             let firmware = package(&board, PACKAGE_IMAGE);
@@ -1663,10 +1643,7 @@ mod tests {
     fn a_device_that_never_comes_back_leaves_nothing_read_after() {
         let board = board();
         let firmware = package(&board, PACKAGE_IMAGE);
-        let lost = Commit::Lost {
-            back: false,
-            sessionless: false,
-        };
+        let lost = Commit::Lost { back: false };
         let (result, events, _, _) =
             flash_package_against(board, firmware, lost, |_| Fault::Deliver);
 
