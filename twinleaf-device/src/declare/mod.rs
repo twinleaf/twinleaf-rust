@@ -932,6 +932,9 @@ macro_rules! plan {
 /// `as "prefix" [0, 1]` declares the fields once for each of those ports, `prefix0.field` first,
 /// each source a function of the port.
 ///
+/// `pub struct Name(cell: Type, …) as …` takes each `cell` in `new` and keeps it, a source its
+/// fields name, for a platform that runs several devices.
+///
 /// ```
 /// use twinleaf_device::device::Group;
 ///
@@ -980,6 +983,13 @@ macro_rules! report {
             $next.$field[$port],
         );)*
     };
+    (@entries $prefix:literal [$($field:ident $($rpc:literal)?),*]) => {
+        fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
+            $(visit($crate::device::Entry::Setting(
+                &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
+            ));)*
+        }
+    };
     (@group $name:ident $prefix:literal [$($field:ident $($rpc:literal)?),*]) => {
         impl ::core::default::Default for $name {
             fn default() -> Self {
@@ -988,11 +998,7 @@ macro_rules! report {
         }
 
         impl $crate::device::Group for $name {
-            fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
-                $(visit($crate::device::Entry::Setting(
-                    &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
-                ));)*
-            }
+            $crate::report!(@entries $prefix [$($field $($rpc)?),*]);
 
             fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
                 let next = Self::new();
@@ -1051,6 +1057,47 @@ macro_rules! report {
         }
 
         $crate::report!(@group $name $prefix [$($field $($rpc)?),*]);
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident ($($arg:ident: $arg_ty:ty),+ $(,)?) as $prefix:literal {
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty = $source:expr),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $($arg: $arg_ty,)+
+            $($(#[$field_meta])* $field: $ty,)*
+        }
+
+        impl $name {
+            /// What each field's source now holds, read from what the report is made with.
+            pub fn new($($arg: $arg_ty),+) -> Self {
+                let ($($field,)*) = {
+                    $(#[allow(unused_variables)] let $arg = &$arg;)+
+                    ($($crate::declare::Source::<$ty, _>::read(&$source),)*)
+                };
+                Self { $($arg,)+ $($field,)* }
+            }
+        }
+
+        impl $crate::device::Group for $name {
+            $crate::report!(@entries $prefix [$($field $($rpc)?),*]);
+
+            fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
+                $(#[allow(unused_variables)] let $arg = &self.$arg;)+
+                $(let next = $crate::declare::Source::<$ty, _>::read(&$source);
+                let _ = to.set(
+                    &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
+                    next,
+                );
+                self.$field = next;)*
+            }
+        }
+
+        impl $crate::declare::Counted for $name {
+            const ENTRIES: usize = [$(stringify!($field)),*].len();
+        }
     };
     (
         $(#[$meta:meta])*

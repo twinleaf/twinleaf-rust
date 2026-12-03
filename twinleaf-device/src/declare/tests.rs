@@ -3,6 +3,7 @@
 use core::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::vec::Vec;
 
@@ -483,6 +484,30 @@ fn a_group_takes_and_publishes_through_the_cells_it_was_made_with() {
     assert_eq!(
         (handed(&signalled), handed(&other)),
         (Some(Shifted { room: 7 }), None)
+    );
+}
+
+crate::report! {
+    /// The turns a task has counted, in a cell each report is made with.
+    pub struct Turns(counted: AtomicU32) as "count" {
+        /// How many it has counted.
+        turns: u32 = counted,
+    }
+}
+
+/// Of two devices of one report, the one whose cell a task moves announces what it now holds,
+/// and the other reads what it was made with.
+#[test]
+fn a_report_reads_the_cell_it_was_made_with() {
+    let turns = || Turns::new(AtomicU32::new(1));
+    let (mut moved, mut other) = (serving(turns), serving(turns));
+    moved.device.settings().counted.store(5, Ordering::Relaxed);
+    assert_eq!(read(&mut other, "count.turns"), 1u32.to_le_bytes());
+    let read_back = moved.ask("count.turns", &[]);
+    assert_eq!(read_back.value(), 5u32.to_le_bytes());
+    assert_eq!(
+        read_back.announced(),
+        [("count.turns".to_owned(), 5u32.to_le_bytes().to_vec())]
     );
 }
 
