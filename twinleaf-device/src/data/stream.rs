@@ -194,8 +194,9 @@ impl<const N: usize> DataStream<N> {
         self.publisher.push(issued, self.id, sample, out);
     }
 
-    /// Advance past `count` samples without publishing them.
+    /// Advance past `count` samples without publishing them, first sending the rows before them.
     pub fn skip(&mut self, count: u32, out: &mut impl Sink) {
+        self.publisher.flush(out);
         self.segments.skip(count);
         self.opened(out);
     }

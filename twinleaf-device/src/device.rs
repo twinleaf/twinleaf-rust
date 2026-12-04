@@ -5002,6 +5002,24 @@ pub(crate) mod tests {
             }
         }
 
+        /// A gap sends each stream's rows from before it ahead of any row after it, so a stream
+        /// whose retune sends a row at once never runs ahead of one still filling a packet.
+        #[test]
+        fn a_gap_sends_every_stream_s_rows_before_it_first() {
+            let mut world = World::new(0, 1, 64);
+            [
+                Step::Sample(0, 24),
+                Step::Ask(0, 0, "dev.restart", Vec::new()),
+                Step::Sample(0, 16),
+                Step::Retune(0, 0, 1, false),
+                Step::Skip(0, 3),
+                Step::Sample(0, 1),
+            ]
+            .iter()
+            .for_each(|step| world.take(step));
+            assert_eq!(world.broken(), []);
+        }
+
         /// A device opens its session with a heartbeat and then its record, which declares the
         /// revision the contract holds it to.
         #[test]
