@@ -1254,7 +1254,7 @@ fn a_reason_joins_its_names_once_each_and_marks_those_it_leaves_out() {
 }
 
 /// A locked session hears none of what a task moves of a privileged request or its view, and
-/// an unlock announces their values once, ahead of its reply.
+/// an unlock announces their values once after its `rpc.hash`, ahead of its reply.
 #[test]
 fn a_locked_session_hears_a_privileged_request_a_task_moves_only_once_unlocked() {
     let mut device = guarded();
@@ -1267,7 +1267,7 @@ fn a_locked_session_hears_a_privileged_request_a_task_moves_only_once_unlocked()
 
     let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
     assert_eq!(
-        unlocked.announced(),
+        unlocked.announced()[1..],
         [
             ("guarded.margin".to_owned(), 6u32.to_le_bytes().to_vec()),
             (
@@ -1296,7 +1296,8 @@ fn a_locked_session_logs_a_privileged_refusal_without_its_name() {
 }
 
 /// A locked session reads a conflict, a refusal or a repair that depends on a privileged request
-/// as one naming nothing, and an unlock announces the conflict in full, ahead of its reply.
+/// as one naming nothing, and an unlock announces the conflict in full after its `rpc.hash`,
+/// ahead of its reply.
 #[test]
 fn a_locked_session_reads_a_privileged_conflict_without_its_names() {
     let mut device = guarded();
@@ -1312,7 +1313,7 @@ fn a_locked_session_reads_a_privileged_conflict_without_its_names() {
 
     let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
     assert_eq!(
-        unlocked.announced(),
+        unlocked.announced()[1..],
         [
             ("guarded.margin".to_owned(), 2u32.to_le_bytes().to_vec()),
             (
@@ -1328,7 +1329,7 @@ fn a_locked_session_reads_a_privileged_conflict_without_its_names() {
     assert_eq!(unlocked.value(), b"", "the reply comes after");
     let locked = device.ask("dev.priv.lock", &[]);
     assert_eq!(
-        locked.announced(),
+        locked.announced()[1..],
         [(
             "guarded.conflict".to_owned(),
             PRIVILEGED.as_bytes().to_vec()

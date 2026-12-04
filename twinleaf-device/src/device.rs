@@ -731,6 +731,7 @@ impl<S: Group> Device<S> {
                 Std::Priv => self.unlock(args, now_ns, &mut reply, lanes),
                 Std::PrivLock => {
                     self.privileged = false;
+                    self.announce_hash(lanes);
                     self.refresh(now_ns, &mut announcements(lanes));
                     Ok(())
                 }
@@ -757,7 +758,7 @@ impl<S: Group> Device<S> {
 
     /// `dev.priv`: a read says whether the session is unlocked, and a write
     /// takes the password. A board that names no password opens no session. An unlock announces
-    /// every privileged entry's value, ahead of its reply.
+    /// `rpc.hash` and then every privileged entry's value, ahead of its reply.
     fn unlock(
         &mut self,
         args: &[u8],
@@ -778,6 +779,7 @@ impl<S: Group> Device<S> {
         if core::mem::replace(&mut self.privileged, true) {
             return Ok(());
         }
+        self.announce_hash(lanes);
         let mut lane = announcements(&mut *lanes);
         let version = &mut self.settings_version;
         self.settings.entries(&mut |entry| {
@@ -797,6 +799,13 @@ impl<S: Group> Device<S> {
         });
         self.refresh(now_ns, &mut announcements(lanes));
         Ok(())
+    }
+
+    /// Announces `rpc.hash`, which a lock and an unlock each move.
+    fn announce_hash(&mut self, lanes: &mut (impl Lanes + ?Sized)) {
+        let hash = self.hash().to_le_bytes();
+        let version = &mut self.settings_version;
+        announce(version, &mut announcements(lanes), "rpc.hash", &hash);
     }
 
     /// The entry that owns the board entry at `position`, or the request a view of it moves,
@@ -2802,8 +2811,26 @@ pub(crate) mod tests {
         assert_eq!(device.ask("board.secret", &[]).error(), RpcError::NotFound);
     }
 
+    /// An unlock and a lock each announce the `rpc.hash` they move the session to, and one that
+    /// moves nothing announces nothing.
+    #[test]
+    fn a_lock_and_an_unlock_each_announce_the_hash_they_move_to() {
+        let mut device = harness();
+        let locked = device.ask("rpc.hash", &[]).value().to_vec();
+        let unlock = device.ask("dev.priv", PASSWORD.as_bytes()).announced();
+        let unlocked = device.ask("rpc.hash", &[]).value().to_vec();
+        assert_ne!(unlocked, locked);
+        assert_eq!(unlock[0], ("rpc.hash".to_owned(), unlocked));
+        assert_eq!(device.ask("dev.priv", PASSWORD.as_bytes()).announced(), []);
+        assert_eq!(
+            device.ask("dev.priv.lock", &[]).announced(),
+            [("rpc.hash".to_owned(), locked)]
+        );
+        assert_eq!(device.ask("dev.priv.lock", &[]).announced(), []);
+    }
+
     /// A locked session hears no privileged value a restore moves, nor counts it, and an unlock
-    /// announces each privileged value once, ahead of its reply.
+    /// announces each privileged value once after its `rpc.hash`, ahead of its reply.
     #[test]
     fn a_locked_session_hears_a_privileged_value_only_once_unlocked() {
         let mut device = harness();
@@ -2819,11 +2846,10 @@ pub(crate) mod tests {
 
         let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
         assert_eq!(
-            unlocked.announced(),
+            unlocked.announced()[1..],
             [("board.secret".to_owned(), 12u32.to_le_bytes().to_vec())]
         );
         assert_eq!(unlocked.value(), b"", "the reply comes after");
-        assert_eq!(device.ask("dev.priv", PASSWORD.as_bytes()).announced(), []);
     }
 
     /// An unlocked session writes a privileged setting as it writes any other.
