@@ -61,7 +61,7 @@
 //! ```
 
 use crate::device::{Group, NoSettings, Probe, Refusal};
-use crate::rpc::{Atomic, Edge, End, Initial, Scalar, Setting};
+use crate::rpc::{Atomic, Edge, End, Initial, Publish, Scalar, Setting};
 
 #[cfg(test)]
 mod tests;
@@ -188,6 +188,41 @@ pub fn planned<T>(
         privileged: refusal.privileged | privileged,
         ..refusal
     })
+}
+
+/// A group's `share` as the plans that read it by path find it: its name and its latest value.
+pub struct Share<T> {
+    /// Its name as an output of its group.
+    pub name: &'static str,
+    /// What it last shared, its group's defaults' share before then.
+    pub read: fn() -> T,
+    /// Keeps what it shares now.
+    pub keep: fn(T),
+}
+
+impl<T> Share<T> {
+    /// What it last shared, its group's defaults' share before then.
+    pub fn get(&self) -> T {
+        (self.read)()
+    }
+}
+
+impl<T> Publish<T> for Share<T> {
+    fn publish(&self, value: T) {
+        (self.keep)(value)
+    }
+}
+
+/// What a share's cell holds: nothing yet, its group's defaults being planned, or what it shared.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Slot<T> {
+    /// Nothing yet.
+    Empty,
+    /// Its group's defaults being planned.
+    Planning,
+    /// What it shared.
+    Shared(T),
 }
 
 /// What a [`plan!`](crate::plan) expression finds in place of a node its inputs do not name.
@@ -473,11 +508,15 @@ macro_rules! settings {
 /// after the nodes it reads, a `view name as "rpc": ty (inputs) = expr, put request (inputs) =
 /// |value| expr;` (`put` optional), and an `output name: Type (inputs) => &TARGET;` signalled
 /// `Type { inputs }` at each publish; a `share` in its place is also signalled each time the plan
-/// runs, into a cell another group's `const` reads. An `input &SOURCE => request;` moves the
-/// request to what a task last signalled into `SOURCE` at each refresh, announced, and publishes
-/// the plan it makes. An `action name as "rpc" resets request;` puts the request back at its
-/// default as a host's write of it would. An expression reads only the inputs it lists, constants after a `;`, and may
-/// fail with `?` on a reason. `Name::plan` gives the views and outputs, and the policy, `refuse` or
+/// runs, and one with no target is kept, in the cell the platform names first (`cell Latest;`, a
+/// type with a `const fn new`, a `get` and [`Publish`](crate::rpc::Publish)), for the groups that
+/// read it as `const name = Group::share;`, which describe the edge; `view const name =
+/// Group::share;` is read after the group's own outputs are shared, by its views only, so a group
+/// may show what another planned on its share. An `input &SOURCE =>
+/// request;` moves the request to what a task last signalled into `SOURCE` at each refresh,
+/// announced, and publishes the plan it makes. An `action name as "rpc" resets request;` puts
+/// the request back at its default as a host's write of it would. An expression reads only the inputs it lists,
+/// constants after a `;`, and may fail with `?` on a reason. `Name::plan` gives the views and outputs, and the policy, `refuse` or
 /// `hold`, what a write does when it fails: hold keeps the write and the last plan, reported as
 /// `prefix.conflict`. A locked session reads the reason of an item that reads a privileged request
 /// as [`PRIVILEGED`](crate::device::PRIVILEGED).
@@ -486,9 +525,8 @@ macro_rules! settings {
 /// `"mW"`, `caps request` or `floors request` for a request that bounds another, clamping each
 /// write of it by a host or a task and moving it along when the bound moves past it, `owned by
 /// "entry"` for one a task moves while that entry is true, `confirm true`, `confirm false` or
-/// `confirm always`, and `choice("first", …)` for the names of its values. A `const name as
-/// "group.output"` reads what that group shares, so the group's description carries the edges.
-/// The group describes itself: each entry's facts, and the edges its declared inputs make.
+/// `confirm always`, and `choice("first", …)` for the names of its values. The group describes
+/// itself: each entry's facts, and the edges its declared inputs make.
 ///
 /// `pub struct Name(cell: Type, …) as …` takes each `cell` in `new` and keeps it, a source or
 /// target its inputs, outputs and shares name, for a platform that runs several devices.
@@ -553,13 +591,33 @@ macro_rules! settings {
 ///     }
 /// }
 /// ```
+///
+/// Nor does a node or an output that reads a view, which nothing but a later view or a `put` reads:
+///
+/// ```compile_fail
+/// # #[derive(Clone, Copy, Debug, PartialEq)]
+/// # pub struct Room { left: u32 }
+/// # struct Last;
+/// # impl twinleaf_device::rpc::Publish<Room> for Last { fn publish(&self, _: Room) {} }
+/// twinleaf_device::plan! {
+///     /// A part inside a total.
+///     pub struct Budget as "budget" refuse {
+///         /// The total, in units.
+///         request total: u32 = 10;
+///         /// What is left, in units.
+///         view left as "room": u32 (total) = total;
+///         /// The room the task runs.
+///         output running: Room (left) => &Last;
+///     }
+/// }
+/// ```
 #[macro_export]
 macro_rules! plan {
     (@policy refuse $head:tt $($body:tt)*) => {
-        $crate::plan!(@munch [] [$head check []] [] [] [] [] [] [] [] $($body)*);
+        $crate::plan!(@munch [] [$head check []] [] [[] []] [] [] [] [] [] $($body)*);
     };
     (@policy hold $head:tt $($body:tt)*) => {
-        $crate::plan!(@munch [] [$head hold [conflict]] [] [] [] [] [] [] [] $($body)*);
+        $crate::plan!(@munch [] [$head hold [conflict]] [] [[] []] [] [] [] [] [] $($body)*);
     };
     (@bind $self:ident [$($arg:ident)*]) => {
         $(#[allow(unused_variables)] let $arg = &$self.$arg;)*
@@ -624,8 +682,43 @@ macro_rules! plan {
     (@written [$($facts:tt)*] $request:ident $($put:tt)*) => {
         $($facts)*.relation($crate::rpc::Relation::ViewOf(Names::$request))
     };
-    (@from) => { None };
-    (@from $output:literal) => { Some($crate::rpc::End::Output($output)) };
+    (@kept $cell:tt $vis:vis $name:ident $prefix:literal $field:ident $ty:tt) => {};
+    (@kept [] $vis:vis $name:ident $prefix:literal $field:ident $ty:tt kept) => {
+        ::core::compile_error!(::core::concat!(
+            "`", $prefix, ".", ::core::stringify!($field), "` is read by path, which needs the ",
+            "platform's cell: `cell Latest;` before the group"
+        ));
+    };
+    (@kept [$($cell:tt)+] $vis:vis $name:ident $prefix:literal $field:ident [$($ty:tt)*] kept) => {
+        impl $name {
+            #[doc = ::core::concat!("What `", $prefix, ".", ::core::stringify!($field),
+                "` shares, for the plans that read it by path.")]
+            #[allow(non_upper_case_globals)]
+            $vis const $field: $crate::declare::Share<$($ty)*> = {
+                static CELL: $($cell)+<$crate::declare::Slot<$($ty)*>> =
+                    <$($cell)+<$crate::declare::Slot<$($ty)*>>>::new($crate::declare::Slot::Empty);
+                $crate::declare::Share {
+                    name: ::core::concat!($prefix, ".", ::core::stringify!($field)),
+                    read: || match CELL.get() {
+                        $crate::declare::Slot::Shared(value) => value,
+                        $crate::declare::Slot::Planning => ::core::panic!(::core::concat!(
+                            "a cycle of shares runs through ", $prefix, ".", ::core::stringify!($field)
+                        )),
+                        $crate::declare::Slot::Empty => {
+                            CELL.publish($crate::declare::Slot::Planning);
+                            let shared = Self::staged(&Self::defaults())
+                                .unwrap_or_else(|_| ::core::panic!("a group's defaults plan"))
+                                .0
+                                .$field;
+                            CELL.publish($crate::declare::Slot::Shared(shared));
+                            shared
+                        }
+                    },
+                    keep: |value| CELL.publish($crate::declare::Slot::Shared(value)),
+                }
+            };
+        }
+    };
     (@scope [$($all:ident)*] [] $value:expr) => {{
         $(#[allow(unused_variables)] let $all = $crate::declare::NotAnInput;)*
         $value
@@ -649,10 +742,23 @@ macro_rules! plan {
             $crate::plan!(@scope $names [$($input)*] move |$written: $ty| $put),
         )))
     };
-    (@munch $actions:tt $head:tt [$($names:ident)*] [$($const:tt)*] $requests:tt $nodes:tt $views:tt $outputs:tt $inputs:tt
-        $(#[$doc:meta])* const $name:ident $(as $output:literal)?: $ty:ty = $value:expr; $($rest:tt)*
+    (@munch $actions:tt $head:tt [$($names:ident)*] [$consts:tt [$($shown:tt)*]] $requests:tt $nodes:tt $views:tt $outputs:tt
+        $inputs:tt $(#[$doc:meta])* view const $name:ident = $share:path; $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $actions $head [$($names)* $name] [$($const)* [$name [$ty] [$value] [$($output)?]]]
+        $crate::plan!(@munch $actions $head [$($names)* $name] [$consts [$($shown)* [$name $share]]]
+            $requests $nodes $views $outputs $inputs $($rest)*);
+    };
+    (@munch $actions:tt $head:tt [$($names:ident)*] [[$($const:tt)*] $shown:tt] $requests:tt $nodes:tt $views:tt $outputs:tt
+        $inputs:tt $(#[$doc:meta])* const $name:ident = $share:path; $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $actions $head [$($names)* $name]
+            [[$($const)* [$name [_] [$share.get()] [Some($crate::rpc::End::Output($share.name))]]] $shown]
+            $requests $nodes $views $outputs $inputs $($rest)*);
+    };
+    (@munch $actions:tt $head:tt [$($names:ident)*] [[$($const:tt)*] $shown:tt] $requests:tt $nodes:tt $views:tt $outputs:tt
+        $inputs:tt $(#[$doc:meta])* const $name:ident: $ty:ty = $value:expr; $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $actions $head [$($names)* $name] [[$($const)* [$name [$ty] [$value] [None]]] $shown]
             $requests $nodes $views $outputs $inputs $($rest)*);
     };
     (@munch $actions:tt $head:tt [$($names:ident)*] $consts:tt [$($request:tt)*] $nodes:tt $views:tt $outputs:tt $inputs:tt
@@ -686,12 +792,22 @@ macro_rules! plan {
             $outputs $inputs $($rest)*);
     };
     (@munch $actions:tt $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt [$($output:tt)*] $inputs:tt
+        $(#[$doc:meta])* share $field:ident: $($path:ident)::+
+            ($($input:ident),* $(; $($constant:ident),*)?); $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch $actions $head $names $consts $requests $nodes $views
+            [$($output)*
+                [[$(#[$doc])*] $field [$($path)::+] [$($input)* $($($constant)*)?] [Self::$field] share
+                    [kept]]]
+            $inputs $($rest)*);
+    };
+    (@munch $actions:tt $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt [$($output:tt)*] $inputs:tt
         $(#[$doc:meta])* $kind:ident $field:ident: $($path:ident)::+
             ($($input:ident),* $(; $($constant:ident),*)?) => $target:expr; $($rest:tt)*
     ) => {
         $crate::plan!(@munch $actions $head $names $consts $requests $nodes $views
             [$($output)*
-                [[$(#[$doc])*] $field [$($path)::+] [$($input)* $($($constant)*)?] [$target] $kind]]
+                [[$(#[$doc])*] $field [$($path)::+] [$($input)* $($($constant)*)?] [$target] $kind []]]
             $inputs $($rest)*);
     };
     (@munch $actions:tt $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt $outputs:tt [$($input:tt)*]
@@ -716,17 +832,18 @@ macro_rules! plan {
             $($rest)*);
     };
     (@munch [$([[$($action_doc:tt)*] $action:ident [$($action_rpc:literal)?] $reset:ident])*]
-        [[[$($meta:tt)*] $vis:vis $name:ident $prefix:literal [$([$arg:ident $arg_ty:ty])*] $bound:tt]
+        [[[$($meta:tt)*] $vis:vis $name:ident $prefix:literal $cell:tt [$([$arg:ident $arg_ty:ty])*] $bound:tt]
             $fails:ident [$($conflict:ident)?]]
         $names:tt
-        [$([$const:ident [$const_ty:ty] [$const_value:expr] [$($shared:literal)?]])*]
+        [[$([$const:ident [$const_ty:ty] [$const_value:expr] [$const_from:expr]])*]
+            [$([$shown:ident $shown_share:path])*]]
         [$([[$($request_doc:tt)*] $request:ident [$($request_rpc:literal)?] [$request_ty:ty]
             [$default:expr] [$($lo:literal $hi:literal)?] [$($flag:ident)*] [$($request_fact:tt)*]])*]
         [$([$node:ident [$($node_input:ident)*] [$node_value:expr]])*]
         [$([[$($view_doc:tt)*] $view:ident [$($view_rpc:literal)?] $view_ty:ident
             [$($view_input:ident)*] [$view_value:expr] [$($put:tt)*] [$($view_fact:tt)*]])*]
         [$([[$($output_doc:tt)*] $output:ident [$($output_ty:tt)*] [$($output_input:ident)*]
-            [$target:expr] $kind:ident])*]
+            [$target:expr] $kind:ident [$($kept:ident)?]])*]
         [$([$source:expr => $moved:ident])*]
     ) => {
         $($meta)*
@@ -760,6 +877,7 @@ macro_rules! plan {
             const PRIVILEGED: &[bool] = &{
                 $(let $request = false $(|| $crate::plan!(@privileged $flag))*;)*
                 $(let $const = false;)*
+                $(let $shown = false;)*
                 let mut reads = [false; <[&str]>::len(&[$(stringify!($node),)* $(stringify!($view),)*])];
                 let mut at = 0;
                 $(let $node = false $(|| $node_input)*;
@@ -773,17 +891,19 @@ macro_rules! plan {
 
             /// The group, the edges from each entry or share its views and outputs read, and the outputs.
             static GROUP: $crate::rpc::GroupFacts = {
-                #[allow(non_camel_case_types)]
-                enum Source { $($request,)* $($view,)* $($const,)* }
                 const FROM: &[Option<$crate::rpc::End>] = &[
                     $(Some($crate::rpc::End::Entry(Names::$request)),)*
                     $(Some($crate::rpc::End::Entry(Names::$view)),)*
-                    $($crate::plan!(@from $($shared)?),)*
+                    $($const_from,)*
+                    $(Some($crate::rpc::End::Output($shown_share.name)),)*
                 ];
                 #[allow(unused_variables, unused_assignments, unused_mut)]
                 const TO: &[(u64, $crate::rpc::End)] = &{
+                    #[allow(non_camel_case_types)]
+                    enum Source { $($request,)* $($view,)* $($const,)* $($shown,)* }
                     $(let $request: u64 = 1 << Source::$request as u32;)*
                     $(let $const: u64 = 1 << Source::$const as u32;)*
+                    $(let $shown: u64 = 1 << Source::$shown as u32;)*
                     $(let $node = $crate::declare::sources(&[$($node_input),*]);)*
                     let mut to = [(0, $crate::rpc::End::Output(""));
                         <[&str]>::len(&[$(stringify!($view),)* $(stringify!($output),)*])];
@@ -826,14 +946,31 @@ macro_rules! plan {
                 $($($output_doc)* pub $output: $($output_ty)*,)*
             }
 
+            /// What the requests signal and share, planned ahead of the views.
+            #[derive(Clone, Copy)]
+            struct Outputs {
+                $($output: $($output_ty)*,)*
+            }
+
             impl $name {
+                /// The requests a host has yet to write.
+                fn defaults() -> Requests {
+                    Requests { $($request: $default,)* }
+                }
+
                 /// Creates the group at its defaults, and the views their plan gives.
                 ///
                 /// # Panics
                 ///
                 /// If its defaults plan nothing.
                 pub fn new($($arg: $arg_ty),*) -> Self {
-                    let ($($request,)*) = ($($crate::rpc::Setting::new(Names::$request, $default)
+                    let defaults = Self::defaults();
+                    let (Outputs { $($output,)* }, views) =
+                        Self::staged(&defaults).expect("a group's defaults plan");
+                    $($crate::plan!(@share $kind $target, $output);)*
+                    #[allow(clippy::unused_unit)]
+                    let ($($view,)*) = views().expect("a group's defaults plan");
+                    let ($($request,)*) = ($($crate::rpc::Setting::new(Names::$request, defaults.$request)
                         .described(&const {
                             $crate::plan!(@facts [
                                 $crate::rpc::Facts::new($crate::rpc::Role::Request)
@@ -847,14 +984,10 @@ macro_rules! plan {
                             ] $($request_fact)*)
                         })
                         $(.$flag())*,)*);
-                    #[allow(unused_variables)]
-                    let plan = Self::plan(&Requests { $($request: $request.get(),)* })
-                        .expect("a group's defaults plan");
-                    $($crate::plan!(@share $kind $target, plan.$output);)*
                     Self {
                         $($arg,)*
                         $($request,)*
-                        $($view: $crate::rpc::Setting::new(Names::$view, plan.$view)
+                        $($view: $crate::rpc::Setting::new(Names::$view, $view)
                             .read_only()
                             .described(&const {
                                 $crate::plan!(@facts [$crate::plan!(@written [
@@ -869,7 +1002,7 @@ macro_rules! plan {
                             .described(&const {
                                 $crate::rpc::Facts::new($crate::rpc::Role::Reason).group(&GROUP)
                             }),)?
-                        $($output: plan.$output,)*
+                        $($output,)*
                     }
                 }
 
@@ -902,8 +1035,21 @@ macro_rules! plan {
                 }
 
                 /// What `requests` run, or the constraint they break.
-                #[allow(unused_mut, unused_assignments, unused_variables)]
                 pub fn plan(requests: &Requests) -> Result<Plan, $crate::device::Refusal> {
+                    let (Outputs { $($output,)* }, views) = Self::staged(requests)?;
+                    #[allow(clippy::unused_unit)]
+                    let ($($view,)*) = views()?;
+                    Ok(Plan { $($view,)* $($output,)* })
+                }
+
+                /// The plan's outputs, and its views once the shares they read are kept.
+                #[allow(unused_mut, unused_assignments, unused_variables, clippy::type_complexity)]
+                fn staged(
+                    requests: &Requests,
+                ) -> Result<
+                    (Outputs, impl FnOnce() -> Result<($($view_ty,)*), $crate::device::Refusal>),
+                    $crate::device::Refusal,
+                > {
                     let Requests { $($request,)* } = *requests;
                     $(let $const: $const_ty = $crate::plan!(@scope $names [] $const_value);)*
                     let mut at = 0;
@@ -911,16 +1057,22 @@ macro_rules! plan {
                         Ok($crate::plan!(@scope $names [$($node_input)*] $node_value))
                     })?;
                     at += 1;)*
-                    $(let $view: $view_ty = $crate::declare::planned(PRIVILEGED[at], || {
-                        Ok($crate::plan!(@scope $names [$($view_input)*] $view_value))
-                    })?;
-                    at += 1;)*
                     $(let $output = $crate::plan!(
                         @scope $names [$($output_input)*] $($output_ty)* { $($output_input),* }
                     );)*
-                    Ok(Plan { $($view,)* $($output,)* })
+                    Ok((Outputs { $($output,)* }, move || {
+                        let mut at = at;
+                        $(let $shown = $shown_share.get();)*
+                        $(let $view: $view_ty = $crate::declare::planned(PRIVILEGED[at], || {
+                            Ok($crate::plan!(@scope $names [$($view_input)*] $view_value))
+                        })?;
+                        at += 1;)*
+                        Ok(($($view,)*))
+                    }))
                 }
             }
+
+            $($crate::plan!(@kept $cell $vis $name $prefix $output [$($output_ty)*] $($kept)?);)*
 
             $crate::plan!(@default $name $bound);
 
@@ -932,6 +1084,8 @@ macro_rules! plan {
                     let Requests { $($request,)* } = self.requests();
                     $(#[allow(unused_variables)]
                     let $const: $const_ty = $crate::plan!(@scope $names [] $const_value);)*
+                    $(#[allow(unused_variables)]
+                    let $shown = $shown_share.get();)*
                     $(visit($crate::device::Entry::Setting(
                         &mut $crate::device::Limited::new(&mut self.$request, limits.$request),
                     ));)*
@@ -1000,12 +1154,21 @@ macro_rules! plan {
         };
     };
     (
+        cell $($cell:ident)::+;
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident $(($($arg:ident: $arg_ty:ty),* $(,)?))?
+            as $prefix:literal $policy:ident { $($body:tt)* }
+    ) => {
+        $crate::plan!(@policy $policy [[$(#[$meta])*] $vis $name $prefix [$($cell)::+]
+            [$($([$arg $arg_ty])*)?] [$($($arg)*)?]] $($body)*);
+    };
+    (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident $(($($arg:ident: $arg_ty:ty),* $(,)?))?
             as $prefix:literal $policy:ident { $($body:tt)* }
     ) => {
         $crate::plan!(@policy $policy
-            [[$(#[$meta])*] $vis $name $prefix [$($([$arg $arg_ty])*)?] [$($($arg)*)?]] $($body)*);
+            [[$(#[$meta])*] $vis $name $prefix [] [$($([$arg $arg_ty])*)?] [$($($arg)*)?]] $($body)*);
     };
 }
 

@@ -39,6 +39,36 @@ fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
     })
 }
 
+thread_local! {
+    /// What each share's cell last kept on this thread, by its address.
+    static KEPT: RefCell<HashMap<usize, Box<dyn Any>>> = RefCell::new(HashMap::new());
+}
+
+/// A share's cell, its own on each thread, which forgets what it kept for each device served.
+pub struct Latest<T>(T);
+
+impl<T: Copy + 'static> Latest<T> {
+    /// `initial` until a share keeps a value.
+    pub const fn new(initial: T) -> Self {
+        Self(initial)
+    }
+
+    /// What this thread last kept.
+    pub fn get(&self) -> T {
+        KEPT.with_borrow(|kept| {
+            kept.get(&(self as *const Self as usize))
+                .and_then(|value| value.downcast_ref().copied())
+        })
+        .unwrap_or(self.0)
+    }
+}
+
+impl<T: Copy + Sync + 'static> crate::rpc::Publish<T> for Latest<T> {
+    fn publish(&self, value: T) {
+        KEPT.with_borrow_mut(|kept| kept.insert(self as *const Self as usize, Box::new(value)));
+    }
+}
+
 /// A task that counts, on this thread, each time it is handed a plan.
 struct Handed;
 
@@ -110,10 +140,11 @@ crate::plan! {
             .filter(|&kept| kept > 0)
             .ok_or("the parts and margins exceed the total")?;
         blocks (rest; unit) = rest / unit;
+        share (first, total) = first as f32 / total as f32;
 
         /// The first part as a share of the total; a write moves the first part.
-        view share as "first.share": f32 (first, total) = first as f32 / total as f32,
-            put first (total) = |share| (share * total as f32).round() as u32;
+        view fraction as "first.share": f32 (share) = share,
+            put first (total) = |fraction| (fraction * total as f32).round() as u32;
         /// What the parts leave.
         view left as "rest": u32 ["ms"] (rest) = rest;
 
@@ -152,27 +183,28 @@ pub struct Drawn {
 }
 
 crate::plan! {
+    cell Latest;
     /// A total, shared with the group that draws a part from it.
     pub struct Pool as "pool" hold {
         /// The whole.
         request total: u32 = 10, 1..=100;
         /// The total, as the other group reads it.
-        share pooled: Pooled (total) => cell::<Pooled>();
+        share pooled: Pooled (total);
     }
 }
 
 crate::plan! {
+    cell Latest;
     /// A part drawn from the total [`Pool`] shares.
     pub struct Draw as "draw" hold {
-        const pooled as "pool.pooled": Pooled =
-            cell::<Pooled>().lock().unwrap().unwrap_or(Pooled { total: 10 });
+        const pooled = Pool::pooled;
         /// The part.
         request part: u32 = 4;
         room (part; pooled) = pooled.total.checked_sub(part).ok_or("the part exceeds the pool")?;
         /// What the part leaves.
         view left as "room": u32 (room) = room;
         /// What the part leaves, for the group that reads it.
-        share drawn: Drawn (room) => cell::<Drawn>();
+        share drawn: Drawn (room);
     }
 }
 
@@ -209,6 +241,7 @@ crate::plan! {
 
 /// A device serving the group `new` makes, unlocked so the margins are reachable.
 fn serving<S: Group>(new: fn() -> S) -> Harness<S> {
+    KEPT.with_borrow_mut(HashMap::clear);
     let mut device = harnessed(opened(identity(), table(new()), new(), PASSWORD));
     device.ask("dev.priv", PASSWORD.as_bytes());
     device
@@ -243,7 +276,7 @@ fn the_default_budget_plans_its_parts_and_what_they_leave() {
             total: 100
         }
     );
-    assert_eq!((plan.share, plan.left), (0.2, 42));
+    assert_eq!((plan.fraction, plan.left), (0.2, 42));
 }
 
 #[test]
@@ -483,7 +516,7 @@ fn a_budget_describes_its_facts_and_the_edges_its_inputs_make() {
             from(&["total", "first"], "budget.first.share"),
             from(&parts, "budget.rest"),
             from(&parts, "budget.split"),
-            from(&["total", "first.share"], "budget.tracked"),
+            from(&["total", "first"], "budget.tracked"),
         ]
         .concat()
     );
@@ -706,28 +739,28 @@ fn names(announced: Vec<(String, Vec<u8>)>) -> Vec<String> {
 }
 
 crate::plan! {
+    cell Latest;
     /// A group that plans on what [`Echo`] shares and shares it plus a step.
     pub struct Call as "call" hold {
-        const relayed as "echo.relayed": Relayed =
-            cell::<Relayed>().lock().unwrap().unwrap_or(Relayed { scaled: 0 });
+        const relayed = Echo::relayed;
         /// What it adds.
         request step: u32 = 1;
         total (step; relayed) = relayed.scaled + step;
         /// The echo plus the step, for the echo.
-        share level: Level (total) => cell::<Level>();
+        share level: Level (total);
     }
 }
 
 crate::plan! {
+    cell Latest;
     /// A group that plans on what [`Call`] shares and shares it back.
     pub struct Echo as "echo" hold {
-        const level as "call.level": Level =
-            cell::<Level>().lock().unwrap().unwrap_or(Level { total: 0 });
+        const level = Call::level;
         scaled (; level) = level.total;
         /// The call's level.
         view echoed as "level": u32 (scaled) = scaled;
         /// The call's level, for the call.
-        share relayed: Relayed (scaled) => cell::<Relayed>();
+        share relayed: Relayed (scaled);
     }
 }
 
@@ -745,6 +778,68 @@ crate::settings! {
 #[should_panic(expected = "cycle")]
 fn groups_that_share_into_each_other_never_settle() {
     serving(Cycle::new);
+}
+
+crate::plan! {
+    cell Latest;
+    /// A group that shares what it asks and shows what [`Grant`] plans on it.
+    pub struct Want as "want" hold {
+        view const level = Grant::level;
+        /// What it asks.
+        request scaled: u32 = 2;
+        /// What it was given.
+        view given: u32 (level) = level.total;
+        /// What it asks, for the grant.
+        share relayed: Relayed (scaled);
+    }
+}
+
+crate::plan! {
+    cell Latest;
+    /// A second group that shares what it asks and shows what [`Grant`] plans on it.
+    pub struct Also as "also" hold {
+        view const level = Grant::level;
+        /// What it asks.
+        request scaled: u32 = 2;
+        /// What it was given.
+        view given: u32 (level) = level.total;
+        /// What it asks, for the grant.
+        share relayed: Relayed (scaled);
+    }
+}
+
+crate::plan! {
+    cell Latest;
+    /// A group that plans on what [`Want`] and [`Also`] share and shares what it gives.
+    pub struct Grant as "grant" hold {
+        const relayed = Want::relayed;
+        const also = Also::relayed;
+        /// What it adds.
+        request step: u32 = 1;
+        total (step; relayed, also) = relayed.scaled + also.scaled + step;
+        /// What it gives.
+        share level: Level (total);
+    }
+}
+
+crate::settings! {
+    /// Two groups shown what the one after them plans on their shares.
+    pub struct Granted {
+        /// The one that asks.
+        want: Want = Want::new(),
+        /// The other that asks.
+        also: Also = Also::new(),
+        /// The one that gives.
+        grant: Grant = Grant::new(),
+    }
+}
+
+#[test]
+fn a_view_shows_what_another_group_plans_on_its_own_groups_share() {
+    let mut device = serving(Granted::new);
+    assert_eq!(read(&mut device, "want.given"), 5u32.to_le_bytes());
+    wrote(&mut device, "want.scaled", &5u32.to_le_bytes());
+    assert_eq!(read(&mut device, "also.given"), 8u32.to_le_bytes());
 }
 
 crate::timeline! {
@@ -772,20 +867,20 @@ pub struct Tail {
 }
 
 crate::plan! {
+    cell Latest;
     /// The length of a shot's rest, for the group that times it.
     pub struct Tailed as "tail" hold {
         /// The rest's length, in clocks.
         request rest as "length": Clocks = Clocks(5);
         /// The length, as the shot reads it.
-        share tail: Tail (rest) => cell::<Tail>();
+        share tail: Tail (rest);
     }
 }
 
 crate::plan! {
     /// A shot each period: two segments a host sizes, inside a rest [`Tailed`] sizes.
     pub struct Timed as "shot" hold {
-        const tail as "tail.tail": Tail =
-            cell::<Tail>().lock().unwrap().unwrap_or(Tail { rest: Clocks(0) });
+        const tail = Tailed::tail;
         /// Shots per second.
         request rate: u32 ["Hz"] = 1000, 1..=20000;
         /// The first segment's length, in clocks.

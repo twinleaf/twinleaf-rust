@@ -3,13 +3,14 @@
 
 use core::fmt::Debug;
 use core::marker::PhantomData;
+use std::collections::HashMap;
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use twinleaf_proto::rpc::RpcError;
 
-use super::{cell, taken, Draw, Drawn, Pool, Pooled};
+use super::{cell, taken, Draw, Drawn, Pool, Pooled, KEPT};
 use crate::declare::Planned;
 use crate::device::tests::{harnessed, identity, opened, table, Harness, Heard, BOOT, PASSWORD};
 use crate::device::{Entry, Group, Reason, Refusal};
@@ -52,8 +53,7 @@ crate::plan! {
     /// A part and a privileged margin a task moves inside a stored total a privileged lock owns,
     /// leaving at most what [`Draw`] leaves.
     pub struct Guarded as "guarded" hold {
-        const drawn as "draw.drawn": Drawn =
-            cell::<Drawn>().lock().unwrap().unwrap_or(Drawn { room: 6 });
+        const drawn = Draw::drawn;
         /// Whether a task holds the total, for developers.
         request lock: bool = false, privileged;
         /// The whole.
@@ -681,12 +681,8 @@ struct World<B: Table> {
 impl<B: Table> World<B> {
     /// A bench at its defaults, locked, on cells no earlier bench left anything in.
     fn new() -> Self {
-        let _ = (
-            taken::<Pooled>(),
-            taken::<Drawn>(),
-            taken::<u32>(),
-            taken::<u16>(),
-        );
+        KEPT.with_borrow_mut(HashMap::clear);
+        let _ = (taken::<u32>(), taken::<u16>());
         let _ = (handed::<Guard>(), handed::<Nudge>());
         let mut device = harnessed(opened(
             identity(),
