@@ -2,7 +2,7 @@
 
 use core::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::vec::Vec;
@@ -15,12 +15,16 @@ use twinleaf_proto::description::{Description, End, Range, Relation, Target};
 use super::Counted;
 use crate::device::tests::{described, harnessed, id_of, identity, opened, table};
 use crate::device::tests::{Harness, BOOT, PASSWORD};
-use crate::device::{Entries, Group, Input, Reason, AUTOSAVE_INTERVAL, PRIVILEGED};
+use crate::device::{Entries, Group, Input, Reason, PRIVILEGED};
 use crate::rpc::{Persisted, Role, Setting};
 use crate::storage::conf;
 use crate::timeline::clock::{self, Clocks};
 use twinleaf_proto::log::LogMessage;
 use twinleaf_proto::packet::PacketType;
+
+mod commits;
+
+use commits::Guarded;
 
 /// This thread's cell of `T`, which a test running beside it never sees.
 fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
@@ -163,14 +167,14 @@ crate::plan! {
     /// A part drawn from the total [`Pool`] shares.
     pub struct Draw as "draw" hold {
         const pooled as "pool.pooled": Pooled =
-            cell::<Pooled>().lock().unwrap().unwrap_or(Pooled { total: 0 });
+            cell::<Pooled>().lock().unwrap().unwrap_or(Pooled { total: 10 });
         /// The part.
         request part: u32 = 4;
         room (part; pooled) = pooled.total.checked_sub(part).ok_or("the part exceeds the pool")?;
         /// What the part leaves.
         view left as "room": u32 (room) = room;
-        /// What the part's task runs.
-        output drawn: Drawn (room) => cell::<Drawn>();
+        /// What the part leaves, for the group that reads it.
+        share drawn: Drawn (room) => cell::<Drawn>();
     }
 }
 
@@ -184,29 +188,11 @@ crate::settings! {
     }
 }
 
-/// What [`Moved`]'s task runs.
+/// What [`Held`]'s task runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shifted {
     /// What the part leaves.
     room: u32,
-}
-
-crate::plan! {
-    /// A part a task moves, inside its total.
-    pub struct Moved as "moved" hold {
-        /// The whole.
-        request total: u32 = 10;
-        /// The part.
-        request part: u32 = 4, 0..=8;
-        input cell::<u32>() => part;
-        room (total, part) = total.checked_sub(part).ok_or("the part exceeds the total")?;
-        /// What the part leaves.
-        view left as "room": u32 (room) = room;
-        /// What the part's task runs.
-        output shifted: Shifted (room) => cell::<Shifted>();
-        /// The same, to a task that counts it.
-        output handed: Shifted (room) => &Handed;
-    }
 }
 
 crate::plan! {
@@ -221,72 +207,6 @@ crate::plan! {
         /// What the part's task runs.
         output shifted: Shifted (room) => runs;
     }
-}
-
-/// What [`Nudged`]'s task runs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Nudge {
-    /// What the part leaves.
-    room: u16,
-}
-
-crate::plan! {
-    /// A stored part a task moves, refused when it exceeds its total.
-    pub struct Nudged as "nudged" refuse {
-        /// The whole.
-        request total: u16 = 10;
-        /// The part.
-        request part: u16 = 4, 0..=100, persistent;
-        input cell::<u16>() => part;
-        room (total, part) = total.checked_sub(part).ok_or("the part exceeds the total")?;
-        /// What the part leaves.
-        view left as "room": u16 (room) = room;
-        /// What the part's task runs.
-        output handed: Nudge (room) => &Handed;
-    }
-}
-
-crate::plan! {
-    /// A privileged margin a task moves, inside a public total.
-    pub struct Guarded as "guarded" hold {
-        /// The whole.
-        request total: u32 = 10;
-        /// What is held back, for developers.
-        request margin: u32 = 2, 0..=8, privileged;
-        input cell::<u32>() => margin;
-        room (total, margin) = total.checked_sub(margin).ok_or("guarded.margin exceeds the total")?;
-        /// The margin in halves; a write moves it.
-        view half as "margin.half": u32 (margin) = margin / 2, put margin () = |half| half * 2;
-        /// What the margin leaves, as its task runs it.
-        output drawn: Drawn (room) => cell::<Drawn>();
-    }
-}
-
-crate::plan! {
-    /// A privileged margin inside a public total, refused when it does not fit through a node
-    /// named as the total, and a privileged lock that holds the total.
-    pub struct Fenced as "fenced" refuse {
-        /// Whether a task holds the total, for developers.
-        request lock: bool = false, privileged;
-        /// The whole.
-        request total: u32 [owned by "fenced.lock"] = 10;
-        /// What is held back, for developers.
-        request margin: u32 = 2, privileged;
-        total (total, margin) = total.checked_sub(margin).ok_or("fenced.margin exceeds the total")?;
-        room (total) = total;
-        /// What the margin leaves, as its task runs it.
-        output drawn: Drawn (room) => cell::<Drawn>();
-    }
-}
-
-/// A device serving [`Guarded`], locked.
-fn guarded() -> Harness<Guarded> {
-    harnessed(opened(
-        identity(),
-        table(Guarded::new()),
-        Guarded::new(),
-        PASSWORD,
-    ))
 }
 
 /// A device serving the group `new` makes, unlocked so the margins are reachable.
@@ -350,45 +270,6 @@ fn a_budget_lists_its_requests_views_and_conflict_and_counts_them() {
 }
 
 #[test]
-fn an_infeasible_budget_is_held_and_reported_while_the_last_plan_runs() {
-    let mut device = serving(Budget::new);
-    device.ask("budget.total", &200u32.to_le_bytes());
-    assert_eq!(taken::<Split>().unwrap().rest, 200 - 53 - 5);
-
-    let held = device.ask("budget.second", &190u32.to_le_bytes());
-    assert_eq!(held.value(), 190u32.to_le_bytes());
-    assert_eq!(
-        held.announced(),
-        [
-            ("budget.second".to_owned(), 190u32.to_le_bytes().to_vec()),
-            (
-                "budget.conflict".to_owned(),
-                b"the parts and margins exceed the total".to_vec()
-            ),
-        ]
-    );
-    assert_eq!(read(&mut device, "budget.second"), 190u32.to_le_bytes());
-    assert_eq!(read(&mut device, "budget.rest"), 142u32.to_le_bytes());
-    assert_eq!(taken::<Split>(), None, "nothing is handed to the task");
-    let mut requests = Budget::new().requests();
-    (requests.total, requests.second) = (200, 190);
-    assert_eq!(
-        Budget::plan(&requests).unwrap_err().why,
-        "the parts and margins exceed the total".into()
-    );
-
-    assert_eq!(
-        wrote(&mut device, "budget.second", &100u32.to_le_bytes()),
-        [
-            ("budget.second".to_owned(), 100u32.to_le_bytes().to_vec()),
-            ("budget.rest".to_owned(), 72u32.to_le_bytes().to_vec()),
-            ("budget.conflict".to_owned(), Vec::new()),
-        ]
-    );
-    assert_eq!(taken::<Split>().unwrap().parts, 20 + 100 + 3);
-}
-
-#[test]
 fn a_share_write_moves_the_first_part_at_the_current_total() {
     let mut device = serving(Budget::new);
     let written = device.ask("budget.first.share", &0.5f32.to_le_bytes());
@@ -410,65 +291,6 @@ fn a_restored_budget_that_plans_nothing_is_back_at_its_defaults() {
     assert_eq!(read(&mut device, "budget.second"), 30u32.to_le_bytes());
     assert_eq!(read(&mut device, "budget.conflict"), b"");
     assert_eq!(taken::<Split>().unwrap().rest, 42);
-}
-
-#[test]
-fn a_group_plans_on_what_an_earlier_one_shares_in_the_same_write() {
-    let mut device = serving(Pair::new);
-    taken::<Drawn>();
-    device.ask("pool.total", &20u32.to_le_bytes());
-    assert_eq!(taken::<Drawn>(), Some(Drawn { room: 16 }));
-    assert_eq!(read(&mut device, "draw.room"), 16u32.to_le_bytes());
-
-    let held = device.ask("pool.total", &3u32.to_le_bytes());
-    assert_eq!(held.value(), 3u32.to_le_bytes());
-    assert_eq!(
-        taken::<Drawn>(),
-        None,
-        "the part's task keeps its last plan"
-    );
-    assert_eq!(
-        read(&mut device, "draw.conflict"),
-        b"the part exceeds the pool"
-    );
-    assert_eq!(read(&mut device, "draw.room"), 16u32.to_le_bytes());
-}
-
-#[test]
-fn a_refusing_plan_takes_back_the_write_that_breaks_it() {
-    let mut device = serving(Capped::new);
-    assert_eq!(
-        device.ask("capped.part", &12u32.to_le_bytes()).error(),
-        RpcError::Range
-    );
-    assert_eq!(read(&mut device, "capped.part"), 4u32.to_le_bytes());
-    assert_eq!(read(&mut device, "capped.room"), 6u32.to_le_bytes());
-}
-
-#[test]
-fn a_request_a_task_moves_is_announced_and_its_plan_published() {
-    let mut device = serving(Moved::new);
-    taken::<Shifted>();
-    cell::<u32>().lock().unwrap().replace(3);
-    let read_back = device.ask("moved.room", &[]);
-    assert_eq!(read_back.value(), 7u32.to_le_bytes());
-    assert_eq!(
-        read_back.announced(),
-        [
-            ("moved.part".to_owned(), 3u32.to_le_bytes().to_vec()),
-            ("moved.room".to_owned(), 7u32.to_le_bytes().to_vec()),
-        ]
-    );
-    assert_eq!(taken::<Shifted>(), Some(Shifted { room: 7 }));
-    assert_eq!(HANDED.get(), 1, "the commit publishes once");
-    cell::<u32>().lock().unwrap().replace(9);
-    assert_eq!(read(&mut device, "moved.part"), 3u32.to_le_bytes());
-    assert_eq!(
-        taken::<Shifted>(),
-        None,
-        "a value the request refuses moves nothing"
-    );
-    assert_eq!(HANDED.get(), 1);
 }
 
 /// Of two devices of one plan, the one whose cell a task signals moves and is handed its plan,
@@ -582,127 +404,6 @@ fn logs<S: Group>(device: &mut Harness<S>) -> Vec<Vec<u8>> {
         .collect();
     device.lanes.events = Default::default();
     logged
-}
-
-#[test]
-fn a_task_input_a_refusing_rule_breaks_is_taken_back_and_logged_once() {
-    let mut device = serving(Nudged::new);
-    logs(&mut device);
-    let handed = HANDED.get();
-    cell::<u16>().lock().unwrap().replace(12);
-    let read_back = device.ask("nudged.part", &[]);
-    assert_eq!(read_back.value(), 4u16.to_le_bytes());
-    assert_eq!(read_back.announced(), []);
-    assert_eq!(read(&mut device, "nudged.room"), 6u16.to_le_bytes());
-    assert_eq!(logs(&mut device), [b"the part exceeds the total".to_vec()]);
-    assert_eq!(HANDED.get(), handed, "nothing is published");
-}
-
-#[test]
-fn a_stored_request_a_task_moves_owes_the_save_a_write_of_it_does() {
-    let saves = |moved: fn(&mut Harness<Nudged>)| {
-        let mut device = serving(Nudged::new);
-        moved(&mut device);
-        let early = device.tick(BOOT + AUTOSAVE_INTERVAL - 1);
-        (early, device.tick(BOOT + AUTOSAVE_INTERVAL))
-    };
-    let by_task = saves(|device| {
-        cell::<u16>().lock().unwrap().replace(6);
-        device.ask("nudged.room", &[]);
-    });
-    let by_host = saves(|device| {
-        device.ask("nudged.part", &6u16.to_le_bytes());
-    });
-    assert!(by_task.1.is_some(), "the task's move is saved");
-    assert_eq!(by_task, by_host);
-}
-
-#[test]
-fn a_task_input_a_holding_plan_cannot_run_is_kept_and_held_once() {
-    let mut device = serving(Moved::new);
-    device.ask("moved.total", &6u32.to_le_bytes());
-    taken::<Shifted>();
-    let handed = HANDED.get();
-    cell::<u32>().lock().unwrap().replace(8);
-    let read_back = device.ask("moved.part", &[]);
-    assert_eq!(read_back.value(), 8u32.to_le_bytes());
-    assert_eq!(
-        read_back.announced(),
-        [
-            ("moved.part".to_owned(), 8u32.to_le_bytes().to_vec()),
-            (
-                "moved.conflict".to_owned(),
-                b"the part exceeds the total".to_vec()
-            ),
-        ]
-    );
-    assert_eq!(read(&mut device, "moved.room"), 2u32.to_le_bytes());
-    assert_eq!(taken::<Shifted>(), None, "the task keeps its last plan");
-    assert_eq!(HANDED.get(), handed);
-    assert_eq!(logs(&mut device), Vec::<Vec<u8>>::new());
-}
-
-crate::plan! {
-    /// A ratio of two requests, no number when both are zero.
-    pub struct Ratio as "ratio" hold {
-        /// The numerator.
-        request num: u32 = 1;
-        /// The denominator.
-        request den: u32 = 1;
-        /// Their ratio.
-        view ratio as "value": f32 (num, den) = num as f32 / den as f32;
-    }
-}
-
-#[test]
-fn a_view_that_is_no_number_settles_and_is_announced_once() {
-    let mut device = serving(Ratio::new);
-    device.ask("ratio.num", &0u32.to_le_bytes());
-    let announced = names(wrote(&mut device, "ratio.den", &0u32.to_le_bytes()));
-    assert_eq!(announced, ["ratio.den", "ratio.value"]);
-    let value = read(&mut device, "ratio.value");
-    assert!(f32::from_le_bytes(value.try_into().unwrap()).is_nan());
-}
-
-proptest! {
-    /// The same last writes in any order leave the same requests and conflict, and the same
-    /// views and split whenever those requests plan.
-    #[test]
-    fn a_budget_depends_only_on_its_last_requests(
-        total in 10u32..=1000,
-        first in 0u32..=200,
-        second in 0u32..=200,
-        head in 0u32..=20,
-        tail in 0u32..=20,
-        order in Just([0, 1, 2, 3, 4]).prop_shuffle(),
-    ) {
-        let writes = [
-            ("budget.total", total),
-            ("budget.first", first),
-            ("budget.second", second),
-            ("budget.head", head),
-            ("budget.tail", tail),
-        ];
-        let mut requests = Budget::new().requests();
-        (requests.total, requests.first, requests.second) = (total, first, second);
-        (requests.head, requests.tail) = (head, tail);
-        let planned = Budget::plan(&requests);
-        let mut device = serving(Budget::new);
-        taken::<Split>();
-        order.iter().for_each(|&at| {
-            device.ask(writes[at].0, &writes[at].1.to_le_bytes());
-        });
-        let read_back: Vec<Vec<u8>> = writes.iter().map(|(name, _)| read(&mut device, name)).collect();
-        prop_assert_eq!(read_back, writes.map(|(_, value)| value.to_le_bytes().to_vec()));
-        let conflict = read(&mut device, "budget.conflict");
-        let why = planned.map_or_else(|refusal| refusal.why, |_| Reason::NONE);
-        prop_assert_eq!(conflict, why.pieces().collect::<String>().into_bytes());
-        if let Ok(plan) = planned {
-            prop_assert_eq!(read(&mut device, "budget.first.share"), plan.share.to_le_bytes());
-            prop_assert_eq!(read(&mut device, "budget.rest"), plan.left.to_le_bytes());
-            prop_assert_eq!(taken::<Split>(), Some(plan.split));
-        }
-    }
 }
 
 crate::plan! {
@@ -860,31 +561,6 @@ fn a_request_describes_its_marks_names_and_relations() {
     );
 }
 
-/// While its owner is true a host's write to the level is refused naming the owner and a read
-/// gives what the task last moved it to; once the owner is false a host's write stands.
-#[test]
-fn a_request_its_owner_holds_refuses_a_host_write() {
-    let mut device = serving(Limits::new);
-    device.ask("limits.level", &5u32.to_le_bytes());
-    assert_eq!(read(&mut device, "limits.level"), 5u32.to_le_bytes());
-
-    device.ask("limits.enable", &[1]);
-    cell::<u32>().lock().unwrap().replace(7);
-    let refused = device.ask("limits.level", &3u32.to_le_bytes());
-    assert_eq!(
-        (refused.error(), refused.why()),
-        (RpcError::ReadOnly, b"limits.enable".to_vec())
-    );
-    assert_eq!(read(&mut device, "limits.level"), 7u32.to_le_bytes());
-
-    device.ask("limits.enable", &[0]);
-    assert_eq!(
-        device.ask("limits.level", &3u32.to_le_bytes()).value(),
-        3u32.to_le_bytes()
-    );
-    assert_eq!(read(&mut device, "limits.level"), 3u32.to_le_bytes());
-}
-
 /// `value` as `name` announces it.
 fn announced(name: &str, value: u32) -> (String, Vec<u8>) {
     (name.to_owned(), value.to_le_bytes().to_vec())
@@ -1022,216 +698,23 @@ fn a_write_through_a_view_holds_its_request_within_its_bounds() {
     );
 }
 
-/// What [`Source`] shares.
+/// What [`Call`] shares.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Level {
     /// The whole.
     total: u32,
 }
 
-/// What [`Relay`] shares, planned on [`Level`].
+/// What [`Echo`] shares, planned on [`Level`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Relayed {
     /// The level, scaled.
     scaled: u32,
 }
 
-/// What [`Sink`] runs, planned on [`Relayed`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Seen {
-    /// The relayed value as the sink sees it.
-    seen: u32,
-}
-
-/// What [`NearSink`] runs, planned on [`Level`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Near {
-    /// The level as the near sink sees it.
-    near: u32,
-}
-
-crate::plan! {
-    /// The head of a chain, which a host writes or a task moves.
-    pub struct Source as "source" hold {
-        /// The whole.
-        request total: u32 = 10, 1..=100;
-        input cell::<u32>() => total;
-        /// The whole, for the next group.
-        share level: Level (total) => cell::<Level>();
-    }
-}
-
-crate::plan! {
-    /// A group no host writes that plans on [`Source`] and shares what it plans.
-    pub struct Relay as "relay" hold {
-        const level as "source.level": Level =
-            cell::<Level>().lock().unwrap().unwrap_or(Level { total: 0 });
-        /// The scale.
-        request gain: u32 = 2;
-        scaled (gain; level) = level.total * gain;
-        /// The scaled level.
-        view relayed as "scaled": u32 (scaled) = scaled;
-        /// The scaled level, for the next group.
-        share relayed_out: Relayed (scaled) => cell::<Relayed>();
-    }
-}
-
-crate::plan! {
-    /// The end of a chain, two groups from the host's write.
-    pub struct Sink as "sink" hold {
-        const relayed as "relay.relayed_out": Relayed =
-            cell::<Relayed>().lock().unwrap().unwrap_or(Relayed { scaled: 0 });
-        /// An offset.
-        request offset: u32 = 0;
-        seen (offset; relayed) = relayed.scaled + offset;
-        /// What the sink sees.
-        view seen_view as "seen": u32 (seen) = seen;
-        /// What the sink's task runs.
-        output seen_out: Seen (seen) => cell::<Seen>();
-    }
-}
-
-crate::plan! {
-    /// A group one hop from the host's write.
-    pub struct NearSink as "near" hold {
-        const level as "source.level": Level =
-            cell::<Level>().lock().unwrap().unwrap_or(Level { total: 0 });
-        /// An offset.
-        request offset: u32 = 0;
-        near (offset; level) = level.total + offset;
-        /// What the near sink sees.
-        view near_view as "seen": u32 (near) = near;
-        /// What its task runs.
-        output near_out: Near (near) => cell::<Near>();
-    }
-}
-
-crate::settings! {
-    /// A chain in the order its shares flow.
-    pub struct Ordered {
-        /// The head.
-        source: Source = Source::new(),
-        /// The middle.
-        relay: Relay = Relay::new(),
-        /// The end.
-        sink: Sink = Sink::new(),
-    }
-}
-
-crate::settings! {
-    /// A group listed before the one whose share it reads.
-    pub struct NearFirst {
-        /// The reader.
-        near: NearSink = NearSink::new(),
-        /// The head.
-        source: Source = Source::new(),
-    }
-}
-
-crate::settings! {
-    /// A chain listed against the order its shares flow.
-    pub struct Reversed {
-        /// The end.
-        sink: Sink = Sink::new(),
-        /// The middle.
-        relay: Relay = Relay::new(),
-        /// The head.
-        source: Source = Source::new(),
-    }
-}
-
 /// The names `sent` announced.
 fn names(announced: Vec<(String, Vec<u8>)>) -> Vec<String> {
     announced.into_iter().map(|(name, _)| name).collect()
-}
-
-#[test]
-fn a_write_settles_a_chain_listed_in_the_order_it_shares() {
-    let mut device = serving(Ordered::new);
-    taken::<Seen>();
-    let announced = names(wrote(&mut device, "source.total", &20u32.to_le_bytes()));
-    assert_eq!(announced, ["source.total", "relay.scaled", "sink.seen"]);
-    assert_eq!(taken::<Seen>(), Some(Seen { seen: 40 }));
-    assert_eq!(
-        names(device.ask("source.total", &[]).announced()),
-        Vec::<String>::new()
-    );
-}
-
-#[test]
-fn a_write_settles_a_group_listed_before_the_share_it_reads() {
-    let mut device = serving(NearFirst::new);
-    taken::<Near>();
-    let announced = names(wrote(&mut device, "source.total", &20u32.to_le_bytes()));
-    assert_eq!(
-        announced,
-        ["source.total", "near.seen"],
-        "the write announces its consequence"
-    );
-    assert_eq!(taken::<Near>(), Some(Near { near: 20 }));
-    let later = names(device.ask("source.total", &[]).announced());
-    assert_eq!(
-        later,
-        Vec::<String>::new(),
-        "a read with no write announces nothing"
-    );
-}
-
-#[test]
-fn a_write_settles_a_chain_listed_against_the_order_it_shares() {
-    let mut device = serving(Reversed::new);
-    taken::<Seen>();
-    let announced = names(wrote(&mut device, "source.total", &20u32.to_le_bytes()));
-    assert_eq!(announced, ["source.total", "relay.scaled", "sink.seen"]);
-    assert_eq!(
-        taken::<Seen>(),
-        Some(Seen { seen: 40 }),
-        "the task runs the plan the write made"
-    );
-    let later = names(device.ask("source.total", &[]).announced());
-    assert_eq!(
-        later,
-        Vec::<String>::new(),
-        "a read with no write announces nothing"
-    );
-}
-
-#[test]
-fn a_request_a_task_moves_settles_the_group_that_reads_its_share() {
-    let mut device = serving(NearFirst::new);
-    taken::<Near>();
-    cell::<u32>().lock().unwrap().replace(20);
-    let read_back = device.ask("near.seen", &[]);
-    assert_eq!(read_back.value(), 20u32.to_le_bytes());
-    assert_eq!(names(read_back.announced()), ["source.total", "near.seen"]);
-    assert_eq!(taken::<Near>(), Some(Near { near: 20 }));
-}
-
-proptest! {
-    /// The same writes leave the same views and output, each announcing the same entries,
-    /// whichever order the chain's groups are listed in.
-    #[test]
-    fn a_chain_settles_the_same_in_any_table_order(
-        total in 1u32..=100,
-        gain in 0u32..=5,
-        offset in 0u32..=50,
-    ) {
-        type Settled = (Vec<BTreeSet<String>>, Vec<Vec<u8>>, Option<Seen>);
-        fn settled<S: Group>(new: fn() -> S, writes: &[(&str, u32)]) -> Settled {
-            let mut device = serving(new);
-            taken::<Seen>();
-            let announced = writes
-                .iter()
-                .map(|&(name, value)| {
-                    names(wrote(&mut device, name, &value.to_le_bytes())).into_iter().collect()
-                })
-                .collect();
-            let views = ["relay.scaled", "sink.seen"].map(|name| read(&mut device, name));
-            (announced, views.to_vec(), taken::<Seen>())
-        }
-        let writes = [("source.total", total), ("relay.gain", gain), ("sink.offset", offset)];
-        prop_assert_eq!(settled(Ordered::new, &writes), settled(Reversed::new, &writes));
-    }
 }
 
 crate::plan! {
@@ -1344,16 +827,6 @@ crate::settings! {
     }
 }
 
-crate::settings! {
-    /// The shot listed before the rest's group it reads.
-    pub struct ShotFirst {
-        /// The shot.
-        shot: Timed = Timed::new(),
-        /// The rest's length.
-        tail: Tailed = Tailed::new(),
-    }
-}
-
 #[test]
 fn a_timeline_node_solves_its_shot_into_views_and_a_schedule() {
     let mut device = serving(TailFirst::new);
@@ -1410,28 +883,6 @@ fn an_infeasible_shot_is_held_on_the_clause_it_breaks_until_a_write_fixes_it() {
 }
 
 #[test]
-fn a_shared_length_settles_the_shot_in_the_same_write_in_either_table_order() {
-    fn settled<S: Group>(new: fn() -> S) -> (Vec<String>, Option<Planned>) {
-        cell::<Tail>().lock().unwrap().take();
-        let mut device = serving(new);
-        taken::<Planned>();
-        let announced = names(wrote(&mut device, "tail.length", &8u32.to_le_bytes()));
-        (announced, taken::<Planned>())
-    }
-    let (announced, planned) = settled(TailFirst::new);
-    assert_eq!(announced, ["tail.length", "shot.rest.start"]);
-    assert_eq!(
-        planned.map(|planned| planned.schedule.rest.start),
-        Some(Clocks(12))
-    );
-    let (reversed, replanned) = settled(ShotFirst::new);
-    assert_eq!(
-        (reversed.into_iter().collect::<BTreeSet<_>>(), replanned),
-        (announced.into_iter().collect(), planned)
-    );
-}
-
-#[test]
 fn a_reason_joins_its_names_once_each_and_marks_those_it_leaves_out() {
     let text = |reason: Reason| reason.pieces().collect::<String>();
     assert_eq!(text(Reason::NONE), "");
@@ -1449,118 +900,19 @@ fn a_reason_joins_its_names_once_each_and_marks_those_it_leaves_out() {
     );
 }
 
-/// A locked session hears none of what a task moves of a privileged request or its view, and
-/// an unlock announces their values once after its `rpc.hash`, ahead of its reply.
+/// A locked session's log of a restore that repairs a group whose rule reads a privileged request
+/// names nothing.
 #[test]
-fn a_locked_session_hears_a_privileged_request_a_task_moves_only_once_unlocked() {
-    let mut device = guarded();
-    cell::<u32>().lock().unwrap().replace(6);
-    assert_eq!(
-        wrote(&mut device, "guarded.total", &12u32.to_le_bytes()),
-        [("guarded.total".to_owned(), 12u32.to_le_bytes().to_vec())]
-    );
-    assert_eq!(taken::<Drawn>(), Some(Drawn { room: 6 }));
-
-    let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
-    assert_eq!(
-        unlocked.announced()[1..],
-        [
-            ("guarded.margin".to_owned(), 6u32.to_le_bytes().to_vec()),
-            (
-                "guarded.margin.half".to_owned(),
-                3u32.to_le_bytes().to_vec()
-            ),
-        ]
-    );
-    assert_eq!(unlocked.value(), b"", "the reply comes after");
-}
-
-/// A locked session's log of a task's value a privileged request refuses names nothing, and an
-/// unlocked one's names the request.
-#[test]
-fn a_locked_session_logs_a_privileged_refusal_without_its_name() {
-    let mut device = guarded();
-    logs(&mut device);
-    cell::<u32>().lock().unwrap().replace(9);
-    device.ask("guarded.total", &[]);
-    assert_eq!(logs(&mut device), [PRIVILEGED.as_bytes().to_vec()]);
-
-    device.ask("dev.priv", PASSWORD.as_bytes());
-    cell::<u32>().lock().unwrap().replace(9);
-    device.ask("guarded.total", &[]);
-    assert_eq!(logs(&mut device), [b"guarded.margin".to_vec()]);
-}
-
-/// A locked session reads a conflict, a refusal or a repair that depends on a privileged request
-/// as one naming nothing, and an unlock announces the conflict in full after its `rpc.hash`,
-/// ahead of its reply.
-#[test]
-fn a_locked_session_reads_a_privileged_conflict_without_its_names() {
-    let mut device = guarded();
-    let held = device.ask("guarded.total", &1u32.to_le_bytes());
-    assert_eq!(
-        held.announced()[1],
-        (
-            "guarded.conflict".to_owned(),
-            PRIVILEGED.as_bytes().to_vec()
-        )
-    );
-    assert_eq!(read(&mut device, "guarded.conflict"), PRIVILEGED.as_bytes());
-
-    let unlocked = device.ask("dev.priv", PASSWORD.as_bytes());
-    assert_eq!(
-        unlocked.announced()[1..],
-        [
-            ("guarded.margin".to_owned(), 2u32.to_le_bytes().to_vec()),
-            (
-                "guarded.margin.half".to_owned(),
-                1u32.to_le_bytes().to_vec()
-            ),
-            (
-                "guarded.conflict".to_owned(),
-                b"guarded.margin exceeds the total".to_vec()
-            ),
-        ]
-    );
-    assert_eq!(unlocked.value(), b"", "the reply comes after");
-    let locked = device.ask("dev.priv.lock", &[]);
-    assert_eq!(
-        locked.announced()[1..],
-        [(
-            "guarded.conflict".to_owned(),
-            PRIVILEGED.as_bytes().to_vec()
-        )]
-    );
-
+fn a_locked_session_logs_a_privileged_repair_without_its_names() {
+    let mut device = harnessed(opened(
+        identity(),
+        table(Guarded::new()),
+        Guarded::new(),
+        PASSWORD,
+    ));
     let mut image = Entries::new();
     let mut total = Setting::new("guarded.total", 1u32);
     conf::encode([&mut total as &mut dyn Persisted], &mut image).unwrap();
     device.drive(Input::Loaded(None, Ok(&image)), BOOT);
     assert_eq!(device.logged.pop().map(|(_, why)| why), Some(PRIVILEGED));
-
-    let mut fenced = harnessed(opened(
-        identity(),
-        table(Fenced::new()),
-        Fenced::new(),
-        PASSWORD,
-    ));
-    assert_eq!(
-        fenced.ask("fenced.total", &1u32.to_le_bytes()).why(),
-        PRIVILEGED.as_bytes()
-    );
-    fenced.ask("dev.priv", PASSWORD.as_bytes());
-    assert_eq!(
-        fenced.ask("fenced.total", &1u32.to_le_bytes()).why(),
-        b"fenced.margin exceeds the total"
-    );
-    fenced.ask("fenced.lock", &[1]);
-    assert_eq!(
-        fenced.ask("fenced.total", &5u32.to_le_bytes()).why(),
-        b"fenced.lock"
-    );
-    fenced.ask("dev.priv.lock", &[]);
-    assert_eq!(
-        fenced.ask("fenced.total", &5u32.to_le_bytes()).why(),
-        PRIVILEGED.as_bytes()
-    );
 }

@@ -2238,7 +2238,7 @@ pub(crate) mod tests {
         }
 
         /// What the last packet said, as a host reads it.
-        fn answer(&self) -> Result<&[u8], RpcError> {
+        pub(crate) fn answer(&self) -> Result<&[u8], RpcError> {
             let [.., reply] = &self.0[..] else {
                 panic!("nothing was answered");
             };
@@ -2905,19 +2905,6 @@ pub(crate) mod tests {
         assert_eq!(unlocked.value(), b"", "the reply comes after");
     }
 
-    /// An unlocked session writes a privileged setting as it writes any other.
-    #[test]
-    fn an_unlocked_session_writes_a_privileged_setting() {
-        let mut device = harness();
-        device.ask("dev.priv", PASSWORD.as_bytes());
-        let written = device.ask("board.secret", &12u32.to_le_bytes());
-        assert_eq!(written.value(), &12u32.to_le_bytes());
-        assert_eq!(
-            written.announced(),
-            [("board.secret".to_string(), 12u32.to_le_bytes().to_vec())]
-        );
-    }
-
     /// The password is written, never read back, and a write answers nothing.
     #[test]
     fn the_password_is_write_only() {
@@ -3405,78 +3392,6 @@ pub(crate) mod tests {
         assert_eq!(&names[STANDARD.len()..], BOARD_NAMES);
     }
 
-    #[test]
-    fn a_board_setting_reads_and_writes_its_own_state() {
-        let mut device = harness();
-        assert_eq!(device.ask("board.second", &[]).value(), &0u32.to_le_bytes());
-        assert_eq!(
-            device.ask("board.second", &42u32.to_le_bytes()).value(),
-            &42u32.to_le_bytes(),
-            "a write answers with the value it left"
-        );
-        assert_eq!(
-            device.ask("board.second", &[]).value(),
-            &42u32.to_le_bytes()
-        );
-        // The neighbouring entry is untouched, so dispatch reached the right one.
-        assert_eq!(device.ask("board.first", &[]).value(), &7u32.to_le_bytes());
-    }
-
-    /// A write reaches the host as the SETTING its own RPC replies, ahead of
-    /// that reply, and it is counted in `settings.version`.
-    #[test]
-    fn writing_a_setting_announces_it_to_the_port_that_asked_and_counts_it() {
-        let mut device = harness();
-        let version = |device: &mut Harness| {
-            u32::from_le_bytes(
-                device
-                    .ask("settings.version", &[])
-                    .value()
-                    .try_into()
-                    .unwrap(),
-            )
-        };
-        assert_eq!(version(&mut device), 0);
-
-        let answered = device.ask("board.second", &42u32.to_le_bytes());
-        let types: Vec<_> = answered
-            .views()
-            .iter()
-            .map(|view| view.header.ptype)
-            .collect();
-        assert_eq!(
-            types,
-            [PacketType::SETTING, PacketType::RPC_REP],
-            "an announcement, then the reply"
-        );
-        let answered_announced = answered.announced();
-        assert_eq!(
-            answered_announced,
-            [("board.second".to_owned(), 42u32.to_le_bytes().to_vec())]
-        );
-        assert_eq!(
-            Announcement::parse(answered.views()[0].payload)
-                .unwrap()
-                .seq,
-            Some(1),
-            "numbered with the count it makes"
-        );
-        assert_eq!(
-            device.lanes.events.announced(),
-            answered_announced,
-            "every port hears a write"
-        );
-        assert_eq!(version(&mut device), 1, "the write is counted");
-
-        // Repeating an accepted value is also quiet.
-        assert_eq!(device.ask("board.second", &42u32.to_le_bytes()).0.len(), 1);
-        assert_eq!(version(&mut device), 1);
-
-        // Reading it back neither announces nor counts.
-        assert_eq!(device.ask("board.second", &[]).0.len(), 1);
-        assert_eq!(version(&mut device), 1);
-    }
-
     /// Two control ports, as a board with a host USB port and a parent UART
     /// has: an announcement reaches both in one order, and the port that
     /// asked hears it before its reply.
@@ -3614,125 +3529,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// An action may move a whole group, so what it moved goes on the lane
-    /// every port drains rather than into one reply.
-    #[test]
-    fn an_action_announces_what_it_moved_where_every_port_sees_it() {
-        let mut device = harness();
-        device.ask("board.count", &21u32.to_le_bytes());
-        device.lanes.events = Sent::default();
-
-        let answered = device.ask("board.rewind", &[]);
-        let types: Vec<_> = answered
-            .views()
-            .iter()
-            .map(|view| view.header.ptype)
-            .collect();
-        assert_eq!(types, [PacketType::SETTING, PacketType::RPC_REP]);
-        assert!(answered.value().is_empty());
-        assert_eq!(
-            device.lanes.events.announced(),
-            [("board.count".to_owned(), 0u32.to_le_bytes().to_vec())]
-        );
-        assert_eq!(device.ask("board.count", &[]).value(), &0u32.to_le_bytes());
-    }
-
-    /// A write the group's rule refuses is taken back unannounced, and its
-    /// error reply carries the reason after the code.
-    #[test]
-    fn a_refused_write_is_taken_back_and_says_why() {
-        let mut device = harness();
-        let refused = device.ask("board.count", &101u32.to_le_bytes());
-        assert_eq!(refused.error(), RpcError::Range);
-        assert_eq!(refused.why(), b"board.count is at most 100");
-        assert_eq!(refused.announced(), []);
-        assert_eq!(device.device.settings().published.get(), 0);
-        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
-        assert_eq!(device.ask("board.count", &[]).value(), &5u32.to_le_bytes());
-    }
-
-    /// A write announces the cell, then the view it moved on the next version, then replies.
-    #[test]
-    fn a_write_announces_the_views_it_moved_ahead_of_the_reply() {
-        let mut device = Twice::harness();
-        let version = device.ask("settings.version", &[]).value().to_vec();
-        let answered = device.ask("board.count", &7u32.to_le_bytes());
-        let types: Vec<_> = answered
-            .views()
-            .iter()
-            .map(|view| view.header.ptype)
-            .collect();
-        assert_eq!(
-            types,
-            [
-                PacketType::SETTING,
-                PacketType::SETTING,
-                PacketType::RPC_REP
-            ]
-        );
-        assert_eq!(
-            answered.announced(),
-            [
-                ("board.count".to_owned(), 7u32.to_le_bytes().to_vec()),
-                ("board.twice".to_owned(), 14u32.to_le_bytes().to_vec()),
-            ]
-        );
-        assert_eq!(answered.value(), 7u32.to_le_bytes());
-        let after = u32::from_le_bytes(version.try_into().unwrap()) + 2;
-        assert_eq!(
-            device.ask("settings.version", &[]).value(),
-            after.to_le_bytes()
-        );
-    }
-
-    /// A view reads what refresh computed, and a write moves its request and
-    /// replies with the view the request now gives.
-    #[test]
-    fn a_view_write_moves_its_request_and_replies_with_the_view() {
-        let mut device = Twice::harness();
-        assert_eq!(device.ask("board.twice", &[]).value(), 10u32.to_le_bytes());
-        let answered = device.ask("board.twice", &41u32.to_le_bytes());
-        assert_eq!(
-            answered.announced(),
-            [
-                ("board.count".to_owned(), 20u32.to_le_bytes().to_vec()),
-                ("board.twice".to_owned(), 40u32.to_le_bytes().to_vec()),
-            ]
-        );
-        assert_eq!(answered.value(), 40u32.to_le_bytes());
-        let unchanged = device.ask("board.twice", &40u32.to_le_bytes());
-        assert_eq!(unchanged.announced(), []);
-        assert_eq!(unchanged.value(), 40u32.to_le_bytes());
-    }
-
-    /// A view write the group's rule or the request's own check refuses
-    /// leaves the request where it was and announces nothing.
-    #[test]
-    fn a_refused_view_write_changes_nothing() {
-        let mut device = Twice::harness();
-        for twice in [400u32, 2000] {
-            let refused = device.ask("board.twice", &twice.to_le_bytes());
-            assert_eq!(refused.error(), RpcError::Range, "{twice}");
-            assert_eq!(refused.announced(), [], "{twice}");
-        }
-        assert_eq!(device.ask("board.count", &[]).value(), 5u32.to_le_bytes());
-        assert_eq!(device.ask("board.twice", &[]).value(), 10u32.to_le_bytes());
-        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
-    }
-
-    /// An action announces what it moved, then the views that follow it.
-    #[test]
-    fn an_action_announces_the_views_it_moved() {
-        let mut device = Twice::harness();
-        assert_eq!(
-            device.ask("board.rewind", &[]).announced(),
-            [
-                ("board.count".to_owned(), 0u32.to_le_bytes().to_vec()),
-                ("board.twice".to_owned(), 0u32.to_le_bytes().to_vec()),
-            ]
-        );
-    }
-
     /// A view is listed read-write and announced, privileged as its request
     /// is, and never saved: its request is.
     #[test]
@@ -3770,102 +3566,6 @@ pub(crate) mod tests {
         ]
         .map(|name| device.ask(name, &[]).value().to_vec());
         (read.into(), device.device.settings().running.load(Relaxed))
-    }
-
-    /// A write the plan cannot run is kept and answered, announced with the conflict after it,
-    /// and the room and the task stay at the last plan that ran.
-    #[test]
-    fn a_held_write_is_kept_and_the_last_plan_keeps_running() {
-        let mut device = Budget::harness();
-        device.ask("budget.part", &3u32.to_le_bytes());
-        let held = device.ask("budget.part", &12u32.to_le_bytes());
-        assert_eq!(held.value(), 12u32.to_le_bytes());
-        assert_eq!(
-            held.announced(),
-            [
-                ("budget.part".to_owned(), 12u32.to_le_bytes().to_vec()),
-                (
-                    "budget.conflict".to_owned(),
-                    b"the part exceeds the total".to_vec()
-                ),
-            ]
-        );
-        assert_eq!(
-            budget(&mut device),
-            (
-                vec![
-                    10u32.to_le_bytes().to_vec(),
-                    12u32.to_le_bytes().to_vec(),
-                    7u32.to_le_bytes().to_vec(),
-                    b"the part exceeds the total".to_vec(),
-                ],
-                7
-            )
-        );
-    }
-
-    /// A write that lets held requests plan again applies them: the request, the room, then
-    /// the cleared conflict, on consecutive versions, ahead of the reply.
-    #[test]
-    fn a_write_that_clears_a_held_conflict_applies_its_plan() {
-        let mut device = Budget::harness();
-        device.ask("budget.part", &12u32.to_le_bytes());
-        let version = device.ask("settings.version", &[]).value().to_vec();
-        let cleared = device.ask("budget.total", &20u32.to_le_bytes());
-        assert_eq!(
-            cleared.announced(),
-            [
-                ("budget.total".to_owned(), 20u32.to_le_bytes().to_vec()),
-                ("budget.room".to_owned(), 8u32.to_le_bytes().to_vec()),
-                ("budget.conflict".to_owned(), Vec::new()),
-            ]
-        );
-        assert_eq!(cleared.value(), 20u32.to_le_bytes());
-        let after = u32::from_le_bytes(version.try_into().unwrap()) + 3;
-        assert_eq!(
-            device.ask("settings.version", &[]).value(),
-            after.to_le_bytes()
-        );
-        assert_eq!(device.device.settings().running.load(Relaxed), 8);
-    }
-
-    proptest::proptest! {
-        /// Whatever came before, the last total and part decide the conflict in either order,
-        /// and the room and what runs whenever they plan.
-        #[test]
-        fn a_held_outcome_depends_only_on_the_last_requests(
-            history in proptest::collection::vec((proptest::bool::ANY, 0u32..20), 0..8),
-            total in 0u32..20,
-            part in 0u32..20,
-            part_first in proptest::bool::ANY,
-        ) {
-            let last = [("budget.total", total), ("budget.part", part)];
-            let [first, second] = match part_first {
-                true => [last[1], last[0]],
-                false => last,
-            };
-            let mut device = Budget::harness();
-            history
-                .iter()
-                .map(|&(is_part, value)| (last[usize::from(is_part)].0, value))
-                .chain([first, second])
-                .for_each(|(name, value)| {
-                    device.ask(name, &value.to_le_bytes());
-                });
-            let mut fresh = Budget::harness();
-            last.iter().for_each(|(name, value)| {
-                fresh.ask(name, &value.to_le_bytes());
-            });
-            let (held, running) = budget(&mut device);
-            let (planned, ran) = budget(&mut fresh);
-            match part <= total {
-                true => proptest::prop_assert_eq!((held, running), (planned, ran)),
-                false => {
-                    proptest::prop_assert_eq!(&held[..2], &planned[..2]);
-                    proptest::prop_assert_eq!(&held[3], &planned[3]);
-                }
-            }
-        }
     }
 
     /// A restored pair the plan cannot run puts the group back at its defaults and says why.
