@@ -189,7 +189,7 @@ report! {
     /// The timer the shot counts in.
     pub(super) struct Timer as "timer" {
         /// Clocks it counts a second.
-        rate: u32 = clock_rate,
+        rate: u32 ["Hz"] = clock_rate,
     }
 }
 

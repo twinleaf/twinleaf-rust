@@ -930,7 +930,8 @@ macro_rules! plan {
 /// Declares a subsystem's state as read-only settings; see [the module](crate::declare).
 ///
 /// `as "prefix" [0, 1]` declares the fields once for each of those ports, `prefix0.field` first,
-/// each source a function of the port.
+/// each source a function of the port. A field's type may be followed by its facts, `[…]`, a unit
+/// such as `"Hz"` and `choice("first", …)`, as [`plan!`](crate::plan) writes them.
 ///
 /// `pub struct Name(cell: Type, …) as …` takes each `cell` in `new` and keeps it, a source its
 /// fields name, for a platform that runs several devices.
@@ -944,7 +945,7 @@ macro_rules! plan {
 ///         /// Whether a peer answers.
 ///         up: bool = |port| port == 1,
 ///         /// Its baud rate.
-///         rate: u32 = |port| 115_200 * (port as u32 + 1),
+///         rate: u32 ["Bd"] = |port| 115_200 * (port as u32 + 1),
 ///     }
 /// }
 ///
@@ -954,43 +955,47 @@ macro_rules! plan {
 /// ```
 #[macro_export]
 macro_rules! report {
-    (@setting $prefix:literal $field:ident, $value:expr) => {
-        $crate::report!(@named concat!($prefix, ".", stringify!($field)), $value)
+    (@setting $facts:tt $prefix:literal $field:ident, $value:expr) => {
+        $crate::report!(@named $facts concat!($prefix, ".", stringify!($field)), $value)
     };
-    (@setting $prefix:literal $field:ident $rpc:literal, $value:expr) => {
-        $crate::report!(@named concat!($prefix, ".", $rpc), $value)
+    (@setting $facts:tt $prefix:literal $field:ident $rpc:literal, $value:expr) => {
+        $crate::report!(@named $facts concat!($prefix, ".", $rpc), $value)
     };
-    (@setting $prefix:literal $port:literal $field:ident, $value:expr) => {
-        $crate::report!(@named concat!($prefix, $port, ".", stringify!($field)), $value)
+    (@setting $facts:tt $prefix:literal $port:literal $field:ident, $value:expr) => {
+        $crate::report!(@named $facts concat!($prefix, $port, ".", stringify!($field)), $value)
     };
-    (@named $name:expr, $value:expr) => {
+    (@named [$($fact:tt)*] $name:expr, $value:expr) => {
         $crate::rpc::Setting::new($name, $value)
             .read_only()
-            .described(&const { $crate::rpc::Facts::new($crate::rpc::Role::Report) })
+            .described(&const {
+                $crate::plan!(@facts [$crate::rpc::Facts::new($crate::rpc::Role::Report)] $($fact)*)
+            })
     };
     (@ports [$($port:literal),+]) => { [$($port),+].len() };
     (@each $prefix:literal [$($port:literal),+] $fields:tt $then:tt) => {
         $($crate::report!(@port $prefix $port $fields $then);)+
     };
-    (@port $prefix:literal $port:literal [$($field:ident)*] [$self:ident entries $visit:ident]) => {
+    (@port $prefix:literal $port:literal [$($field:ident $facts:tt)*] [$self:ident entries $visit:ident]) => {
         $($visit($crate::device::Entry::Setting(
-            &mut $crate::report!(@setting $prefix $port $field, $self.$field[$port]),
+            &mut $crate::report!(@setting $facts $prefix $port $field, $self.$field[$port]),
         ));)*
     };
-    (@port $prefix:literal $port:literal [$($field:ident)*] [$self:ident refresh $to:ident $next:ident]) => {
+    (@port $prefix:literal $port:literal [$($field:ident $facts:tt)*]
+        [$self:ident refresh $to:ident $next:ident]
+    ) => {
         $(let _ = $to.set(
-            &mut $crate::report!(@setting $prefix $port $field, $self.$field[$port]),
+            &mut $crate::report!(@setting $facts $prefix $port $field, $self.$field[$port]),
             $next.$field[$port],
         );)*
     };
-    (@entries $prefix:literal [$($field:ident $($rpc:literal)?),*]) => {
+    (@entries $prefix:literal [$($field:ident $facts:tt $($rpc:literal)?),*]) => {
         fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
             $(visit($crate::device::Entry::Setting(
-                &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
+                &mut $crate::report!(@setting $facts $prefix $field $($rpc)?, self.$field),
             ));)*
         }
     };
-    (@group $name:ident $prefix:literal [$($field:ident $($rpc:literal)?),*]) => {
+    (@group $name:ident $prefix:literal [$($field:ident $facts:tt $($rpc:literal)?),*]) => {
         impl ::core::default::Default for $name {
             fn default() -> Self {
                 Self::new()
@@ -998,12 +1003,12 @@ macro_rules! report {
         }
 
         impl $crate::device::Group for $name {
-            $crate::report!(@entries $prefix [$($field $($rpc)?),*]);
+            $crate::report!(@entries $prefix [$($field $facts $($rpc)?),*]);
 
             fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
                 let next = Self::new();
                 $(let _ = to.set(
-                    &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
+                    &mut $crate::report!(@setting $facts $prefix $field $($rpc)?, self.$field),
                     next.$field,
                 );)*
                 *self = next;
@@ -1017,7 +1022,7 @@ macro_rules! report {
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident as $prefix:literal from $from:path {
-            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty),* $(,)?
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?),* $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -1033,12 +1038,13 @@ macro_rules! report {
             }
         }
 
-        $crate::report!(@group $name $prefix [$($field $($rpc)?),*]);
+        $crate::report!(@group $name $prefix [$($field [$($($fact)*)?] $($rpc)?),*]);
     };
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident as $prefix:literal {
-            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty = $source:expr),* $(,)?
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
+                = $source:expr),* $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -1056,12 +1062,13 @@ macro_rules! report {
             }
         }
 
-        $crate::report!(@group $name $prefix [$($field $($rpc)?),*]);
+        $crate::report!(@group $name $prefix [$($field [$($($fact)*)?] $($rpc)?),*]);
     };
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident ($($arg:ident: $arg_ty:ty),+ $(,)?) as $prefix:literal {
-            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty = $source:expr),* $(,)?
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
+                = $source:expr),* $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -1082,13 +1089,13 @@ macro_rules! report {
         }
 
         impl $crate::device::Group for $name {
-            $crate::report!(@entries $prefix [$($field $($rpc)?),*]);
+            $crate::report!(@entries $prefix [$($field [$($($fact)*)?] $($rpc)?),*]);
 
             fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
                 $(#[allow(unused_variables)] let $arg = &self.$arg;)+
                 $(let next = $crate::declare::Source::<$ty, _>::read(&$source);
                 let _ = to.set(
-                    &mut $crate::report!(@setting $prefix $field $($rpc)?, self.$field),
+                    &mut $crate::report!(@setting [$($($fact)*)?] $prefix $field $($rpc)?, self.$field),
                     next,
                 );
                 self.$field = next;)*
@@ -1102,7 +1109,7 @@ macro_rules! report {
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident as $prefix:literal $ports:tt {
-            $($(#[$field_meta:meta])* $field:ident: $ty:ty = $source:expr),* $(,)?
+            $($(#[$field_meta:meta])* $field:ident: $ty:ty $([$($fact:tt)*])? = $source:expr),* $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -1128,12 +1135,12 @@ macro_rules! report {
 
         impl $crate::device::Group for $name {
             fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
-                $crate::report!(@each $prefix $ports [$($field)*] [self entries visit]);
+                $crate::report!(@each $prefix $ports [$($field [$($($fact)*)?])*] [self entries visit]);
             }
 
             fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
                 let next = Self::new();
-                $crate::report!(@each $prefix $ports [$($field)*] [self refresh to next]);
+                $crate::report!(@each $prefix $ports [$($field [$($($fact)*)?])*] [self refresh to next]);
                 *self = next;
             }
         }

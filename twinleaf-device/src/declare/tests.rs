@@ -511,6 +511,65 @@ fn a_report_reads_the_cell_it_was_made_with() {
     );
 }
 
+crate::report! {
+    /// A task's state, each field stating what its value is.
+    pub struct Stated(counted: AtomicU32) as "stated" {
+        /// How far it has gone.
+        length: u32 ["mm"] = counted,
+        /// What it is doing.
+        phase as "doing": u32 [choice("rest", "run")] = counted,
+        /// How many it has counted.
+        turns: u32 = counted,
+    }
+}
+
+crate::report! {
+    /// Each port's line.
+    pub struct Lines as "line" [0, 1] {
+        /// Its rate.
+        rate: u32 ["Hz"] = |port| port as u32,
+    }
+}
+
+/// The mode a board is in.
+fn mode() -> u8 {
+    1
+}
+
+crate::report! {
+    /// A mode read from a function.
+    pub struct Mode as "mode" {
+        /// Which it is in.
+        now: u8 [choice("off", "on")] = mode,
+    }
+}
+
+/// The unit and the value names, a space between them, that `device` describes of `name`.
+fn stated<S: Group>(device: &mut Harness<S>, name: &str) -> (String, String) {
+    let bytes = described(device);
+    let read = Description::parse(&bytes).unwrap();
+    let listing = device.listing();
+    let at = listing.iter().position(|listed| listed == name).unwrap();
+    let entry = read.entries().nth(at).unwrap();
+    let names = entry.names.iter().collect::<Vec<_>>().join(" ");
+    (entry.unit.to_owned(), names)
+}
+
+/// A report's field describes the unit and the value names it states, in each form of a report.
+#[test]
+fn a_report_describes_the_unit_and_names_its_fields_state() {
+    let of = |unit: &str, names: &str| (unit.to_owned(), names.to_owned());
+    let mut made = serving(|| Stated::new(AtomicU32::new(1)));
+    assert_eq!(stated(&mut made, "stated.length"), of("mm", ""));
+    assert_eq!(stated(&mut made, "stated.doing"), of("", "rest run"));
+    assert_eq!(stated(&mut made, "stated.turns"), of("", ""));
+    assert_eq!(stated(&mut serving(Lines::new), "line1.rate"), of("Hz", ""));
+    assert_eq!(
+        stated(&mut serving(Mode::new), "mode.now"),
+        of("", "off on")
+    );
+}
+
 /// Every message `device` logged where every port hears it, forgotten once read.
 fn logs<S: Group>(device: &mut Harness<S>) -> Vec<Vec<u8>> {
     let logged = device

@@ -1422,9 +1422,10 @@ mod tests {
                 (find("shot.conflict").kind, find("shot.rate").unit.as_str()),
                 (RpcKind::Reason, "Hz")
             );
+            let rate = find("timer.rate");
             assert_eq!(
-                (find("ramp.turns").kind, find("timer.rate").kind),
-                (RpcKind::Report, RpcKind::Report)
+                (find("ramp.turns").kind, rate.kind, rate.unit.as_str()),
+                (RpcKind::Report, RpcKind::Report, "Hz")
             );
             assert_eq!(table.outputs(), ["ramp.sweep"]);
             assert!(table.columns().is_empty());
