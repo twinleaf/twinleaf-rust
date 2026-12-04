@@ -469,7 +469,8 @@ macro_rules! settings {
 /// `Type { inputs }` at each publish; a `share` in its place is also signalled each time the plan
 /// runs, into a cell another group's `const` reads. An `input &SOURCE => request;` moves the
 /// request to what a task last signalled into `SOURCE` at each refresh, announced, and publishes
-/// the plan it makes. An expression reads only the inputs it lists, constants after a `;`, and may
+/// the plan it makes. An `action name as "rpc" resets request;` puts the request back at its
+/// default as a host's write of it would. An expression reads only the inputs it lists, constants after a `;`, and may
 /// fail with `?` on a reason. `Name::plan` gives the views and outputs, and the policy, `refuse` or
 /// `hold`, what a write does when it fails: hold keeps the write and the last plan, reported as
 /// `prefix.conflict`. A locked session reads the reason of an item that reads a privileged request
@@ -549,10 +550,10 @@ macro_rules! settings {
 #[macro_export]
 macro_rules! plan {
     (@policy refuse $head:tt $($body:tt)*) => {
-        $crate::plan!(@munch [$head check []] [] [] [] [] [] [] [] $($body)*);
+        $crate::plan!(@munch [] [$head check []] [] [] [] [] [] [] [] $($body)*);
     };
     (@policy hold $head:tt $($body:tt)*) => {
-        $crate::plan!(@munch [$head hold [conflict]] [] [] [] [] [] [] [] $($body)*);
+        $crate::plan!(@munch [] [$head hold [conflict]] [] [] [] [] [] [] [] $($body)*);
     };
     (@bind $self:ident [$($arg:ident)*]) => {
         $(#[allow(unused_variables)] let $arg = &$self.$arg;)*
@@ -642,66 +643,74 @@ macro_rules! plan {
             $crate::plan!(@scope $names [$($input)*] move |$written: $ty| $put),
         )))
     };
-    (@munch $head:tt [$($names:ident)*] [$($const:tt)*] $requests:tt $nodes:tt $views:tt $outputs:tt $inputs:tt
+    (@munch $actions:tt $head:tt [$($names:ident)*] [$($const:tt)*] $requests:tt $nodes:tt $views:tt $outputs:tt $inputs:tt
         $(#[$doc:meta])* const $name:ident $(as $output:literal)?: $ty:ty = $value:expr; $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $head [$($names)* $name] [$($const)* [$name [$ty] [$value] [$($output)?]]]
+        $crate::plan!(@munch $actions $head [$($names)* $name] [$($const)* [$name [$ty] [$value] [$($output)?]]]
             $requests $nodes $views $outputs $inputs $($rest)*);
     };
-    (@munch $head:tt [$($names:ident)*] $consts:tt [$($request:tt)*] $nodes:tt $views:tt $outputs:tt $inputs:tt
+    (@munch $actions:tt $head:tt [$($names:ident)*] $consts:tt [$($request:tt)*] $nodes:tt $views:tt $outputs:tt $inputs:tt
         $(#[$doc:meta])* request $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
             = $default:expr, $lo:literal ..= $hi:literal $(, $flag:ident)*; $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $head [$($names)* $field] $consts
+        $crate::plan!(@munch $actions $head [$($names)* $field] $consts
             [$($request)* [[$(#[$doc])*] $field [$($rpc)?] [$ty] [$default] [$lo $hi] [$($flag)*]
                 [$($($fact)*)?]]]
             $nodes $views $outputs $inputs $($rest)*);
     };
-    (@munch $head:tt [$($names:ident)*] $consts:tt [$($request:tt)*] $nodes:tt $views:tt $outputs:tt $inputs:tt
+    (@munch $actions:tt $head:tt [$($names:ident)*] $consts:tt [$($request:tt)*] $nodes:tt $views:tt $outputs:tt $inputs:tt
         $(#[$doc:meta])* request $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
             = $default:expr $(, $flag:ident)*; $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $head [$($names)* $field] $consts
+        $crate::plan!(@munch $actions $head [$($names)* $field] $consts
             [$($request)* [[$(#[$doc])*] $field [$($rpc)?] [$ty] [$default] [] [$($flag)*]
                 [$($($fact)*)?]]]
             $nodes $views $outputs $inputs $($rest)*);
     };
-    (@munch $head:tt [$($names:ident)*] $consts:tt $requests:tt $nodes:tt [$($view:tt)*] $outputs:tt $inputs:tt
+    (@munch $actions:tt $head:tt [$($names:ident)*] $consts:tt $requests:tt $nodes:tt [$($view:tt)*] $outputs:tt $inputs:tt
         $(#[$doc:meta])* view $field:ident $(as $rpc:literal)?: $ty:ident $([$($fact:tt)*])?
             ($($input:ident),* $(; $($constant:ident),*)?) = $value:expr
             $(, put $request:ident ($($put_input:ident),* $(; $($put_constant:ident),*)?)
                 = |$written:ident| $put:expr)?;
         $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $head [$($names)* $field] $consts $requests $nodes
+        $crate::plan!(@munch $actions $head [$($names)* $field] $consts $requests $nodes
             [$($view)* [[$(#[$doc])*] $field [$($rpc)?] $ty [$($input)* $($($constant)*)?] [$value]
                 [$($request [$($put_input)* $($($put_constant)*)?] $written [$put])?] [$($($fact)*)?]]]
             $outputs $inputs $($rest)*);
     };
-    (@munch $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt [$($output:tt)*] $inputs:tt
+    (@munch $actions:tt $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt [$($output:tt)*] $inputs:tt
         $(#[$doc:meta])* $kind:ident $field:ident: $($path:ident)::+
             ($($input:ident),* $(; $($constant:ident),*)?) => $target:expr; $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $head $names $consts $requests $nodes $views
+        $crate::plan!(@munch $actions $head $names $consts $requests $nodes $views
             [$($output)*
                 [[$(#[$doc])*] $field [$($path)::+] [$($input)* $($($constant)*)?] [$target] $kind]]
             $inputs $($rest)*);
     };
-    (@munch $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt $outputs:tt [$($input:tt)*]
+    (@munch $actions:tt $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt $outputs:tt [$($input:tt)*]
         input $source:expr => $request:ident; $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $head $names $consts $requests $nodes $views $outputs
+        $crate::plan!(@munch $actions $head $names $consts $requests $nodes $views $outputs
             [$($input)* [$source => $request]] $($rest)*);
     };
-    (@munch $head:tt [$($names:ident)*] $consts:tt $requests:tt [$($node:tt)*] $views:tt $outputs:tt $inputs:tt
+    (@munch [$($action:tt)*] $head:tt $names:tt $consts:tt $requests:tt $nodes:tt $views:tt $outputs:tt
+        $inputs:tt $(#[$doc:meta])* action $field:ident $(as $rpc:literal)? resets $request:ident;
+        $($rest:tt)*
+    ) => {
+        $crate::plan!(@munch [$($action)* [[$(#[$doc])*] $field [$($rpc)?] $request]] $head $names
+            $consts $requests $nodes $views $outputs $inputs $($rest)*);
+    };
+    (@munch $actions:tt $head:tt [$($names:ident)*] $consts:tt $requests:tt [$($node:tt)*] $views:tt $outputs:tt $inputs:tt
         $(#[$doc:meta])* $field:ident ($($input:ident),* $(; $($constant:ident),*)?) = $value:expr;
         $($rest:tt)*
     ) => {
-        $crate::plan!(@munch $head [$($names)* $field] $consts $requests
+        $crate::plan!(@munch $actions $head [$($names)* $field] $consts $requests
             [$($node)* [$field [$($input)* $($($constant)*)?] [$value]]] $views $outputs $inputs
             $($rest)*);
     };
-    (@munch [[[$($meta:tt)*] $vis:vis $name:ident $prefix:literal [$([$arg:ident $arg_ty:ty])*] $bound:tt]
+    (@munch [$([[$($action_doc:tt)*] $action:ident [$($action_rpc:literal)?] $reset:ident])*]
+        [[[$($meta:tt)*] $vis:vis $name:ident $prefix:literal [$([$arg:ident $arg_ty:ty])*] $bound:tt]
             $fails:ident [$($conflict:ident)?]]
         $names:tt
         [$([$const:ident [$const_ty:ty] [$const_value:expr] [$($shared:literal)?]])*]
@@ -736,6 +745,8 @@ macro_rules! plan {
                 $(const $request: &'static str =
                     $crate::diagnostics!(@name $prefix $request $($request_rpc)?);)*
                 $(const $view: &'static str = $crate::diagnostics!(@name $prefix $view $($view_rpc)?);)*
+                $($($action_doc)* const $action: &'static str =
+                    $crate::diagnostics!(@name $prefix $action $($action_rpc)?);)*
             }
 
             /// Whether each node and then each view reads a privileged request, in their order.
@@ -919,6 +930,12 @@ macro_rules! plan {
                         &mut $crate::device::Limited::new(&mut self.$request, limits.$request),
                     ));)*
                     $($crate::plan!(@view self visit limits $names $view: $view_ty $($put)*);)*
+                    $(visit($crate::device::Entry::Action(&mut $crate::device::Reset::new(
+                        Names::$action,
+                        &const { $crate::rpc::Facts::new($crate::rpc::Role::Action).group(&GROUP) },
+                        &mut self.$reset,
+                        limits.$reset,
+                    )));)*
                     $(visit($crate::device::Entry::Setting(&mut self.$conflict));)?
                 }
 
@@ -968,7 +985,7 @@ macro_rules! plan {
 
             impl $crate::declare::Counted for $name {
                 const ENTRIES: usize = [$(stringify!($request),)* $(stringify!($view),)*
-                    $(stringify!($conflict))?].len();
+                    $(stringify!($action),)* $(stringify!($conflict))?].len();
             }
         };
     };

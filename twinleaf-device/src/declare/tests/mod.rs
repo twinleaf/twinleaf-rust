@@ -422,6 +422,8 @@ crate::plan! {
         /// Whether its output is live.
         request live: bool [confirm true] = false;
         input cell::<u32>() => level;
+        /// Puts the level back.
+        action rewind resets level;
     }
 }
 
@@ -559,6 +561,8 @@ fn a_request_describes_its_marks_names_and_relations() {
         entry("limits.least").relation,
         Relation::LowerLimitOf(Target::Entry(level))
     );
+    let rewind = entry("limits.rewind");
+    assert_eq!((rewind.kind, rewind.group), (Role::Action, Some(0)));
 }
 
 /// `value` as `name` announces it.

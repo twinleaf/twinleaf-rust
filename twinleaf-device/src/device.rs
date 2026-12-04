@@ -25,8 +25,9 @@ use twinleaf_proto::settings::Setting as Announcement;
 use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::metadata::{self, Streams};
+use crate::rpc::Relation;
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
-use crate::rpc::{describe, finite, hash_with, Atomic, Changed, GroupFacts, Persisted, Relation};
+use crate::rpc::{describe, finite, hash_with, Atomic, Changed, Facts, GroupFacts, Persisted};
 use crate::rpc::{Computed, Initial, Limit, Scalar, Setting, Text, Unlimited, REPLY_MAX, UID_SIZE};
 use crate::storage::conf::{self, Image};
 use crate::Sink;
@@ -808,19 +809,22 @@ impl<S: Group> Device<S> {
         announce(version, &mut announcements(lanes), "rpc.hash", &hash);
     }
 
-    /// The entry that owns the board entry at `position`, or the request a view of it moves,
+    /// The entry that owns the request a write of `args` to the board entry at `position` moves,
     /// when that entry is true: the device moves it then, and refuses a host's write.
-    fn owner(&mut self, position: usize) -> Option<&'static str> {
-        let named = |name| self.table.iter().find(|spec| spec.name == name);
-        let spec = self.table.get(STANDARD.len() + position)?;
-        let written = match spec.facts.relation {
-            Relation::ViewOf(request) => named(request)?,
-            Relation::None
-            | Relation::UpperLimitOf(_)
-            | Relation::LowerLimitOf(_)
-            | Relation::OwnedBy(_) => spec,
-        };
-        let owner = match written.facts.relation {
+    fn owner(&mut self, position: usize, args: &[u8]) -> Option<&'static str> {
+        let mut relation = Relation::None;
+        nth(&mut self.settings, position, &mut |entry| {
+            relation = match (entry, args) {
+                (Entry::Action(action), _) => action
+                    .write(&mut Reply::new())
+                    .map_or(Relation::None, |cell| cell.spec().facts.relation),
+                (Entry::Setting(_) | Entry::View(_) | Entry::Diagnostic(_), []) => Relation::None,
+                (Entry::Setting(cell), [_, ..]) => cell.spec().facts.relation,
+                (Entry::View(view), [_, ..]) => view.request().spec().facts.relation,
+                (Entry::Diagnostic(_), [_, ..]) => Relation::None,
+            }
+        });
+        let owner = match relation {
             Relation::OwnedBy(owner) => owner,
             Relation::None
             | Relation::ViewOf(_)
@@ -856,11 +860,7 @@ impl<S: Group> Device<S> {
         out: &mut Reply,
         lanes: &mut (impl Lanes + ?Sized),
     ) -> Option<Result<(), Refusal>> {
-        let owned = match args {
-            [] => None,
-            _ => self.owner(position),
-        };
-        if let Some(owner) = owned {
+        if let Some(owner) = self.owner(position, args) {
             return Some(Err(Refusal {
                 error: RpcError::ReadOnly,
                 why: named(self.table, self.privileged, owner),
@@ -881,10 +881,13 @@ impl<S: Group> Device<S> {
                         [] => diagnostic.read(out).map(|()| false),
                         _ => Err(RpcError::ReadOnly),
                     },
-                    Entry::Action(action) => {
-                        to.publishes = true;
-                        action.run(to).map(|()| false)
-                    }
+                    Entry::Action(action) => match action.write(&mut staged) {
+                        Some(_) => Ok(true),
+                        None => {
+                            to.publishes = true;
+                            action.run(to).map(|()| false)
+                        }
+                    },
                 });
             });
             let committed = match found? {
@@ -894,7 +897,12 @@ impl<S: Group> Device<S> {
                         nth(settings, position, &mut |entry| match entry {
                             Entry::Setting(cell) => visit(cell),
                             Entry::View(view) => visit(view.request()),
-                            Entry::Diagnostic(_) | Entry::Action(_) => {}
+                            Entry::Action(action) => {
+                                if let Some(cell) = action.write(&mut Reply::new()) {
+                                    visit(cell)
+                                }
+                            }
+                            Entry::Diagnostic(_) => {}
                         })
                     },
                     &staged,
@@ -909,11 +917,13 @@ impl<S: Group> Device<S> {
             Some(committed)
         })?;
         let mut read = Ok(());
-        nth(&mut self.settings, position, &mut |entry| {
-            if let Entry::View(view) = entry {
+        nth(&mut self.settings, position, &mut |entry| match entry {
+            Entry::View(view) => {
                 out.clear();
                 read = view.read(out);
             }
+            Entry::Action(_) => out.clear(),
+            Entry::Setting(_) | Entry::Diagnostic(_) => {}
         });
         Some(committed.and(read.map_err(Refusal::from)))
     }
@@ -1715,7 +1725,55 @@ pub trait Action {
     fn spec(&self) -> RpcSpec;
 
     /// Carry it out, announcing every setting it moved through `to`.
-    fn run(&mut self, to: &mut Announcer<'_>) -> Result<(), RpcError>;
+    fn run(&mut self, to: &mut Announcer<'_>) -> Result<(), RpcError> {
+        let _ = to;
+        Ok(())
+    }
+
+    /// The one request it writes instead, committed as a host's write is, and into `out` what it
+    /// writes there; an action that runs writes none.
+    fn write(&mut self, out: &mut Reply) -> Option<&mut dyn Cell> {
+        let _ = out;
+        None
+    }
+}
+
+/// An action that puts a request back at its default as a host's write of it would.
+pub struct Reset<'a, T: Scalar, L> {
+    name: &'static str,
+    facts: &'static Facts,
+    request: Limited<'a, T, L>,
+}
+
+impl<'a, T: Scalar, L: Limit<T>> Reset<'a, T, L> {
+    /// `name`, described by `facts`, putting `request` back held within `limit`.
+    pub fn new(
+        name: &'static str,
+        facts: &'static Facts,
+        request: &'a mut Setting<T>,
+        limit: L,
+    ) -> Self {
+        Self {
+            name,
+            facts,
+            request: Limited::new(request, limit),
+        }
+    }
+}
+
+impl<T: Scalar, L: Limit<T>> Action for Reset<'_, T, L> {
+    fn spec(&self) -> RpcSpec {
+        let spec = RpcSpec::action(self.name).described(self.facts);
+        match self.request.spec().access.is_privileged() {
+            true => spec.privileged(),
+            false => spec,
+        }
+    }
+
+    fn write(&mut self, out: &mut Reply) -> Option<&mut dyn Cell> {
+        let _ = self.request.setting.initial().encode(out);
+        Some(&mut self.request)
+    }
 }
 
 /// Where a setting the device itself moved is announced: the lane every port

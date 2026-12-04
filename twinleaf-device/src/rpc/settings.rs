@@ -325,6 +325,11 @@ impl<T: Scalar> Setting<T> {
             facts: &Facts::UNSTATED,
         }
     }
+
+    /// The value a boot starts from, which a reset goes back to.
+    pub(crate) fn initial(&self) -> T {
+        self.initial
+    }
 }
 
 impl<T: Scalar, I: Initial<T>> Setting<T, I> {
