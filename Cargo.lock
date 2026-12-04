@@ -4550,6 +4550,7 @@ dependencies = [
  "defmt",
  "heapless",
  "proptest",
+ "proptest-state-machine",
  "trybuild",
  "twinleaf-proto",
 ]

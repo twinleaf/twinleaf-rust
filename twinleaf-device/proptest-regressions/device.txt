@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bf53341afa064854e63e5a6d0ec04879ae8302163fe74ecf6924ef15431e2cb5 # shrinks to (initial_state, transitions, seen_counter) = (Bench { children: 0, capacity: 1048576, devices: [Acquiring { on: false, staged: false, switching: false, unforwarded: false, ticks: 0 }], hosts: [Listening { asked: [], behind: false }], announced: false, reached: [] }, [Read(0, [Control]), Ask(0, 0, "dev.start", []), Sample(0, 24), Sample(0, 27), Skip(0, 8), Retune(0, 0, 1, false), Sample(0, 1)], None)

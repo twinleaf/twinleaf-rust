@@ -25,5 +25,6 @@ twinleaf-proto = { version = "0.2", path = "../twinleaf-proto" }
 
 [dev-dependencies]
 proptest = "1"
+proptest-state-machine = "0.9"
 trybuild = "1"
 twinleaf-proto = { version = "0.2", path = "../twinleaf-proto", features = ["contract"] }

@@ -4598,6 +4598,8 @@ pub(crate) mod tests {
         use crate::data::Timeref;
         use crate::sim::{self, Port, Sim};
         use proptest::prelude::*;
+        use proptest::strategy::ValueTree;
+        use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
         use std::collections::VecDeque;
         use twinleaf_proto::contract::{self, Observed, Sender};
         use twinleaf_proto::data::{Metadata, SegmentFlags};
@@ -4649,39 +4651,6 @@ pub(crate) mod tests {
             Reconnect(usize),
             /// A device boots again into its next session.
             Reboot(usize),
-        }
-
-        fn lanes() -> impl Strategy<Value = Vec<Lane>> {
-            let lane = prop::sample::select(&[Lane::Control, Lane::Data, Lane::Event][..]);
-            prop::collection::vec(lane, 1..16)
-        }
-
-        fn step() -> impl Strategy<Value = Step> {
-            let control = || prop::sample::select(&["dev.start", "dev.stop", "dev.restart"][..]);
-            let read = || prop::sample::select(&["board.first", "board.count", "board.live"][..]);
-            let at = || (0..4usize, 0..3usize);
-            prop_oneof![
-                4 => (0..3usize, 1..30u32).prop_map(|(at, count)| Step::Sample(at, count)),
-                1 => (0..3usize, 1..20u32).prop_map(|(at, count)| Step::Skip(at, count)),
-                4 => (at(), control()).prop_map(|((port, at), name)| Step::Ask(port, at, name, Vec::new())),
-                2 => (at(), control()).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
-                2 => (0..4usize).prop_map(Step::Deliver),
-                2 => (at(), read()).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
-                1 => (at(), 2..6usize).prop_map(|((port, at), count)| Step::Restarts(port, at, count)),
-                1 => (at(), any::<u32>()).prop_map(|((port, at), value)| {
-                    Step::Ask(port, at, "board.first", value.to_le_bytes().to_vec())
-                }),
-                2 => (0..3usize, 0..2usize, 1..=3u32, any::<bool>()).prop_map(
-                    |(at, stream, decimation, enabled)| Step::Retune(at, stream, decimation, enabled)
-                ),
-                1 => (0..3usize, 0..2usize).prop_map(|(at, stream)| Step::Rollover(at, stream)),
-                1 => (0..3usize, -5..=5i32).prop_map(|(at, shift)| Step::Relabel(at, shift)),
-                2 => (0..2 * HEARTBEAT_INTERVAL).prop_map(Step::Wait),
-                6 => (0..4usize, lanes()).prop_map(|(port, lanes)| Step::Read(port, lanes)),
-                6 => (0..3usize, lanes()).prop_map(|(at, lanes)| Step::Forward(at, lanes)),
-                1 => (0..4usize).prop_map(Step::Reconnect),
-                1 => (0..3usize).prop_map(Step::Reboot),
-            ]
         }
 
         fn params(decimation: u32, enabled: bool) -> Params {
@@ -4983,23 +4952,310 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        proptest! {
-            /// Whatever hosts ask and the platforms do, starting, stopping, retuning, rolling
-            /// over, relabelling and rebooting, on a device alone or a hub whose hop keeps each
-            /// route's lanes in order and interleaves them freely, with requests read at once or
-            /// after a while in flight, every host that merges its lanes in any order and falls
-            /// behind or not hears the contract kept on every route.
-            #[test]
-            fn a_device_keeps_the_contract(
-                children in 0..3usize,
-                ports in 1..4usize,
-                capacity in prop::sample::select(&[8, 64, LOSSLESS][..]),
-                steps in prop::collection::vec(step(), 1..60),
-            ) {
-                let mut world = World::new(children, ports, capacity);
-                steps.iter().for_each(|step| world.take(step));
-                prop_assert_eq!(world.broken(), []);
+        /// A combination of states, across a device's streams, its hosts and the hub's hop, at
+        /// which a law is at risk.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Target {
+            /// A gap while rows are staged and a switch is due at the next second.
+            GapBeforeSwitch,
+            /// A stop delivered while a switch is due.
+            StopAcrossSwitch,
+            /// A reply to a value already announced.
+            ReplyToAnnounced,
+            /// A segment changes while a host is behind.
+            ChangeWhileBehind,
+            /// A child's control lane forwarded ahead of rows it already sent.
+            ControlAheadOfRows,
+            /// A device reboots while a host is behind.
+            RebootWhileBehind,
+            /// A child reboots while rows it sent wait at the hub.
+            RebootWithRowsAtHub,
+            /// A host reads after its port could have lapped it.
+            ReadAfterLap,
+        }
+
+        /// What a device is doing, as far as the contract cares.
+        #[derive(Debug, Clone, Default)]
+        struct Acquiring {
+            on: bool,
+            staged: bool,
+            switching: bool,
+            unforwarded: bool,
+            ticks: u32,
+        }
+
+        impl Acquiring {
+            /// `count` periods pass, a switch due at the next second landing on it.
+            fn advance(&mut self, count: u32) {
+                let second = self.ticks / RATE;
+                self.ticks += count;
+                self.switching &= self.ticks / RATE == second;
             }
+        }
+
+        /// What a host has asked and not had answered, and whether its port holds unread packets.
+        #[derive(Debug, Clone, Default)]
+        struct Listening {
+            asked: VecDeque<(usize, &'static str)>,
+            behind: bool,
+            unread: usize,
+        }
+
+        /// A bench as the steps leave it: its shape, each device, each host, whether a value has
+        /// been announced, and the targets reached on the way.
+        #[derive(Debug, Clone)]
+        struct Bench {
+            children: usize,
+            capacity: usize,
+            devices: Vec<Acquiring>,
+            hosts: Vec<Listening>,
+            announced: bool,
+            reached: Vec<Target>,
+        }
+
+        impl Bench {
+            fn reach(&mut self, target: Target, when: bool) {
+                if when {
+                    self.reached.push(target);
+                }
+            }
+
+            fn behind(&self) -> bool {
+                self.hosts.iter().any(|host| host.behind)
+            }
+        }
+
+        /// The steps a bench takes next, drawn toward the targets its state is near. Hosts read
+        /// all they can after each step if `KEEP_UP`, and otherwise only when a step says.
+        struct Benches<const KEEP_UP: bool>;
+
+        impl<const KEEP_UP: bool> ReferenceStateMachine for Benches<KEEP_UP> {
+            type State = Bench;
+            type Transition = Step;
+
+            fn init_state() -> BoxedStrategy<Bench> {
+                let capacities: &[usize] = if KEEP_UP { &[LOSSLESS] } else { &[8, 64] };
+                (0..3usize, 1..4usize, prop::sample::select(capacities))
+                    .prop_map(|(children, ports, capacity)| Bench {
+                        children,
+                        capacity,
+                        devices: vec![Acquiring::default(); children + 1],
+                        hosts: vec![Listening::default(); ports],
+                        announced: false,
+                        reached: Vec::new(),
+                    })
+                    .boxed()
+            }
+
+            fn transitions(bench: &Bench) -> BoxedStrategy<Step> {
+                let (devices, ports) = (bench.devices.len(), bench.hosts.len());
+                let near = |when: bool, weight: u32| if when { weight } else { 1 };
+                let on = bench.devices.iter().any(|device| device.on);
+                let switching = bench.devices.iter().any(|device| device.switching);
+                let staged = bench
+                    .devices
+                    .iter()
+                    .any(|device| device.staged && device.switching);
+                let asked = bench.hosts.iter().any(|host| !host.asked.is_empty());
+                let queued: Vec<usize> = (1..devices)
+                    .filter(|&at| bench.devices[at].unforwarded)
+                    .collect();
+                let unforwarded = !queued.is_empty();
+                let queued = if unforwarded { queued } else { vec![0] };
+                let at = move || (0..ports, 0..devices);
+                let control =
+                    || prop::sample::select(&["dev.start", "dev.stop", "dev.restart"][..]);
+                let read = prop::sample::select(&["board.first", "board.count", "board.live"][..]);
+                let lane = prop::sample::select(&[Lane::Control, Lane::Data, Lane::Event][..]);
+                let lanes = || prop::collection::vec(lane.clone(), 1..16);
+                prop_oneof![
+                    near(!on, 16) => (at(), control()).prop_map(|((port, at), name)| Step::Ask(port, at, name, Vec::new())),
+                    2 => (at(), control()).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
+                    near(switching, 6) => at().prop_map(|(port, at)| Step::Send(port, at, "dev.stop", Vec::new())),
+                    near(bench.announced, 4) => (at(), read).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
+                    3 => (at(), any::<u32>()).prop_map(|((port, at), value)| Step::Ask(port, at, "board.first", value.to_le_bytes().to_vec())),
+                    near(asked, 4 + 8 * u32::from(switching)) => (0..ports).prop_map(Step::Deliver),
+                    near(on, 8) => (0..devices, 1..30u32).prop_map(|(at, count)| Step::Sample(at, count)),
+                    near(staged, 8) => (0..devices, 1..20u32).prop_map(|(at, count)| Step::Skip(at, count)),
+                    near(on, 3) => (0..devices, 0..2usize, 1..=3u32, any::<bool>()).prop_map(|(at, stream, decimation, enabled)| Step::Retune(at, stream, decimation, enabled)),
+                    near(on, 2) => (0..devices, 0..2usize).prop_map(|(at, stream)| Step::Rollover(at, stream)),
+                    1 => (0..devices, -5..=5i32).prop_map(|(at, shift)| Step::Relabel(at, shift)),
+                    1 => (at(), 2..6usize).prop_map(|((port, at), count)| Step::Restarts(port, at, count)),
+                    2 => (0..2 * HEARTBEAT_INTERVAL).prop_map(Step::Wait),
+                    near(!KEEP_UP, 6) => (0..ports, lanes()).prop_map(|(port, lanes)| Step::Read(port, lanes)),
+                    near(!KEEP_UP, 6) => (0..devices, lanes()).prop_map(|(at, lanes)| Step::Forward(at, lanes)),
+                    near(!KEEP_UP && unforwarded, 10) => (0..devices, lanes()).prop_map(|(at, lanes)| Step::Forward(at, [vec![Lane::Control], lanes].concat())),
+                    1 => (0..ports).prop_map(Step::Reconnect),
+                    1 => (0..devices).prop_map(Step::Reboot),
+                    near(!KEEP_UP && unforwarded, 4) => prop::sample::select(queued).prop_map(Step::Reboot),
+                ]
+                .boxed()
+            }
+
+            fn apply(mut bench: Bench, step: &Step) -> Bench {
+                let behind = !KEEP_UP && bench.behind();
+                match *step {
+                    Step::Ask(_, at, "dev.start" | "dev.restart", _) | Step::Restarts(_, at, _) => {
+                        bench.devices[at].on = true
+                    }
+                    Step::Ask(_, at, "dev.stop", _) => bench.devices[at] = Acquiring::default(),
+                    Step::Ask(_, _, "board.first", _) => bench.announced = true,
+                    Step::Ask(..) | Step::Wait(_) => {}
+                    Step::Send(port, at, name, _) => bench.hosts[port].asked.push_back((at, name)),
+                    Step::Deliver(port) => match bench.hosts[port].asked.pop_front() {
+                        Some((at, "dev.stop")) => {
+                            bench.reach(Target::StopAcrossSwitch, bench.devices[at].switching);
+                            bench.devices[at] = Acquiring::default();
+                        }
+                        Some((at, "dev.start" | "dev.restart")) => bench.devices[at].on = true,
+                        Some((_, "board.first")) => {
+                            bench.reach(Target::ReplyToAnnounced, bench.announced)
+                        }
+                        Some(_) | None => {}
+                    },
+                    Step::Sample(at, count) => {
+                        let device = &mut bench.devices[at];
+                        device.staged |= device.on;
+                        device.unforwarded |= device.on;
+                        device.advance(count);
+                        let rows = if device.on { count as usize } else { 0 };
+                        bench.hosts.iter_mut().for_each(|host| host.unread += rows);
+                    }
+                    Step::Skip(at, count) => {
+                        let device = &bench.devices[at];
+                        bench.reach(
+                            Target::GapBeforeSwitch,
+                            device.on && device.staged && device.switching,
+                        );
+                        let device = &mut bench.devices[at];
+                        device.staged = false;
+                        device.advance(count);
+                    }
+                    Step::Retune(at, ..) | Step::Rollover(at, _) => {
+                        bench.reach(Target::ChangeWhileBehind, behind && bench.devices[at].on);
+                        let device = &mut bench.devices[at];
+                        device.switching |= device.on;
+                    }
+                    Step::Relabel(at, _) => {
+                        bench.reach(Target::ChangeWhileBehind, behind && bench.devices[at].on)
+                    }
+                    Step::Read(port, _) => {
+                        bench.reach(
+                            Target::ReadAfterLap,
+                            bench.hosts[port].unread > bench.capacity,
+                        );
+                        bench.hosts[port].behind = false;
+                        bench.hosts[port].unread = 0;
+                    }
+                    Step::Forward(at, ref lanes) => {
+                        let ahead = at > 0
+                            && lanes.first() == Some(&Lane::Control)
+                            && bench.devices[at].unforwarded;
+                        bench.reach(Target::ControlAheadOfRows, ahead);
+                        bench.devices[at].unforwarded &= !lanes.contains(&Lane::Data);
+                    }
+                    Step::Reconnect(port) => bench.hosts[port] = Listening::default(),
+                    Step::Reboot(at) => {
+                        bench.reach(Target::RebootWhileBehind, behind);
+                        bench.reach(
+                            Target::RebootWithRowsAtHub,
+                            at > 0 && bench.devices[at].unforwarded,
+                        );
+                        bench.devices[at] = Acquiring::default();
+                    }
+                }
+                let moved = !matches!(step, Step::Read(..) | Step::Reconnect(_));
+                bench
+                    .hosts
+                    .iter_mut()
+                    .for_each(|host| host.behind |= moved && !KEEP_UP);
+                bench
+            }
+        }
+
+        /// The contract every host hears on a bench of `Benches<KEEP_UP>`.
+        struct Contract<const KEEP_UP: bool>;
+
+        impl<const KEEP_UP: bool> StateMachineTest for Contract<KEEP_UP> {
+            type SystemUnderTest = World;
+            type Reference = Benches<KEEP_UP>;
+
+            /// A bench whose hosts, if they keep up, have heard each session open before asking.
+            fn init_test(bench: &Bench) -> World {
+                let mut world = World::new(bench.children, bench.hosts.len(), bench.capacity);
+                if KEEP_UP {
+                    world.settle();
+                }
+                world
+            }
+
+            fn apply(mut world: World, _: &Bench, step: Step) -> World {
+                world.take(&step);
+                if KEEP_UP {
+                    world.keeps();
+                }
+                world
+            }
+
+            fn teardown(mut world: World, _: Bench) {
+                world.keeps();
+            }
+        }
+
+        prop_state_machine! {
+            #![proptest_config(ProptestConfig::with_cases(1024))]
+
+            /// Hosts that keep up hear the contract kept after every step.
+            #[test]
+            fn a_device_keeps_the_contract_with_hosts_that_keep_up(sequential 1..60 => Contract<true>);
+
+            /// Hosts that read when they choose, are lapped and reconnect hear it kept in every
+            /// trace they hold.
+            #[test]
+            fn a_device_keeps_the_contract_with_hosts_that_fall_behind(sequential 1..60 => Contract<false>);
+        }
+
+        /// How many of a fixed sample of runs of `Benches<KEEP_UP>` reach each of `targets`.
+        fn reached<const KEEP_UP: bool>(targets: &[Target]) -> Vec<(Target, usize)> {
+            let mut runner = proptest::test_runner::TestRunner::deterministic();
+            let cases = Benches::<KEEP_UP>::sequential_strategy(1..60);
+            let runs: Vec<Vec<Target>> = (0..200)
+                .map(|_| {
+                    let (bench, steps, _) = cases.new_tree(&mut runner).unwrap().current();
+                    steps.iter().fold(bench, Benches::<KEEP_UP>::apply).reached
+                })
+                .collect();
+            targets
+                .iter()
+                .map(|&target| {
+                    (
+                        target,
+                        runs.iter().filter(|run| run.contains(&target)).count(),
+                    )
+                })
+                .collect()
+        }
+
+        /// Each target is reached in a tenth of the runs or more, by the machine that can reach it.
+        #[test]
+        fn every_target_is_reached() {
+            let keeping = [
+                Target::GapBeforeSwitch,
+                Target::StopAcrossSwitch,
+                Target::ReplyToAnnounced,
+            ];
+            let falling = [
+                Target::ChangeWhileBehind,
+                Target::ControlAheadOfRows,
+                Target::RebootWhileBehind,
+                Target::RebootWithRowsAtHub,
+                Target::ReadAfterLap,
+            ];
+            let reached = [reached::<true>(&keeping), reached::<false>(&falling)].concat();
+            assert!(
+                reached.iter().all(|&(_, runs)| runs >= 20),
+                "runs of 200 per target: {reached:?}"
+            );
         }
 
         /// A gap sends each stream's rows from before it ahead of any row after it, so a stream
@@ -5133,72 +5389,6 @@ pub(crate) mod tests {
                     PacketType::RPC_REP
                 ]
             );
-            world.keeps();
-        }
-
-        /// A stop in flight while a retune switches segments at a whole second reaches the
-        /// device after the new segment's record went out, which keeps the contract as the
-        /// host saw it.
-        #[test]
-        fn a_stop_in_flight_across_a_segment_switch_keeps_the_contract() {
-            let mut world = World::alone();
-            world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
-            world.take(&Step::Sample(0, 5));
-            world.take(&Step::Retune(0, 0, 2, true));
-            world.take(&Step::Send(0, 0, "dev.stop", Vec::new()));
-            world.take(&Step::Sample(0, 10));
-            world.take(&Step::Deliver(0));
-            let views = world.views();
-            let asked = views
-                .iter()
-                .rposition(|view| view.header.ptype == PacketType::RPC_REQ)
-                .unwrap();
-            let crossed = views[asked..].iter().any(|view| {
-                view.header.ptype == PacketType::METADATA
-                    && matches!(
-                        Metadata::parse(view.payload),
-                        Some((Metadata::Segment(_), _))
-                    )
-            });
-            assert!(crossed, "a record went out while the stop was in flight");
-            world.keeps();
-        }
-
-        /// A child that reboots while its last session's rows still wait at the hub has its new
-        /// heartbeat heard ahead of them, which keeps the contract on its route.
-        #[test]
-        fn a_childs_heartbeat_overtaking_its_last_rows_at_the_hub_keeps_the_contract() {
-            let mut world = World::new(1, 1, LOSSLESS);
-            world.take(&Step::Ask(0, 1, "dev.start", Vec::new()));
-            world.take(&Step::Sample(1, 20));
-            world.take(&Step::Forward(1, vec![Lane::Control; 8]));
-            world.take(&Step::Forward(1, vec![Lane::Data; 64]));
-            world.take(&Step::Reboot(1));
-            world.take(&Step::Forward(1, vec![Lane::Control; 2]));
-            world.take(&Step::Read(0, vec![Lane::Control; 64]));
-            world.take(&Step::Ask(0, 1, "dev.start", Vec::new()));
-            world.take(&Step::Sample(1, 20));
-            assert!(
-                !world.devices[0].ports[0].data.is_empty(),
-                "rows wait at the hub"
-            );
-            world.keeps();
-        }
-
-        /// A host that falls behind its port is cut off with the drop counted, and the trace it
-        /// starts as it opens the port again keeps the contract.
-        #[test]
-        fn a_host_that_falls_behind_reconnects_and_keeps_the_contract() {
-            let mut world = World::new(0, 1, 8);
-            world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
-            world.take(&Step::Sample(0, 60));
-            world.take(&Step::Read(0, vec![Lane::Data; 4]));
-            assert_eq!(world.hosts[0].cut.len(), 1, "the lap cut the trace");
-            assert!(
-                world.devices[0].ports[0].data.dropped > 0,
-                "and counted its drops"
-            );
-            world.take(&Step::Sample(0, 10));
             world.keeps();
         }
     }
