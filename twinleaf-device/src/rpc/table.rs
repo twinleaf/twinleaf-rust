@@ -356,7 +356,7 @@ standard! {
     RpcList "rpc.list" Protocol std(Access::RW),
     RpcListInfo "rpc.listinfo" Protocol std(Access::RW),
     RpcMatch "rpc.match" Protocol std(Access::RW),
-    RpcHash "rpc.hash" Protocol prop(Kind::Uint(4), Access::READ),
+    RpcHash "rpc.hash" Report prop(Kind::Uint(4), Access::READ).announced(),
     Autostart "dev.autostart" Setting
         prop(Kind::Uint(1), Access::RW.union(Access::PERSISTENT)).announced() [&AUTOSTART],
     Start "dev.start" Action action(),
@@ -569,7 +569,7 @@ mod tests {
     use super::*;
 
     /// What [`STANDARD`] hashes to unlocked, its privileged entries last.
-    const HASH: u32 = 0xaa6b_5616;
+    const HASH: u32 = 0x4743_63df;
 
     fn table() -> [RpcSpec; 3] {
         [
