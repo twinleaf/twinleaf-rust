@@ -435,11 +435,17 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     }
 
     /// Comes up in `session` behind what the ports still hold, as a reset a request asked for
-    /// does once each port has sent it.
+    /// does once each port has sent it. What a task signalled before it is lost, and each task is
+    /// handed the entries as the boot leaves them.
     fn boot(&mut self, session: SessionId, now_ns: u64) {
+        struct Lost;
+        impl Sink for Lost {
+            fn send(&mut self, _: &[u8]) {}
+        }
         if let Some(identity) = self.upgraded.take() {
             self.device.identity = identity;
         }
+        self.device.refresh(now_ns, &mut Lost);
         self.device
             .settings_mut()
             .entries(&mut |entry| match entry {
@@ -448,6 +454,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                 }
                 Entry::View(_) | Entry::Diagnostic(_) | Entry::Action(_) => {}
             });
+        self.device.settings().publish();
         self.streams = self.device.settings().streams();
         self.acquiring = None;
         self.device.reboot(

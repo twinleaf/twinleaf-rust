@@ -851,7 +851,12 @@ mod tests {
 
         /// Runs the device for `seconds` of its clock.
         fn run(&mut self, seconds: u64) {
-            for _ in 0..seconds * 1_000_000_000 / TICK_NS {
+            self.tick(seconds * 1_000_000_000 / TICK_NS);
+        }
+
+        /// Runs the device for `ticks` of [`TICK_NS`] each.
+        fn tick(&mut self, ticks: u64) {
+            for _ in 0..ticks {
                 self.now_ns += TICK_NS;
                 let mut out = Queue::default();
                 self.sim.tick(self.now_ns, &mut out);
@@ -1436,7 +1441,7 @@ mod tests {
 
     /// Enabled, a device's ramp steps its level each second from the least to the most and back
     /// and refuses a host's write of it, while a device beside it stays where its host left it. A
-    /// reboot leaves the level at its default. The device reports the turns of its own sweep.
+    /// reboot leaves the level at its default, whatever the task signalled just before it.
     #[test]
     fn an_enabled_ramp_sweeps_the_level_of_its_own_device() {
         let (mut swept, mut still) = (Driven::new(), Driven::new());
@@ -1463,6 +1468,8 @@ mod tests {
         swept.call("ramp.enable", &[1]).unwrap();
         swept.run(8);
         assert_eq!(turns(&mut swept), 1);
+        swept.call("ramp.pace", &[2]).unwrap();
+        swept.tick(1);
         let mut out = Queue::default();
         swept.sim.reboot(swept.now_ns, &mut out);
         swept.parse(out);

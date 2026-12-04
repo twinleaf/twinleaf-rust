@@ -1124,7 +1124,7 @@ impl<S: Group> Device<S> {
     }
 
     /// Bring the reports up to date, announcing into `out` what moved and publishing it.
-    fn refresh(&mut self, now_ns: u64, out: &mut dyn Sink) {
+    pub(crate) fn refresh(&mut self, now_ns: u64, out: &mut dyn Sink) {
         self.commit(now_ns, out, |settings, _, to| to.settle(settings));
     }
 
