@@ -5,7 +5,8 @@
 use core::iter::once;
 use core::ops::{Add, Sub};
 
-use super::{clock::Clocks, Constraint, Error, Slack, Timeline, ORIGIN};
+use super::clock::{Clocks, Period};
+use super::{Constraint, Error, Schedule, Slack, Timeline, ORIGIN};
 use crate::device::Reason;
 
 /// The origin, where every shot starts.
@@ -54,21 +55,47 @@ impl Sub<Clocks> for Point {
     }
 }
 
-/// When a segment starts and ends, and whether its channel runs.
+/// When a segment starts and ends, and whether its channel runs, read only from a [`Schedule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     /// When it starts.
-    pub start: Clocks,
+    start: Clocks,
     /// When it ends.
-    pub end: Clocks,
+    end: Clocks,
     /// Whether its channel runs.
-    pub enabled: bool,
+    enabled: bool,
 }
 
 impl Span {
+    /// When it starts.
+    pub const fn start(self) -> Clocks {
+        self.start
+    }
+
+    /// When it ends.
+    pub const fn end(self) -> Clocks {
+        self.end
+    }
+
+    /// Whether its channel runs.
+    pub const fn enabled(self) -> bool {
+        self.enabled
+    }
+
     /// How long it lasts.
     pub const fn length(self) -> Clocks {
         Clocks(self.end.0 - self.start.0)
+    }
+}
+
+impl<const N: usize> Schedule<N> {
+    /// The segment from point `start` to the next, its channel running if `enabled`.
+    pub const fn span(&self, start: usize, enabled: bool) -> Span {
+        Span {
+            start: self.0[start],
+            end: self.0[start + 1],
+            enabled,
+        }
     }
 }
 
@@ -106,20 +133,25 @@ pub const fn count(names: &[&str], name: &str) -> usize {
 /// or the constraints they break, from the first declared.
 #[doc(hidden)]
 pub fn solve<const N: usize>(
-    period: Clocks,
+    period: Period,
     constraints: impl Iterator<Item = Constraint> + Clone,
     rasters: [Clocks; N],
     slack: Slack,
-) -> Result<[Clocks; N], Reason> {
-    let constraints =
-        once(Constraint::exactly(START.point, END.point, period, PERIOD)).chain(constraints);
+) -> Result<Schedule<N>, Reason> {
+    let constraints = once(Constraint::exactly(
+        START.point,
+        END.point,
+        period.clocks(),
+        PERIOD,
+    ))
+    .chain(constraints);
     let timeline = Timeline {
         constraints: constraints.clone(),
         slack,
         rasters,
     };
     match timeline.schedule() {
-        Ok(times) => Ok(times),
+        Ok(schedule) => Ok(schedule),
         Err(Error::Infeasible(cycle)) => {
             let walk = || {
                 cycle
@@ -178,7 +210,7 @@ pub fn solve<const N: usize>(
 /// than the shot's (`segment.within_shot`).
 ///
 /// ```
-/// use twinleaf_device::timeline::clock::Clocks;
+/// use twinleaf_device::timeline::clock::{Clocks, Period};
 ///
 /// twinleaf_device::timeline! {
 ///     /// A shot of a segment and what follows it.
@@ -188,9 +220,9 @@ pub fn solve<const N: usize>(
 ///     }
 /// }
 ///
-/// let shot = Shot::solve(Clocks(10), Clocks(4)).unwrap();
-/// assert_eq!((shot.rest.start, shot.rest.end), (Clocks(5), Clocks(10)));
-/// let text: String = Shot::solve(Clocks(4), Clocks(4)).unwrap_err().pieces().collect();
+/// let shot = Shot::solve(Period::root(Clocks(10)), Clocks(4)).unwrap();
+/// assert_eq!((shot.rest.start(), shot.rest.end()), (Clocks(5), Clocks(10)));
+/// let text: String = Shot::solve(Period::root(Clocks(4)), Clocks(4)).unwrap_err().pieces().collect();
 /// assert_eq!(text, "first.from + first.within_shot + first.for exceed the shot");
 /// ```
 ///
@@ -419,7 +451,7 @@ macro_rules! timeline {
         impl $name {
             /// The earliest shot one `period` long its parameters place, or the constraints they break.
             pub fn solve(
-                period: $crate::timeline::clock::Clocks,
+                period: $crate::timeline::clock::Period,
                 $($param: $ty),*
             ) -> ::core::result::Result<Self, $crate::device::Reason> {
                 /// Each segment's place in the shot.
@@ -437,18 +469,14 @@ macro_rules! timeline {
                         $crate::timeline::clock::Clocks(0), $crate::timeline!(@named $s "within_shot")),
                 )*];
                 let one = $crate::timeline::clock::Clocks(1);
-                let times = $crate::timeline::segment::solve(
+                let schedule = $crate::timeline::segment::solve(
                     period,
                     constraints.into_iter(),
                     [one, one, $($crate::timeline!(@or $ra one), $crate::timeline!(@or $ra one),)*],
                     $crate::timeline!(@slack $p [$($($fills)?)*]),
                 )?;
                 Ok(Self {
-                    $($s: $crate::timeline::segment::Span {
-                        start: times[$p.$s],
-                        end: times[$p.$s + 1],
-                        enabled: $crate::timeline!(@or $if true),
-                    },)*
+                    $($s: schedule.span($p.$s, $crate::timeline!(@or $if true)),)*
                 })
             }
         }
@@ -518,61 +546,55 @@ mod tests {
             .map_or_else(String::new, |why| why.pieces().collect())
     }
 
+    /// The shot `length` clocks long, a root.
+    fn period(length: i32) -> Period {
+        Period::root(Clocks(length))
+    }
+
     /// Each segment's start and end.
-    fn places(shot: Shot) -> [(i32, i32); 3] {
-        [shot.first, shot.second, shot.rest].map(|span| (span.start.0, span.end.0))
+    fn places(spans: [Span; 3]) -> [(i32, i32); 3] {
+        spans.map(|span| (span.start().0, span.end().0))
     }
 
     #[test]
     fn each_clause_places_its_segment_as_it_says() {
-        let shot = Shot::solve(Clocks(20), Clocks(6), Clocks(4), Clocks(5)).unwrap();
-        assert_eq!(places(shot), [(1, 7), (2, 6), (15, 20)]);
+        let shot = Shot::solve(period(20), Clocks(6), Clocks(4), Clocks(5)).unwrap();
+        assert_eq!(
+            places([shot.first, shot.second, shot.rest]),
+            [(1, 7), (2, 6), (15, 20)]
+        );
         assert_eq!(shot.second.length(), Clocks(4));
-        let placed = Placed::solve(Clocks(20), true, Clocks(4)).unwrap();
+        let placed = Placed::solve(period(20), true, Clocks(4)).unwrap();
         assert_eq!(
-            (placed.first.start, placed.first.end),
-            (Clocks(3), Clocks(3))
-        );
-        assert_eq!(
-            (placed.second.start, placed.second.end),
-            (Clocks(5), Clocks(19))
-        );
-        assert_eq!(
-            (placed.rest.start, placed.rest.end),
-            (Clocks(8), Clocks(16))
+            places([placed.first, placed.second, placed.rest]),
+            [(3, 3), (5, 19), (8, 16)]
         );
     }
 
     #[test]
     fn a_disabled_segment_leaves_every_point_where_it_is() {
-        let (on, off) = (
-            Placed::solve(Clocks(20), true, Clocks(1)).unwrap(),
-            Placed::solve(Clocks(20), false, Clocks(1)).unwrap(),
-        );
+        let [on, off] = [true, false].map(|on| Placed::solve(period(20), on, Clocks(1)).unwrap());
+        let spans = |placed: Placed| [placed.first, placed.second, placed.rest];
+        assert_eq!(places(spans(off)), places(spans(on)));
         assert_eq!(
-            off,
-            Placed {
-                rest: Span {
-                    enabled: false,
-                    ..on.rest
-                },
-                ..on
-            }
+            spans(off).map(Span::enabled),
+            [true, true, false],
+            "only its channel stops"
         );
     }
 
     #[test]
     fn a_filling_segment_takes_the_slack_an_idle_shot_leaves() {
-        let placed = Placed::solve(Clocks(20), true, Clocks(1)).unwrap();
+        let placed = Placed::solve(period(20), true, Clocks(1)).unwrap();
         assert_eq!(
-            (placed.rest.start, placed.rest.end),
+            (placed.rest.start(), placed.rest.end()),
             (Clocks(5), Clocks(19))
         );
-        let idle = Shot::solve(Clocks(20), Clocks(6), Clocks(2), Clocks(5)).unwrap();
-        assert_eq!(idle.second.end, Clocks(4));
-        let coarse = Placed::solve(Clocks(22), true, Clocks(6)).unwrap();
+        let idle = Shot::solve(period(20), Clocks(6), Clocks(2), Clocks(5)).unwrap();
+        assert_eq!(idle.second.end(), Clocks(4));
+        let coarse = Placed::solve(period(22), true, Clocks(6)).unwrap();
         assert_eq!(
-            (coarse.rest.start, coarse.rest.end),
+            (coarse.rest.start(), coarse.rest.end()),
             (Clocks(6), Clocks(18))
         );
     }
@@ -581,7 +603,7 @@ mod tests {
     fn a_conflict_names_every_clause_of_the_contradiction() {
         let solve = |first, second, rest| {
             broken(Shot::solve(
-                Clocks(20),
+                period(20),
                 Clocks(first),
                 Clocks(second),
                 Clocks(rest),
@@ -598,7 +620,7 @@ mod tests {
         );
         assert_eq!(solve(6, 4, 25), "rest.ends + rest.for exceed the shot");
         assert_eq!(
-            broken(Placed::solve(Clocks(20), true, Clocks(20))),
+            broken(Placed::solve(period(20), true, Clocks(20))),
             "period"
         );
         assert_eq!(solve(16, 14, 5), solve(16, 14, 5));

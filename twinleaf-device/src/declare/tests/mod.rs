@@ -18,7 +18,7 @@ use crate::device::tests::{Harness, BOOT, PASSWORD};
 use crate::device::{Entries, Group, Input, Reason, PRIVILEGED};
 use crate::rpc::{Persisted, Role, Setting};
 use crate::storage::conf;
-use crate::timeline::clock::{self, Clocks};
+use crate::timeline::clock::{self, Clocks, Period};
 
 mod commits;
 
@@ -792,12 +792,12 @@ crate::plan! {
         request first: Clocks = Clocks(6);
         /// The second segment's length, in clocks.
         request second: Clocks = Clocks(4);
-        period (rate) = clock::exact(Clocks(20_000), rate).map_err(|_| "period.exact")?;
+        period (rate) = clock::exact(Period::root(Clocks(20_000)), rate).map_err(|_| "period.exact")?;
         schedule (period, first, second; tail) = Shot::solve(period, first, second, tail.rest)?;
         /// When the second segment starts, in clocks.
-        view second_start as "second.start": i32 (schedule) = schedule.second.start.0;
+        view second_start as "second.start": i32 (schedule) = schedule.second.start().0;
         /// When the rest starts, in clocks.
-        view rest_start as "rest.start": i32 (schedule) = schedule.rest.start.0;
+        view rest_start as "rest.start": i32 (schedule) = schedule.rest.start().0;
         /// The schedule the task runs.
         output planned: Planned (schedule) => cell::<Planned>();
         /// The same, to a task that counts it.
@@ -824,7 +824,7 @@ fn a_timeline_node_solves_its_shot_into_views_and_a_schedule() {
     assert_eq!(announced, ["shot.rate", "shot.rest.start"]);
     let rest = taken::<Planned>().map(|planned| planned.schedule.rest);
     assert_eq!(
-        rest.map(|rest| (rest.start, rest.end)),
+        rest.map(|rest| (rest.start(), rest.end())),
         Some((Clocks(35), Clocks(40)))
     );
     device.ask("shot.rate", &3000u32.to_le_bytes());

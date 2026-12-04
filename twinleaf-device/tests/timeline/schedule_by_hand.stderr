@@ -1,0 +1,12 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/timeline/schedule_by_hand.rs:4:13
+  |
+4 |     let _ = Schedule([Clocks(0), Clocks(20)]);
+  |             ^^^^^^^^
+  |
+  = note: a struct named `Schedule` exists in another namespace
+note: constructor is not visible here due to private fields
+ --> src/timeline/mod.rs
+  |
+  | pub struct Schedule<const N: usize>([Clocks; N]);
+  |                                     ^^^^^^^^^^^ private field

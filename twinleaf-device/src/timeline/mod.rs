@@ -8,6 +8,7 @@ pub mod segment;
 mod tests;
 
 use core::iter::successors;
+use core::ops::Deref;
 
 use clock::Clocks;
 
@@ -216,6 +217,18 @@ pub struct Timeline<C, const N: usize> {
     pub rasters: [Clocks; N],
 }
 
+/// Each point's time, made only by solving a [`Timeline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Schedule<const N: usize>([Clocks; N]);
+
+impl<const N: usize> Deref for Schedule<N> {
+    type Target = [Clocks; N];
+
+    fn deref(&self) -> &[Clocks; N] {
+        &self.0
+    }
+}
+
 /// Why a timeline has no schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<const N: usize> {
@@ -254,7 +267,7 @@ impl<C: Iterator<Item = Constraint> + Clone, const N: usize> Timeline<C, N> {
     }
 
     /// The earliest schedule with every point on its raster, the fills segment as long as rasters allow.
-    pub fn schedule(&self) -> Result<[Clocks; N], Error<N>> {
+    pub fn schedule(&self) -> Result<Schedule<N>, Error<N>> {
         let Some(stn) = Stn::<N>::solve(self.edges()) else {
             return Err(Error::Infeasible(
                 Cycle::find(self.edges()).expect("an inconsistent network has a negative cycle"),
@@ -290,7 +303,7 @@ impl<C: Iterator<Item = Constraint> + Clone, const N: usize> Timeline<C, N> {
                 }
             };
             match broken {
-                None => Ok(times.map(Clocks)),
+                None => Ok(Schedule(times.map(Clocks))),
                 Some(e) => {
                     let point = successors(Some(e.to), |&i| by[i])
                         .take(N)

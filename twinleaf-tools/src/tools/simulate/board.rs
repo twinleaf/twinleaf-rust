@@ -8,7 +8,7 @@ use twinleaf::proto::rpc::RpcError;
 use twinleaf_device::declare::{Counted, Take};
 use twinleaf_device::device::{Action, Announcer, Entry, Group};
 use twinleaf_device::rpc::{Publish, RpcSpec, Setting};
-use twinleaf_device::timeline::clock::{self, Clocks};
+use twinleaf_device::timeline::clock::{self, Clocks, Period};
 use twinleaf_device::{diagnostics, plan, report, settings, timeline};
 
 use crate::SimulateCli;
@@ -176,10 +176,10 @@ plan! {
         request second: Clocks = Clocks(20);
         /// The clocks between the pulses, for developers.
         request gap: Clocks = Clocks(2), privileged;
-        period (rate) = clock::exact(CLOCK, rate).map_err(|_| "shot.rate does not divide the clock")?;
+        period (rate) = clock::exact(Period::root(CLOCK), rate).map_err(|_| "shot.rate does not divide the clock")?;
         schedule (period, first, gap, second) = Shot::solve(period, first, gap, second)?;
         /// When the second pulse starts, in clocks.
-        view second_start as "second.start": i32 (schedule) = schedule.second.start.0;
+        view second_start as "second.start": i32 (schedule) = schedule.second.start().0;
         /// The clocks the pulses leave of the shot.
         view rest: i32 (schedule) = schedule.rest.length().0;
     }

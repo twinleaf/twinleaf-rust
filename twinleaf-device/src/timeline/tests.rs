@@ -112,7 +112,7 @@ proptest! {
             Ok(times) => {
                 prop_assert_eq!(times[0], Clocks(0));
                 prop_assert!(times.iter().zip(&rasters).all(|(t, r)| t.0 >= 0 && t.0 % r.0 == 0));
-                prop_assert!(constraints.iter().chain(&fills).all(|c| c.holds(&times)));
+                prop_assert!(constraints.iter().chain(&fills).all(|c| c.holds(&*times)));
             }
             Err(Error::Infeasible(cycle)) => {
                 prop_assert!(Stn::<N>::solve(timeline.edges()).is_none());
@@ -134,7 +134,7 @@ proptest! {
     fn the_raster_fixpoint_is_the_least_schedule_search_finds(constraints in vec(constraint(), 0..10), rasters in rasters()) {
         let constraints = within_horizon(&constraints);
         let timeline = Timeline { constraints: constraints.iter().copied(), slack: Slack::Idle, rasters };
-        prop_assert_eq!(timeline.schedule().ok(), least(search(&timeline)));
+        prop_assert_eq!(timeline.schedule().ok().map(|times| *times), least(search(&timeline)));
     }
 
     /// Rasters of one clock reproduce the earliest schedule, each point as early as the network's distances allow.
@@ -145,7 +145,7 @@ proptest! {
         let earliest = Stn::<N>::solve(timeline.edges())
             .filter(|stn| (0..N).all(|i| stn.distance(0, i).is_some()))
             .map(|stn| core::array::from_fn(|i| stn.distance(i, 0).map_or(Clocks(0), |d| Clocks(-d.0))));
-        prop_assert_eq!(timeline.schedule().ok(), earliest);
+        prop_assert_eq!(timeline.schedule().ok().map(|times| *times), earliest);
     }
 
     /// The fills segment takes exactly the slack: the longest any schedule on the rasters gives it, every point then at its earliest.
@@ -156,7 +156,7 @@ proptest! {
         let found = search(&timeline);
         let length = |times: &[Clocks; N]| times[fills.to].0 - times[fills.from].0;
         let longest = found.iter().map(length).max();
-        prop_assert_eq!(timeline.schedule().ok(), least(found.into_iter().filter(|t| Some(length(t)) == longest)));
+        prop_assert_eq!(timeline.schedule().ok().map(|times| *times), least(found.into_iter().filter(|t| Some(length(t)) == longest)));
     }
 }
 
@@ -196,11 +196,13 @@ fn the_second_segment_fills_the_period_after_the_first() {
         rasters: [Clocks(1); 6],
     };
     assert_eq!(
-        timeline(Slack::Idle).schedule(),
+        timeline(Slack::Idle).schedule().map(|times| *times),
         Ok([0, 2, 8, 9, 12, 20].map(Clocks))
     );
     assert_eq!(
-        timeline(Slack::Fills(SECOND)).schedule(),
+        timeline(Slack::Fills(SECOND))
+            .schedule()
+            .map(|times| *times),
         Ok([0, 2, 8, 9, 20, 20].map(Clocks))
     );
 }
@@ -239,11 +241,13 @@ fn rounding_the_second_start_shortens_its_fill() {
         rasters,
     };
     assert_eq!(
-        timeline(Slack::Idle).schedule(),
+        timeline(Slack::Idle).schedule().map(|times| *times),
         Ok([0, 2, 8, 12, 15, 20].map(Clocks))
     );
     assert_eq!(
-        timeline(Slack::Fills(SECOND)).schedule(),
+        timeline(Slack::Fills(SECOND))
+            .schedule()
+            .map(|times| *times),
         Ok([0, 2, 8, 12, 20, 20].map(Clocks))
     );
 }
@@ -259,5 +263,8 @@ fn a_fill_on_a_coarse_raster_takes_its_longest_aligned_length() {
         slack: Slack::Fills(SECOND),
         rasters,
     };
-    assert_eq!(timeline.schedule(), Ok([0, 2, 8, 9, 16, 20].map(Clocks)));
+    assert_eq!(
+        timeline.schedule().map(|times| *times),
+        Ok([0, 2, 8, 9, 16, 20].map(Clocks))
+    );
 }
