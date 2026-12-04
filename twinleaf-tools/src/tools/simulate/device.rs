@@ -1460,7 +1460,7 @@ mod tests {
         );
         let five = 5u32.to_le_bytes();
         assert_eq!(swept.call("ramp.level", &five), Err(RpcError::ReadOnly));
-        assert_eq!(level(&mut still), 0);
+        assert_eq!(level(&mut still), 2);
         assert_eq!((turns(&mut swept), turns(&mut still)), (2, 0));
         swept.call("ramp.enable", &[0]).unwrap();
         assert_eq!(swept.call("ramp.level", &five), Ok(five.to_vec()));
@@ -1475,7 +1475,7 @@ mod tests {
         swept.sim.reboot(swept.now_ns, &mut out);
         swept.parse(out);
         swept.run(3);
-        assert_eq!((level(&mut swept), turns(&mut swept)), (0, 0));
+        assert_eq!((level(&mut swept), turns(&mut swept)), (2, 0));
     }
 
     /// A first pulse too long for its shot is kept and held, the last plan still read, and the

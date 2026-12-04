@@ -135,7 +135,7 @@ plan! {
         /// Whether the task sweeps the level.
         request enable: bool [confirm true] = false;
         /// The level, the task's while it is enabled.
-        request level: u32 ["V", owned by "ramp.enable"] = 0, 0..=10;
+        request level: u32 ["V", owned by "ramp.enable"] = 2, 0..=10;
         /// The most the level takes.
         request most: u32 ["V", caps level] = 8, 0..=10;
         /// The least it takes.
