@@ -26,15 +26,16 @@ use crate::firmware::Firmware;
 use crate::logbook::Logbook;
 use crate::loss::Losses;
 use crate::protocol::{
-    Access, CallReply, CaptureInfo, CaptureLabel, Frame, Level, Message, MountInfo, Outcome,
-    Presence, ReadReply, Refusal, RpcInfo, TableInfo, TableState,
+    Access, CallReply, CaptureInfo, CaptureLabel, End, Frame, GroupInfo, Level, Message, MountInfo,
+    Outcome, Presence, ReadReply, Refusal, RpcInfo, TableInfo, TableState,
 };
 use axum::http::StatusCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use twinleaf::device::capture::Capture;
 use twinleaf::device::rpc::{
-    self, Channel, RpcAccess, RpcDescriptor, RpcMetaExt, RpcRegistry, RpcValueType, RpcValueTypeExt,
+    self, Channel, RpcAccess, RpcDescriptor, RpcEnd, RpcKind, RpcMetaExt, RpcRange, RpcRegistry,
+    RpcRelation, RpcTarget, RpcValueType, RpcValueTypeExt,
 };
 use twinleaf::device::{LinkState, MetadataState, RegistryState};
 use twinleaf::{Connection, Device, DeviceRoute, DeviceTree, RecvError};
@@ -409,12 +410,33 @@ async fn watch_device(
 fn table_message(route: DeviceRoute, update: &RegistryState) -> Message {
     let table = match update {
         Ok(registry) => {
-            let rpcs = registry
+            let groups = registry.groups();
+            let path = |index: usize| {
+                let mut path: Vec<usize> =
+                    std::iter::successors(Some(index), |&at| groups[at].parent).collect();
+                path.reverse();
+                path
+            };
+            let mut order: Vec<usize> = (0..groups.len()).collect();
+            order.sort_by_key(|&index| path(index));
+            let grouped = order
                 .iter()
+                .flat_map(|&index| &groups[index].entries)
+                .filter_map(|name| registry.find(name));
+            let rpcs = (registry.iter().filter(|desc| desc.group.is_none()))
+                .chain(grouped)
                 .filter(|desc| !desc.is_protocol())
-                .map(describe)
+                .map(|desc| describe(registry, desc))
                 .collect();
-            TableState::Loaded(TableInfo { rpcs })
+            let groups = (groups.iter().enumerate())
+                .map(|(index, group)| GroupInfo {
+                    name: group.name.clone(),
+                    parent: group.parent,
+                    depth: path(index).len() - 1,
+                    conflict: group.reason.as_ref().map(End::from),
+                })
+                .collect();
+            TableState::Loaded(TableInfo { rpcs, groups })
         }
         Err(error) => TableState::Failed {
             error: error.to_string(),
@@ -474,32 +496,118 @@ async fn list_captures(
     devices.publish_captures(route, load, captures);
 }
 
-/// The page's view of one table entry.
-pub(crate) fn describe(desc: &RpcDescriptor) -> RpcInfo {
+impl From<&RpcTarget> for End {
+    fn from(target: &RpcTarget) -> End {
+        match target {
+            RpcTarget::Entry(name) => End::Entry(name.clone()),
+            RpcTarget::Hidden => End::Hidden,
+        }
+    }
+}
+
+impl From<&RpcEnd> for End {
+    fn from(end: &RpcEnd) -> End {
+        match end {
+            RpcEnd::Entry(name) => End::Entry(name.clone()),
+            RpcEnd::Hidden => End::Hidden,
+            RpcEnd::Output(name) => End::Output(name.clone()),
+        }
+    }
+}
+
+/// The page's view of one entry of `table`, with what the device states of
+/// it and of the entries and edges that name it.
+pub(crate) fn describe(table: &RpcRegistry, desc: &RpcDescriptor) -> RpcInfo {
     let access = match desc.meta.access() {
         RpcAccess::ReadWrite => vec![Access::Read, Access::Write],
         RpcAccess::ReadOnly => vec![Access::Read],
         RpcAccess::WriteOnly => vec![Access::Write],
         RpcAccess::Action => vec![],
     };
-    let (class, range, length) = match desc.meta.text_type() {
+    let (class, encoded, length) = match desc.meta.text_type() {
         RpcValueType::Unit | RpcValueType::Raw { .. } => ("none", None, None),
         RpcValueType::Int { signed, size } => {
             let bits = u32::from(size) * 8 - u32::from(signed);
-            let range = (-(i128::from(signed) << bits), (1i128 << bits) - 1);
-            ("int", Some(range), None)
+            let (min, max) = (-(i128::from(signed) << bits), (1i128 << bits) - 1);
+            ("int", Some((min.to_string(), max.to_string(), None)), None)
         }
         RpcValueType::Float { .. } => ("float", None, None),
         RpcValueType::Bool => ("bool", None, None),
         RpcValueType::String { max_len } => ("string", None, max_len.map(|len| len.get())),
         RpcValueType::Bytes { len } => ("bytes", None, len.map(|len| len.get())),
     };
+    let stated = desc.range.map(|range| match range {
+        RpcRange::Uint { min, max, step, .. } => (
+            min.to_string(),
+            max.to_string(),
+            step.map(|step| step.to_string()),
+        ),
+        RpcRange::Int { min, max, step, .. } => (
+            min.to_string(),
+            max.to_string(),
+            step.map(|step| step.to_string()),
+        ),
+        RpcRange::Float {
+            size,
+            min,
+            max,
+            step,
+        } => {
+            let text = |value: f64| match size == 4 {
+                true => (value as f32).to_string(),
+                false => value.to_string(),
+            };
+            (text(min), text(max), step.map(text))
+        }
+    });
+    let (min, max, step) = stated
+        .or(encoded)
+        .map_or((None, None, None), |(min, max, step)| {
+            (Some(min), Some(max), step)
+        });
     let kind = Some(desc.meta.type_str()).filter(|name| !name.is_empty());
+    let role = match desc.kind {
+        RpcKind::Unstated => None,
+        RpcKind::Request => Some("request"),
+        RpcKind::View => Some("view"),
+        RpcKind::Report => Some("report"),
+        RpcKind::Action => Some("action"),
+        RpcKind::Reason => Some("reason"),
+    };
+    let (sets, caps, floors, owned_by) = match &desc.relation {
+        RpcRelation::None => (None, None, None, None),
+        RpcRelation::ViewOf(of) => (Some(of.into()), None, None, None),
+        RpcRelation::UpperLimitOf(of) => (None, Some(of.into()), None, None),
+        RpcRelation::LowerLimitOf(of) => (None, None, Some(of.into()), None),
+        RpcRelation::OwnedBy(by) => (None, None, None, Some(by.into())),
+    };
+    let this = RpcTarget::Entry(desc.full_name.clone());
+    let bounds = |relation: fn(RpcTarget) -> RpcRelation| {
+        (table.iter())
+            .filter(|other| other.relation == relation(this.clone()))
+            .map(|other| End::Entry(other.full_name.clone()))
+            .collect()
+    };
+    let confirm = match (desc.marks.confirm_true, desc.marks.confirm_false, class) {
+        (false, false, _) => None,
+        (true, true, _) => Some("always"),
+        (true, false, "bool") => Some("true"),
+        (false, true, "bool") => Some("false"),
+        (true, false, _) | (false, true, _) => Some("always"),
+    };
+    let choices = match desc.marks.choice {
+        true => desc.names.clone(),
+        false => Vec::new(),
+    };
+    let end = RpcEnd::Entry(desc.full_name.clone());
+    let edges = table.edges();
     RpcInfo {
         name: desc.full_name.clone(),
         class,
-        min: range.map(|(min, _)| min.to_string()),
-        max: range.map(|(_, max)| max.to_string()),
+        ranged: desc.range.is_some(),
+        min,
+        max,
+        step,
         length,
         action: desc.channel() == Some(Channel::Action) || (access.is_empty() && kind.is_none()),
         kind,
@@ -507,6 +615,29 @@ pub(crate) fn describe(desc: &RpcDescriptor) -> RpcInfo {
         persistent: desc.meta.is_persistent(),
         readable: desc.is_readable(),
         channel: desc.channel().map(Channel::name),
+        role,
+        unit: Some(desc.unit.clone()).filter(|unit| !unit.is_empty()),
+        group: desc.group,
+        label: (desc.group)
+            .and_then(|group| desc.full_name.strip_prefix(&table.groups()[group].name))
+            .and_then(|rest| rest.strip_prefix('.'))
+            .map(str::to_string),
+        sets,
+        caps,
+        floors,
+        owned_by,
+        capped_by: bounds(RpcRelation::UpperLimitOf),
+        floored_by: bounds(RpcRelation::LowerLimitOf),
+        confirm,
+        choices,
+        moves: (edges.iter())
+            .filter(|(from, _)| *from == end)
+            .map(|(_, to)| to.into())
+            .collect(),
+        follows: (edges.iter())
+            .filter(|(_, to)| *to == end)
+            .map(|(from, _)| from.into())
+            .collect(),
     }
 }
 
@@ -689,6 +820,146 @@ pub(crate) mod tests {
         assert_eq!(said[1]["loss"]["url"], "udp://127.0.0.1:1");
     }
 
+    /// The table view holds what the simulated board states of each entry, ungrouped entries
+    /// first and then each group's. An entry of a device that states nothing holds no more.
+    #[test]
+    fn the_table_view_holds_what_the_device_states() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
+        use twinleaf::Connection;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mounts = vec![Mount {
+            url: twinleaf_tools::tools::simulate::serve(&[], stop.clone()),
+            source: DeviceRoute::root(),
+            prefix: DeviceRoute::root(),
+        }];
+        let proxy = Proxy::host(HostOptions {
+            port: 0,
+            name: "a test".to_string(),
+            default: Some(Layout { mounts }),
+            ..HostOptions::default()
+        })
+        .unwrap();
+        let connection = Connection::open(&proxy.endpoint()).unwrap();
+        let table = connection.device(DeviceRoute::root()).rpc_registry();
+        stop.store(true, Ordering::Relaxed);
+        proxy.shutdown();
+
+        let Frame::Text(text) = table_message(DeviceRoute::root(), &table).frame() else {
+            panic!("a table is text");
+        };
+        let view: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let rpcs = view["rpcs"].as_array().unwrap();
+        let entry = |name: &str| rpcs.iter().find(|rpc| rpc["name"] == name).unwrap();
+        let groups: Vec<_> = (rpcs.iter())
+            .map(|rpc| rpc["group"].as_u64())
+            .collect::<Vec<_>>()
+            .chunk_by(|a, b| a == b)
+            .map(|run| run[0])
+            .collect();
+        assert_eq!(groups, [None, Some(0), Some(1), Some(2)]);
+        let names = |group: u64| -> Vec<&str> {
+            (rpcs.iter())
+                .filter(|rpc| rpc["group"] == group)
+                .map(|rpc| rpc["label"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(names(0), ["current", "resistance", "power"]);
+        assert_eq!(names(1), ["enable", "level", "most", "least", "pace"]);
+        let level = serde_json::json!({
+            "role": "request", "unit": "V", "min": "0", "max": "10", "ranged": true, "group": 1,
+            "label": "level", "owned_by": { "entry": "ramp.enable" },
+            "floored_by": [{ "entry": "ramp.least" }], "capped_by": [{ "entry": "ramp.most" }],
+        });
+        let held = level.as_object().unwrap();
+        let shown = entry("ramp.level").as_object().unwrap();
+        assert!(
+            held.iter()
+                .all(|(key, value)| shown.get(key) == Some(value)),
+            "{shown:?}"
+        );
+        assert!(shown
+            .keys()
+            .all(|key| !["confirm", "moves", "sets"].contains(&key.as_str())));
+        assert_eq!(entry("ramp.most")["caps"]["entry"], "ramp.level");
+        assert_eq!(entry("ramp.least")["floors"]["entry"], "ramp.level");
+        assert_eq!(entry("load.power")["sets"]["entry"], "load.current");
+        assert_eq!(entry("load.current")["max"], "100");
+        assert_eq!(entry("ramp.enable")["confirm"], "true");
+        assert_eq!(entry("dev.reboot")["confirm"], "always");
+        assert_eq!(
+            entry("ramp.pace")["choices"],
+            serde_json::json!(["still", "slow", "fast"])
+        );
+        assert_eq!(
+            entry("ramp.pace")["moves"],
+            serde_json::json!([{ "output": "ramp.sweep" }])
+        );
+        assert_eq!(entry("ramp.turns")["role"], "report");
+        let follows = serde_json::json!([
+            { "entry": "shot.rate" }, { "entry": "shot.first" }, { "entry": "shot.second" },
+            "hidden",
+        ]);
+        assert_eq!(entry("shot.second.start")["follows"], follows);
+        assert_eq!(
+            view["groups"][2],
+            serde_json::json!({ "name": "shot", "parent": null, "depth": 0,
+                "conflict": { "entry": "shot.conflict" } })
+        );
+        let meta = rpc::RpcMeta::new(
+            RpcValueType::from_name("u8").unwrap(),
+            rpc::RpcMetaFlags::READABLE,
+        );
+        let bare = RpcDescriptor::from_meta(meta.bits(), "a.b".to_string());
+        let bare = serde_json::to_value(describe(&RpcRegistry::new(Vec::new()), &bare)).unwrap();
+        let keys: Vec<&String> = bare.as_object().unwrap().keys().collect();
+        let today = [
+            "name",
+            "type",
+            "class",
+            "min",
+            "max",
+            "length",
+            "action",
+            "access",
+            "persistent",
+            "readable",
+            "channel",
+        ];
+        assert_eq!(keys.len(), today.len(), "{keys:?}");
+        assert!(today.iter().all(|key| bare.get(key).is_some()));
+    }
+
+    /// An entry capped or floored by several entries names each of them,
+    /// in the order of their names.
+    #[test]
+    fn an_entry_names_every_cap_and_floor() {
+        let meta = rpc::RpcMeta::new(
+            RpcValueType::from_name("f32").unwrap(),
+            rpc::RpcMetaFlags::READABLE | rpc::RpcMetaFlags::WRITABLE,
+        );
+        let entry = |name: &str, relation| RpcDescriptor {
+            relation,
+            ..RpcDescriptor::from_meta(meta.bits(), name.to_string())
+        };
+        let level = || RpcTarget::Entry("level".to_string());
+        let table = RpcRegistry::new(vec![
+            entry("level", RpcRelation::None),
+            entry("high", RpcRelation::UpperLimitOf(level())),
+            entry("low", RpcRelation::LowerLimitOf(level())),
+            entry("higher", RpcRelation::UpperLimitOf(level())),
+        ]);
+        let view = serde_json::to_value(describe(
+            &table,
+            table.iter().find(|d| d.full_name == "level").unwrap(),
+        ))
+        .unwrap();
+        let ends = serde_json::json!([{ "entry": "high" }, { "entry": "higher" }]);
+        assert_eq!(view["capped_by"], ends);
+        assert_eq!(view["floored_by"], serde_json::json!([{ "entry": "low" }]));
+    }
+
     /// An integer's least and greatest are the values its type encodes at
     /// each end, and its type encodes none past either end.
     #[test]
@@ -697,7 +968,8 @@ pub(crate) mod tests {
         for name in RpcValueType::NAMES {
             let kind = RpcValueType::from_name(name).unwrap();
             let meta = rpc::RpcMeta::new(kind, rpc::RpcMetaFlags::READABLE);
-            let info = describe(&RpcDescriptor::from_meta(meta.bits(), name.to_string()));
+            let desc = RpcDescriptor::from_meta(meta.bits(), name.to_string());
+            let info = describe(&RpcRegistry::new(Vec::new()), &desc);
             let (Some(min), Some(max)) = (info.min, info.max) else {
                 assert_ne!(info.class, "int", "{name}");
                 continue;

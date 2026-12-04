@@ -173,7 +173,7 @@ pub(super) async fn rpcs(live: &Live, args: ListRpcs) -> Result<String, Failed> 
         .map_err(|(_, why)| format!("the RPC table of {} is not to be had, {why:?}", args.route))?;
     let rpcs: Vec<_> = (table.iter())
         .filter(|desc| !desc.is_protocol())
-        .map(crate::devices::describe)
+        .map(|desc| crate::devices::describe(&table, desc))
         .collect();
     let settings = match live.devices.newest(route, Kind::Settings) {
         Some(Message::Settings { values, .. }) => values,
