@@ -885,6 +885,143 @@ fn a_request_its_owner_holds_refuses_a_host_write() {
     assert_eq!(read(&mut device, "limits.level"), 3u32.to_le_bytes());
 }
 
+/// `value` as `name` announces it.
+fn announced(name: &str, value: u32) -> (String, Vec<u8>) {
+    (name.to_owned(), value.to_le_bytes().to_vec())
+}
+
+proptest! {
+    /// A write of the level in its range is held between its floor and cap, the cap winning,
+    /// replied and announced once as held, and a write outside its range is refused.
+    #[test]
+    fn a_write_of_a_bounded_request_is_held_within_its_bounds(
+        most in 0u32..=10,
+        least in 0u32..=10,
+        level in 0u32..=12,
+    ) {
+        let mut device = serving(Limits::new);
+        device.ask("limits.most", &most.to_le_bytes());
+        device.ask("limits.least", &least.to_le_bytes());
+        let held = read(&mut device, "limits.level");
+        let wrote = device.ask("limits.level", &level.to_le_bytes());
+        match level {
+            0..=10 => {
+                let clamped = level.max(least).min(most);
+                prop_assert_eq!(wrote.value(), clamped.to_le_bytes());
+                let moved = (held != clamped.to_le_bytes())
+                    .then(|| announced("limits.level", clamped));
+                prop_assert_eq!(wrote.announced(), Vec::from_iter(moved));
+            }
+            _ => {
+                prop_assert_eq!(wrote.error(), RpcError::Range);
+                prop_assert_eq!(wrote.announced(), []);
+            }
+        }
+    }
+
+    /// A cap moved below the level, or a floor moved above it, moves the level to it in the
+    /// same commit, announced after the bound, and moving the bound back leaves the level.
+    #[test]
+    fn a_bound_moved_past_its_request_moves_the_request(
+        level in 0u32..=8,
+        bound in 0u32..=10,
+        cap in any::<bool>(),
+    ) {
+        let mut device = serving(Limits::new);
+        device.ask("limits.level", &level.to_le_bytes());
+        let defaults = Limits::new().requests();
+        let (name, was, back, moved) = match cap {
+            true => ("limits.most", defaults.most, 10, level.min(bound)),
+            false => ("limits.least", defaults.least, 0, level.max(bound).min(defaults.most)),
+        };
+        let expected = [
+            (bound != was).then(|| announced(name, bound)),
+            (moved != level).then(|| announced("limits.level", moved)),
+        ];
+        prop_assert_eq!(
+            device.ask(name, &bound.to_le_bytes()).announced(),
+            Vec::from_iter(expected.into_iter().flatten())
+        );
+        let restored = (back != bound).then(|| announced(name, back));
+        prop_assert_eq!(
+            device.ask(name, &back.to_le_bytes()).announced(),
+            Vec::from_iter(restored)
+        );
+        prop_assert_eq!(read(&mut device, "limits.level"), moved.to_le_bytes());
+    }
+}
+
+/// What a task signals the level is held within its cap as a host's write is, announced once.
+#[test]
+fn a_task_input_is_held_within_its_bounds() {
+    let mut device = serving(Limits::new);
+    cell::<u32>().lock().unwrap().replace(9);
+    let read_back = device.ask("limits.level", &[]);
+    assert_eq!(read_back.value(), 8u32.to_le_bytes());
+    assert_eq!(read_back.announced(), [announced("limits.level", 8)]);
+}
+
+crate::plan! {
+    /// A level under a most under a top, refused when the level passes the most.
+    pub struct Chained as "chained" refuse {
+        /// The most the most takes.
+        request top: u32 [caps most] = 10, 0..=10;
+        /// The most the level takes.
+        request most: u32 [caps level] = 8, 0..=10;
+        /// The level.
+        request level: u32 = 5, 0..=10;
+        room (most, level) = most.checked_sub(level).ok_or("the level passes the most")?;
+        /// What the level leaves under the most.
+        view left as "room": u32 (room) = room;
+        /// The level doubled. A write moves the level.
+        view twice: u32 (level) = level * 2, put level () = |twice| twice / 2;
+    }
+}
+
+proptest! {
+    /// A refusing rule judges the requests as a bound written down a chain leaves them, so the
+    /// write stands and each request it passes moves to it, announced in order.
+    #[test]
+    fn a_rule_judges_the_requests_a_bound_leaves(value in 0u32..=10, top in any::<bool>()) {
+        let mut device = serving(Chained::new);
+        let name = if top { "chained.top" } else { "chained.most" };
+        let held = [
+            ("chained.top", if top { value } else { 10 }),
+            ("chained.most", if top { value.min(8) } else { value }),
+            ("chained.level", value.min(5)),
+        ];
+        let (most, level) = (held[1].1, held[2].1);
+        let views = [("chained.room", most - level), ("chained.twice", 2 * level)];
+        let expected: Vec<_> = held
+            .into_iter()
+            .chain(views)
+            .zip([10, 8, 5, 3, 10])
+            .filter(|((_, now), was)| now != was)
+            .map(|((name, now), _)| announced(name, now))
+            .collect();
+        let wrote = device.ask(name, &value.to_le_bytes());
+        prop_assert_eq!(wrote.value(), value.to_le_bytes());
+        prop_assert_eq!(wrote.announced(), expected);
+    }
+}
+
+/// A write through a view moves its request held within its bounds, announced once, and replies
+/// the view of what the request holds.
+#[test]
+fn a_write_through_a_view_holds_its_request_within_its_bounds() {
+    let mut device = serving(Chained::new);
+    let wrote = device.ask("chained.twice", &18u32.to_le_bytes());
+    assert_eq!(wrote.value(), 16u32.to_le_bytes());
+    assert_eq!(
+        wrote
+            .announced()
+            .into_iter()
+            .filter(|(name, _)| name == "chained.level")
+            .collect::<Vec<_>>(),
+        [announced("chained.level", 8)]
+    );
+}
+
 /// What [`Source`] shares.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Level {

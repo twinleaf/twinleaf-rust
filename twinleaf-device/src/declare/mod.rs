@@ -285,6 +285,7 @@ macro_rules! settings {
         $visit($crate::device::Entry::View(&mut $crate::device::Writable::new(
             &$self.$view,
             &mut $self.$request,
+            $crate::rpc::Unlimited,
             move |$view: $view_ty| $put,
         )))
     };
@@ -409,7 +410,9 @@ macro_rules! settings {
             fn refresh(&mut self, to: &mut $crate::device::Announcer<'_>) {
                 #[allow(unused_imports)]
                 use $crate::declare::Take as _;
-                $($(let _ = $source.try_take().map(|value| to.input(self, |group| &mut group.$input, value));)*)?
+                $($(let _ = $source.try_take().map(|value| {
+                    to.input(self, |group| &mut group.$input, $crate::rpc::Unlimited, value)
+                });)*)?
                 $crate::settings!(@bind self [$($field)*] [$($($kept)*)?]);
                 $($(let _ = to.set(&mut self.$view, $value);)*)?
             }
@@ -473,7 +476,8 @@ macro_rules! settings {
 /// as [`PRIVILEGED`](crate::device::PRIVILEGED).
 ///
 /// A request's or view's type may be followed by its facts, `[…]`, comma separated: a unit such as
-/// `"mW"`, `caps request` or `floors request` for a request that bounds another, `owned by
+/// `"mW"`, `caps request` or `floors request` for a request that bounds another, clamping each
+/// write of it by a host or a task and moving it along when the bound moves past it, `owned by
 /// "entry"` for one a task moves while that entry is true, `confirm true`, `confirm false` or
 /// `confirm always`, and `choice("first", …)` for the names of its values. A `const name as
 /// "group.output"` reads what that group shares, so the group's description carries the edges.
@@ -597,6 +601,18 @@ macro_rules! plan {
         $crate::plan!(@facts [$($facts)*.names($crate::rpc::Named::Choice(&[$($name),*]))]
             $($($rest)*)?)
     };
+    (@limits $values:ident $request:ident []) => {};
+    (@limits $values:ident $request:ident [caps $limited:ident $($rest:tt)*]) => {
+        let $limited = $crate::rpc::Bounds::from($limited).cap($values.$request);
+        $crate::plan!(@limits $values $request [$($rest)*]);
+    };
+    (@limits $values:ident $request:ident [floors $limited:ident $($rest:tt)*]) => {
+        let $limited = $crate::rpc::Bounds::from($limited).floor($values.$request);
+        $crate::plan!(@limits $values $request [$($rest)*]);
+    };
+    (@limits $values:ident $request:ident [$skipped:tt $($rest:tt)*]) => {
+        $crate::plan!(@limits $values $request [$($rest)*]);
+    };
     (@written [$($facts:tt)*]) => { $($facts)* };
     (@written [$($facts:tt)*] $request:ident $($put:tt)*) => {
         $($facts)*.relation($crate::rpc::Relation::ViewOf(Names::$request))
@@ -613,15 +629,16 @@ macro_rules! plan {
         let ($($input,)+) = inputs;
         $value
     }};
-    (@view $self:ident $visit:ident $names:tt $view:ident: $ty:ident) => {
+    (@view $self:ident $visit:ident $limits:ident $names:tt $view:ident: $ty:ident) => {
         $visit($crate::device::Entry::Setting(&mut $self.$view))
     };
-    (@view $self:ident $visit:ident $names:tt $view:ident: $ty:ident
+    (@view $self:ident $visit:ident $limits:ident $names:tt $view:ident: $ty:ident
         $request:ident [$($input:ident)*] $written:ident [$put:expr]
     ) => {
         $visit($crate::device::Entry::View(&mut $crate::device::Writable::new(
             &$self.$view,
             &mut $self.$request,
+            $limits.$request,
             $crate::plan!(@scope $names [$($input)*] move |$written: $ty| $put),
         )))
     };
@@ -709,7 +726,7 @@ macro_rules! plan {
         /// The group's requests and their plan, named only through it.
         const _: () = {
             #[allow(unused_imports)]
-            use $crate::{declare::Take as _, rpc::Publish as _};
+            use $crate::{declare::Take as _, rpc::Limit as _, rpc::Publish as _};
 
             /// The group's entries' names, by field.
             struct Names;
@@ -779,6 +796,12 @@ macro_rules! plan {
                 $($($request_doc)* pub $request: $request_ty,)*
             }
 
+            /// What each request's caps and floors hold a write of it within, by field.
+            #[allow(non_camel_case_types)]
+            struct Clamps<$($request,)*> {
+                $($request: $request,)*
+            }
+
             /// What the requests run: the group's views, then what its tasks are signalled.
             #[derive(Clone, Copy, Debug, PartialEq)]
             pub struct Plan {
@@ -838,6 +861,29 @@ macro_rules! plan {
                     Requests { $($request: self.$request.get(),)* }
                 }
 
+                /// What each request's caps and floors among `requests` hold it within.
+                #[allow(unused_variables)]
+                fn limits(requests: Requests) -> Clamps<$(impl $crate::rpc::Limit<$request_ty>,)*> {
+                    $(let $request = $crate::rpc::Unlimited;)*
+                    $($crate::plan!(@limits requests $request [$($request_fact)*]);)*
+                    Clamps { $($request,)* }
+                }
+
+                /// `requests` held within their caps and floors, carried down every chain of them.
+                #[allow(unused_variables)]
+                fn held(requests: Requests) -> Requests {
+                    ::core::iter::successors(Some(requests), |&held| {
+                        let limits = Self::limits(held);
+                        let next = Requests {
+                            $($request: limits.$request.clamp(held.$request),)*
+                        };
+                        (next != held).then_some(next)
+                    })
+                    .take(1 + <[&str]>::len(&[$(stringify!($request)),*]))
+                    .last()
+                    .unwrap_or(requests)
+                }
+
                 /// What `requests` run, or the constraint they break.
                 #[allow(unused_mut, unused_assignments, unused_variables)]
                 pub fn plan(requests: &Requests) -> Result<Plan, $crate::device::Refusal> {
@@ -864,11 +910,15 @@ macro_rules! plan {
             impl $crate::device::Group for $name {
                 fn entries(&mut self, visit: &mut dyn FnMut($crate::device::Entry<'_>)) {
                     #[allow(unused_variables)]
+                    let limits = Self::limits(self.requests());
+                    #[allow(unused_variables)]
                     let Requests { $($request,)* } = self.requests();
                     $(#[allow(unused_variables)]
                     let $const: $const_ty = $crate::plan!(@scope $names [] $const_value);)*
-                    $(visit($crate::device::Entry::Setting(&mut self.$request));)*
-                    $($crate::plan!(@view self visit $names $view: $view_ty $($put)*);)*
+                    $(visit($crate::device::Entry::Setting(
+                        &mut $crate::device::Limited::new(&mut self.$request, limits.$request),
+                    ));)*
+                    $($crate::plan!(@view self visit limits $names $view: $view_ty $($put)*);)*
                     $(visit($crate::device::Entry::Setting(&mut self.$conflict));)?
                 }
 
@@ -889,7 +939,12 @@ macro_rules! plan {
                         $crate::plan!(@bind self $bound);
                         $source.try_take()
                     };
-                    let _ = taken.map(|value| to.input(self, |group| &mut group.$moved, value));)*
+                    let limit = Self::limits(self.requests()).$moved;
+                    let _ = taken.map(|value| {
+                        to.input(self, |group| &mut group.$moved, limit, value)
+                    });)*
+                    let held = Self::held(self.requests());
+                    $(let _ = to.set(&mut self.$request, held.$request);)*
                     let planned = Self::plan(&self.requests());
                     if let Ok(Plan { $($view,)* $($output,)* }) = planned {
                         $(let _ = to.set(&mut self.$view, $view);)*
@@ -904,7 +959,7 @@ macro_rules! plan {
                 }
 
                 fn $fails(&self) -> Result<(), $crate::device::Refusal> {
-                    Self::plan(&self.requests()).map(|Plan { $($output,)* .. }| {
+                    Self::plan(&Self::held(self.requests())).map(|Plan { $($output,)* .. }| {
                         $crate::plan!(@bind self $bound);
                         $($crate::plan!(@share $kind $target, $output);)*
                     })

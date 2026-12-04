@@ -27,7 +27,7 @@ use twinleaf_proto::{RpcRequestId, SessionId};
 use crate::data::metadata::{self, Streams};
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
 use crate::rpc::{describe, finite, hash_with, Atomic, Changed, GroupFacts, Persisted, Relation};
-use crate::rpc::{Computed, Initial, Scalar, Setting, Text, REPLY_MAX, UID_SIZE};
+use crate::rpc::{Computed, Initial, Limit, Scalar, Setting, Text, Unlimited, REPLY_MAX, UID_SIZE};
 use crate::storage::conf::{self, Image};
 use crate::Sink;
 
@@ -1552,26 +1552,76 @@ pub trait View {
     fn put(&self, args: &[u8], out: &mut Reply) -> Result<(), RpcError>;
 }
 
-/// A view that reads what `view` holds, and gives `request` what `put` makes of a written value.
-pub struct Writable<'a, V: Scalar, R: Scalar, P> {
-    view: &'a Setting<V, Computed>,
-    request: &'a mut Setting<R>,
-    put: P,
+/// A request whose write is held within `limit`, the caps and floors other requests set it.
+pub struct Limited<'a, T: Scalar, L> {
+    setting: &'a mut Setting<T>,
+    limit: L,
 }
 
-impl<'a, V: Scalar, R: Scalar, P: Fn(V) -> R> Writable<'a, V, R, P> {
-    /// `view`, written through `request`.
-    pub fn new(view: &'a Setting<V, Computed>, request: &'a mut Setting<R>, put: P) -> Self {
-        Self { view, request, put }
+impl<'a, T: Scalar, L: Limit<T>> Limited<'a, T, L> {
+    /// `setting`, a write held within `limit`.
+    pub fn new(setting: &'a mut Setting<T>, limit: L) -> Self {
+        Self { setting, limit }
     }
 }
 
-impl<V: Scalar, R: Scalar, P: Fn(V) -> R> View for Writable<'_, V, R, P> {
+impl<T: Scalar, L: Limit<T>> Persisted for Limited<'_, T, L> {
+    fn name(&self) -> &'static str {
+        self.setting.name()
+    }
+
+    fn save(&mut self, out: &mut Reply) -> Result<(), RpcError> {
+        Persisted::save(self.setting, out)
+    }
+
+    fn load(&mut self, value: &[u8], out: &mut Reply) -> Result<Changed, RpcError> {
+        Persisted::load(self.setting, value, out)
+    }
+}
+
+impl<T: Scalar, L: Limit<T>> Cell for Limited<'_, T, L> {
+    fn spec(&self) -> RpcSpec {
+        Setting::spec(self.setting)
+    }
+
+    fn rpc(&mut self, args: &[u8], out: &mut Reply) -> Result<Changed, RpcError> {
+        self.setting.rpc_within(args, out, self.limit)
+    }
+
+    fn reset(&mut self, out: &mut Reply) -> Result<Changed, RpcError> {
+        Cell::reset(self.setting, out)
+    }
+}
+
+/// A view that reads what `view` holds, and gives `request` what `put` makes of a written value.
+pub struct Writable<'a, V: Scalar, R: Scalar, P, L> {
+    view: &'a Setting<V, Computed>,
+    request: Limited<'a, R, L>,
+    put: P,
+}
+
+impl<'a, V: Scalar, R: Scalar, P: Fn(V) -> R, L: Limit<R>> Writable<'a, V, R, P, L> {
+    /// `view`, written through `request` held within `limit`.
+    pub fn new(
+        view: &'a Setting<V, Computed>,
+        request: &'a mut Setting<R>,
+        limit: L,
+        put: P,
+    ) -> Self {
+        Self {
+            view,
+            request: Limited::new(request, limit),
+            put,
+        }
+    }
+}
+
+impl<V: Scalar, R: Scalar, P: Fn(V) -> R, L: Limit<R>> View for Writable<'_, V, R, P, L> {
     fn spec(&self) -> RpcSpec {
         let spec = RpcSpec::prop(self.view.name(), V::KIND, Access::RW)
             .announced()
             .described(self.view.facts());
-        match Setting::spec(self.request).access.is_privileged() {
+        match self.request.spec().access.is_privileged() {
             true => spec.privileged(),
             false => spec,
         }
@@ -1582,7 +1632,7 @@ impl<V: Scalar, R: Scalar, P: Fn(V) -> R> View for Writable<'_, V, R, P> {
     }
 
     fn request(&mut self) -> &mut dyn Cell {
-        self.request
+        &mut self.request
     }
 
     fn put(&self, args: &[u8], out: &mut Reply) -> Result<(), RpcError> {
@@ -1692,7 +1742,7 @@ impl Announcer<'_> {
         setting: &mut Setting<T, I>,
         value: T,
     ) -> Result<(), RpcError> {
-        if setting.put(value)? == Changed::Changed {
+        if setting.put(value, Unlimited)? == Changed::Changed {
             let mut announced = Reply::new();
             setting.get().encode(&mut announced)?;
             self.announce(setting.name(), Setting::spec(setting).access, &announced);
@@ -1709,18 +1759,20 @@ impl Announcer<'_> {
         Ok(())
     }
 
-    /// Commit what a task signalled to the request `at` reaches in `group` as a host's write is
-    /// committed, logging why once when the request or the group's rule refuses it.
+    /// Commit what a task signalled to the request `at` reaches in `group` within `limit` as a
+    /// host's write is committed, logging why once when the request or the group's rule refuses it.
     pub fn input<G: Group + ?Sized, T: Scalar>(
         &mut self,
         group: &mut G,
         at: fn(&mut G) -> &mut Setting<T>,
+        limit: impl Limit<T>,
         value: T,
     ) {
         let mut args = Reply::new();
         let _ = value.encode(&mut args);
-        let at_request =
-            &mut |group: &mut G, visit: &mut dyn FnMut(&mut dyn Cell)| visit(at(group));
+        let at_request = &mut |group: &mut G, visit: &mut dyn FnMut(&mut dyn Cell)| {
+            visit(&mut Limited::new(at(group), limit))
+        };
         if let Err(Refusal { why, .. }) = self.write(group, at_request, &args, &mut Reply::new()) {
             let named = match why {
                 Reason::NONE => named(self.table, self.unlocked, at(group).name()),
@@ -2064,6 +2116,7 @@ pub(crate) mod tests {
             visit(Entry::View(&mut Writable::new(
                 &self.twice,
                 &mut self.counter.value,
+                Unlimited,
                 |twice: u32| twice / 2,
             )));
         }
@@ -3693,10 +3746,12 @@ pub(crate) mod tests {
         assert!(device.listing().contains(&"board.twice".to_string()));
         let view = Setting::new("board.view", 0u32).read_only();
         let mut request = Setting::new("board.request", 0u32).privileged();
-        assert!(Writable::new(&view, &mut request, |view: u32| view)
-            .spec()
-            .access
-            .is_privileged());
+        assert!(
+            Writable::new(&view, &mut request, Unlimited, |view: u32| view)
+                .spec()
+                .access
+                .is_privileged()
+        );
 
         device.ask("board.twice", &30u32.to_le_bytes());
         assert_eq!(

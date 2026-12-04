@@ -16,7 +16,8 @@ pub use facts::{
     describe, Confirm, Edge, End, Facts, GroupFacts, Groups, Named, Range, Relation, Role,
 };
 pub use settings::{
-    finite, Atomic, Changed, Computed, Initial, Persisted, Publish, Scalar, Setting, Text,
+    finite, Atomic, Bounds, Changed, Computed, Initial, Limit, Persisted, Publish, Scalar, Setting,
+    Text, Unlimited,
 };
 pub use table::{
     hash, hash_with, id, info, list, listed, match_name, name, put, read, Access, Channel, Kind,

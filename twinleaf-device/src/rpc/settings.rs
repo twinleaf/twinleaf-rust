@@ -221,6 +221,63 @@ pub trait Persisted {
     fn load(&mut self, value: &[u8], out: &mut Reply) -> Result<Changed, RpcError>;
 }
 
+/// What a request's caps and floors hold a written value within.
+pub trait Limit<T>: Copy {
+    /// `value`, held within the limits.
+    fn clamp(self, value: T) -> T;
+}
+
+/// A request no other request caps or floors.
+#[derive(Clone, Copy, Debug)]
+pub struct Unlimited;
+
+impl<T> Limit<T> for Unlimited {
+    fn clamp(self, value: T) -> T {
+        value
+    }
+}
+
+/// The highest floor and the lowest cap a request is held within, the cap winning where they cross.
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds<T> {
+    floor: Option<T>,
+    cap: Option<T>,
+}
+
+impl<T> From<Unlimited> for Bounds<T> {
+    fn from(_: Unlimited) -> Self {
+        Self {
+            floor: None,
+            cap: None,
+        }
+    }
+}
+
+impl<T: PartialOrd + Copy> Bounds<T> {
+    /// The same bounds, also capped at `cap`.
+    pub fn cap(self, cap: T) -> Self {
+        Self {
+            cap: Some(self.cap.filter(|held| *held < cap).unwrap_or(cap)),
+            ..self
+        }
+    }
+
+    /// The same bounds, also floored at `floor`.
+    pub fn floor(self, floor: T) -> Self {
+        Self {
+            floor: Some(self.floor.filter(|held| *held > floor).unwrap_or(floor)),
+            ..self
+        }
+    }
+}
+
+impl<T: PartialOrd + Copy> Limit<T> for Bounds<T> {
+    fn clamp(self, value: T) -> T {
+        let floored = self.floor.filter(|floor| value < *floor).unwrap_or(value);
+        self.cap.filter(|cap| floored > *cap).unwrap_or(floored)
+    }
+}
+
 /// What a setting keeps of the value a boot starts from.
 pub trait Initial<T>: Copy {
     /// The value a reset goes back to, if it keeps one.
@@ -350,19 +407,36 @@ impl<T: Scalar, I: Initial<T>> Setting<T, I> {
 
     /// Answer its RPC: no argument reads, a value of its size writes, unless it is read-only.
     pub fn rpc(&mut self, args: &[u8], out: &mut Reply) -> Result<Changed, RpcError> {
+        self.rpc_within(args, out, Unlimited)
+    }
+
+    /// Answer its RPC as [`Setting::rpc`] does, holding a written value within `limit` once its
+    /// check and range take it.
+    pub(crate) fn rpc_within(
+        &mut self,
+        args: &[u8],
+        out: &mut Reply,
+        limit: impl Limit<T>,
+    ) -> Result<Changed, RpcError> {
         let changed = match args {
             [] => Changed::Unchanged,
             _ if !self.access.granted().contains(Access::WRITE) => return Err(RpcError::ReadOnly),
-            value => self.put(T::decode(value)?)?,
+            value => self.put(T::decode(value)?, limit)?,
         };
         self.value.encode(out)?;
         Ok(changed)
     }
 
-    /// Take `value` through the check and the range its facts state, saying whether it moved.
-    pub(crate) fn put(&mut self, value: T) -> Result<Changed, RpcError> {
-        let value = (self.check)(value)?;
-        if self.facts.range.is_some_and(|range| !value.within(range)) {
+    /// Take `value` through the check, then hold it within `limit`, refusing it if the range its
+    /// facts state holds either not, and say whether it moved.
+    pub(crate) fn put(&mut self, value: T, limit: impl Limit<T>) -> Result<Changed, RpcError> {
+        let checked = (self.check)(value)?;
+        let value = limit.clamp(checked);
+        if self
+            .facts
+            .range
+            .is_some_and(|range| !(checked.within(range) && value.within(range)))
+        {
             return Err(RpcError::Range);
         }
         if value.same(self.value) {
@@ -390,7 +464,7 @@ impl<T: Scalar, I: Initial<T>> Persisted for Setting<T, I> {
     }
 
     fn load(&mut self, value: &[u8], out: &mut Reply) -> Result<Changed, RpcError> {
-        let changed = self.put(T::decode(value)?)?;
+        let changed = self.put(T::decode(value)?, Unlimited)?;
         self.value.encode(out)?;
         Ok(changed)
     }
@@ -428,7 +502,7 @@ mod tests {
     #[test]
     fn a_read_only_setting_keeps_no_initial_value() {
         let mut view = Setting::new("app.view", 3u32).read_only();
-        assert_eq!(view.put(5), Ok(Changed::Changed));
+        assert_eq!(view.put(5, Unlimited), Ok(Changed::Changed));
         view.reset();
         assert_eq!(view.get(), 5);
         assert!(size_of::<Setting<u32, Computed>>() < size_of::<Setting<u32>>());
@@ -563,9 +637,9 @@ mod tests {
 
         let mut whole = Setting::new("test.whole", 3u8).described(&WHOLE);
         for (value, taken) in [(1u8, false), (2, true), (5, true), (6, false)] {
-            assert_eq!(whole.put(value).is_ok(), taken, "{value}");
+            assert_eq!(whole.put(value, Unlimited).is_ok(), taken, "{value}");
         }
-        assert_eq!(whole.put(9), Err(RpcError::Range));
+        assert_eq!(whole.put(9, Unlimited), Err(RpcError::Range));
         assert_eq!(whole.get(), 5);
         assert_eq!(whole.spec().facts, &WHOLE);
 
@@ -576,7 +650,7 @@ mod tests {
             (1.6, false),
             (f32::NAN, false),
         ] {
-            assert_eq!(real.put(value).is_ok(), taken, "{value}");
+            assert_eq!(real.put(value, Unlimited).is_ok(), taken, "{value}");
         }
     }
 
@@ -607,5 +681,29 @@ mod tests {
             Text::<16>::from("a string too long for the cell").as_bytes(),
             b""
         );
+    }
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Bounds hold a value at or above the highest floor and at or below the lowest cap, the
+        /// cap winning where they cross.
+        #[test]
+        fn bounds_hold_a_value_under_the_lowest_cap_and_over_the_highest_floor(
+            caps in proptest::collection::vec(0u32..=20, 1..4),
+            floors in proptest::collection::vec(0u32..=20, 1..4),
+            value in 0u32..=20,
+        ) {
+            let bounds = floors.iter().fold(
+                caps.iter().fold(Bounds::from(Unlimited), |bounds, &cap| bounds.cap(cap)),
+                |bounds, &floor| bounds.floor(floor),
+            );
+            let (cap, floor) = (caps.iter().min().unwrap(), floors.iter().max().unwrap());
+            prop_assert_eq!(bounds.clamp(value), value.max(*floor).min(*cap));
+        }
     }
 }
