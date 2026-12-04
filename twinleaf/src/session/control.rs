@@ -128,16 +128,13 @@ pub(crate) fn decode<'b, T: Decode<'b, ()>>(bytes: &'b [u8]) -> Result<T, minicb
     minicbor::decode(bytes)
 }
 
-/// Returns `table` as its hash, its session and its entries.
-fn entries(table: &RpcRegistry) -> WireEntries {
-    let entries = table
-        .iter()
-        .map(|rpc| (rpc.full_name.clone(), rpc.meta.bits()));
-    (
-        table.hash,
-        table.session.map(SessionId::value),
-        entries.collect(),
-    )
+/// Returns `table` as its hash, its session and its entries, and the
+/// description the device gave of them.
+fn entries(table: &RpcRegistry) -> (WireEntries, ByteVec) {
+    let (entries, description) = table.listed();
+    let session = table.session.map(SessionId::value);
+    let entries = (table.hash, session, entries.to_vec());
+    (entries, description.to_vec().into())
 }
 
 /// Encodes a [`DeviceRoute`] as the byte string of its hops, for
@@ -242,7 +239,7 @@ pub(super) const CHANGED: u16 = 0xfffe;
 pub(super) const UNANSWERED: u16 = 0xffff;
 
 /// An RPC table as its hash, the session it was read in, and the name and
-/// metadata word of each entry.
+/// metadata word of each entry in the order the device lists them.
 type WireEntries = (Option<u32>, Option<u32>, Vec<(String, u16)>);
 
 /// The RPC table, or why it did not load as an error code and message.
@@ -269,9 +266,10 @@ pub(crate) enum Update {
     /// device with no `dev.metadata`.
     #[n(1)]
     Metadata(#[n(0)] Option<Vec<ByteVec>>),
-    /// The RPC table, or why it did not load.
+    /// The RPC table, or why it did not load, and the device's description of it, empty for a
+    /// device with none. A proxy that reads no descriptions leaves the second field out.
     #[n(2)]
-    Table(#[n(0)] WireTable),
+    Table(#[n(0)] WireTable, #[n(1)] Option<ByteVec>),
     /// The values of the announced settings, as the hash of the table they
     /// were read with, their version, and each value by name.
     #[n(3)]
@@ -296,9 +294,10 @@ pub(crate) enum Update {
     /// up to the next such update, or `None` for settings recorded while no
     /// table was in force. One goes out ahead of the first setting of a
     /// watch, and ahead of each setting recorded under another table than
-    /// the setting before.
+    /// the setting before. The second field is the description of that
+    /// table, as [`Table`](Self::Table) carries it.
     #[n(7)]
-    Recorded(#[n(0)] Option<WireEntries>),
+    Recorded(#[n(0)] Option<WireEntries>, #[n(1)] Option<ByteVec>),
 }
 
 impl Update {
@@ -336,16 +335,21 @@ impl Update {
     /// Returns the update of an RPC table as loaded, or of why it did not
     /// load.
     pub(crate) fn table(registry: &RegistryState) -> Update {
-        let none = || ByteVec::from(Vec::new());
-        Update::Table(match registry {
-            Ok(table) => Ok(entries(table)),
-            Err(RpcRegistryError::DeviceRpcError(CallError::DeviceError(refusal))) => {
-                Err((refusal.error.value(), refusal.extra.clone().into()))
+        let failed = |code, message: Vec<u8>| Update::Table(Err((code, message.into())), None);
+        match registry {
+            Ok(table) => {
+                let (entries, description) = entries(table);
+                Update::Table(Ok(entries), Some(description))
             }
-            Err(RpcRegistryError::DeviceRpcError(CallError::Timeout)) => Err((TIMED_OUT, none())),
-            Err(RpcRegistryError::TableChanged) => Err((CHANGED, none())),
-            Err(RpcRegistryError::DeviceRpcError(_)) => Err((UNANSWERED, none())),
-        })
+            Err(RpcRegistryError::DeviceRpcError(CallError::DeviceError(refusal))) => {
+                failed(refusal.error.value(), refusal.extra.clone())
+            }
+            Err(RpcRegistryError::DeviceRpcError(CallError::Timeout)) => {
+                failed(TIMED_OUT, Vec::new())
+            }
+            Err(RpcRegistryError::TableChanged) => failed(CHANGED, Vec::new()),
+            Err(RpcRegistryError::DeviceRpcError(_)) => failed(UNANSWERED, Vec::new()),
+        }
     }
 
     /// Returns the update of the values of a device's announced settings.
@@ -367,7 +371,8 @@ impl Update {
     /// Returns the update that names `table` as the one the announced
     /// settings after it were recorded under.
     pub(crate) fn recorded(table: Option<&Arc<RpcRegistry>>) -> Update {
-        Update::Recorded(table.map(|table| entries(table)))
+        let (entries, description) = table.map(|table| entries(table)).unzip();
+        Update::Recorded(entries, description)
     }
 }
 
@@ -1098,7 +1103,12 @@ mod tests {
         let changes = store.follow(route, CHANGES);
         let table = |hash, meta| {
             let entries = vec![("test.amplitude".to_string(), meta)];
-            Arc::new(RpcRegistry::from_entries(entries, Some(hash), None))
+            Arc::new(RpcRegistry::from_entries(
+                entries,
+                Vec::new(),
+                Some(hash),
+                None,
+            ))
         };
         let (old, new) = (table(1, 0xA310), table(2, 0xA321));
         let reply = 0x1234i16.to_le_bytes();
@@ -1226,6 +1236,38 @@ mod tests {
         assert_eq!(encode(&bare), encode(&OneField::Presence(Ok(Some(7)))));
     }
 
+    /// A client whose table updates have one field reads a table that
+    /// carries a description as the same table, and a table its proxy
+    /// writes reads here as one given no description.
+    #[test]
+    fn a_table_with_a_description_reads_in_the_one_field_layout() {
+        #[derive(Debug, PartialEq, Encode, Decode)]
+        enum OneField {
+            #[n(2)]
+            Table(#[n(0)] WireTable),
+            #[n(7)]
+            Recorded(#[n(0)] Option<WireEntries>),
+        }
+        let entries: WireEntries = (Some(1), Some(2), vec![("test.gain".to_string(), 0xA742)]);
+        let description = Some(ByteVec::from(vec![1, 2, 3]));
+        let updates = [
+            Update::Table(Ok(entries.clone()), description.clone()),
+            Update::Recorded(Some(entries.clone()), description),
+        ];
+        let bare = [
+            Update::Table(Ok(entries.clone()), None),
+            Update::Recorded(Some(entries.clone()), None),
+        ];
+        let older = [
+            OneField::Table(Ok(entries.clone())),
+            OneField::Recorded(Some(entries)),
+        ];
+        for ((update, bare), older) in updates.iter().zip(&bare).zip(&older) {
+            assert_eq!(&decode::<OneField>(&encode(update)).unwrap(), older);
+            assert_eq!(&decode::<Update>(&encode(older)).unwrap(), bare);
+        }
+    }
+
     /// The replies that carry `update` to watch 1, as their values.
     fn parts_of(update: &Update) -> Vec<Vec<u8>> {
         parts(1, update)
@@ -1243,7 +1285,7 @@ mod tests {
 
     fn large_table(entries: usize) -> Update {
         let entries = (0..entries).map(|index| (format!("test.entry{index}"), 0x8140));
-        Update::Table(Ok((Some(1), None, entries.collect())))
+        Update::Table(Ok((Some(1), None, entries.collect())), None)
     }
 
     /// An update too large for one reply arrives in parts, and is whole once

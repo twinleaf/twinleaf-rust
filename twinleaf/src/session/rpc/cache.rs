@@ -1,5 +1,8 @@
 //! The on-disk cache of RPC registries, the RPC layer's only file access.
 //!
+//! A file holds one table. Its first line is the device's description in hex, each line after
+//! it an entry's metadata word and name, and the last the checksum of the lines before.
+//!
 //! The crate's own tests have no cache directory, so none of them reads or
 //! writes the user's. A test of the cache holds a `Scratch` directory.
 
@@ -19,7 +22,7 @@ static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the cache file of a device's registry, or `None` when no usable
 /// cache directory exists.
-// TODO: evict stale cache files from old firmware versions (<dev_name>.*.rpcs)
+// TODO: evict stale cache files from old firmware versions (<dev_name>.*.table)
 pub(crate) fn path(dev_name: &str, hash: u32) -> Option<PathBuf> {
     let dir = dir()?;
     if let Err(error) = fs::create_dir_all(&dir) {
@@ -29,7 +32,7 @@ pub(crate) fn path(dev_name: &str, hash: u32) -> Option<PathBuf> {
         );
         return None;
     }
-    Some(dir.join(format!("{}.{hash:x}.rpcs", stem(dev_name))))
+    Some(dir.join(format!("{}.{hash:x}.table", stem(dev_name))))
 }
 
 /// Returns the `twinleaf` directory in the user's cache directory.
@@ -112,16 +115,17 @@ fn stem(dev_name: &str) -> String {
         .collect()
 }
 
-/// Loads the cached entries at `path`, or `None` when nothing usable is
-/// there. Deletes a file that does not parse, and logs any failure to read.
-pub(super) fn load(path: &Path) -> Option<Entries> {
+/// Loads the cached entries and description at `path`, or `None` when
+/// nothing usable is there. Deletes a file that does not parse, and logs any
+/// failure to read.
+pub(super) fn load(path: &Path) -> Option<(Entries, Vec<u8>)> {
     let read = match File::open(path) {
         Ok(file) => read(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => Err(error),
     };
     match read {
-        Ok(Some(entries)) => Some(entries),
+        Ok(Some(table)) => Some(table),
         Ok(None) => {
             warn(fs::remove_file(path), "discard stale", path);
             None
@@ -134,8 +138,8 @@ pub(super) fn load(path: &Path) -> Option<Entries> {
 }
 
 /// Writes the cache, logging any failure without returning it.
-pub(super) fn store(path: &Path, entries: &Entries) {
-    warn(write(path, entries), "write", path);
+pub(super) fn store(path: &Path, entries: &Entries, description: &[u8]) {
+    warn(write(path, entries, description), "write", path);
 }
 
 fn warn(result: io::Result<()>, action: &str, path: &Path) {
@@ -146,12 +150,20 @@ fn warn(result: io::Result<()>, action: &str, path: &Path) {
 
 /// Reads the cache format. Returns `None` for contents that do not parse or
 /// fail their checksum.
-fn read(file: File) -> io::Result<Option<Entries>> {
+fn read(file: File) -> io::Result<Option<(Entries, Vec<u8>)>> {
     let reader = io::BufReader::new(file);
     let mut lines = reader.lines();
     let mut entries = Vec::new();
     let mut digest = CACHE_CRC.digest();
     let mut stored_crc = None;
+    let hex = lines.next().transpose()?.unwrap_or_default();
+    let bytes = (0..hex.len()).step_by(2);
+    let bytes = bytes.map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok());
+    let Some(description) = bytes.collect::<Option<Vec<u8>>>() else {
+        return Ok(None);
+    };
+    digest.update(hex.as_bytes());
+    digest.update(b"\n");
 
     while let Some(line) = lines.next() {
         let line = line?;
@@ -170,7 +182,7 @@ fn read(file: File) -> io::Result<Option<Entries>> {
         entries.push((name.trim().to_string(), meta));
     }
 
-    Ok((stored_crc == Some(digest.finalize())).then_some(entries))
+    Ok((stored_crc == Some(digest.finalize())).then_some((entries, description)))
 }
 
 fn temporary_path(path: &Path, id: u64) -> PathBuf {
@@ -195,14 +207,18 @@ fn create_temporary(path: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 /// Writes a complete cache file and renames it into place at `path`.
-fn write(path: &Path, entries: &[(String, u16)]) -> io::Result<()> {
+fn write(path: &Path, entries: &[(String, u16)], description: &[u8]) -> io::Result<()> {
     let (temporary, file) = create_temporary(path)?;
     let result = (|| {
         let mut writer = io::BufWriter::new(file);
         let mut digest = CACHE_CRC.digest();
 
-        for (name, meta) in entries {
-            let line = format!("{meta:04x} {name}\n");
+        let hex = description.iter().map(|byte| format!("{byte:02x}"));
+        let hex: String = hex.chain(["\n".to_string()]).collect();
+        let entries = entries
+            .iter()
+            .map(|(name, meta)| format!("{meta:04x} {name}\n"));
+        for line in [hex].into_iter().chain(entries) {
             writer.write_all(line.as_bytes())?;
             digest.update(line.as_bytes());
         }
@@ -231,10 +247,10 @@ mod tests {
 
         let outer = Scratch::new();
         let in_outer = path("test-device", 0x1234).expect("a cache in the scratch directory");
-        assert_eq!(in_outer, outer.path().join("test-device.1234.rpcs"));
+        assert_eq!(in_outer, outer.path().join("test-device.1234.table"));
         let inner = Scratch::new();
         let in_inner = path("test-device", 0x1234).expect("a cache in the scratch directory");
-        assert_eq!(in_inner, inner.path().join("test-device.1234.rpcs"));
+        assert_eq!(in_inner, inner.path().join("test-device.1234.table"));
         let inner_dir = inner.path().to_path_buf();
         drop(inner);
         assert!(!inner_dir.exists());
@@ -244,15 +260,17 @@ mod tests {
         assert_eq!(path("test-device", 0x1234), None);
     }
 
-    /// A stored table loads back, and a file that does not parse is a miss
-    /// that is deleted.
+    /// A stored table loads back with its description, and a file that does
+    /// not parse is a miss that is deleted.
     #[test]
     fn a_stored_table_loads_back_and_garbage_is_discarded() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("device.1234.rpcs");
+        let path = dir.path().join("device.1234.table");
         let entries = vec![("dev.name".to_string(), 0x0123)];
-        store(&path, &entries);
-        assert_eq!(load(&path), Some(entries));
+        for description in [vec![], vec![0x01, 0xfe, 0x00]] {
+            store(&path, &entries, &description);
+            assert_eq!(load(&path), Some((entries.clone(), description)));
+        }
 
         std::fs::write(&path, b"not a cache").unwrap();
         assert!(load(&path).is_none());

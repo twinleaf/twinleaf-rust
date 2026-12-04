@@ -1701,6 +1701,7 @@ mod tests {
         let table = |hash| {
             Arc::new(crate::session::rpc::RpcRegistry::from_entries(
                 Vec::new(),
+                Vec::new(),
                 Some(hash),
                 None,
             ))
@@ -1784,7 +1785,7 @@ mod tests {
             lock(&store).set(route, CHANGES, change(seq));
         }
         let first = ready(&mut updates);
-        assert_eq!(first[0], Update::Recorded(None));
+        assert_eq!(first[0], Update::Recorded(None, None));
         assert_eq!(first.len(), crate::session::CHANGE_QUEUE_LEN + 1);
 
         lock(&store).set(route, CHANGES, change(sent));
@@ -1804,7 +1805,14 @@ mod tests {
         let route = DeviceRoute::root();
         let mut updates = device_updates(&store, route, "tcp://device");
         ready(&mut updates);
-        let table = |hash| Arc::new(RpcRegistry::from_entries(Vec::new(), Some(hash), None));
+        let table = |hash| {
+            Arc::new(RpcRegistry::from_entries(
+                Vec::new(),
+                Vec::new(),
+                Some(hash),
+                None,
+            ))
+        };
         let (old, new) = (table(1), table(2));
         let record = |seq| {
             let name = "test.amplitude".to_string();

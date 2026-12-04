@@ -1312,6 +1312,128 @@ mod tests {
         assert!(edges(&read, &locked).contains(&pair("hidden", "shot.second.start")));
     }
 
+    /// Through a proxy, a client's table states each fact the board declares, with a privileged
+    /// entry hidden while locked and named in the table that follows an unlock.
+    #[test]
+    fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use twinleaf::device::rpc::{RpcEnd, RpcKind, RpcRange, RpcRelation, RpcTarget};
+        use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
+        use twinleaf::{Connection, DeviceRoute};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mounts = vec![Mount {
+            url: super::super::serve(&[], stop.clone()),
+            source: DeviceRoute::root(),
+            prefix: DeviceRoute::root(),
+        }];
+        let proxy = Proxy::host(HostOptions {
+            port: 0,
+            name: "a test".to_string(),
+            default: Some(Layout { mounts }),
+            ..HostOptions::default()
+        })
+        .unwrap();
+        let connection = Connection::open(&proxy.endpoint()).unwrap();
+        let device = connection.device(DeviceRoute::root());
+        let tables = device.rpc_registry_updates();
+        let mut next = || {
+            let table = tables.recv_timeout(Duration::from_secs(30));
+            table.expect("a table in time").expect("a table that loads")
+        };
+        let locked = next();
+        device.raw_rpc("dev.priv", PASSWORD.as_bytes()).unwrap();
+        let unlocked = std::iter::repeat_with(&mut next)
+            .find(|table| table.hash != locked.hash)
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        proxy.shutdown();
+
+        let entry = |name: &str| RpcTarget::Entry(name.to_string());
+        let end = |name: &str| RpcEnd::Entry(name.to_string());
+        for table in [&locked, &unlocked] {
+            let find = |name: &str| table.find(name).unwrap();
+            let groups = table.groups();
+            assert_eq!(
+                groups.iter().map(|group| &group.name).collect::<Vec<_>>(),
+                ["load", "ramp", "shot"]
+            );
+            assert_eq!(groups[2].reason, Some(entry("shot.conflict")));
+            assert_eq!(
+                groups[0].entries,
+                ["load.current", "load.resistance", "load.power"]
+            );
+            let current = find("load.current");
+            assert_eq!(
+                (current.kind, current.unit.as_str(), current.group),
+                (RpcKind::Request, "mA", Some(0))
+            );
+            assert_eq!(
+                current.range,
+                Some(RpcRange::Float {
+                    size: 4,
+                    min: 0.0,
+                    max: 100.0,
+                    step: None
+                })
+            );
+            let power = find("load.power");
+            assert_eq!(
+                (power.kind, power.unit.as_str(), &power.relation),
+                (
+                    RpcKind::View,
+                    "mW",
+                    &RpcRelation::ViewOf(entry("load.current"))
+                )
+            );
+            assert!(find("ramp.enable").marks.confirm_true);
+            let level = find("ramp.level");
+            assert_eq!(
+                (level.unit.as_str(), &level.relation, level.range),
+                (
+                    "V",
+                    &RpcRelation::OwnedBy(entry("ramp.enable")),
+                    Some(RpcRange::Uint {
+                        size: 4,
+                        min: 0,
+                        max: 10,
+                        step: None
+                    })
+                )
+            );
+            assert_eq!(
+                (&find("ramp.most").relation, &find("ramp.least").relation),
+                (
+                    &RpcRelation::UpperLimitOf(entry("ramp.level")),
+                    &RpcRelation::LowerLimitOf(entry("ramp.level"))
+                )
+            );
+            let pace = find("ramp.pace");
+            assert!(pace.marks.choice);
+            assert_eq!(pace.names, ["still", "slow", "fast"]);
+            assert_eq!(
+                (find("shot.conflict").kind, find("shot.rate").unit.as_str()),
+                (RpcKind::Reason, "Hz")
+            );
+            assert_eq!(
+                (find("ramp.turns").kind, find("timer.rate").kind),
+                (RpcKind::Report, RpcKind::Report)
+            );
+            assert_eq!(table.outputs(), ["ramp.sweep"]);
+            assert!(table.columns().is_empty());
+            let sweep = RpcEnd::Output("ramp.sweep".to_string());
+            assert!(table.edges().contains(&(end("ramp.pace"), sweep)));
+        }
+        let hidden = ["shot.gap", "sim.devices"];
+        assert!(hidden.iter().all(|name| locked.find(name).is_none()));
+        assert!(hidden.iter().all(|name| unlocked.find(name).is_some()));
+        let start = end("shot.second.start");
+        assert!(locked.edges().contains(&(RpcEnd::Hidden, start.clone())));
+        assert!(unlocked.edges().contains(&(end("shot.gap"), start)));
+    }
+
     /// Enabled, a device's ramp steps its level each second from the least to the most and back
     /// and refuses a host's write of it, while a device beside it stays where its host left it. A
     /// reboot leaves the level at its default. The device reports the turns of its own sweep.

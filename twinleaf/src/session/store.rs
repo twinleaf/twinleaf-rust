@@ -580,7 +580,11 @@ impl Store {
                     self.set(route, METADATA, MetadataState::Ready(snapshot));
                 }
             }
-            Update::Table(Ok((hash, session, entries))) => {
+            Update::Table(Ok((hash, session, entries)), description) => {
+                if description.is_none() {
+                    log::warn!("an older proxy gives no RPC description of {route}");
+                }
+                let description = description.map(Vec::from).unwrap_or_default();
                 let session = session.map(SessionId::new);
                 // The same table again keeps the settings read with it.
                 let held = self.value(route, REGISTRY);
@@ -588,15 +592,20 @@ impl Store {
                     held.is_ok_and(|held| (held.hash, held.session) == (hash, session))
                 }) {
                     let table = self.table_of(route, hash, session).unwrap_or_else(|| {
-                        Arc::new(RpcRegistry::from_entries(entries, hash, session))
+                        Arc::new(RpcRegistry::from_entries(
+                            entries,
+                            description,
+                            hash,
+                            session,
+                        ))
                     });
                     self.set_registry(route, Ok(table));
                 }
             }
-            Update::Table(Err((CHANGED, _))) => {
+            Update::Table(Err((CHANGED, _)), _) => {
                 self.set_registry(route, Err(RpcRegistryError::TableChanged))
             }
-            Update::Table(Err((code, message))) => {
+            Update::Table(Err((code, message)), _) => {
                 let error = match code {
                     TIMED_OUT => CallError::Timeout,
                     UNANSWERED => CallError::ResponseLost,
@@ -618,9 +627,11 @@ impl Store {
             Update::Setting(name, seq, reply) => {
                 self.record_change(route, name, seq, reply.into());
             }
-            Update::Recorded(table) => {
+            Update::Recorded(table, description) => {
+                let description = description.map(Vec::from).unwrap_or_default();
                 let table = table.map(|(hash, session, entries)| {
-                    RpcRegistry::from_entries(entries, hash, session.map(SessionId::new))
+                    let session = session.map(SessionId::new);
+                    RpcRegistry::from_entries(entries, description, hash, session)
                 });
                 self.name_table(route, table);
             }
@@ -688,8 +699,13 @@ mod tests {
     fn table_in(hash: u32, session: u32, meta: Option<u16>) -> Arc<RpcRegistry> {
         let entries = meta.map(|meta| ("test.amplitude".to_string(), meta));
         let session = Some(SessionId::new(session));
-        let table = RpcRegistry::from_entries(entries.into_iter().collect(), Some(hash), session);
-        Arc::new(table)
+        let entries = entries.into_iter().collect();
+        Arc::new(RpcRegistry::from_entries(
+            entries,
+            Vec::new(),
+            Some(hash),
+            session,
+        ))
     }
 
     /// Makes the device at the root alive in `session`.
@@ -813,7 +829,12 @@ mod tests {
     }
 
     fn table(hash: u32) -> Arc<RpcRegistry> {
-        Arc::new(RpcRegistry::from_entries(Vec::new(), Some(hash), None))
+        Arc::new(RpcRegistry::from_entries(
+            Vec::new(),
+            Vec::new(),
+            Some(hash),
+            None,
+        ))
     }
 
     fn settings_of(table: &Arc<RpcRegistry>) -> Arc<Settings> {

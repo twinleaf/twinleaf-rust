@@ -1,8 +1,10 @@
-//! The [`RpcRegistry`] of RPCs a device offers, read with `rpc.listinfo`.
+//! The [`RpcRegistry`] of RPCs a device offers, read with `rpc.listinfo`, and
+//! what the device states of them, read with `rpc.description`.
 
 use super::cache;
 use super::error::CallError;
 use super::reply::{PendingReply, ReadPipeline, READ_WINDOW};
+use crate::proto::description::{self as wire, Description, Kind, Marks, Range};
 use crate::proto::rpc::{RpcAccess, RpcError, RpcMeta, RpcMetaFlags, RpcValueType};
 use crate::proto::SessionId;
 use crate::tio::rpc::RpcReply;
@@ -14,6 +16,12 @@ const WALK_ATTEMPTS: usize = 3;
 
 /// The boot a device is in, which a heartbeat also carries.
 const SESSION: &str = "dev.session";
+
+/// What a device states of its table, read in blocks from an offset.
+const DESCRIPTION: &str = "rpc.description";
+
+/// The most bytes of a description a load reads. A longer one is cut there and states nothing.
+const DESCRIPTION_MAX: usize = 1 << 20;
 
 /// Why a device's RPC table could not be loaded.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -29,21 +37,106 @@ pub enum RpcRegistryError {
     TableChanged,
 }
 
-/// One RPC a device offers.
+/// Another entry a relation or a group points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcTarget {
+    /// The entry of this name.
+    Entry(String),
+    /// A privileged entry, which a locked session is not listed.
+    Hidden,
+}
+
+/// How an entry stands to one other entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcRelation {
+    /// It stands alone.
+    None,
+    /// It is another form of the target. A write to it moves the target.
+    ViewOf(RpcTarget),
+    /// The target takes no value above it.
+    UpperLimitOf(RpcTarget),
+    /// The target takes no value below it.
+    LowerLimitOf(RpcTarget),
+    /// The device moves it itself while the target is true, and refuses a
+    /// write to it then.
+    OwnedBy(RpcTarget),
+}
+
+/// One end of an edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcEnd {
+    /// The entry of this name.
+    Entry(String),
+    /// A privileged entry, which a locked session is not listed.
+    Hidden,
+    /// What a task of the device takes, by the name the device gives it.
+    Output(String),
+}
+
+/// A set of entries a device treats as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcGroup {
+    /// Its name.
+    pub name: String,
+    /// The position among [`RpcRegistry::groups`] of the group it lies in.
+    pub parent: Option<usize>,
+    /// The entry that says why the group holds a write.
+    pub reason: Option<RpcTarget>,
+    /// The names of its entries, in the order the device lists them.
+    pub entries: Vec<String>,
+}
+
+/// The names of the values of one stream column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcColumn {
+    /// The stream's id.
+    pub stream: u8,
+    /// The column's position in its stream.
+    pub column: u8,
+    /// Whether a value is the position of one name. Without it, each name
+    /// is that of one bit of the value, from bit zero.
+    pub choice: bool,
+    /// The names.
+    pub names: Vec<String>,
+}
+
+/// One RPC a device offers, and what the device states of it.
 #[derive(Debug, Clone)]
 pub struct RpcDescriptor {
     /// The name a call uses, such as `dev.name`.
     pub full_name: String,
     /// Its type, access, and flags.
     pub meta: RpcMeta,
+    /// What it is, [`Kind::Unstated`] where the device does not say.
+    pub kind: Kind,
+    /// Whether a host asks a person before a write, and how its names read.
+    pub marks: Marks,
+    /// How it stands to one other entry.
+    pub relation: RpcRelation,
+    /// The unit of its value, empty for none.
+    pub unit: String,
+    /// The values it takes, where the device states them.
+    pub range: Option<Range>,
+    /// The names of its values or of its bits, as [`Marks::choice`] says.
+    pub names: Vec<String>,
+    /// The position among [`RpcRegistry::groups`] of the group it lies in.
+    pub group: Option<usize>,
 }
 
 impl RpcDescriptor {
-    /// Creates a descriptor of `name` from the metadata word the device sends.
+    /// Creates a descriptor of `name` from the metadata word the device
+    /// sends, with nothing stated of it.
     pub fn from_meta(meta: u16, name: String) -> RpcDescriptor {
         RpcDescriptor {
             full_name: name,
             meta: RpcMeta::from_bits(meta),
+            kind: Kind::Unstated,
+            marks: Marks::default(),
+            relation: RpcRelation::None,
+            unit: String::new(),
+            range: None,
+            names: Vec::new(),
+            group: None,
         }
     }
 
@@ -89,11 +182,18 @@ impl RpcDescriptor {
     }
 }
 
-/// The RPCs a device offers, by name, read once per session. The table is
-/// fixed for a firmware image, which only a new session can change.
+/// The RPCs a device offers, by name, with what the device states of them.
+/// A firmware image fixes one table for a locked session and one for an
+/// unlocked one, each under its own hash.
 #[derive(Debug)]
 pub struct RpcRegistry {
     rpcs: BTreeMap<String, RpcDescriptor>,
+    listed: Vec<(String, u16)>,
+    description: Vec<u8>,
+    groups: Vec<RpcGroup>,
+    edges: Vec<(RpcEnd, RpcEnd)>,
+    outputs: Vec<String>,
+    columns: Vec<RpcColumn>,
     /// The device's `rpc.hash`, when the table came from a device.
     pub hash: Option<u32>,
     /// The session the table was read in, `None` where the firmware has no
@@ -102,14 +202,23 @@ pub struct RpcRegistry {
 }
 
 impl RpcRegistry {
-    /// Creates a registry of `specs`, with no hash or session.
+    /// Creates a registry of `specs` in the order a device lists them, with
+    /// no groups, edges, hash or session.
     pub fn new(specs: Vec<RpcDescriptor>) -> Self {
-        let rpcs = specs
-            .into_iter()
-            .map(|spec| (spec.full_name.clone(), spec))
-            .collect();
         Self {
-            rpcs,
+            listed: specs
+                .iter()
+                .map(|spec| (spec.full_name.clone(), spec.meta.bits()))
+                .collect(),
+            rpcs: specs
+                .into_iter()
+                .map(|spec| (spec.full_name.clone(), spec))
+                .collect(),
+            description: Vec::new(),
+            groups: Vec::new(),
+            edges: Vec::new(),
+            outputs: Vec::new(),
+            columns: Vec::new(),
             hash: None,
             session: None,
         }
@@ -121,10 +230,12 @@ impl RpcRegistry {
     /// miss it walks `rpc.listinfo` with [`READ_WINDOW`] calls in flight. A
     /// descriptor whose read times out is asked again as [`ReadPipeline`]
     /// does, and the walk keeps every descriptor read so far. The third
-    /// timeout of one descriptor fails the load. A walk counts only when
-    /// `rpc.hash` reads the same after it, and only then is it cached.
-    /// Otherwise the table is walked again under the new hash, up to
-    /// [`WALK_ATTEMPTS`] times.
+    /// timeout of one descriptor fails the load. A table that lists
+    /// `rpc.description` has as many bytes of it read after the walk as the
+    /// device says it holds, and a read of it that fails fails the load. A
+    /// walk counts only when `rpc.hash` reads the same after it, and only
+    /// then is it cached. Otherwise the table is walked again under the new
+    /// hash, up to [`WALK_ATTEMPTS`] times.
     pub(crate) async fn load_with(
         mut submit: impl FnMut(&str, &[u8]) -> PendingReply,
     ) -> Result<Self, RpcRegistryError> {
@@ -136,8 +247,13 @@ impl RpcRegistry {
         let session = optional(session_reply.await)?.map(SessionId::new);
         for _ in 0..WALK_ATTEMPTS {
             let path = cache::path(&dev_name, hash);
-            if let Some(entries) = path.as_deref().and_then(cache::load) {
-                return Ok(Self::from_entries(entries, Some(hash), session));
+            if let Some((entries, description)) = path.as_deref().and_then(cache::load) {
+                return Ok(Self::from_entries(
+                    entries,
+                    description,
+                    Some(hash),
+                    session,
+                ));
             }
             let total: u16 = decode(submit("rpc.listinfo", &[]).await?)?;
             let mut entries = cache::Entries::with_capacity(total.into());
@@ -152,33 +268,151 @@ impl RpcRegistry {
                     entries.push((name, meta));
                 }
             }
+            let length: u32 = match entries.iter().any(|(name, _)| name == DESCRIPTION) {
+                true => decode(submit(DESCRIPTION, &[]).await?)?,
+                false => 0,
+            };
+            let mut left = (length as usize).min(DESCRIPTION_MAX);
+            let mut description = Vec::with_capacity(left);
+            while left > 0 {
+                let offset = [(description.len() as u32).to_le_bytes()];
+                let read = |offset: &&[u8; 4]| submit(DESCRIPTION, *offset);
+                let block = ReadPipeline::new(offset.iter(), read, 1).next().await;
+                let block = block.transpose()?.unwrap_or_default();
+                left = match block.len() {
+                    0 => 0,
+                    read => left.saturating_sub(read),
+                };
+                description.extend(block);
+            }
             let after: u32 = decode(submit("rpc.hash", &[]).await?)?;
             if after == hash {
                 if let Some(path) = &path {
-                    cache::store(path, &entries);
+                    cache::store(path, &entries, &description);
                 }
-                return Ok(Self::from_entries(entries, Some(hash), session));
+                return Ok(Self::from_entries(
+                    entries,
+                    description,
+                    Some(hash),
+                    session,
+                ));
             }
             hash = after;
         }
         Err(RpcRegistryError::TableChanged)
     }
 
-    /// Creates a registry of `entries`, each a name and its metadata word,
-    /// with `hash` and `session`.
+    /// Creates a registry of `entries` in the order the device lists them and of its `description`
+    /// of them. One that is empty, does not read or counts other entries states nothing.
     pub(crate) fn from_entries(
         entries: Vec<(String, u16)>,
+        description: Vec<u8>,
         hash: Option<u32>,
         session: Option<SessionId>,
     ) -> Self {
-        let specs = entries
-            .into_iter()
-            .map(|(name, meta)| RpcDescriptor::from_meta(meta, name))
+        let read = (!description.is_empty()).then(|| Description::parse(&description));
+        let stated = read.and_then(|read| match read {
+            Ok(stated) if usize::from(stated.counts().entries) == entries.len() => Some(stated),
+            Ok(stated) => {
+                let (stated, listed) = (stated.counts().entries, entries.len());
+                log::warn!("ignoring an RPC description of {stated} entries for {listed}");
+                None
+            }
+            Err(error) => {
+                log::warn!("ignoring an RPC description: {error}");
+                None
+            }
+        });
+        let name = |id: u16| entries[usize::from(id)].0.clone();
+        let target = |target: wire::Target| match target {
+            wire::Target::Entry(id) => RpcTarget::Entry(name(id)),
+            wire::Target::Hidden => RpcTarget::Hidden,
+        };
+        let outputs: Vec<String> = stated
+            .iter()
+            .flat_map(|stated| stated.outputs())
+            .map(str::to_string)
             .collect();
-        let mut registry = Self::new(specs);
-        registry.hash = hash;
-        registry.session = session;
-        registry
+        let end = |end: wire::End| match end {
+            wire::End::Entry(id) => RpcEnd::Entry(name(id)),
+            wire::End::Hidden => RpcEnd::Hidden,
+            wire::End::Output(index) => RpcEnd::Output(outputs[usize::from(index)].clone()),
+        };
+        let facts = stated
+            .iter()
+            .flat_map(|stated| stated.entries())
+            .map(Some)
+            .chain(std::iter::repeat(None));
+        let specs: Vec<RpcDescriptor> = entries
+            .iter()
+            .zip(facts)
+            .map(|((name, meta), stated)| {
+                let bare = RpcDescriptor::from_meta(*meta, name.clone());
+                match stated {
+                    None => bare,
+                    Some(stated) => RpcDescriptor {
+                        kind: stated.kind,
+                        marks: stated.marks,
+                        relation: match stated.relation {
+                            wire::Relation::None => RpcRelation::None,
+                            wire::Relation::ViewOf(of) => RpcRelation::ViewOf(target(of)),
+                            wire::Relation::UpperLimitOf(of) => {
+                                RpcRelation::UpperLimitOf(target(of))
+                            }
+                            wire::Relation::LowerLimitOf(of) => {
+                                RpcRelation::LowerLimitOf(target(of))
+                            }
+                            wire::Relation::OwnedBy(by) => RpcRelation::OwnedBy(target(by)),
+                        },
+                        unit: stated.unit.to_string(),
+                        range: stated.range,
+                        names: stated.names.iter().map(str::to_string).collect(),
+                        group: stated.group.map(usize::from),
+                        ..bare
+                    },
+                }
+            })
+            .collect();
+        let groups = stated
+            .iter()
+            .flat_map(|stated| stated.groups())
+            .enumerate()
+            .map(|(index, group)| RpcGroup {
+                name: group.name.to_string(),
+                parent: group.parent.map(usize::from),
+                reason: group.reason.map(target),
+                entries: specs
+                    .iter()
+                    .filter(|spec| spec.group == Some(index))
+                    .map(|spec| spec.full_name.clone())
+                    .collect(),
+            })
+            .collect();
+        let edges = stated
+            .iter()
+            .flat_map(|stated| stated.edges())
+            .map(|edge| (end(edge.from), end(edge.to)))
+            .collect();
+        let columns = stated
+            .iter()
+            .flat_map(|stated| stated.columns())
+            .map(|column| RpcColumn {
+                stream: column.stream,
+                column: column.column,
+                choice: column.choice,
+                names: column.names.iter().map(str::to_string).collect(),
+            })
+            .collect();
+        Self {
+            groups,
+            edges,
+            columns,
+            outputs,
+            description,
+            hash,
+            session,
+            ..Self::new(specs)
+        }
     }
 
     /// Returns the RPC called `name`, if the device offers it.
@@ -194,6 +428,33 @@ impl RpcRegistry {
     /// Returns an iterator over every RPC, sorted by name.
     pub fn iter(&self) -> impl Iterator<Item = &RpcDescriptor> + '_ {
         self.rpcs.values()
+    }
+
+    /// Returns the groups the device states, each before the groups in it.
+    pub fn groups(&self) -> &[RpcGroup] {
+        &self.groups
+    }
+
+    /// Returns the dependencies the device states, each as what changes
+    /// first and what changes with it.
+    pub fn edges(&self) -> &[(RpcEnd, RpcEnd)] {
+        &self.edges
+    }
+
+    /// Returns the names of what the device's tasks take.
+    pub fn outputs(&self) -> &[String] {
+        &self.outputs
+    }
+
+    /// Returns the stream columns whose values the device names.
+    pub fn columns(&self) -> &[RpcColumn] {
+        &self.columns
+    }
+
+    /// Returns the name and metadata word of each RPC in the order the
+    /// device lists them, and the description the device gave of them.
+    pub(crate) fn listed(&self) -> (&[(String, u16)], &[u8]) {
+        (&self.listed, &self.description)
     }
 }
 
@@ -299,11 +560,208 @@ mod tests {
         assert_eq!(cache::path(NAME, hash), None);
         let users = directories::BaseDirs::new()
             .map(|dirs| dirs.cache_dir().join("twinleaf"))
-            .map(|dir| dir.join(format!("{NAME}.{hash:x}.rpcs")));
+            .map(|dir| dir.join(format!("{NAME}.{hash:x}.table")));
         assert!(
             !users.is_some_and(|file| file.exists()),
             "the walk wrote the user's cache"
         );
+    }
+
+    /// A table of three entries and `rpc.description`, listed out of name order, and a description
+    /// of it that names a hidden entry, an output and a column.
+    fn described() -> (Vec<(String, u16)>, Vec<u8>) {
+        struct All(Vec<u8>);
+        impl wire::Sink for All {
+            fn put(&mut self, bytes: &[u8]) {
+                self.0.extend(bytes);
+            }
+        }
+        let names = ["part.level", "part.most", "part.enable", DESCRIPTION];
+        let request = |group, relation| wire::Entry {
+            group: Some(group),
+            kind: Kind::Request,
+            marks: Marks::default(),
+            relation,
+            unit: "V",
+            range: None,
+            names: wire::Names::NONE,
+        };
+        let entry = wire::Target::Entry;
+        let level = wire::Entry {
+            range: Some(Range::Uint {
+                size: 4,
+                min: 0,
+                max: 10,
+                step: None,
+            }),
+            ..request(1, wire::Relation::OwnedBy(entry(2)))
+        };
+        let enable = wire::Entry {
+            marks: Marks {
+                confirm_true: true,
+                confirm_false: false,
+                choice: true,
+            },
+            unit: "",
+            names: wire::Names::of(&["off", "on"]),
+            ..request(0, wire::Relation::None)
+        };
+        let unstated = wire::Entry {
+            group: None,
+            kind: Kind::Unstated,
+            unit: "",
+            ..request(0, wire::Relation::None)
+        };
+        let counts = wire::Counts {
+            groups: 2,
+            outputs: 1,
+            entries: 4,
+            edges: 2,
+            columns: 1,
+        };
+        let mut sink = All(Vec::new());
+        let mut writer = wire::Writer::new(&mut sink, counts);
+        writer.group(&wire::Group {
+            parent: None,
+            reason: Some(wire::Target::Hidden),
+            name: "part",
+        });
+        writer.group(&wire::Group {
+            parent: Some(0),
+            reason: None,
+            name: "inner",
+        });
+        writer.entry(&level);
+        writer.entry(&request(0, wire::Relation::UpperLimitOf(entry(0))));
+        writer.entry(&enable);
+        writer.entry(&unstated);
+        writer.edge(wire::Edge {
+            from: wire::End::Entry(1),
+            to: wire::End::Entry(0),
+        });
+        writer.edge(wire::Edge {
+            from: wire::End::Hidden,
+            to: wire::End::Output(0),
+        });
+        writer.output("part.drive");
+        writer.column(&wire::Column {
+            stream: 1,
+            column: 2,
+            choice: true,
+            names: wire::Names::of(&["idle", "busy"]),
+        });
+        writer.finish();
+        let entries = names.map(|name| (name.to_string(), 0x0300));
+        (entries.to_vec(), sink.0)
+    }
+
+    /// A registry states of each entry what the description states at its listed position, by
+    /// name, and hands both on as given. A description that counts other entries or is cut states nothing.
+    #[test]
+    fn a_description_states_its_facts_of_the_entries_by_name() {
+        let (entries, description) = described();
+        let table = RpcRegistry::from_entries(entries.clone(), description.clone(), None, None);
+        let entry = |name: &str| RpcTarget::Entry(name.to_string());
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let level = table.find("part.level").unwrap();
+        assert_eq!((level.kind, level.unit.as_str()), (Kind::Request, "V"));
+        assert_eq!(level.relation, RpcRelation::OwnedBy(entry("part.enable")));
+        assert_eq!(level.group, Some(1));
+        assert!(matches!(level.range, Some(Range::Uint { max: 10, .. })));
+        let most = table.find("part.most").unwrap();
+        assert_eq!(
+            most.relation,
+            RpcRelation::UpperLimitOf(entry("part.level"))
+        );
+        let enable = table.find("part.enable").unwrap();
+        assert!(enable.marks.confirm_true && enable.marks.choice);
+        assert_eq!(enable.names, ["off", "on"]);
+        assert_eq!(table.find(DESCRIPTION).unwrap().kind, Kind::Unstated);
+        assert_eq!(
+            table.groups(),
+            [
+                RpcGroup {
+                    name: "part".to_string(),
+                    parent: None,
+                    reason: Some(RpcTarget::Hidden),
+                    entries: names(&["part.most", "part.enable"]),
+                },
+                RpcGroup {
+                    name: "inner".to_string(),
+                    parent: Some(0),
+                    reason: None,
+                    entries: names(&["part.level"]),
+                },
+            ]
+        );
+        let (most, level) = ("part.most".to_string(), "part.level".to_string());
+        assert_eq!(
+            table.edges(),
+            [
+                (RpcEnd::Entry(most), RpcEnd::Entry(level)),
+                (RpcEnd::Hidden, RpcEnd::Output("part.drive".to_string())),
+            ]
+        );
+        assert_eq!(table.outputs(), ["part.drive"]);
+        assert_eq!(
+            table.columns(),
+            [RpcColumn {
+                stream: 1,
+                column: 2,
+                choice: true,
+                names: names(&["idle", "busy"]),
+            }]
+        );
+        assert_eq!(table.listed(), (&entries[..], &description[..]));
+
+        let shorter = entries[1..].to_vec();
+        let cut = description[..description.len() - 1].to_vec();
+        for (entries, description) in [(shorter, description), (entries, cut)] {
+            let table = RpcRegistry::from_entries(entries.clone(), description.clone(), None, None);
+            assert!(table.iter().all(|rpc| rpc.kind == Kind::Unstated));
+            assert!(table.groups().is_empty() && table.edges().is_empty());
+            assert_eq!(table.listed(), (&entries[..], &description[..]));
+        }
+    }
+
+    /// A table that lists `rpc.description` has it read ahead of the second hash, each block
+    /// from where the last ended up to the length the device gives, and cached with the table.
+    #[test]
+    fn the_walk_reads_a_listed_description_in_blocks_and_caches_it() {
+        let _cache = cache::Scratch::new();
+        let (entries, description) = described();
+        let hash = 0x0bad_cafeu32.to_le_bytes().to_vec();
+        let head = vec![
+            b"test-device".to_vec(),
+            hash.clone(),
+            7u32.to_le_bytes().to_vec(),
+        ];
+        let listed = entries.iter().map(|(name, _)| descriptor(name));
+        let (first, second) = description.split_at(description.len() / 2);
+        let length = (description.len() as u32).to_le_bytes().to_vec();
+        let blocks = [length, first.to_vec(), second.to_vec()];
+        let replies = head.iter().cloned().chain([4u16.to_le_bytes().to_vec()]);
+        let replies = replies.chain(listed).chain(blocks).chain([hash]);
+
+        let (asked, walked) = load_recording(replies.collect());
+        let walked = walked.expect("the walk finishes");
+        let offsets = [0, first.len()].map(|at| (at as u32).to_le_bytes().to_vec());
+        let reads = [Vec::new()].into_iter().chain(offsets);
+        let reads: Vec<_> = reads.map(|arg| (DESCRIPTION.to_string(), arg)).collect();
+        assert_eq!(asked[8..11], reads);
+        assert_eq!(asked[11], ("rpc.hash".to_string(), Vec::new()));
+        assert_eq!(walked.listed(), (&entries[..], &description[..]));
+
+        let (asked, cached) = load_recording(head);
+        assert_eq!(asked.len(), 3, "the cached table was walked again");
+        let cached = cached.expect("the table loads from the cache");
+        assert_eq!(cached.listed(), (&entries[..], &description[..]));
     }
 
     #[test]

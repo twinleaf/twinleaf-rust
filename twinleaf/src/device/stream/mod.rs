@@ -300,7 +300,8 @@ impl Pump {
                 log::warn!("the proxy follows no state of {route}: {message}");
                 let mut store = lock(&self.store);
                 if table {
-                    let refused = Update::Table(Err((error.code, error.message.to_vec().into())));
+                    let refused =
+                        Update::Table(Err((error.code, error.message.to_vec().into())), None);
                     return store.apply(route, refused, &mut self.parser);
                 }
                 store.end_device(route);

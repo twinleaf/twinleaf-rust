@@ -115,11 +115,8 @@ fn routes_update(routes: &[DeviceRoute]) -> Update {
 }
 
 fn table_update(hash: u32) -> Update {
-    Update::Table(Ok((
-        Some(hash),
-        None,
-        vec![("test.gain".to_string(), 0xA742)],
-    )))
+    let table = (Some(hash), None, vec![("test.gain".to_string(), 0xA742)]);
+    Update::Table(Ok(table), None)
 }
 
 fn settings_update(hash: u32, version: u32) -> Update {
@@ -734,10 +731,10 @@ fn a_change_carries_the_table_the_proxy_named_for_it() {
     let device_watch = watch_of(&proxy, device(route));
     let table_watch = watch_of(&proxy, table(route));
     reply_update(&proxy, table_watch, &table_update(1));
-    let Update::Table(Ok(entries)) = table_update(1) else {
+    let Update::Table(Ok(entries), None) = table_update(1) else {
         unreachable!("a table update holds a table");
     };
-    reply_update(&proxy, device_watch, &Update::Recorded(Some(entries)));
+    reply_update(&proxy, device_watch, &Update::Recorded(Some(entries), None));
     let announced = Update::Setting(
         "test.gain".to_string(),
         Some(2),

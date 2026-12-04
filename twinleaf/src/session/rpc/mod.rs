@@ -11,6 +11,10 @@
 //!       and [`action`](crate::device::Device::action) are typed calls.
 //! - (**Dynamic**) The RPC is learned from the device.
 //!     - [`RpcRegistry`] reads the device's table into [`RpcDescriptor`]s.
+//!       Each holds what the device states of its entry, which is its
+//!       [`RpcKind`], unit, [`RpcRange`], value names, [`RpcMarks`] and
+//!       [`RpcRelation`]. The registry holds the device's [`RpcGroup`]s and
+//!       the edges between entries too.
 //!     - [`RpcMeta`] gives the type an RPC carries and whether it can be read
 //!       or written.
 //!     - [`RpcValueTypeExt`] encodes and decodes an owned [`RpcValue`] of that
@@ -44,13 +48,18 @@ mod reply;
 mod value;
 
 #[doc(no_inline)]
+pub use crate::proto::description::{Kind as RpcKind, Marks as RpcMarks, Range as RpcRange};
+#[doc(no_inline)]
 pub use crate::proto::rpc::{RpcAccess, RpcMeta, RpcMetaFlags, RpcStringLen, RpcValueType};
 #[doc(inline)]
 pub use crate::tio::rpc::{RpcArgs, RpcDecodeError, RpcReply, RpcReplyFixedSize};
 pub use error::{CallError, RpcErrorPayload};
 pub(crate) use outcome::plan;
 pub use outcome::{Outcome, Refusal};
-pub use registry::{RpcDescriptor, RpcRegistry, RpcRegistryError};
+pub use registry::{
+    RpcColumn, RpcDescriptor, RpcEnd, RpcGroup, RpcRegistry, RpcRegistryError, RpcRelation,
+    RpcTarget,
+};
 pub(crate) use reply::ReadPipeline;
 pub use reply::{pipelined, PendingReply, ReplyFuture, READ_WINDOW};
 #[cfg(test)]

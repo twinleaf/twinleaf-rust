@@ -945,7 +945,8 @@ impl Device {
     ///
     /// The proxy loads the table once, and every caller of every client of
     /// the proxy shares it. It comes from the on-disk cache when the device's `rpc.hash` matches it.
-    /// On a miss it is read with `rpc.listinfo` and cached. A cache that
+    /// On a miss it is read with `rpc.listinfo`, and with `rpc.description`
+    /// where the device has one, and cached. A cache that
     /// cannot be read or written is logged and skipped. The table is loaded
     /// again when the device announces a new `rpc.hash`, starts a new
     /// session, or its link reconnects.
@@ -1210,7 +1211,7 @@ mod tests {
                         let watch = crate::session::decode::<Watch>(request.args);
                         if name == WATCH.as_bytes() && watch.is_ok_and(|watch| watch.table) {
                             let table = vec![("test.gain".to_string(), 0xA742)];
-                            let table = Update::Table(Ok((Some(1), None, table)));
+                            let table = Update::Table(Ok((Some(1), None, table)), None);
                             for part in parts(request.id.value(), &table) {
                                 proxy.send(part);
                             }
