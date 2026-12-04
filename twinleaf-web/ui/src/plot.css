@@ -832,6 +832,20 @@ label > [data-slot=checkbox]::after { content: none; }
 /* Why a value typed cannot be written, on a line of its own under the controls. */
 .write-bar.problem { flex-wrap: wrap; }
 .write-bar .why { flex: 1 0 100%; color: var(--destructive); }
+/* What a device states of an entry: notes faint after its name, a lock before a locked value, a group's conflict after its name. */
+.props-table .pnote { margin-left: 8px; color: var(--muted-foreground); font-size: 11px; }
+.props-table .lock { display: inline-grid; margin-right: 4px; color: var(--muted-foreground); vertical-align: -1px; }
+.props-table .lock svg, .write-bar .locked svg { width: 11px; height: 11px; }
+.props-table tr.device-group td { font-weight: 500; }
+.props-table .conflict { margin-left: 8px; color: var(--destructive); font-weight: 400; }
+.write-bar .locked { display: inline-flex; align-items: center; gap: 4px; }
+.write-bar .choices { display: inline-flex; gap: 2px; }
+.write-bar .chosen { background: color-mix(in oklch, var(--primary) 18%, transparent); }
+/* A slider takes a line of its own under the bar's label, field and button. */
+.write-bar:has(.wslider) { flex-wrap: wrap; }
+.write-bar .wslider { flex: 1 0 100%; order: 1; margin: 4px 2px 2px; }
+/* With no number in the field the thumb has no place, so neither it nor the range shows. */
+.write-bar .wslider[data-unset] [data-slot='slider-thumb'], .write-bar .wslider[data-unset] [data-slot='slider-range'] { visibility: hidden; }
 
 /* The device writes' notice, drawn as Sonner draws the page's other notices, and the lines under any notice's text. */
 [data-sonner-toast] [data-description] { white-space: pre-line; }

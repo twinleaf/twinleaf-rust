@@ -280,7 +280,7 @@ export class Device {
   lostAt = $state(null);
   /** How many times its presence turned alive: one more each time it reconnects. */
   connections = $state(0);
-  /** {rpcs} once its RPC table loaded, {error, rpcs: []} if it did not, or null before. */
+  /** {rpcs, groups} once its RPC table loaded, {error, rpcs: [], groups: []} if it did not, or null before. */
   table = $state.raw(null);
   /** The values it last announced, by RPC name. */
   values = new SvelteMap();
@@ -469,7 +469,7 @@ export class Session {
       }
       case 'table': {
         const d = this.devices.get(msg.route);
-        if (d) d.table = msg.error ? { error: msg.error, rpcs: [] } : { rpcs: msg.rpcs };
+        if (d) d.table = msg.error ? { error: msg.error, rpcs: [], groups: [] } : { rpcs: msg.rpcs, groups: msg.groups ?? [] };
         return;
       }
       case 'settings':

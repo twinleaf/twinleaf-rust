@@ -1205,3 +1205,17 @@
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>
+
+<!-- The question a device write, Revert or run asks first, from whichever panel, palette or notice made it (writes.svelte.js). -->
+<AlertDialog.Root open={!!writes.asking} onOpenChange={(o) => !o && writes.answer(false)}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{writes.asking?.title}</AlertDialog.Title>
+      <AlertDialog.Description>{writes.asking?.text}</AlertDialog.Description>
+    </AlertDialog.Header>
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel>{writes.asking?.cancel}</AlertDialog.Cancel>
+      <AlertDialog.Action onclick={() => writes.answer(true)}>{writes.asking?.run}</AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>

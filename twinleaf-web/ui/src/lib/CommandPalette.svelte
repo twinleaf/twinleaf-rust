@@ -11,8 +11,9 @@
   // devices differ. Space or Tab locks it, and the field takes its
   // argument; Enter reads, writes or runs it as palette.js says, through
   // the page's DeviceWrites, as the Properties panels do, to the devices a
-  // call of it reaches there: a write shows the same notice, with Revert,
-  // and closes the palette; a read shows the value in place.
+  // call of it reaches there: a write or a run the device marks asks first
+  // as there, a write shows the same notice, with Revert, and either closes
+  // the palette; a read shows the value in place.
   import { getContext, tick, untrack } from 'svelte';
   import { computeCommandScore } from 'bits-ui';
   import * as Command from '$lib/components/ui/command/index.js';

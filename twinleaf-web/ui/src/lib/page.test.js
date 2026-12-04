@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { controlOf, mergeRows, writersOf } from './properties.js';
+import { SLIDER_POSITIONS, controlOf, mergeRows, sliderOf, writersOf } from './properties.js';
 import { entry } from '../../tests/fixtures/hub.js';
 import { KEYMAP, actionFor, sheet } from './keymap.js';
 import { lanesOf } from './plot.js';
@@ -18,6 +18,54 @@ describe('the properties table', () => {
     expect(rows.map((r) => [r.group, r.name])).toEqual([['Settings', 'gain'], ['Reports', 'temp'], ['Actions', 'reset']]);
     expect(rows[0].differs).toBe(true);
     expect(rows[0].entries.size).toBe(2);
+  });
+
+  it('marks a row whose devices state any fact of it differently, and not one that lies in another group position alone', () => {
+    const level = (more) => ({ ...rpc('level', 'u32', ['read', 'write']), role: 'request', ranged: true, min: '0', max: '10', ...more });
+    const groups = [0, 1, 2, 3].map(() => ({ name: 'ramp', parent: null, depth: 0 }));
+    const row = (a, b) => mergeRows([{ route: '/0', table: { groups, rpcs: [level(a)] } }, { route: '/1', table: { groups, rpcs: [level(b)] } }])[0];
+    expect(row({ group: 0 }, { group: 3 }).differs).toBe(false);
+    expect(row({}, { max: '8' }).differs).toBe(true);
+    expect(row({ confirm: 'always' }, {}).differs).toBe(true);
+    expect(row({}, { capped_by: [{ entry: 'most' }] }).differs).toBe(true);
+  });
+
+  // A slider over random stated ranges, steps and classes, and two floor
+  // and two cap entries whose values one device or the other shows: there is one exactly when the bounds are finite with the
+  // low end below the high and the step is positive; it then spans the
+  // stated range stopped at the lowest cap and highest floor, never
+  // inverted, in at most SLIDER_POSITIONS positions of a whole number of
+  // stated steps; and none where the devices state the entry differently.
+  it('stops at the lowest cap and highest floor, and has none on bounds it cannot hold', () => {
+    // Mostly low ends below high ends, so a slider is often possible and each way to lose it is met.
+    const num = (min, max) => fc.oneof({ weight: 4, arbitrary: fc.integer({ min, max }).map(String) }, fc.constantFrom('inf', '-inf', '1e6'));
+    const ends = (min, max) => fc.array(fc.option(fc.integer({ min, max }), { nil: undefined }), { minLength: 3, maxLength: 3 });
+    const seen = { slider: 0, none: 0, coarse: 0, inverted: 0, differs: 0, badStep: 0 };
+    fc.assert(
+      fc.property(num(-20, 2), num(-2, 20), fc.constantFrom(undefined, '0', '-1', '1', '0.5', '3'), fc.constantFrom('int', 'float'), ends(-25, 3), ends(-3, 25), fc.boolean(), (min, max, step, cls, floors, caps, differs) => {
+        const stated = { ...rpc('level', cls === 'int' ? 'u32' : 'f32', ['read', 'write']), class: cls, role: 'request', ranged: true, min, max, step, capped_by: [{ entry: 'most' }, { entry: 'most2' }], floored_by: [{ entry: 'least' }, { entry: 'least2' }] };
+        // The first device shows both of each, the second the first of each.
+        const shown = [new Map([['least', floors[0]], ['least2', floors[1]], ['most', caps[0]], ['most2', caps[1]]]), new Map([['least', floors[2]], ['most', caps[2]]])];
+        const devices = ['/0', '/1'].map((route, i) => ({ route, values: shown[i], table: { rpcs: [i && differs ? { ...stated, unit: 'V' } : stated] } }));
+        const [row] = mergeRows(devices);
+        const got = sliderOf(row, devices, (d, name) => d.values.get(name));
+        const known = (list) => list.filter((v) => v !== undefined);
+        const hi = Math.min(Number(max), ...known(caps)), lo = Math.max(Number(min), ...known(floors));
+        const s = step === undefined ? (cls === 'int' ? 1 : (hi - lo) / 100) : Number(step);
+        const fits = !differs && [lo, hi, s].every(Number.isFinite) && lo < hi && s > 0;
+        if (lo > hi) seen.inverted++;
+        if ([lo, hi].every(Number.isFinite) && lo < hi) seen[differs ? 'differs' : !(s > 0) ? 'badStep' : 'slider']++;
+        expect(got === null, JSON.stringify({ min, max, step, floors, caps, differs })).toBe(!fits);
+        if (!got) return void seen.none++;
+        expect([got.lo, got.hi]).toEqual([lo, hi]);
+        const times = got.step / s;
+        expect(Math.abs(times - Math.round(times)) < 1e-9 && times >= 1).toBe(true);
+        expect((got.hi - got.lo) / got.step <= SLIDER_POSITIONS).toBe(true);
+        if (times > 1) seen.coarse++;
+      }),
+      { numRuns: 500, examples: [['0', '1e6', '1', 'int', [undefined, undefined, undefined], [undefined, undefined, undefined], false]] },
+    );
+    for (const [what, n] of Object.entries(seen)) expect(n, what).toBeGreaterThan(0);
   });
 
   it('infers a control and the devices a write reaches', () => {

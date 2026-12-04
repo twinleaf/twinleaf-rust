@@ -390,7 +390,8 @@ describe("the filter of a dock's properties", () => {
   const fieldsOf = (dock) => [...dock.parentElement.querySelectorAll(FIELD)];
   const placeOf = (el) => (({ left, top, width, height }) => ({ left, top, width, height }))(el.getBoundingClientRect());
   const panel = (title) => document.querySelector(`.dock-panel[aria-label="${title}"]`);
-  const namesIn = (title) => [...panel(title).querySelectorAll('tr[id^=prop-] .pname, [data-name]')].map((el) => el.textContent.trim());
+  /** The names of a panel's rows and buttons, without the notes beside a row's. */
+  const namesIn = (title) => [...panel(title).querySelectorAll('tr[id^=prop-] .pname, [data-name]')].map((el) => (el.matches('.pname') ? el.firstChild.textContent : el.textContent).trim());
 
   it('is one field in each dock with a panel of properties, above its panels, where it stays as they fold, and filters every one', async () => {
     await browser.viewport(1200, 900);

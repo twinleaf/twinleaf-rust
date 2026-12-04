@@ -14,11 +14,14 @@ export const message = (name, fields = {}) => {
 /** The recorded message `name` as change `seq`, as the hub numbers a change, with `fields` in place of its own. */
 export const change = (name, seq, fields = {}) => ({ seq, ...message(name, fields) });
 
-/** The recorded table's first entry of type `type`, as `u8` or null, a copy with `fields` in place of its own. */
+/** The fields every recorded entry has, which a device that states nothing of its entries gives each. */
+const bare = Object.keys(recorded.table.rpcs[0]).filter((key) => recorded.table.rpcs.every((r) => key in r));
+
+/** The recorded table's first entry of type `type`, as `u8` or null, as a device that states nothing gives it, a copy with `fields` in place of its own. */
 export const entry = (type, fields = {}) => {
   const found = recorded.table.rpcs.find((r) => r.type === type);
   if (!found) throw new Error(`the hub records no entry of type ${type}`);
-  return { ...structuredClone(found), ...fields };
+  return { ...structuredClone(Object.fromEntries(bare.map((key) => [key, found[key]]))), ...fields };
 };
 
 /** The recorded `trace`, with `fields` in place of its trace's own. */

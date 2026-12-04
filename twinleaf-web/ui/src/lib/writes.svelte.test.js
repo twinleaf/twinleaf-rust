@@ -18,9 +18,9 @@ import { History } from './history.svelte.js';
 import { Workspace } from './workspace.svelte.js';
 import { Favorites } from './favorites.svelte.js';
 import { makeTab } from './tabs.js';
-import { UNDO_ACTION, UNDO_UNKNOWN, USE_REVERT } from './words.js';
+import { UNDO_ACTION, UNDO_UNKNOWN, USE_REVERT, confirmAsk } from './words.js';
 import * as clock from './clock.js';
-import { message, outcome, reply } from '../../tests/fixtures/hub.js';
+import { entry, message, outcome, reply } from '../../tests/fixtures/hub.js';
 
 /** The virtual clock a test runs on. */
 let time = null;
@@ -333,19 +333,146 @@ describe('device writes, against a model of them', () => {
     const reports = [];
     const w = new DeviceWrites(hub, { open() {}, close() {}, report: (level, text, detail) => reports.push({ level, text, detail }) });
     const all = () => ROUTES.map((r) => hub.session.devices.get(r));
-    await w.run(['save', 'reboot', 'zero'], all);
+    /** Runs `names` on every device, saying yes to the question several ask first. */
+    const run = (names) => {
+      const before = hub.calls.length, done = w.run(names, all);
+      expect([w.asking?.title, hub.calls.length], 'several ask first, and nothing runs before the yes').toEqual([`Run ${names.length} actions?`, before]);
+      w.answer(true);
+      return done;
+    };
+    await run(['save', 'reboot', 'zero']);
     expect(hub.calls.map((c) => c.name)).toEqual(['save', 'reboot', 'zero']);
     expect(reports.at(-1)).toEqual({ level: 'success', text: 'Ran save, then reboot, then zero · 3 devices', detail: [] });
     hub.calls = [];
     hub.failing = new Set(['/1']);
-    await w.run(['save', 'reboot', 'zero'], all);
+    await run(['save', 'reboot', 'zero']);
     expect(hub.calls.map((c) => c.name)).toEqual(['save']);
     expect(reports.at(-1)).toEqual({ level: 'warning', text: 'save failed on 1 of 3 devices', detail: [`${label('/1')}: busy`, 'Not run: reboot, zero'] });
     hub.failing = new Set();
     hub.refusing = new Set(['/2']);
-    await w.run(['save', 'reboot'], all);
+    await run(['save', 'reboot']);
     expect(reports.at(-1)).toEqual({ level: 'error', text: 'Could not run save', detail: [`${label('/2')} refused: no such RPC`, 'Nothing was sent to the 2 other devices', 'Not run: reboot'] });
     expect(w.notice).toBe(null);
+  });
+});
+
+// A write, Revert or run of an entry a device marks to confirm: random
+// marks on each device, a switch on or off on each to start, a write of either
+// value or a run of an action to some devices, answered yes or no, then
+// Revert of the write, answered yes or no. Each asks first exactly where a
+// device it reaches marks the entry for the value it sends, Revert by the
+// old value it puts back: a mark of true for true, of false for false,
+// always for every write and run, none never; a Revert of old values that
+// differ asks to revert. Nothing is sent before the
+// answer, nothing on a no, and the call on a yes. A write's notice, with
+// its Revert, stays while Revert's question waits.
+describe('a write, Revert or run a device marks to confirm', () => {
+  const MARKS = [undefined, 'true', 'false', 'always'];
+  /** Whether a call with `text`, or a run for none, asks first on a device whose entry carries `mark`. */
+  const asksOn = (mark, text) => mark === 'always' || (text !== undefined && mark === text);
+  /** A hub of the devices at ROUTES whose switch `enable` and action `save` each carry `marks[i]`, the switch `starts[i]` at first. */
+  function markedHub(marks, starts) {
+    const s = session(Object.fromEntries(ROUTES.map((r, i) => [r, { enable: starts[i] }])));
+    ROUTES.forEach((route, i) => s.text(message('table', { route, groups: [], rpcs: [entry('bool', { name: 'enable', confirm: marks[i] }), entry(null, { name: 'save', action: true, confirm: marks[i] })] })));
+    return fakeHub(s);
+  }
+
+  it('asks first exactly as the marks of the devices it reaches say, Revert by the old value, and sends nothing before a yes', async () => {
+    const seen = { asked: 0, notAsked: 0, no: 0, revertAsked: 0, revertNotAsked: 0, revertNo: 0, run: 0, revertOn: 0, revertMixed: 0 };
+    await fc.assert(
+      fc.asyncProperty(
+        fc.tuple(...ROUTES.map(() => fc.constantFrom(...MARKS))),
+        fc.subarray(ROUTES, { minLength: 1 }),
+        fc.tuple(...ROUTES.map(() => fc.boolean())),
+        fc.constantFrom('true', 'false', 'run'),
+        fc.boolean(),
+        fc.boolean(),
+        async (marks, to, starts, what, yes, revertYes) => {
+          time = clock.virtual();
+          const markOf = (route) => marks[ROUTES.indexOf(route)];
+          const hub = markedHub(marks, starts);
+          const w = new DeviceWrites(hub, { open() {}, close() {}, report() {} });
+          const devices = to.map((r) => hub.session.devices.get(r));
+          const text = what === 'run' ? undefined : what, name = what === 'run' ? 'save' : 'enable';
+          const asks = to.some((r) => asksOn(markOf(r), text));
+          const done = what === 'run' ? w.run(['save'], () => devices) : w.write([{ name, devices }], text, true);
+          expect(w.asking, 'the question').toEqual(asks ? confirmAsk([name], text, to.length) : null);
+          expect(hub.calls, 'nothing sent before the answer').toEqual(asks ? [] : [{ name, value: text ?? '', routes: to }]);
+          if (asks) w.answer(yes);
+          await done;
+          await settled();
+          expect(w.asking).toBe(null);
+          const sent = !asks || yes;
+          seen[!asks ? 'notAsked' : yes ? 'asked' : 'no']++;
+          expect(hub.calls, 'the call on a yes, none on a no').toEqual(sent ? [{ name, value: text ?? '', routes: to }] : []);
+          if (what === 'run') {
+            seen.run++;
+            return;
+          }
+          if (!sent) {
+            expect(w.canRevert).toBe(false);
+            return;
+          }
+          // Revert puts back each device's old value, a call per value, and asks by it.
+          const oldOf = (route) => String(starts[ROUTES.indexOf(route)]);
+          const groups = [...new Set(to.map(oldOf))].map((old) => ({ old, routes: to.filter((r) => oldOf(r) === old) }));
+          const olds = groups.filter((g) => g.routes.some((r) => asksOn(markOf(r), g.old))).map((g) => g.old), revertAsks = olds.length > 0;
+          hub.calls = [];
+          const back = w.revert();
+          expect(w.asking, 'Revert’s question').toEqual(revertAsks ? confirmAsk(['enable'], olds.length === 1 ? olds[0] : null, to.length) : null);
+          if (revertAsks) {
+            expect(hub.calls, 'nothing put back before the answer').toEqual([]);
+            time.advance(REVERT_MS * 2);
+            expect([!!w.notice, w.canRevert], 'the notice and its Revert stay while the question waits').toEqual([true, true]);
+            w.answer(revertYes);
+          }
+          await back;
+          await settled();
+          seen[!revertAsks ? 'revertNotAsked' : revertYes ? 'revertAsked' : 'revertNo']++;
+          if (revertAsks && revertYes && olds.includes('true')) seen.revertOn++;
+          if (olds.length > 1) seen.revertMixed++;
+          expect(hub.calls, 'Revert’s calls on a yes, none on a no').toEqual(!revertAsks || revertYes ? groups.map((g) => ({ name: 'enable', value: g.old, routes: g.routes })) : []);
+          time.end();
+        },
+      ),
+    );
+    for (const [what, n] of Object.entries(seen)) expect(n, what).toBeGreaterThan(0);
+  });
+
+  it('acts on a yes on the devices and values asked about, whatever changed since', async () => {
+    const hub = markedHub(ROUTES.map(() => 'always'), ROUTES.map(() => false));
+    const checked = new Set(ROUTES);
+    const w = new DeviceWrites(hub, { open() {}, close() {}, report() {} }, { checked: (route) => checked.has(route) });
+    let to = ['/0', '/1'];
+    const of = () => to.map((r) => hub.session.devices.get(r));
+    const ran = w.run(['save'], of);
+    to = ['/2'];
+    w.answer(true);
+    await ran;
+    expect(hub.calls, 'the run on the devices asked about').toEqual([{ name: 'save', value: '', routes: ['/0', '/1'] }]);
+    to = ['/0', '/1'];
+    const wrote = w.write([{ name: 'enable', devices: of() }], 'true', true);
+    w.answer(true);
+    await wrote;
+    hub.calls = [];
+    const back = w.revert();
+    checked.delete('/1');
+    w.answer(true);
+    await back;
+    expect(hub.calls, 'Revert of the devices it named as it was pressed').toEqual([{ name: 'enable', value: 'false', routes: ['/0', '/1'] }]);
+  });
+
+  it('drops a question still waiting when another is asked, as a no', async () => {
+    const hub = fakeHub(session(Object.fromEntries(ROUTES.map((r) => [r, {}]))));
+    const w = new DeviceWrites(hub, { open() {}, close() {}, report() {} });
+    const all = () => ROUTES.map((r) => hub.session.devices.get(r));
+    const first = w.run(['save', 'reboot'], all);
+    const second = w.run(['save', 'zero'], all);
+    expect(await first, 'the first ends with nothing run').toBe(undefined);
+    expect(w.asking.title).toBe('Run 2 actions?');
+    w.answer(true);
+    await second;
+    expect(hub.calls.map((c) => c.name)).toEqual(['save', 'zero']);
   });
 });
 

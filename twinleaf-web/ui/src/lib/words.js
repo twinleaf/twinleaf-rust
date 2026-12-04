@@ -3,7 +3,8 @@
 // devices and from what, and what Revert will leave out; what Ctrl+Z says
 // right after a write; the notice of a
 // Revert, which says what it put back and what it left; the report of a
-// run; the question a run of several actions asks first; and the edit
+// run; the question a run of several actions asks first, and the one a
+// write, Revert or run the device marks asks; and the edit
 // bar's and the command palette's labels, and why a value typed cannot be
 // written. A notice is one function of what came back, each device's
 // outcome (writes.svelte.js): {level, text, detail}, `detail` the lines
@@ -17,7 +18,7 @@
 // bar's loss mark and its tooltip, and the log drawer's rows, a loss in the
 // page's own words from what the hub says was lost.
 
-import { switchOf } from './properties.js';
+import { controlOf, switchOf } from './properties.js';
 import { bytesEstimate, bytesText, spanText } from './units.js';
 
 /** `n` things counted, to two figures from a thousand on, as "312", "2.1 k" or "1.5 M". */
@@ -236,6 +237,43 @@ export const runAsk = (names, devices) => ({
   run: `Run ${names.length}`,
 });
 
+/** The question a write of `text` to `names`, a run of them for none, or a Revert of values that differ for null, asks first where the device marks it: "Turn on ramp.enable?". */
+export function confirmAsk(names, text, devices) {
+  const [verb, run] = text === 'true' ? ['Turn on', 'Turn on'] : text === 'false' ? ['Turn off', 'Turn off'] : text === undefined ? ['Run', 'Run'] : text === null ? [REVERT, REVERT] : [`Write ${text} to`, 'Write'];
+  return { title: `${verb} ${names.join(', ')}?`, text: `The device asks to be sure first. On ${count(devices, 'device', 'devices')}.`, cancel: 'Cancel', run };
+}
+
+/** A relation's or an edge's end as a person reads it: an entry or an output by name, or hidden. */
+export const endText = (end) => (end === 'hidden' ? 'hidden' : (end.entry ?? end.output));
+/** The range a device states of entry `rpc`: "0 … 10 V". */
+export const rangeText = (rpc) => `${rpc.min} … ${rpc.max}${rpc.unit ? ` ${rpc.unit}` : ''}`;
+
+/**
+ * What the device states of entry `rpc`, as the notes a row shows beside its
+ * name: its range, whether a write asks first, what locks it, what it
+ * bounds or sets, whether it is read-only, and the edges to and from it.
+ */
+export function notes(rpc) {
+  const asks = { true: 'asks before turning on', false: 'asks before turning off', always: rpc.action ? 'asks before running' : 'asks before writing' }[rpc.confirm];
+  return [
+    rpc.ranged && !rpc.choices && rangeText(rpc),
+    asks,
+    rpc.owned_by && `locked while ${endText(rpc.owned_by)} is on`,
+    rpc.caps && `caps ${endText(rpc.caps)}`,
+    rpc.floors && `floors ${endText(rpc.floors)}`,
+    rpc.sets && `sets ${endText(rpc.sets)}`,
+    controlOf(rpc) === 'display' && 'read-only',
+    rpc.moves && `→ ${rpc.moves.map(endText).join(', ')}`,
+    rpc.follows && `← ${rpc.follows.map(endText).join(', ')}`,
+  ].filter(Boolean);
+}
+/** What the edit bar says of `n` devices it leaves out as the entry is locked there: "1 locked". */
+export const lockedOut = (n) => `${n} locked`;
+/** What a row's lock mark says: "Locked while ramp.enable is on". */
+export const lockedWhile = (end) => `Locked while ${endText(end)} is on`;
+/** A group's heading's mark of the conflict the device holds a write on. */
+export const conflict = (text) => `⚠ ${text}`;
+
 /** The edit bar's label for `rows` rows of `kinds` kinds: "5 rows of 4 kinds". */
 export const severalKinds = (rows, kinds) => `${rows} rows of ${kinds} kinds`;
 /** What those rows are, each {kind, n, type}, for the label's tooltip: "2 switches, 1 value (u8)". */
@@ -269,10 +307,12 @@ export const readFrom = (n) => `Read from ${count(n, 'device', 'devices')}`;
 export const reach = (n) => count(n, 'device', 'devices');
 
 // Why a value typed cannot be written (editbar.js `checkValue`).
-/** Text that is no whole number for integer type `type`, of range `lo` to `hi`. */
-export const notWhole = (type, lo, hi) => `Not a whole number: ${type} takes ${lo} to ${hi}`;
-/** Whole number `text` outside the range `lo` to `hi` of `type`. */
-export const outOfRange = (text, type, lo, hi) => `${text} is out of range: ${type} takes ${lo} to ${hi}`;
+/** What integer entry `rpc` takes: the range the device states, or else what its type encodes. */
+const takes = (rpc) => (rpc.ranged ? `its range is ${rangeText(rpc)}` : `${rpc.type} takes ${rpc.min} to ${rpc.max}`);
+/** Text that is no whole number for integer entry `rpc`. */
+export const notWhole = (rpc) => `Not a whole number: ${takes(rpc)}`;
+/** Whole number `text` outside what integer entry `rpc` takes. */
+export const outOfRange = (text, rpc) => `${text} is out of range: ${takes(rpc)}`;
 /** Text that is no number for float type `type`. */
 export const notNumber = (type) => `Not a number: ${type} takes a number, as 1.5 or 2e-3`;
 /** Text that is no switch value. */

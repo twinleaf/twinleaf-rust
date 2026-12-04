@@ -134,4 +134,8 @@ describe('a value typed for an entry', () => {
     expect(checkValue(rows, [devices[0]], '300')).toBe(null);
     expect(checkValue(rows, devices, '200')).toBe(null);
   });
+  it('says a range the device states as the entry’s own, not as what its type takes', () => {
+    const level = entry('u32', { min: '0', max: '10', ranged: true, unit: 'V' });
+    expect([typeProblem(level, '11'), typeProblem(level, '1.5')]).toEqual(['11 is out of range: its range is 0 … 10 V', 'Not a whole number: its range is 0 … 10 V']);
+  });
 });

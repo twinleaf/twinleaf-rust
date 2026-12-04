@@ -69,13 +69,14 @@ export function editBar(rows, devices, valueOf) {
 
 const FLOAT_TEXT = /^[+-]?(inf|infinity|nan|(\d+\.?\d*|\.\d+)(e[+-]?\d+)?)$/i;
 
-/** Why `text` is no value of table entry `rpc`, as words.js says it of its type, or null when it is one. */
-export function typeProblem({ class: kind, type, min, max, length }, text) {
+/** Why `text` is no value of table entry `rpc`, as words.js says it of its type or its stated range, or null when it is one. */
+export function typeProblem(rpc, text) {
+  const { class: kind, type, min, max, length } = rpc;
   if (kind === 'int') {
-    if (!/^[+-]?\d+$/.test(text)) return words.notWhole(type, min, max);
+    if (!/^[+-]?\d+$/.test(text)) return words.notWhole(rpc);
     const v = BigInt(text.replace(/^\+/, '')), unsigned = BigInt(min) >= 0n;
     // An unsigned type takes no minus sign, as -0.
-    return v < BigInt(min) || v > BigInt(max) || (unsigned && text.startsWith('-')) ? words.outOfRange(text, type, min, max) : null;
+    return v < BigInt(min) || v > BigInt(max) || (unsigned && text.startsWith('-')) ? words.outOfRange(text, rpc) : null;
   }
   if (kind === 'float') return FLOAT_TEXT.test(text) ? null : words.notNumber(type);
   if (kind === 'bool') return text === 'true' || text === 'false' ? null : words.NOT_BOOL;

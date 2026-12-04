@@ -8,7 +8,8 @@
   // A panel of actions alone is a row of buttons instead: a click runs its
   // action on every checked device that has it, and Ctrl or Shift picks it
   // as a row, each picked button numbered in the order it runs. Running
-  // several actions asks first, listing them.
+  // several actions asks first, listing them, as the page's DeviceWrites
+  // does.
   //
   // A cell shows the device's value as the page's DeviceWrites has it
   // (writes.svelte.js): announced, read on request for an entry no
@@ -32,6 +33,21 @@
   // which shows the value they agree on or how many values they differ in.
   // Each cell reads its own device's value, so one device's change redraws
   // only its cells.
+  //
+  // What a device states of its entries shows as the hub's table gives it.
+  // Its groups head their rows as a tree, each with the text of its
+  // conflict entry while that is not empty. A row names an entry by its
+  // name in its group, with notes beside it (words.js `notes`) while the
+  // devices state it alike; a cell shows a choice by its name and a value
+  // with its unit, and a lock where the entry's owner is on, which leaves
+  // that device out of a write, the bar counting only the devices written
+  // and saying how many it leaves locked. Where the devices state it alike,
+  // the edit bar offers a ranged request a slider (properties.js
+  // `sliderOf`) and a choice its names. The field holds what is typed: the
+  // thumb shows the nearest place to the number there, or hides for none,
+  // and only moving the thumb changes the field. A write or a run the
+  // device marks to confirm asks first, as every write does
+  // (writes.svelte.js).
   import { getContext, onDestroy, tick, untrack } from 'svelte';
   import { claim } from './keyrouter.js';
   import { escapeTyped } from './keys.js';
@@ -42,14 +58,15 @@
   import { Button } from '$lib/components/ui/button/index.js';
   import { Input } from '$lib/components/ui/input/index.js';
   import Tip from './Tip.svelte';
-  import { controlOf, deviceLabel, isButtons, isFavorites, mergeRows, panelRows, sameShown, writersOf } from './properties.js';
+  import { controlOf, deviceLabel, isButtons, isFavorites, lockedOn, mergeRows, newGroups, panelRows, sameShown, sliderOf, valueText, writersOf } from './properties.js';
+  import { Slider } from '$lib/components/ui/slider/index.js';
+  import RiLock from '@lucide/svelte/icons/lock';
   import { checkValue, editBar, kindOf } from './editbar.js';
   import { counted } from './menus.js';
   import { writeTables } from './copy.js';
   import { toast } from './toast.svelte.js';
   import * as words from './words.js';
   import * as ContextMenu from '$lib/components/ui/context-menu/index.js';
-  import * as AlertDialog from '$lib/components/ui/alert-dialog/index.js';
   import RiStar from '@lucide/svelte/icons/star';
   import RiCopy from '@lucide/svelte/icons/clipboard-copy';
 
@@ -179,21 +196,30 @@
     if (names === lastEdit) return;
     lastEdit = names;
     draft = untrack(filled);
+    sliding = false;
   });
   /** Why what is typed cannot be written to the bar's rows (editbar.js `checkValue`), or null. */
   const problem = $derived(bar && !switching && draft.trim() !== '' && bar.kind !== 'kinds' && bar.kind !== 'actions' && bar.control !== 'action' ? checkValue(bar.rows, devices, draft.trim()) : null);
-  /** Writes `text` to every row of the bar, on the devices a write of each reaches. */
-  const writeBar = (text) => writes.write(bar.rows.map((r) => ({ name: r.name, devices: writersOf(r, devices) })), text, switching);
+  /** The devices a write of `row` reaches and does not find locked. */
+  const freeWriters = (row) => writersOf(row, devices).filter((d) => !lockedOn(row, d, valueOf));
+  /** The devices a write of the bar's rows reaches and finds unlocked for one of them at least. */
+  const free = $derived(bar ? bar.reach.filter((d) => bar.rows.some((r) => freeWriters(r).includes(d))) : []);
+  /** How many devices the bar reaches that a write leaves out, each locked for every row there. */
+  const locked = $derived(bar ? bar.reach.length - free.length : 0);
+  /** Whether every device the bar's one row reaches has it locked. */
+  const barLocked = $derived(bar?.rows.length === 1 && bar.reach.length > 0 && !free.length);
+  /** The slider of the bar's one row (properties.js `sliderOf`), or null. */
+  const slider = $derived(bar?.kind === 'one' ? sliderOf(bar.rows[0], devices, valueOf) : null);
+  /** The number in the field, or null for text that is none. */
+  const typedNumber = $derived(draft.trim() !== '' && Number.isFinite(Number(draft)) ? Number(draft) : null);
+  /** Whether a person is moving the thumb, pressing it or with it focused for the keys: only then does the slider set the field, as it also moves its thumb itself to the position nearest the number there, or, hidden, to the low end for none. */
+  let sliding = false;
+  /** Writes `text` to every row of the bar, on the devices a write of each reaches and finds unlocked. */
+  const writeBar = (text) => writes.write(bar.rows.map((r) => ({ name: r.name, devices: freeWriters(r) })), text, switching);
   /** Runs actions `names` in order, each on every device that has it. */
   const runNames = (names) => writes.run(names, (n) => (byName.get(n) ? writersOf(byName.get(n), devices) : []));
-  /** The actions waiting on the question running several asks, in order, or null. */
-  let asking = $state(null);
-  /** Runs the bar's actions: one at once, several once the person says so. */
-  function runBar() {
-    const names = bar.rows.map((r) => r.name);
-    if (names.length > 1) asking = names;
-    else runNames(names);
-  }
+  /** Runs the bar's actions. */
+  const runBar = () => runNames(bar.rows.map((r) => r.name));
   /** Enter on the bar's rows: runs them, turns switches, or goes to the field; on rows of several kinds it says so. */
   function enter() {
     if (!bar) return;
@@ -284,8 +310,9 @@
 {#snippet nameCell({ row })}
   {@const starred = favorites.has(row.name)}
   <button class="star" class:on={starred} tabindex="-1" aria-pressed={starred} aria-label="{starred ? 'Remove' : 'Add'} {row.name} {starred ? 'from' : 'to'} Favorites" title={starred ? 'Remove from Favorites' : 'Add to Favorites'} onclick={(e) => (e.stopPropagation(), starClicked(row.name))}><RiStar /></button>
-  <span class="pname" title="{row.name}&#10;{row.rpc.type ?? 'no type'} · {row.rpc.access.join('/') || 'action'}{row.rpc.persistent ? ' · persistent' : ''}">
-    {row.name}{#if mixed(row)}<b class="mark" title="The devices differ">≠</b>{/if}{#if row.differs}<b class="mark warn" title="The devices declare it differently">!</b>{/if}
+  {@const said = row.differs ? [] : words.notes(row.rpc)}
+  <span class="pname" style:padding-left="{row.path.length * 10}px" title="{row.name}&#10;{row.rpc.type ?? 'no type'} · {row.rpc.access.join('/') || 'action'}{row.rpc.persistent ? ' · persistent' : ''}{said.map((n) => `\n${n}`).join('')}">
+    {row.path.length ? (row.rpc.label ?? row.name) : row.name}{#if mixed(row)}<b class="mark" title="The devices differ">≠</b>{/if}{#if row.differs}<b class="mark warn" title="The devices declare it differently">!</b>{/if}{#if said.length}<span class="pnote">{said.join(' · ')}</span>{/if}
   </span>
 {/snippet}
 
@@ -295,7 +322,7 @@
   <span class="cell {busy(row) ? 'busy' : ''}" title={failureText(row)}>
     {#if controlOf(row.rpc) === 'action'}<span class="absent">action</span>
     {:else if n > 1}<span class="absent">{n} values</span>
-    {:else}{show(shared(row))}{/if}
+    {:else}{valueText(row.rpc, shared(row))}{/if}
     {#if failed.length}<b class="mark bad">✕{failed.length}</b>{/if}
   </span>
 {/snippet}
@@ -306,7 +333,7 @@
   <span class="cell {out?.state ?? ''}" title={out && out.state !== 'busy' && out.state !== 'ok' ? words.outcome(out.state, out.error) : show(valueOf(device, row.name))}>
     {#if !entry}<span class="absent" title="This device has no {row.name}">—</span>
     {:else if controlOf(entry) === 'action'}<span class="absent">action</span>
-    {:else}{show(valueOf(device, row.name))}{/if}
+    {:else}{#if lockedOn(row, device, valueOf)}<span class="lock" title={words.lockedWhile(entry.owned_by)}><RiLock /></span>{/if}{valueText(entry, valueOf(device, row.name))}{/if}
     {#if out?.state === 'unknown'}<b class="mark warn">?</b>{:else if out?.state === 'error' || out?.state === 'refused'}<b class="mark bad">✕</b>{:else if out?.state === 'skipped'}<b class="mark">–</b>{/if}
   </span>
 {/snippet}
@@ -373,11 +400,18 @@
     </Table.Header>
     <Table.Body>
       {#each table.getRowModel().rows as row, i (row.id)}
-        {#if grouped && (i === 0 || row.original.group !== rows[i - 1]?.group)}
+        {@const heading = grouped && (i === 0 || row.original.group !== rows[i - 1]?.group)}
+        {#if heading}
           <Table.Row class="group-row" aria-hidden="true">
             <Table.Cell colspan={columns.length}>{row.original.group}</Table.Cell>
           </Table.Row>
         {/if}
+        {#each newGroups(row.original, heading ? null : rows[i - 1]) as g (g.key)}
+          {@const said = g.conflict?.entry ? devices.map((d) => valueOf(d, g.conflict.entry)).find((v) => typeof v === 'string' && v !== '') : undefined}
+          <Table.Row class="group-row device-group" data-group={g.key}>
+            <Table.Cell colspan={columns.length} style="padding-left: {4 + g.depth * 10}px">{g.name}{#if said}<span class="conflict" title={said}>{words.conflict(said)}</span>{/if}</Table.Cell>
+          </Table.Row>
+        {/each}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <Table.Row
           id="prop-{i}"
@@ -422,7 +456,7 @@
 {/if}
 
 {#if bar && !(buttons && bar.rows.length < 2)}
-  {@const n = bar.reach.length}
+  {@const n = free.length}
   <!-- The bar acts on the rows picked, so a press in it keeps them, as one among the rows does. -->
   <div class="write-bar" class:several={bar.rows.length > 1} class:problem={!!problem} data-rows>
     <span class="wname" title={bar.detail ?? bar.label}>{bar.label}</span>
@@ -430,11 +464,41 @@
       <span class="reach">{bar.hint}</span>
     {:else if bar.kind === 'actions' || bar.control === 'action'}
       <Button size="xs" variant="outline" disabled={!n} onclick={runBar}>{bar.rows.length > 1 ? words.runSeveral(bar.rows.length) : words.runOn(n)}</Button>
+    {:else if barLocked}
+      <span class="reach locked"><RiLock />{words.lockedWhile(bar.rows[0].entries.get(bar.reach[0].route).owned_by)}</span>
     {:else if switching}
       <Button size="xs" variant="outline" disabled={!n} onclick={() => writeBar('true')}>{words.ON}</Button>
       <Button size="xs" variant="outline" disabled={!n} onclick={() => writeBar('false')}>{words.OFF}</Button>
       <span class="reach">{n} device{n === 1 ? '' : 's'}</span>
+    {:else if bar.kind === 'one' && bar.rows[0].rpc.choices && !bar.rows[0].differs}
+      {@const at = shared(bar.rows[0])}
+      <span class="choices" role="group" aria-label="Values of {bar.label}">
+        {#each bar.rows[0].rpc.choices as choice, k (k)}
+          <Button size="xs" variant="outline" class={sameShown(at, k) ? 'chosen' : ''} aria-pressed={sameShown(at, k)} disabled={!n} onclick={() => writeBar(String(k))}>{choice}</Button>
+        {/each}
+      </span>
+      <span class="reach">{n} device{n === 1 ? '' : 's'}</span>
     {:else}
+      {#if slider}
+        {@const rpc = bar.rows[0].rpc}
+        <Slider
+          type="single"
+          class="wslider"
+          value={typedNumber ?? slider.lo}
+          min={slider.lo}
+          max={slider.hi}
+          step={slider.step}
+          disabled={!n}
+          data-unset={typedNumber === null ? '' : undefined}
+          label="{bar.label} from {slider.lo} to {slider.hi}"
+          onpointerdowncapture={() => (sliding = true)}
+          onfocusin={() => (sliding = true)}
+          onfocusout={() => (sliding = false)}
+          onValueChange={(v) => sliding && (draft = String(v))}
+          onValueCommit={(v) => writeBar(String(v))}
+        />
+        <span class="reach" title={words.rangeText(rpc)}>{words.rangeText({ ...rpc, min: slider.lo, max: slider.hi })}</span>
+      {/if}
       {@const differ = bar.kind === 'values' ? bar.shared === undefined : mixed(bar.rows[0])}
       <Input
         class="wvalue h-6 text-xs"
@@ -444,24 +508,12 @@
         aria-label="New value of {bar.label}"
         aria-invalid={problem ? 'true' : undefined}
         data-focus-out={gridId}
+        oninput={() => (sliding = false)}
         onkeydown={editorKey}
       />
       <Button size="xs" variant="outline" disabled={!n || draft.trim() === '' || !!problem} onclick={() => writeBar(draft.trim())}>{words.writeTo(n)}</Button>
       {#if problem}<span class="why" role="alert">{problem}</span>{/if}
     {/if}
+    {#if locked && !barLocked && bar.kind !== 'kinds'}<span class="reach locked"><RiLock />{words.lockedOut(locked)}</span>{/if}
   </div>
 {/if}
-
-<AlertDialog.Root open={!!asking} onOpenChange={(open) => !open && (asking = null)}>
-  <AlertDialog.Content>
-    {@const ask = words.runAsk(asking ?? [], bar?.reach.length ?? 0)}
-    <AlertDialog.Header>
-      <AlertDialog.Title>{ask.title}</AlertDialog.Title>
-      <AlertDialog.Description>{ask.text}</AlertDialog.Description>
-    </AlertDialog.Header>
-    <AlertDialog.Footer>
-      <AlertDialog.Cancel>{ask.cancel}</AlertDialog.Cancel>
-      <AlertDialog.Action onclick={() => (runNames(asking), (asking = null))}>{ask.run}</AlertDialog.Action>
-    </AlertDialog.Footer>
-  </AlertDialog.Content>
-</AlertDialog.Root>

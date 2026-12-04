@@ -19,9 +19,21 @@
 // write or run of actions while its notice shows, or before a write while
 // its Revert is offered: it says why instead (`undo`). What the notices say
 // is words.js's.
+//
+// Every write, Revert and run asks a person first where a device it
+// reaches marks the entry for the value sent (properties.js `asks`): a
+// Revert by the old value it puts back, so one that turns a switch back on
+// asks where turning it on does. A run of several actions asks once,
+// listing them. The question waits in `asking` until `answer`, nothing
+// sent before a yes. A Revert's notice stays open while its question
+// waits. A yes acts on what was asked: the rows, values and devices of a
+// write or a run as it was asked, and the old values and devices Revert
+// named as it was pressed, or nothing once that Revert has gone. A question
+// asked while another waits takes its place, as a no to the first. What
+// the questions say is words.js's too.
 
 import { SvelteMap } from 'svelte/reactivity';
-import { sameShown } from './properties.js';
+import { asks, sameShown } from './properties.js';
 import * as words from './words.js';
 import * as clock from './clock.js';
 
@@ -40,6 +52,14 @@ const asText = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
 /** Whether a value is known: an old value that is not has no Revert. */
 const known = (v) => v !== undefined && v !== null;
 const unique = (items) => [...new Set(items)];
+/** How many devices `devices` are, each counted once. */
+const countOf = (devices) => new Set(devices.map((d) => d.route)).size;
+/** Whether a call of `name` with `text`, or a run for none, asks first: its entry on one of `devices` is marked so. */
+const marked = (name, text, devices) =>
+  devices.some((d) => {
+    const rpc = d.table?.rpcs.find((r) => r.name === name);
+    return !!rpc && asks(rpc, text);
+  });
 
 /**
  * What the cells of one hub's session show beside what the devices
@@ -127,6 +147,7 @@ class TimedNotice {
   #left = 0;
   #since = 0;
   #hovered = false;
+  #kept = false;
 
   constructor(present, ended) {
     this.present = present;
@@ -144,7 +165,17 @@ class TimedNotice {
   hover(on) {
     if (on === this.#hovered) return;
     this.#hovered = on;
-    if (on) {
+    this.#pause();
+  }
+  /** A question about the notice waits, `on`, or was answered: it stays while one waits. */
+  keep(on) {
+    if (on === this.#kept) return;
+    this.#kept = on;
+    this.#pause();
+  }
+  /** Stops its time while the pointer is on it or a question waits, else runs it on. */
+  #pause() {
+    if (this.#hovered || this.#kept) {
       if (this.#timer !== null) this.#left -= clock.now() - this.#since;
       this.#stop();
     } else this.#start();
@@ -153,6 +184,7 @@ class TimedNotice {
   end(close) {
     this.#stop();
     this.#hovered = false;
+    this.#kept = false;
     this.ended();
     if (!this.value) return;
     this.value = null;
@@ -160,7 +192,7 @@ class TimedNotice {
   }
   #start() {
     this.#stop();
-    if (this.#hovered || !this.value) return;
+    if (this.#hovered || this.#kept || !this.value) return;
     this.#since = clock.now();
     this.#timer = clock.after(this.#left, () => this.end(true));
   }
@@ -191,6 +223,10 @@ export class DeviceWrites {
    * has ended.
    */
   #done = $state.raw(null);
+  /** The question waiting for a person, {title, text, cancel, run}, or null. */
+  asking = $state.raw(null);
+  /** Answers the question waiting, yes or no; null while none waits. */
+  #answer = null;
   /** Whether Revert is marked, for POINT_MS after a Ctrl+Z that took nothing back. */
   pointed = $state(false);
   #pointing = null;
@@ -273,6 +309,29 @@ export class DeviceWrites {
     );
   }
 
+  /**
+   * Does `go` at once when `question` is none, else once the person says
+   * yes to it (`answer`), and returns what `go` returns, or undefined for
+   * a no. A question still waiting is answered no first.
+   */
+  #ask(question, go) {
+    if (!question) return go();
+    this.#answer?.(false);
+    this.asking = question;
+    return new Promise((done) => {
+      this.#answer = (yes) => {
+        this.#answer = null;
+        this.asking = null;
+        done(yes ? go() : undefined);
+      };
+    });
+  }
+
+  /** The person's answer to the question waiting: a yes does what it asks about, a no nothing. */
+  answer(yes) {
+    this.#answer?.(yes);
+  }
+
   /** Starts a write or Revert: the one before it loses its Revert and its claim on the notice, and what Ctrl+Z held for goes. */
   #begin() {
     this.#offer = null;
@@ -284,10 +343,16 @@ export class DeviceWrites {
    * Writes `text` to each row of `edits`, {name, devices}, the devices the
    * write reaches, a call per row at once, and shows a notice of it, which
    * offers Revert of every device whose old value was known. `toggle` says
-   * the rows are switches.
+   * the rows are switches. It asks first where a row is marked for `text`.
    */
-  async write(edits, text, toggle = false) {
+  write(edits, text, toggle = false) {
     edits = edits.filter((e) => e.devices.length);
+    const asked = edits.filter((e) => marked(e.name, text, e.devices)).map((e) => e.name);
+    return this.#ask(asked.length && words.confirmAsk(asked, text, countOf(edits.flatMap((e) => e.devices))), () => this.#write(edits, text, toggle));
+  }
+
+  /** Writes `text` to `edits`, as `write` says, once asked. */
+  async #write(edits, text, toggle) {
     if (!edits.length) return;
     const session = this.hub.session, cells = this.#now(), mine = this.#begin(), steps = this.edits();
     const before = edits.flatMap((e) => e.devices.map((d) => ({ device: d, connections: d.connections, name: e.name, old: cells.settled(d, e.name) })));
@@ -338,12 +403,27 @@ export class DeviceWrites {
   /**
    * Puts the last write back: each checked device that still shows the
    * value written gets its old value, and the rest are left as they are,
-   * which its notice says. It offers no Revert of its own.
+   * which its notice says. It offers no Revert of its own. It asks first
+   * where a row is marked for the old value it puts back, and the notice
+   * stays while it asks.
    */
-  async revert() {
-    if (!this.canRevert) return;
-    const o = this.#offer, cells = this.#now(), mine = this.#begin();
-    const back = [], left = [];
+  revert() {
+    if (!this.canRevert) return Promise.resolve();
+    const o = this.#offer, plan = this.#plan(o);
+    const asked = plan.groups.filter((g) => marked(g.name, g.text, g.devices));
+    if (!asked.length) return this.#revert(o, plan);
+    const texts = unique(asked.map((g) => g.text));
+    this.#notice.keep(true);
+    return this.#ask(words.confirmAsk(unique(asked.map((g) => g.name)), texts.length === 1 ? texts[0] : null, countOf(plan.back.map((e) => e.device))), () => this.#revert(o, plan)).finally(() => this.#notice.keep(false));
+  }
+
+  /**
+   * What Revert of offer `o` does now: the entries it puts back, those it
+   * leaves, each {label, name, now, why}, and a call per row and old
+   * value, each {name, text, devices}.
+   */
+  #plan(o) {
+    const cells = this.#now(), back = [], left = [];
     for (const e of o.entries) {
       const label = words.device(e.device);
       if (!this.checked(e.device.route)) left.push({ label, name: e.name, why: 'unchecked' });
@@ -353,14 +433,21 @@ export class DeviceWrites {
         else left.push({ label, name: e.name, now, why: 'changed' });
       }
     }
-    // A call per row and old value, all at once.
     const groups = new Map();
     for (const e of back) {
       const k = key(e.name, asText(e.old));
       if (!groups.has(k)) groups.set(k, { name: e.name, text: asText(e.old), devices: [] });
       groups.get(k).devices.push(e.device);
     }
-    const results = (await Promise.all([...groups.values()].map((g) => cells.call(this.hub, g.name, g.text, g.devices, true)))).flat().map((r) => ({ ...r, label: words.device(back.find((e) => e.device.route === r.route).device) }));
+    return { back, left, groups: [...groups.values()] };
+  }
+
+  /** Puts back offer `o` as `plan` says, the plan made as Revert was pressed: nothing once its Revert is no longer offered. */
+  async #revert(o, { back, left, groups }) {
+    if (this.#offer !== o || !this.canRevert) return;
+    const cells = this.#now(), mine = this.#begin();
+    // A call per row and old value, all at once.
+    const results = (await Promise.all(groups.map((g) => cells.call(this.hub, g.name, g.text, g.devices, true)))).flat().map((r) => ({ ...r, label: words.device(back.find((e) => e.device.route === r.route).device) }));
     if (mine !== this.#latest) return;
     const put = unique(results.filter((r) => r.state === 'ok').map((r) => r.name));
     const olds = unique(back.filter((e) => put.includes(e.name)).map((e) => asText(e.old)));
@@ -372,10 +459,20 @@ export class DeviceWrites {
   /**
    * Runs actions `names` in order, each on the devices `devicesOf(name)`
    * gives, stopping at the first that does not run on every device, and
-   * reports what ran with a notice of its own. It asks nothing and offers
-   * no Revert. One that ran on any device is what Ctrl+Z holds for next.
+   * reports what ran with a notice of its own, and offers no Revert. It
+   * asks first when there are several, or when the one is marked. One that
+   * ran on any device is what Ctrl+Z holds for next.
    */
-  async run(names, devicesOf) {
+  run(names, devicesOf) {
+    // The devices each runs on, as it is asked.
+    const on = new Map(names.map((n) => [n, devicesOf(n)]));
+    const reached = countOf([...on.values()].flat());
+    const question = names.length > 1 ? words.runAsk(names, reached) : names.some((n) => marked(n, undefined, on.get(n))) && words.confirmAsk(names, undefined, reached);
+    return this.#ask(question, () => this.#run(names, (n) => on.get(n)));
+  }
+
+  /** Runs actions `names`, as `run` says, once asked. */
+  async #run(names, devicesOf) {
     const cells = this.#now(), done = [], reached = new Set(), steps = this.edits();
     let failed = null;
     for (const name of names) {
