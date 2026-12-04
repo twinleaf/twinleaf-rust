@@ -2296,7 +2296,7 @@ pub(crate) mod tests {
         }
 
         /// What the last packet said, as a host reads it.
-        pub(crate) fn answer(&self) -> Result<&[u8], RpcError> {
+        fn answer(&self) -> Result<&[u8], RpcError> {
             let [.., reply] = &self.0[..] else {
                 panic!("nothing was answered");
             };
@@ -2316,16 +2316,28 @@ pub(crate) mod tests {
             self.answer().expect_err("an error, not a reply")
         }
 
-        /// The reason the last packet's error gives.
-        pub(crate) fn why(&self) -> Vec<u8> {
-            let [.., refused] = &self.0[..] else {
-                panic!("nothing was answered");
-            };
-            let header = Header::parse_prefix(refused).unwrap();
-            match Answer::parse(header.ptype, &refused[header.payload_range()]) {
-                Some(Answer::Error(error)) => error.message.to_vec(),
-                Some(Answer::Reply(_)) | None => panic!("an error, not a reply"),
-            }
+        /// What each packet says, as a host hears it, in arrival order.
+        pub(crate) fn heard(&self) -> Vec<Heard> {
+            self.views()
+                .into_iter()
+                .map(
+                    |view| match Answer::parse(view.header.ptype, view.payload) {
+                        Some(Answer::Reply(reply)) => Heard::Answered(Ok(reply.value.to_vec())),
+                        Some(Answer::Error(error)) => {
+                            Heard::Answered(Err((error.error(), error.message.to_vec())))
+                        }
+                        None if view.header.ptype == PacketType::SETTING => {
+                            let setting = Announcement::parse(view.payload).unwrap();
+                            let name = setting.name_str().unwrap().to_owned();
+                            Heard::Announced(name, setting.reply.to_vec(), setting.seq.unwrap())
+                        }
+                        None if view.header.ptype == PacketType::LOG => {
+                            Heard::Logged(LogMessage::parse(view.payload).unwrap().message.to_vec())
+                        }
+                        None => panic!("a host hears {:?} of no step", view.header.ptype),
+                    },
+                )
+                .collect()
         }
 
         /// The settings announced, in order.
@@ -2351,25 +2363,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// What one packet tells a host.
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum Heard {
+        /// A setting, the value it moved to, and its number.
+        Announced(String, Vec<u8>, u32),
+        /// A log's message.
+        Logged(Vec<u8>),
+        /// A reply's value, or an error and its reason.
+        Answered(Result<Vec<u8>, (RpcError, Vec<u8>)>),
+    }
+
     /// The two lanes a port has.
     #[derive(Default)]
     pub(crate) struct Both {
         to: Sent,
         pub(crate) events: Sent,
+        /// Every packet of the asking port's lanes, in arrival order.
+        asker: Sent,
     }
 
     impl Lanes for Both {
         fn reply(&mut self, packet: &[u8]) {
             self.to.send(packet);
+            self.asker.send(packet);
         }
 
         fn announce(&mut self, packet: &[u8]) {
             self.to.send(packet);
             self.events.send(packet);
+            self.asker.send(packet);
         }
 
         fn event(&mut self, packet: &[u8]) {
             self.events.send(packet);
+            self.asker.send(packet);
         }
     }
 
@@ -2594,6 +2622,13 @@ pub(crate) mod tests {
                 names.push(String::from_utf8(name).unwrap());
             }
             names
+        }
+
+        /// What the asking port and a port that only listens each heard since this was last
+        /// asked, in arrival order.
+        pub(crate) fn heard(&mut self) -> [Vec<Heard>; 2] {
+            let Both { asker, events, .. } = &mut self.lanes;
+            [asker, events].map(|port| core::mem::take(port).heard())
         }
 
         /// Drive the clock to `now_ns` and store what the device decided to

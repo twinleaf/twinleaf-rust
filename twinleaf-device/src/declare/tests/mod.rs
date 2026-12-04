@@ -19,8 +19,6 @@ use crate::device::{Entries, Group, Input, Reason, PRIVILEGED};
 use crate::rpc::{Persisted, Role, Setting};
 use crate::storage::conf;
 use crate::timeline::clock::{self, Clocks};
-use twinleaf_proto::log::LogMessage;
-use twinleaf_proto::packet::PacketType;
 
 mod commits;
 
@@ -390,20 +388,6 @@ fn a_report_describes_the_unit_and_names_its_fields_state() {
         stated(&mut serving(Mode::new), "mode.now"),
         of("", "off on")
     );
-}
-
-/// Every message `device` logged where every port hears it, forgotten once read.
-fn logs<S: Group>(device: &mut Harness<S>) -> Vec<Vec<u8>> {
-    let logged = device
-        .lanes
-        .events
-        .views()
-        .iter()
-        .filter(|view| view.header.ptype == PacketType::LOG)
-        .map(|view| LogMessage::parse(view.payload).unwrap().message.to_vec())
-        .collect();
-    device.lanes.events = Default::default();
-    logged
 }
 
 crate::plan! {

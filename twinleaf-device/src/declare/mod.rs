@@ -84,6 +84,12 @@ impl<T: Scalar> Counted for Probe<T> {
     const ENTRIES: usize = 1;
 }
 
+/// A group [`plan!`](crate::plan) declares, naming what a host asked of it as its plan reads it.
+pub trait Planned: Group {
+    /// The requests its `plan` takes.
+    type Requests;
+}
+
 /// Where a plan's `input` takes what a task last signalled the request it moves, once.
 pub trait Take<T>: Sync {
     /// What was signalled since the last take, if anything.
@@ -981,6 +987,10 @@ macro_rules! plan {
                         $($crate::plan!(@share $kind $target, $output);)*
                     })
                 }
+            }
+
+            impl $crate::declare::Planned for $name {
+                type Requests = Requests;
             }
 
             impl $crate::declare::Counted for $name {
