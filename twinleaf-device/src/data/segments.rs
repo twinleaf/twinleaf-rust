@@ -465,452 +465,58 @@ impl<const N: usize> Segments<N> {
 mod tests {
     use super::*;
 
-    fn params(rate: u32) -> Params {
-        Params {
-            rate: NonZeroU32::new(rate).unwrap(),
-            decimation: NonZeroU32::MIN,
-            enabled: true,
-        }
-    }
-
-    fn id(value: u8) -> SegmentId {
-        SegmentId::new(value)
-    }
-
-    fn timeref(start_time: u32) -> Timeref {
-        Timeref::new(Epoch::UNIX, start_time, SessionId::new(3), "S1").unwrap()
-    }
-
-    fn started<const N: usize>(params: Params) -> Segments<N> {
-        let mut segments = Segments::new(params);
-        segments.start(timeref(1000)).unwrap();
-        segments
-    }
-
-    fn issue<const N: usize>(segments: &mut Segments<N>, count: u32) -> Vec<Issued> {
-        (0..count).filter_map(|_| segments.issue()).collect()
-    }
-
+    /// A decimated, filtered segment's corner is [`filter::CORNER`] of its output Nyquist
+    /// frequency, and any other's is none.
     #[test]
-    fn a_stopped_ring_issues_nothing_and_an_acquiring_one_refuses_a_start() {
-        let mut segments: Segments<4> = Segments::new(params(10));
-        assert_eq!(segments.issue(), None);
-        assert_eq!(segments.start(timeref(1000)), Ok(()));
-        assert_eq!(segments.start(timeref(2000)), Err(Busy));
-        assert!(segments.issue().is_some());
-        segments.stop();
-        assert_eq!(segments.issue(), None);
-        assert_eq!(segments.start(timeref(2000)), Ok(()));
+    fn the_corner_is_a_fraction_of_the_output_nyquist_frequency() {
+        let kinds = [
+            (FilterType::NONE, 10, 4, 0.0, FilterType::NONE),
+            (FilterType::IIR_BW_LPF4, 10, 1, 0.0, FilterType::NONE),
+            (FilterType::IIR_BW_LPF4, 10, 2, 2.0, FilterType::IIR_BW_LPF4),
+            (FilterType::IIR_BW_LPF4, 10, 4, 0.8, FilterType::IIR_BW_LPF4),
+        ];
+        kinds
+            .into_iter()
+            .for_each(|(kind, rate, decimation, cutoff, filter_type)| {
+                let params = Params {
+                    rate: NonZeroU32::new(rate).unwrap(),
+                    decimation: NonZeroU32::new(decimation).unwrap(),
+                    enabled: true,
+                };
+                assert_eq!(
+                    (params.cutoff(kind), params.filter_type(kind)),
+                    (cutoff, filter_type)
+                );
+            });
     }
 
-    #[test]
-    fn ids_advance_by_one_modulo_the_ring() {
-        let mut segments: Segments<3> = started(params(10));
-        let ids: Vec<u8> = (0..5)
-            .map(|_| {
-                let id = issue(&mut segments, 10).last().unwrap().segment.value();
-                segments.rollover();
-                id
-            })
-            .collect();
-        assert_eq!(ids, [0, 1, 2, 0, 1]);
-    }
-
-    #[test]
-    fn a_switch_lands_on_a_whole_second_of_the_outgoing_segment() {
-        let mut segments: Segments<4> = started(params(10));
-        issue(&mut segments, 13);
-        segments.retune(Params {
-            decimation: NonZeroU32::new(2).unwrap(),
-            ..params(10)
-        });
-
-        let pending = segments.get(id(1)).unwrap();
-        assert_eq!(pending.state(), SegmentState::Next);
-        assert_eq!(pending.timeref().start_time, 1002);
-        assert_eq!(segments.current(), segments.get(id(0)).unwrap());
-        assert_eq!(
-            segments.current().flags(),
-            SegmentFlags::VALID | SegmentFlags::ACTIVE | SegmentFlags::START
-        );
-        assert_eq!(segments.get(id(0)).unwrap().timeref().start_time, 1000);
-
-        let issued = issue(&mut segments, 8);
-        let ids: Vec<u8> = issued.iter().map(|issued| issued.segment.value()).collect();
-        assert_eq!(ids, [0, 0, 0, 0, 0, 0, 0, 1]);
-        assert!(issued[6].last);
-        assert_eq!(issued[6].output, Some(SampleNumber::new(19)));
-    }
-
-    #[test]
-    fn sample_numbers_restart_in_a_new_segment() {
-        let mut segments: Segments<4> = started(params(10));
-        issue(&mut segments, 25);
-        segments.rollover();
-        let issued = issue(&mut segments, 6);
-        assert_eq!(issued[4].segment.value(), 0);
-        assert_eq!(issued[4].output, Some(SampleNumber::new(29)));
-        assert_eq!(issued[5].segment.value(), 1);
-        assert_eq!(issued[5].output, Some(SampleNumber::new(0)));
-        assert_eq!(
-            segments.opened().map(|(segment, _)| segment.id()),
-            Some(id(1))
-        );
-        assert_eq!(segments.current().timeref().start_time, 1003);
-    }
-
-    #[test]
-    fn a_retune_while_stopped_edits_the_segment_in_place() {
-        let mut segments: Segments<4> = Segments::new(params(10));
-        segments.retune(params(50));
-        assert_eq!(segments.current().id().value(), 0);
-        assert_eq!(segments.current().params().rate.get(), 50);
-
-        segments.start(timeref(1000)).unwrap();
-        segments.retune(params(20));
-        assert_eq!(segments.current().id().value(), 0);
-        assert_eq!(segments.issue().unwrap().segment.value(), 0);
-        assert_eq!(segments.get(id(0)).unwrap().params().rate.get(), 20);
-    }
-
-    #[test]
-    fn decimation_numbers_output_samples_apart_from_input_samples() {
-        let mut segments: Segments<4> = started(Params {
-            decimation: NonZeroU32::new(4).unwrap(),
-            ..params(8)
-        });
-        let outputs: Vec<Option<u32>> = issue(&mut segments, 8)
-            .iter()
-            .map(|issued| issued.output.map(SampleNumber::value))
-            .collect();
-        assert_eq!(
-            outputs,
-            [None, None, None, Some(0), None, None, None, Some(1)]
-        );
-        assert_eq!(segments.get(id(0)).unwrap().next_issue, 8);
-        assert_eq!(segments.get(id(0)).unwrap().next_output, 2);
-    }
-
+    /// A segment rolls over at a whole second once it nears the sample numbers a packet carries,
+    /// which no other test reaches as it takes that many samples.
     #[test]
     fn a_rollover_is_forced_before_the_wire_limit() {
-        let mut segments: Segments<4> = started(params(1000));
-        (0..MAX_OUTPUT_SAMPLES).for_each(|_| {
-            segments.issue();
-        });
-        assert_eq!(segments.get(id(1)).unwrap().state(), SegmentState::Next);
-
-        let issued = segments.issue().unwrap();
-        assert_eq!(issued.segment.value(), 1);
-        assert_eq!(issued.output, Some(SampleNumber::new(0)));
         const { assert!(MAX_OUTPUT_SAMPLES < SampleNumber::MAX) };
-        assert_eq!(
-            segments.current().timeref().start_time,
-            1000 + MAX_OUTPUT_SAMPLES / 1000
-        );
-    }
-
-    /// A segment's record is owed from its opening, whatever it then issues, and again for each
-    /// change before it issues.
-    #[test]
-    fn a_segment_owes_its_record_from_its_opening() {
-        let mut segments: Segments<4> = started(params(10));
-        assert_eq!(
-            segments.opened().map(|(segment, _)| segment.id()),
-            Some(id(0))
-        );
-        assert_eq!(segments.opened(), None);
-        segments.relabel(1000, timeref(5000));
-        assert_eq!(
-            segments
-                .opened()
-                .map(|(segment, _)| segment.timeref().start_time),
-            Some(5000)
-        );
-        segments.skip(1);
-        assert_eq!(segments.issue().unwrap().output, Some(SampleNumber::new(1)));
-        segments.retune(params(20));
-        assert_eq!(segments.opened(), None);
-        segments.skip(9);
-        assert_eq!(
-            segments.opened().map(|(segment, _)| segment.id()),
-            Some(id(1))
-        );
-    }
-
-    /// An issuing segment owes its record again at each whole second, so a host that joins
-    /// mid-stream hears it within one.
-    #[test]
-    fn a_segment_owes_its_record_again_each_second() {
-        let mut segments: Segments<4> = started(params(10));
-        segments.opened();
-        let owed: Vec<(u32, MetadataFlags)> = (0..25)
-            .filter_map(|number| {
-                segments.issue();
-                segments.opened().map(|(_, flags)| (number, flags))
-            })
-            .collect();
-        assert_eq!(
-            owed,
-            [(10, MetadataFlags::PERIODIC), (20, MetadataFlags::PERIODIC)]
-        );
-    }
-
-    /// A start opens a segment that says so, and a switch from it opens one that does not.
-    #[test]
-    fn only_a_start_opens_a_segment_that_starts_an_acquisition() {
-        let mut segments: Segments<4> = started(params(10));
-        issue(&mut segments, 3);
-        segments.rollover();
-        issue(&mut segments, 8);
-        let starts = |segments: &Segments<4>, at: u8| {
-            segments
-                .get(id(at))
-                .unwrap()
-                .flags()
-                .contains(SegmentFlags::START)
+        let params = Params {
+            rate: NonZeroU32::new(1000).unwrap(),
+            decimation: NonZeroU32::MIN,
+            enabled: true,
         };
-        assert!(starts(&segments, 0) && !starts(&segments, 1));
-        assert!(segments.stop());
-        assert!(!segments.stop(), "a stopped ring has nothing to stop");
-        segments.start(timeref(2000)).unwrap();
-        assert!(starts(&segments, 2));
-    }
-
-    #[test]
-    fn a_disabled_segment_numbers_samples_without_publishing_them() {
-        let mut segments: Segments<4> = started(Params {
-            enabled: false,
-            ..params(10)
-        });
-        assert!(issue(&mut segments, 3)
-            .iter()
-            .all(|issued| issued.output.is_none()));
-
-        segments.retune(params(10));
-        issue(&mut segments, 7);
+        let mut segments: Segments<4> = Segments::new(params);
+        segments
+            .start(Timeref::new(Epoch::UNIX, 1000, SessionId::new(3), "S1").unwrap())
+            .unwrap();
+        segments.skip(MAX_OUTPUT_SAMPLES);
         let issued = segments.issue().unwrap();
-        assert_eq!(issued.segment.value(), 1);
-        assert_eq!(issued.output, Some(SampleNumber::new(0)));
         assert_eq!(
-            segments.opened().map(|(segment, _)| segment.id()),
-            Some(id(1))
+            (
+                issued.segment,
+                issued.output,
+                segments.current().timeref().start_time
+            ),
+            (
+                SegmentId::new(1),
+                Some(SampleNumber::new(0)),
+                1000 + MAX_OUTPUT_SAMPLES / 1000
+            )
         );
-    }
-
-    #[test]
-    fn a_segment_reports_where_it_stands() {
-        let mut segments: Segments<4> = Segments::new(params(10));
-        assert_eq!(segments.current().state(), SegmentState::Next);
-        assert_eq!(segments.current().flags(), SegmentFlags::default());
-        assert_eq!(segments.get(id(1)), None);
-        assert_eq!(segments.get(id(4)), None);
-
-        segments.start(timeref(1000)).unwrap();
-        assert_eq!(segments.current().state(), SegmentState::Issuing);
-        assert_eq!(
-            segments.current().flags(),
-            SegmentFlags::VALID | SegmentFlags::ACTIVE | SegmentFlags::START
-        );
-
-        issue(&mut segments, 1);
-        segments.rollover();
-        issue(&mut segments, 10);
-        assert_eq!(segments.get(id(0)).unwrap().state(), SegmentState::Inactive);
-        assert_eq!(
-            segments.get(id(0)).unwrap().flags(),
-            SegmentFlags::VALID | SegmentFlags::START
-        );
-        assert_eq!(segments.get(id(1)).unwrap().state(), SegmentState::Issuing);
-    }
-
-    /// D8: a segment begun while the pulses were absent says so, and the one
-    /// the runtime rolls over to when they come back does not.
-    #[test]
-    fn a_segment_opened_in_holdover_carries_the_flag() {
-        let mut segments: Segments<4> = Segments::new(params(10));
-        segments.set_holdover(true);
-        segments.start(timeref(1000)).unwrap();
-        issue(&mut segments, 1);
-        assert_eq!(
-            segments.current().flags(),
-            SegmentFlags::VALID
-                | SegmentFlags::ACTIVE
-                | SegmentFlags::HOLDOVER
-                | SegmentFlags::START
-        );
-
-        segments.set_holdover(false);
-        segments.rollover();
-        issue(&mut segments, 10);
-        assert_eq!(segments.current().id().value(), 1);
-        assert_eq!(
-            segments.current().flags(),
-            SegmentFlags::VALID | SegmentFlags::ACTIVE
-        );
-        assert_eq!(
-            segments.get(id(0)).unwrap().flags(),
-            SegmentFlags::VALID | SegmentFlags::HOLDOVER | SegmentFlags::START
-        );
-    }
-
-    #[test]
-    fn holdover_set_before_a_segment_issues_reaches_it_at_the_rollover() {
-        let mut segments: Segments<4> = started(params(10));
-        segments.set_holdover(true);
-        segments.rollover();
-        issue(&mut segments, 1);
-        assert_eq!(segments.current().id().value(), 0);
-        assert_eq!(
-            segments.current().flags(),
-            SegmentFlags::VALID
-                | SegmentFlags::ACTIVE
-                | SegmentFlags::HOLDOVER
-                | SegmentFlags::START
-        );
-    }
-
-    /// Two streams switch on different seconds yet agree on every edge.
-    #[test]
-    fn a_relabel_offsets_each_stream_from_its_own_switch() {
-        let gps = Timeref::new(Epoch::UNIX, 1_700_000_000, SessionId::new(9), "GPS").unwrap();
-        let switched = |rate: u32, samples: u32| {
-            let mut segments: Segments<4> = started(params(rate));
-            issue(&mut segments, samples);
-            segments.relabel(1002, gps.clone());
-            let issued = issue(&mut segments, 3 * rate);
-            let first = issued
-                .iter()
-                .position(|issued| issued.segment != id(0))
-                .unwrap() as u32;
-            (samples + first, segments.current().timeref().clone())
-        };
-
-        let (slow_at, slow) = switched(10, 25);
-        let (fast_at, fast) = switched(1000, 1001);
-        assert_eq!((slow_at, fast_at), (30, 2000));
-        assert_eq!(slow.start_time, 1_700_000_001);
-        assert_eq!(fast.start_time, 1_700_000_000);
-        assert_eq!(
-            Timeref {
-                start_time: 0,
-                ..slow
-            },
-            Timeref {
-                start_time: 0,
-                ..gps
-            }
-        );
-    }
-
-    #[test]
-    fn a_stop_retires_the_segment_and_a_start_takes_the_next() {
-        let mut segments: Segments<4> = started(params(10));
-        issue(&mut segments, 5);
-        segments.stop();
-        assert_eq!(segments.get(id(0)).unwrap().state(), SegmentState::Inactive);
-        assert_eq!(segments.current(), segments.get(id(0)).unwrap());
-        assert_eq!(segments.get(id(1)).unwrap().state(), SegmentState::Next);
-
-        segments.start(timeref(2000)).unwrap();
-        let issued = segments.issue().unwrap();
-        assert_eq!(issued.segment.value(), 1);
-        assert_eq!(issued.output, Some(SampleNumber::new(0)));
-        assert_eq!(segments.current().timeref().start_time, 2000);
-    }
-
-    #[test]
-    fn a_record_describes_the_segment_for_its_stream() {
-        let mut segments: Segments<4> = started(Params {
-            decimation: NonZeroU32::new(2).unwrap(),
-            ..params(10)
-        });
-        issue(&mut segments, 2);
-        let record = segments
-            .current()
-            .record(StreamId::new(2), FilterType::IIR_BW_LPF4);
-        assert_eq!(record.stream_id, StreamId::new(2));
-        assert_eq!(record.segment_id, SegmentId::new(0));
-        assert_eq!(
-            record.flags,
-            SegmentFlags::VALID | SegmentFlags::ACTIVE | SegmentFlags::START
-        );
-        assert_eq!(record.epoch, Epoch::UNIX);
-        assert_eq!(record.timeref_serial, "S1");
-        assert_eq!(record.timeref_session, SessionId::new(3));
-        assert_eq!(record.start_time, 1000);
-        assert_eq!(record.sampling_rate, 10);
-        assert_eq!(record.decimation, 2);
-        assert_eq!(record.filter_cutoff, 2.0);
-        assert_eq!(record.filter_type, FilterType::IIR_BW_LPF4);
-    }
-
-    #[test]
-    fn random_operations_keep_every_invariant() {
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let rates = [5u32, 10, 25];
-        let mut segments: Segments<4> = started(params(10));
-        let mut previous: Option<u8> = None;
-        let mut ended = false;
-        let mut switches = 0;
-
-        for _ in 0..20_000 {
-            let before = issuing(&segments);
-            match next() % 8 {
-                0 => segments.retune(params(rates[(next() % 3) as usize])),
-                1 => segments.rollover(),
-                2 => segments.skip(1 + (next() % 3) as u32),
-                3..=7 => {
-                    let sample = segments.issue().unwrap();
-                    let opened = segments
-                        .opened()
-                        .filter(|(_, flags)| *flags == MetadataFlags::UPDATE)
-                        .map(|(segment, _)| segment.id());
-                    let entry = segments.get(sample.segment).unwrap();
-                    let output = sample.output.unwrap().value();
-                    assert_eq!(output, entry.next_issue - 1);
-                    assert_eq!(segments.current().id(), sample.segment);
-                    assert!(output <= SampleNumber::MAX);
-                    match previous {
-                        Some(id) if id == sample.segment.value() => {
-                            assert!(!ended && opened.is_none())
-                        }
-                        Some(_) => assert_eq!(opened, Some(sample.segment)),
-                        None => assert_eq!((output, opened), (0, Some(sample.segment))),
-                    }
-                    previous = Some(sample.segment.value());
-                    ended = sample.last;
-                }
-                8..=u64::MAX => unreachable!("the modulo bounds the case"),
-            }
-            let after = issuing(&segments);
-            if after != before {
-                let left = &segments.entries[usize::from(before)];
-                let entered = &segments.entries[usize::from(after)];
-                let rate = left.params.rate.get();
-                assert_eq!(after, (before + 1) % 4);
-                assert!(left.next_issue.is_multiple_of(rate));
-                assert_eq!(
-                    entered.timeref.start_time,
-                    left.timeref.start_time + left.next_issue / rate
-                );
-                switches += 1;
-            }
-        }
-        assert!(switches > 10);
-    }
-
-    /// Which entry is issuing samples right now.
-    fn issuing<const N: usize>(segments: &Segments<N>) -> u8 {
-        match segments.phase {
-            Phase::Stopped { next } => next,
-            Phase::Issuing { current } => current,
-            Phase::Switching { from, .. } => from,
-        }
     }
 }

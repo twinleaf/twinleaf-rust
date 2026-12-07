@@ -157,182 +157,32 @@ impl Default for Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twinleaf_proto::data::{FilterType, MetadataType, SegmentFlags};
-    use twinleaf_proto::packet::{PacketType, PacketView};
-    use twinleaf_proto::sync::Epoch;
-    use twinleaf_proto::SessionId;
 
-    const STREAM: StreamId = StreamId::new(1);
-
-    #[derive(Default)]
-    struct Sent(Vec<Vec<u8>>);
-
-    impl Sink for Sent {
-        fn send(&mut self, packet: &[u8]) {
-            self.0.push(packet.to_vec());
+    /// A sample no packet carries, or an empty one, is dropped rather than written past the
+    /// packet, and one that fills a packet is sent; a stream never pushes either, as it refuses
+    /// a definition whose sample does not fit.
+    #[test]
+    fn only_a_sample_a_packet_carries_is_published() {
+        struct Sent(usize);
+        impl Sink for Sent {
+            fn send(&mut self, _: &[u8]) {
+                self.0 += 1;
+            }
         }
-    }
-
-    impl Sent {
-        /// Every packet as either a segment record or the samples it carries.
-        fn packets(&self) -> Vec<Result<MetadataType, (u8, u32, usize)>> {
-            self.0
-                .iter()
-                .map(|packet| {
-                    let (view, _) = PacketView::parse_prefix(packet).unwrap();
-                    match view.header.ptype {
-                        PacketType::METADATA => {
-                            Ok(data::split_metadata(view.payload).unwrap().0.into())
-                        }
-                        _ => {
-                            let samples = data::Samples::parse(view.header, view.payload).unwrap();
-                            Err((
-                                samples.segment_id.value(),
-                                samples.first.value(),
-                                samples.data.len(),
-                            ))
-                        }
-                    }
-                })
-                .collect()
-        }
-    }
-
-    fn segment(segment_id: u8) -> data::Segment<'static> {
-        data::Segment {
-            stream_id: STREAM,
-            segment_id: SegmentId::new(segment_id),
-            flags: SegmentFlags::VALID | SegmentFlags::ACTIVE,
-            epoch: Epoch::UNIX,
-            timeref_serial: "S1",
-            timeref_session: SessionId::new(3),
-            start_time: 1000,
-            sampling_rate: 10,
-            decimation: 1,
-            filter_cutoff: 0.0,
-            filter_type: FilterType::NONE,
-        }
-    }
-
-    fn issued(segment_id: u8, output: u32, last: bool) -> Issued {
-        Issued {
-            segment: SegmentId::new(segment_id),
+        let mut publisher = Publisher::new();
+        let mut sent = Sent(0);
+        let issued = |output| Issued {
+            segment: SegmentId::new(0),
             output: Some(SampleNumber::new(output)),
-            last,
-        }
-    }
-
-    fn push(publisher: &mut Publisher, issued: Issued, out: &mut Sent) {
-        publisher.push(issued, STREAM, &[7; 4], out);
-    }
-
-    #[test]
-    fn a_segment_record_follows_what_was_staged_before_it() {
-        let mut publisher = Publisher::new();
-        let mut sent = Sent::default();
-        push(&mut publisher, issued(0, 0, false), &mut sent);
-        push(&mut publisher, issued(0, 1, false), &mut sent);
-        publisher.record(segment(1), MetadataFlags::UPDATE, &mut sent);
-        push(&mut publisher, issued(1, 0, false), &mut sent);
+            last: false,
+        };
+        let stream = StreamId::new(1);
+        publisher.push(issued(0), stream, &[0; MAX_SAMPLE_BYTES + 1], &mut sent);
+        publisher.push(issued(1), stream, &[], &mut sent);
         publisher.flush(&mut sent);
-        assert_eq!(
-            sent.packets(),
-            [Err((0, 0, 8)), Ok(MetadataType::Segment), Err((1, 0, 4))]
-        );
-    }
-
-    #[test]
-    fn a_packet_never_spans_two_segments() {
-        let mut publisher = Publisher::new();
-        let mut sent = Sent::default();
-        push(&mut publisher, issued(0, 0, false), &mut sent);
-        push(&mut publisher, issued(1, 0, false), &mut sent);
+        assert_eq!(sent.0, 0);
+        publisher.push(issued(2), stream, &[0; MAX_SAMPLE_BYTES], &mut sent);
         publisher.flush(&mut sent);
-        assert_eq!(sent.packets(), [Err((0, 0, 4)), Err((1, 0, 4))]);
-    }
-
-    #[test]
-    fn a_gap_in_sample_numbers_starts_a_new_packet() {
-        let mut publisher = Publisher::new();
-        let mut sent = Sent::default();
-        push(&mut publisher, issued(0, 0, false), &mut sent);
-        push(&mut publisher, issued(0, 2, false), &mut sent);
-        publisher.flush(&mut sent);
-        assert_eq!(sent.packets(), [Err((0, 0, 4)), Err((0, 2, 4))]);
-    }
-
-    #[test]
-    fn a_full_packet_goes_out_without_a_flush() {
-        let mut publisher = Publisher::new();
-        let mut sent = Sent::default();
-        let per_packet = (MAX_SAMPLE_BYTES / 4) as u32;
-        (0..per_packet + 1).for_each(|number| {
-            push(&mut publisher, issued(0, number, false), &mut sent);
-        });
-        assert_eq!(
-            sent.packets(),
-            [Err((0, 0, usize::try_from(per_packet).unwrap() * 4))]
-        );
-    }
-
-    #[test]
-    fn a_packet_closes_at_the_capacity_chosen() {
-        let mut publisher = Publisher::with_capacity(8);
-        let mut sent = Sent::default();
-        (0..3).for_each(|number| push(&mut publisher, issued(0, number, false), &mut sent));
-        assert_eq!(publisher.staged(), 4);
-        assert_eq!(sent.packets(), [Err((0, 0, 8))]);
-    }
-
-    #[test]
-    fn the_last_sample_of_a_segment_flushes() {
-        let mut publisher = Publisher::new();
-        let mut sent = Sent::default();
-        push(&mut publisher, issued(0, 0, false), &mut sent);
-        push(&mut publisher, issued(0, 1, true), &mut sent);
-        assert_eq!(sent.packets(), [Err((0, 0, 8))]);
-
-        let mut sent = Sent::default();
-        push(&mut publisher, issued(0, 2, false), &mut sent);
-        publisher.push(
-            Issued {
-                segment: SegmentId::new(0),
-                output: None,
-                last: true,
-            },
-            STREAM,
-            &[7; 4],
-            &mut sent,
-        );
-        assert_eq!(sent.packets(), [Err((0, 2, 4))]);
-    }
-
-    #[test]
-    fn an_empty_flush_sends_nothing() {
-        let mut publisher = Publisher::new();
-        let mut sent = Sent::default();
-        publisher.flush(&mut sent);
-        publisher.push(
-            Issued {
-                segment: SegmentId::new(0),
-                output: None,
-                last: true,
-            },
-            STREAM,
-            &[7; 4],
-            &mut sent,
-        );
-        assert!(sent.0.is_empty());
-    }
-
-    #[test]
-    fn a_sample_too_large_for_a_packet_is_never_published() {
-        let mut publisher = Publisher::new();
-        let mut sent = Sent::default();
-        let sample = [0u8; MAX_SAMPLE_BYTES + 1];
-        publisher.push(issued(0, 0, false), STREAM, &sample, &mut sent);
-        publisher.push(issued(0, 1, false), STREAM, &[], &mut sent);
-        publisher.flush(&mut sent);
-        assert!(sent.0.is_empty());
+        assert_eq!(sent.0, 1);
     }
 }
