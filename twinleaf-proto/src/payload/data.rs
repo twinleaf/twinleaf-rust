@@ -700,11 +700,9 @@ impl<'a> DeviceView<'a> {
         self.field::<u8>(core::mem::offset_of!(DeviceHead, protocol))
     }
 
-    /// Whether the device marks the starts and stops of its streams. A device that declares a
-    /// protocol revision marks the record of each segment a start opens with [`START`](SegmentFlags::START)
-    /// and closes each segment a stop ends with a record without [`ACTIVE`](SegmentFlags::ACTIVE),
-    /// both on the lane of its rows. A device that declares no revision marks neither.
-    pub fn marks_starts_and_stops(&self) -> bool {
+    /// Whether the device runs this protocol at all, declaring a revision as no C firmware does. Such
+    /// a device marks its streams' starts and stops and the last announcement of each commit.
+    pub fn declares_protocol(&self) -> bool {
         self.protocol() > 0
     }
 

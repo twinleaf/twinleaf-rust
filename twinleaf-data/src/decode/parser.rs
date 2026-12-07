@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 /// by a broadcast, a proxy metadata update or a bootstrap reply.
 ///
 /// For a device that [marks its starts and
-/// stops](crate::proto::data::DeviceView::marks_starts_and_stops), rows of a
+/// stops](crate::proto::data::DeviceView::declares_protocol), rows of a
 /// segment a start opened, or of one after a close, come as a
 /// [`Change::Restarted`](crate::Change::Restarted) with no loss, a reboot
 /// among them, and a new session changes nothing of a stream's state, as rows

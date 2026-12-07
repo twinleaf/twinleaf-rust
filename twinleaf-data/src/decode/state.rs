@@ -394,7 +394,7 @@ impl StreamTracker {
         };
         let last = rows.record.get();
 
-        let declared = device.marks_starts_and_stops();
+        let declared = device.declares_protocol();
         if !declared && device.session() != rows.session {
             return Some(Boundary::of(Change::SessionChanged {
                 old: rows.session,
@@ -997,7 +997,7 @@ impl DeviceState {
                     let (old, new) = (previous.get(), incoming.get());
                     if old.serial() != new.serial() {
                         self.forget_all_metadata(global_generation);
-                    } else if old.session() != new.session() && !new.marks_starts_and_stops() {
+                    } else if old.session() != new.session() && !new.declares_protocol() {
                         // Keeping continuity state lets the first rows under the
                         // new metadata report a specific SessionChanged boundary.
                         if in_force {
@@ -1134,7 +1134,7 @@ impl DeviceState {
             Payload::Heartbeat(Heartbeat::Session { session, .. }) => {
                 if let Some(device) = &self.metadata {
                     let device = device.get();
-                    let rebooted = device.session() != session && !device.marks_starts_and_stops();
+                    let rebooted = device.session() != session && !device.declares_protocol();
                     if rebooted && !self.ignore_session {
                         self.relearn_metadata();
                     }

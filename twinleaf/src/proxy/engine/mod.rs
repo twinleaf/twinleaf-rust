@@ -621,7 +621,7 @@ impl Engine {
         let Some((first, snapshot)) = self.parser.revised_metadata(route) else {
             return;
         };
-        if first && !snapshot.device().marks_starts_and_stops() {
+        if first && !snapshot.device().declares_protocol() {
             log::warn!(
                 "the device at {route} runs deprecated C firmware, which Twinleaf is porting to \
                  Rust. Its stops and starts read as lost data. Ask Twinleaf for its Rust firmware."
