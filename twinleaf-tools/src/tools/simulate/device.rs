@@ -20,7 +20,7 @@ use twinleaf::proto::rpc::{RpcError, RpcMetaFlags};
 use twinleaf::proto::update::IMAGE_CHUNK_ENVELOPE;
 use twinleaf::proto::{BoardId, DeviceRoute, FirmwareMagic, HwRev, SessionId, StreamId};
 use twinleaf_device::data::{filter, ColumnDef, DataStream, Params, StreamDef};
-use twinleaf_device::device::{Group, Identity};
+use twinleaf_device::device::{Group, Identity, SyncRequest};
 use twinleaf_device::rpc::{Access, Capture, Reply, RpcSpec, STANDARD};
 use twinleaf_device::sim::{self, Port, Sim, Slot};
 use twinleaf_device::storage::update::{Package, Upload};
@@ -349,7 +349,6 @@ impl SimDevice {
             now_ns,
             vec![Port::new(PORT_CAPACITY)],
         );
-        sim.offset = unix_duration().as_secs() as i64 - (now_ns / 1_000_000_000) as i64;
         sim.slot = Some(match cli.upload {
             UploadKind::Image => Slot::Image {
                 envelope: IMAGE_CHUNK_ENVELOPE,
@@ -379,7 +378,7 @@ impl SimDevice {
         };
         // Firmware waits `dev.autostart` seconds before it acquires; the
         // simulator acquires from boot.
-        let _ = device.sim.start(now_ns);
+        let _ = device.sim.acquire(SyncRequest::Start, now_ns);
         device.follow();
         device
     }
@@ -392,6 +391,11 @@ impl SimDevice {
     #[cfg(test)]
     pub(super) fn session(&self) -> SessionId {
         self.sim.device.session
+    }
+
+    #[cfg(test)]
+    pub(super) fn started_ns(&self) -> Option<u64> {
+        self.started_ns
     }
 
     pub(super) fn board(&self) -> &Board {
@@ -568,7 +572,7 @@ impl SimDevice {
     fn booted(&mut self, now_ns: u64) {
         self.captures = SHAPES.each_ref().map(Captured::idle);
         self.ramping = Ramping::default();
-        let _ = self.sim.start(now_ns);
+        let _ = self.sim.acquire(SyncRequest::Start, now_ns);
         terminal_println!(
             "{}: rebooted; new session id {}",
             self.route,
@@ -606,18 +610,17 @@ impl SimDevice {
         self.follow();
         self.update_captures(now_ns);
         self.log_if_due(now_ns);
-        let Some(started_ns) = self.started_ns else {
-            return;
-        };
-        let elapsed_ns = now_ns.saturating_sub(started_ns);
-        let (main_due, aux_due) = (self.main.due(elapsed_ns), self.aux.due(elapsed_ns));
-        while self.main.taken < main_due {
-            self.sample_main();
+        if let Some(started_ns) = self.started_ns {
+            let elapsed_ns = now_ns.saturating_sub(started_ns);
+            let (main_due, aux_due) = (self.main.due(elapsed_ns), self.aux.due(elapsed_ns));
+            while self.main.taken < main_due {
+                self.sample_main();
+            }
+            while self.aux.taken < aux_due {
+                self.sample_aux();
+            }
+            self.sim.flush();
         }
-        while self.aux.taken < aux_due {
-            self.sample_aux();
-        }
-        self.sim.flush();
         self.drain(out);
     }
 

@@ -13,7 +13,7 @@ use std::vec::Vec;
 use twinleaf_proto::log::LogLevel;
 use twinleaf_proto::packet::{lane_of, Lane, PacketView};
 use twinleaf_proto::rpc::RpcError;
-use twinleaf_proto::sync::Epoch;
+use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::{DataStream, Params, Timeref};
@@ -24,6 +24,10 @@ use crate::device::{
 use crate::rpc::{Reply, RpcSpec};
 use crate::storage::conf;
 use crate::storage::update::{Package, Take, Upload};
+use crate::sync::{
+    self, AcquisitionAction, AcquisitionError, CounterDomain, PulseConfig, Reference,
+    ReferenceIdentity, Synchronizer, TimeStatus,
+};
 use crate::{Device, Sink};
 
 /// Nanoseconds in a second.
@@ -207,14 +211,6 @@ pub struct Call {
     pub args: Vec<u8>,
 }
 
-/// An acquisition under way: when it began, the second its sample zero labels, and each stream's
-/// samples since.
-struct Acquiring {
-    started_ns: u64,
-    second: u32,
-    taken: Vec<u64>,
-}
-
 /// A device, its streams and its ports, with the storage and acquisition a board would own.
 pub struct Sim<B: Board<N>, const N: usize> {
     /// The device.
@@ -229,13 +225,13 @@ pub struct Sim<B: Board<N>, const N: usize> {
     pub slot: Option<Slot>,
     /// The identity a firmware upgrade boots into, or `None` to keep this one.
     pub upgraded: Option<Identity>,
-    /// The time reference a start labels its seconds by, or `None` for the device's own clock.
+    /// The time reference of a parent whose pulses and SYNC packets the device follows, naming
+    /// the clock's second zero by its `start_time`, or `None` for a device that free-runs.
     pub reference: Option<Timeref>,
-    /// Seconds the time reference runs ahead of the clock.
-    pub offset: i64,
-    acquiring: Option<Acquiring>,
-    resume: u32,
-    autostart: Option<u64>,
+    sync: Synchronizer,
+    plan: Option<u16>,
+    started: Option<u64>,
+    synced: u64,
     written: u64,
 }
 
@@ -263,6 +259,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             &mut Wires::new(&mut ports, &mut written, None),
         );
         let mut sim = Self {
+            sync: synchronizer(&device),
             device,
             streams,
             ports,
@@ -270,13 +267,12 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             slot: None,
             upgraded: None,
             reference: None,
-            offset: 0,
-            acquiring: None,
-            resume: 0,
-            autostart: None,
+            plan: None,
+            started: None,
+            synced: now_ns,
             written,
         };
-        sim.arm(now_ns);
+        sim.synchronize(now_ns);
         sim
     }
 
@@ -301,9 +297,10 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         );
     }
 
-    /// Sends what is due at `now_ns`, stores what an autosave hands back, and starts once
-    /// `dev.autostart` has passed.
+    /// Hands the synchronizer what is due by `now_ns`, sends what is due then, and stores what an
+    /// autosave hands back.
     pub fn tick(&mut self, now_ns: u64) {
+        self.synchronize(now_ns);
         let stored = self
             .device
             .tick(
@@ -315,21 +312,16 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         if stored == Some(Ok(())) {
             self.device.saved();
         }
-        if self.autostart.is_some_and(|at| now_ns >= at) {
-            let _ = self.start(now_ns);
-        }
     }
 
     /// Stream `stream` takes one sample.
     pub fn push(&mut self, stream: usize, sample: &[u8]) {
-        self.took(stream, 1);
         let mut data = Wires::new(&mut self.ports, &mut self.written, None);
         self.streams[stream].push(sample, &mut data);
     }
 
     /// Stream `stream` loses `count` samples.
     pub fn skip(&mut self, stream: usize, count: u32) {
-        self.took(stream, u64::from(count));
         let mut data = Wires::new(&mut self.ports, &mut self.written, None);
         self.streams[stream].skip(count, &mut data);
     }
@@ -354,73 +346,23 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         self.streams[stream].rollover(&mut data);
     }
 
-    /// The time reference becomes `session`'s, `shift` seconds ahead of this one, for every
-    /// stream's next segment.
-    pub fn relabel(&mut self, shift: i64, session: SessionId, now_ns: u64) {
-        let from = self.second(now_ns);
-        self.offset += shift;
-        let to = Timeref {
-            session,
-            ..self.timeref(now_ns)
-        };
-        self.reference = Some(to.clone());
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
-        self.streams
-            .iter_mut()
-            .for_each(|stream| stream.relabel(from, to.clone(), &mut data));
-    }
-
-    /// Every stream starts at the clock's second, or the first after the last acquisition ended
-    /// when that is later, so time never goes back; refused while acquiring.
-    pub fn start(&mut self, now_ns: u64) -> Result<(), RpcError> {
-        self.autostart = None;
-        if self.acquiring.is_some() {
-            return Err(RpcError::State);
+    /// Asks the synchronizer for `request` at `now_ns`, as `dev.start`, `dev.stop` and
+    /// `dev.restart` do.
+    pub fn acquire(&mut self, request: SyncRequest, now_ns: u64) -> Result<(), RpcError> {
+        self.synchronize(now_ns);
+        let actions = match request {
+            SyncRequest::Start => self.sync.start(),
+            SyncRequest::Stop => self.sync.stop(),
+            SyncRequest::Restart => self.sync.restart(),
         }
-        let timeref = Timeref {
-            start_time: self.second(now_ns).max(self.resume),
-            ..self.timeref(now_ns)
-        };
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
-        self.streams.iter_mut().for_each(|stream| {
-            stream
-                .start(timeref.clone(), &mut data)
-                .expect("a stopped stream starts")
-        });
-        self.acquiring = Some(Acquiring {
-            started_ns: now_ns,
-            second: timeref.start_time,
-            taken: std::vec![0; self.streams.len()],
-        });
+        .map_err(|AcquisitionError(_)| RpcError::State)?;
+        self.act(actions, now_ns);
         Ok(())
-    }
-
-    /// Every stream stops, each sending its staged rows and then its closing record.
-    pub fn stop(&mut self) {
-        self.autostart = None;
-        if let Some(acquiring) = self.acquiring.take() {
-            let seconds = acquiring
-                .taken
-                .iter()
-                .zip(&self.streams)
-                .map(|(taken, stream)| {
-                    taken.div_ceil(u64::from(stream.current().params().rate.get()))
-                })
-                .max()
-                .unwrap_or(0);
-            self.resume = acquiring.second.saturating_add(seconds as u32);
-        }
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
-        self.streams
-            .iter_mut()
-            .for_each(|stream| stream.stop(&mut data));
     }
 
     /// When the acquisition under way began, `None` while stopped.
     pub fn started(&self) -> Option<u64> {
-        self.acquiring
-            .as_ref()
-            .map(|acquiring| acquiring.started_ns)
+        self.started
     }
 
     /// Power-cycles into `session`: every lane empties, the board's entries go back to their
@@ -456,7 +398,6 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             });
         self.device.settings().publish();
         self.streams = self.device.settings().streams();
-        self.acquiring = None;
         self.device.reboot(
             session,
             now_ns,
@@ -475,7 +416,9 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         if let Some(slot) = &mut self.slot {
             slot.emptied();
         }
-        self.arm(now_ns);
+        self.sync = synchronizer(&self.device);
+        (self.plan, self.started, self.synced) = (None, None, now_ns);
+        self.synchronize(now_ns);
     }
 
     /// A host opens `port`, which hears a heartbeat and every record on their lanes.
@@ -505,38 +448,89 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         Wires::new(&mut self.ports, &mut self.written, asking)
     }
 
-    fn second(&self, now_ns: u64) -> u32 {
-        ((now_ns / SECOND) as i64 + self.offset) as u32
-    }
-
-    fn timeref(&self, now_ns: u64) -> Timeref {
-        let start_time = self.second(now_ns);
-        match &self.reference {
-            Some(reference) => Timeref {
-                start_time,
-                ..reference.clone()
-            },
-            None => Timeref::new(
-                Epoch::UNIX,
-                start_time,
-                self.device.session,
-                &self.device.identity.serial,
-            )
-            .expect("a serial that fits an identity fits a time reference"),
+    /// Hands the synchronizer, each at its instant, every edge of the reference with its SYNC
+    /// packet and every wake due by `now_ns`, as a board's synchronization task does.
+    fn synchronize(&mut self, now_ns: u64) {
+        loop {
+            let wake = self.sync.next_wake_deadline_ns(self.synced);
+            let edge = (self.synced / SECOND + 1) * SECOND;
+            let pulsed = self.reference.is_some() && edge <= wake;
+            let at = if pulsed { edge } else { wake };
+            if at > now_ns {
+                return;
+            }
+            self.synced = at;
+            self.sync.set_autostart_seconds(self.device.autostart());
+            self.sync.set_input_delay_ns(self.device.sync_delay_ns());
+            let counter = (at % SECOND) as u32;
+            let actions = match pulsed {
+                true => self.sync.capture(counter, at),
+                false => self.sync.wake(counter, at),
+            };
+            self.act(actions, at);
+            if let Some(reference) = self.reference.as_ref().filter(|_| pulsed) {
+                let timeref = wire::Timeref {
+                    epoch: reference.epoch,
+                    time: reference.start_time.wrapping_add((at / SECOND) as u32),
+                    session: reference.session,
+                    serial: reference.serial.as_bytes(),
+                    clock: None,
+                };
+                self.sync
+                    .observe_parent(timeref, TimeStatus::Legacy.bits(), at);
+            }
         }
     }
 
-    fn took(&mut self, stream: usize, count: u64) {
-        if let Some(acquiring) = &mut self.acquiring {
-            acquiring.taken[stream] += count;
+    /// Does at `at` what the synchronizer asks of a board's sampler, and acknowledges it.
+    fn act(&mut self, actions: sync::Actions, at: u64) {
+        if let Some(status) = actions.status_changed {
+            let holdover = status.announced == TimeStatus::Holdover;
+            self.streams
+                .iter_mut()
+                .for_each(|stream| stream.set_holdover(holdover));
         }
-    }
-
-    fn arm(&mut self, now_ns: u64) {
-        self.autostart = match self.device.autostart() {
-            0 => None,
-            seconds => Some(now_ns + u64::from(seconds) * SECOND),
+        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+        let acknowledged = match actions.local {
+            AcquisitionAction::None => Ok(()),
+            AcquisitionAction::Arm(plan) | AcquisitionAction::Rearm(plan) => {
+                self.plan = Some(plan.id);
+                Ok(())
+            }
+            AcquisitionAction::Disarm => {
+                self.plan = None;
+                Ok(())
+            }
+            AcquisitionAction::Start(edge) => {
+                let timeref = Timeref::from(edge.reference);
+                self.streams.iter_mut().for_each(|stream| {
+                    stream
+                        .start(timeref.clone(), &mut data)
+                        .expect("a stopped stream starts")
+                });
+                self.started = Some(at);
+                let plan = self
+                    .plan
+                    .take()
+                    .expect("a start follows the plan armed for it");
+                self.sync.mark_running(plan)
+            }
+            AcquisitionAction::Stop => {
+                self.streams
+                    .iter_mut()
+                    .for_each(|stream| stream.stop(&mut data));
+                self.started = None;
+                self.sync.finish_stop()
+            }
+            AcquisitionAction::Relabel { from, to } => {
+                let to = Timeref::from(to);
+                self.streams
+                    .iter_mut()
+                    .for_each(|stream| stream.relabel(from, to.clone(), &mut data));
+                Ok(())
+            }
         };
+        acknowledged.expect("the synchronizer takes what it asked for");
     }
 
     /// Does what the device left to its platform for a request from `port`.
@@ -560,18 +554,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         match deferred {
             Some((pending, Deferred::Flash(op))) => self.flash(port, pending.id, op, now_ns),
             Some((pending, Deferred::Acquire(request))) => {
-                let answered = match request {
-                    SyncRequest::Start => self.start(now_ns),
-                    SyncRequest::Stop => {
-                        self.stop();
-                        Ok(())
-                    }
-                    SyncRequest::Restart => {
-                        self.stop();
-                        self.start(now_ns)
-                    }
-                };
-                let reply = answered.map(|()| &[][..]);
+                let reply = self.acquire(request, now_ns).map(|()| &[][..]);
                 device::answer(pending, reply, &mut self.wires(Some(port)).reply_lane());
             }
             None => {}
@@ -650,6 +633,23 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         let mut wires = Wires::new(&mut self.ports, &mut self.written, None);
         self.device.log(level, data, message, &mut wires.events());
     }
+}
+
+/// The synchronizer of `device`'s board, free-running on its own clock until it follows a parent.
+fn synchronizer<B: Group>(device: &Device<B>) -> Synchronizer {
+    let identity = &device.identity.serial;
+    let local = Reference {
+        identity: ReferenceIdentity::new(Epoch::SYSTIME, device.session, identity.as_bytes()),
+        second: 0,
+        clock: Clock::root(TimeSource::InternalOscillator),
+    };
+    Synchronizer::new(
+        CounterDomain::new(SECOND as u32),
+        PulseConfig::DEFAULT,
+        local,
+        None,
+        device.autostart(),
+    )
 }
 
 /// Every port's lanes as the device writes into them, a reply going only to the port that asked.

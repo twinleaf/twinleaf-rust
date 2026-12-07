@@ -840,9 +840,15 @@ mod tests {
         let cli = SimulateCli::parse_from(["tio-simulate", "--no-drop"]);
         let mut device = SimDevice::new(&cli, DeviceRoute::root(), 0, 0);
         let mut sent = Queue::default();
-        device.tick(10_000_000, &mut sent);
+        let started = (0..)
+            .find_map(|ms| {
+                device.tick(ms * 1_000_000, &mut sent);
+                device.started_ns()
+            })
+            .unwrap();
+        device.tick(started + 10_000_000, &mut sent);
         device.drop_samples_now();
-        device.tick(20_000_000, &mut sent);
+        device.tick(started + 20_000_000, &mut sent);
 
         let numbers: Vec<u32> = sent
             .0
@@ -868,11 +874,10 @@ mod tests {
     #[test]
     fn a_stopped_device_sends_no_samples() {
         let (mut simulator, host) = start_simulator(&[]);
+        simulator.tree.tick(3_000_000_000, &mut Queue::default());
         call(&mut simulator, &host, "dev.stop", &[], "/").unwrap();
         let mut sent = Queue::default();
-        simulator
-            .tree
-            .tick(simulator.now_ns() + 50_000_000, &mut sent);
+        simulator.tree.tick(3_050_000_000, &mut sent);
         let samples = |sent: &Queue| {
             sent.0
                 .iter()
@@ -886,9 +891,7 @@ mod tests {
 
         call(&mut simulator, &host, "dev.start", &[], "/").unwrap();
         let mut sent = Queue::default();
-        simulator
-            .tree
-            .tick(simulator.now_ns() + 50_000_000, &mut sent);
+        simulator.tree.tick(5_100_000_000, &mut sent);
         assert!(samples(&sent) > 0);
     }
 
@@ -902,12 +905,12 @@ mod tests {
             call(&mut simulator, &host, "test.drop", b"later", "/"),
             Err(RpcError::Invalid.value())
         );
-        call(&mut simulator, &host, "test.drop", b"rollover", "/").unwrap();
-        // The device acquires from the simulator's start. A tick at 1.1 s
-        // of it ends one segment and starts the next, however long the
-        // calls took.
+        // The device acquires from its second edge, 2.01 s in. A tick at 3.2 s
+        // ends one segment and starts the next, however long the calls took.
         let mut sent = Queue::default();
-        simulator.tree.tick(1_100_000_000, &mut sent);
+        simulator.tree.tick(2_100_000_000, &mut sent);
+        call(&mut simulator, &host, "test.drop", b"rollover", "/").unwrap();
+        simulator.tree.tick(3_200_000_000, &mut sent);
 
         // The main clock's sine stream and the aux stream, each sample 16
         // bytes, at 1000 and 25 samples a segment.

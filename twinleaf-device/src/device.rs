@@ -4538,9 +4538,9 @@ pub(crate) mod tests {
                 match *step {
                     Step::Sample(at, count) => (0..count).for_each(|_| {
                         self.now += SECOND / u64::from(RATE);
+                        self.tick();
                         let device = &mut self.devices[at % devices];
                         (0..2).for_each(|stream| device.push(stream, &1.0f32.to_le_bytes()));
-                        self.tick();
                     }),
                     Step::Skip(at, count) => {
                         self.now += u64::from(count) * SECOND / u64::from(RATE);
@@ -4565,8 +4565,10 @@ pub(crate) mod tests {
                     Step::Rollover(at, stream) => self.devices[at % devices].rollover(stream),
                     Step::Relabel(at, shift) => {
                         self.reference += 1;
-                        let reference = SessionId::new(self.reference);
-                        self.devices[at % devices].relabel(i64::from(shift), reference, self.now);
+                        let session = SessionId::new(self.reference);
+                        let reference = self.devices[at % devices].reference.as_mut().unwrap();
+                        reference.start_time = reference.start_time.wrapping_add_signed(shift);
+                        reference.session = session;
                     }
                     Step::Wait(ns) => {
                         self.now += ns;
@@ -4675,6 +4677,13 @@ pub(crate) mod tests {
                 host.dropped = hub.ports[port].dropped();
             }
 
+            /// The clock moves on a period at a time until the hub's acquisition has started.
+            fn started(&mut self) {
+                while self.devices[0].started().is_none() {
+                    self.take(&Step::Wait(SECOND / u64::from(RATE)));
+                }
+            }
+
             /// The hub forwards all its children hold, and every host reads all its port holds.
             fn settle(&mut self) {
                 (1..self.devices.len()).for_each(|child| {
@@ -4771,6 +4780,8 @@ pub(crate) mod tests {
         #[derive(Debug, Clone, Default)]
         struct Acquiring {
             on: bool,
+            starts: Option<u64>,
+            autostarting: bool,
             staged: bool,
             switching: bool,
             unforwarded: bool,
@@ -4783,6 +4794,22 @@ pub(crate) mod tests {
                 let second = self.ticks / RATE;
                 self.ticks += count;
                 self.switching &= self.ticks / RATE == second;
+            }
+
+            /// Booted at `clock`, to start as `dev.autostart` does unless asked otherwise first.
+            fn booted(clock: u64) -> Self {
+                Self {
+                    starts: Some((clock / SECOND + 2 + u64::from(DEFAULT_AUTOSTART)) * SECOND),
+                    autostarting: true,
+                    ..Self::default()
+                }
+            }
+
+            /// The clock reaches `clock`, at or past the edge a start was planned for.
+            fn land(&mut self, clock: u64) {
+                if self.starts.is_some_and(|starts| starts <= clock) {
+                    (self.on, self.starts, self.autostarting, self.ticks) = (true, None, false, 0);
+                }
             }
         }
 
@@ -4804,9 +4831,41 @@ pub(crate) mod tests {
             hosts: Vec<Listening>,
             announced: bool,
             reached: Vec<Target>,
+            clock: u64,
         }
 
         impl Bench {
+            /// `ns` pass, and every device ticks.
+            fn pass(&mut self, ns: u64) {
+                self.clock += ns;
+                let clock = self.clock;
+                self.devices
+                    .iter_mut()
+                    .for_each(|device| device.land(clock));
+            }
+
+            /// Device `at` hears `name`, after any start already due: a start lands on the second
+            /// edge after the next, and a restart stops what runs first.
+            fn control(&mut self, at: usize, name: &str) {
+                let clock = self.clock;
+                let device = &mut self.devices[at];
+                device.land(clock);
+                if device.autostarting {
+                    (device.starts, device.autostarting) = (None, false);
+                }
+                let starts = Some((clock / SECOND + 2) * SECOND);
+                match name {
+                    "dev.stop" => *device = Acquiring::default(),
+                    "dev.start" if device.on => {}
+                    "dev.start" => device.starts = device.starts.or(starts),
+                    "dev.restart" => {
+                        (device.on, device.staged, device.switching) = (false, false, false);
+                        device.starts = starts;
+                    }
+                    other => unreachable!("{other} is not an acquisition request"),
+                }
+            }
+
             fn reach(&mut self, target: Target, when: bool) {
                 if when {
                     self.reached.push(target);
@@ -4832,10 +4891,11 @@ pub(crate) mod tests {
                     .prop_map(|(children, ports, capacity)| Bench {
                         children,
                         capacity,
-                        devices: vec![Acquiring::default(); children + 1],
+                        devices: vec![Acquiring::booted(0); children + 1],
                         hosts: vec![Listening::default(); ports],
                         announced: false,
                         reached: Vec::new(),
+                        clock: 0,
                     })
                     .boxed()
             }
@@ -4844,6 +4904,13 @@ pub(crate) mod tests {
                 let (devices, ports) = (bench.devices.len(), bench.hosts.len());
                 let near = |when: bool, weight: u32| if when { weight } else { 1 };
                 let on = bench.devices.iter().any(|device| device.on);
+                let due = bench
+                    .devices
+                    .iter()
+                    .filter_map(|device| device.starts)
+                    .min()
+                    .map(|starts| starts.saturating_sub(bench.clock));
+                let pending = due.is_some();
                 let switching = bench.devices.iter().any(|device| device.switching);
                 let staged = bench
                     .devices
@@ -4862,19 +4929,20 @@ pub(crate) mod tests {
                 let lane = prop::sample::select(&[Lane::Control, Lane::Data, Lane::Event][..]);
                 let lanes = || prop::collection::vec(lane.clone(), 1..16);
                 prop_oneof![
-                    near(!on, 16) => (at(), control()).prop_map(|((port, at), name)| Step::Ask(port, at, name, Vec::new())),
+                    near(!on && !pending, 16) => (at(), control()).prop_map(|((port, at), name)| Step::Ask(port, at, name, Vec::new())),
                     2 => (at(), control()).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
                     near(switching, 6) => at().prop_map(|(port, at)| Step::Send(port, at, "dev.stop", Vec::new())),
                     near(bench.announced, 4) => (at(), read).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
                     3 => (at(), any::<u32>()).prop_map(|((port, at), value)| Step::Ask(port, at, "board.first", value.to_le_bytes().to_vec())),
                     near(asked, 4 + 8 * u32::from(switching)) => (0..ports).prop_map(Step::Deliver),
-                    near(on, 8) => (0..devices, 1..30u32).prop_map(|(at, count)| Step::Sample(at, count)),
+                    near(on || pending, 8) => (0..devices, 1..30u32).prop_map(|(at, count)| Step::Sample(at, count)),
                     near(staged, 8) => (0..devices, 1..20u32).prop_map(|(at, count)| Step::Skip(at, count)),
                     near(on, 3) => (0..devices, 0..2usize, 1..=3u32, any::<bool>()).prop_map(|(at, stream, decimation, enabled)| Step::Retune(at, stream, decimation, enabled)),
                     near(on, 2) => (0..devices, 0..2usize).prop_map(|(at, stream)| Step::Rollover(at, stream)),
                     1 => (0..devices, -5..=5i32).prop_map(|(at, shift)| Step::Relabel(at, shift)),
                     1 => (at(), 2..6usize).prop_map(|((port, at), count)| Step::Restarts(port, at, count)),
                     2 => (0..2 * HEARTBEAT_INTERVAL).prop_map(Step::Wait),
+                    near(pending, 8) => Just(Step::Wait(due.unwrap_or(0))),
                     near(!KEEP_UP, 6) => (0..ports, lanes()).prop_map(|(port, lanes)| Step::Read(port, lanes)),
                     near(!KEEP_UP, 6) => (0..devices, lanes()).prop_map(|(at, lanes)| Step::Forward(at, lanes)),
                     near(!KEEP_UP && unforwarded, 10) => (0..devices, lanes()).prop_map(|(at, lanes)| Step::Forward(at, [vec![Lane::Control], lanes].concat())),
@@ -4888,31 +4956,37 @@ pub(crate) mod tests {
             fn apply(mut bench: Bench, step: &Step) -> Bench {
                 let behind = !KEEP_UP && bench.behind();
                 match *step {
-                    Step::Ask(_, at, "dev.start" | "dev.restart", _) | Step::Restarts(_, at, _) => {
-                        bench.devices[at].on = true
+                    Step::Ask(_, at, name @ ("dev.start" | "dev.restart" | "dev.stop"), _) => {
+                        bench.control(at, name)
                     }
-                    Step::Ask(_, at, "dev.stop", _) => bench.devices[at] = Acquiring::default(),
+                    Step::Restarts(_, at, _) => bench.control(at, "dev.restart"),
                     Step::Ask(_, _, "board.first", _) => bench.announced = true,
-                    Step::Ask(..) | Step::Wait(_) => {}
+                    Step::Ask(..) => {}
+                    Step::Wait(ns) => bench.pass(ns),
                     Step::Send(port, at, name, _) => bench.hosts[port].asked.push_back((at, name)),
                     Step::Deliver(port) => match bench.hosts[port].asked.pop_front() {
                         Some((at, "dev.stop")) => {
                             bench.reach(Target::StopAcrossSwitch, bench.devices[at].switching);
-                            bench.devices[at] = Acquiring::default();
+                            bench.control(at, "dev.stop");
                         }
-                        Some((at, "dev.start" | "dev.restart")) => bench.devices[at].on = true,
+                        Some((at, name @ ("dev.start" | "dev.restart"))) => bench.control(at, name),
                         Some((_, "board.first")) => {
                             bench.reach(Target::ReplyToAnnounced, bench.announced)
                         }
                         Some(_) | None => {}
                     },
                     Step::Sample(at, count) => {
+                        let taken = (0..count)
+                            .filter(|_| {
+                                bench.pass(SECOND / u64::from(RATE));
+                                bench.devices[at].on
+                            })
+                            .count();
                         let device = &mut bench.devices[at];
-                        device.staged |= device.on;
-                        device.unforwarded |= device.on;
-                        device.advance(count);
-                        let rows = if device.on { count as usize } else { 0 };
-                        bench.hosts.iter_mut().for_each(|host| host.unread += rows);
+                        device.staged |= taken > 0;
+                        device.unforwarded |= taken > 0;
+                        device.advance(taken as u32);
+                        bench.hosts.iter_mut().for_each(|host| host.unread += taken);
                     }
                     Step::Skip(at, count) => {
                         let device = &bench.devices[at];
@@ -4920,6 +4994,7 @@ pub(crate) mod tests {
                             Target::GapBeforeSwitch,
                             device.on && device.staged && device.switching,
                         );
+                        bench.clock += u64::from(count) * SECOND / u64::from(RATE);
                         let device = &mut bench.devices[at];
                         device.staged = false;
                         device.advance(count);
@@ -4954,7 +5029,7 @@ pub(crate) mod tests {
                             Target::RebootWithRowsAtHub,
                             at > 0 && bench.devices[at].unforwarded,
                         );
-                        bench.devices[at] = Acquiring::default();
+                        bench.devices[at] = Acquiring::booted(bench.clock);
                     }
                 }
                 let moved = !matches!(step, Step::Read(..) | Step::Reconnect(_));
@@ -5059,6 +5134,11 @@ pub(crate) mod tests {
             [
                 Step::Sample(0, 24),
                 Step::Ask(0, 0, "dev.restart", Vec::new()),
+            ]
+            .iter()
+            .for_each(|step| world.take(step));
+            world.started();
+            [
                 Step::Sample(0, 16),
                 Step::Retune(0, 0, 1, false),
                 Step::Skip(0, 3),
@@ -5090,10 +5170,12 @@ pub(crate) mod tests {
         fn a_stop_closes_each_stream_after_its_last_row() {
             let mut world = World::alone();
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
+            world.started();
             world.take(&Step::Sample(0, 15));
             world.take(&Step::Rollover(0, 1));
             world.take(&Step::Sample(0, 15));
             world.take(&Step::Ask(0, 0, "dev.restart", Vec::new()));
+            world.started();
             world.take(&Step::Ask(0, 0, "dev.stop", Vec::new()));
             let open = SegmentFlags::VALID | SegmentFlags::ACTIVE;
             let start = open | SegmentFlags::START;
@@ -5129,6 +5211,7 @@ pub(crate) mod tests {
         fn the_wire_limit_rollover_keeps_the_contract() {
             let mut world = World::alone();
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
+            world.started();
             world.take(&Step::Sample(0, 5));
             world.take(&Step::Skip(0, 15_999_990));
             world.take(&Step::Sample(0, 30));
@@ -5148,12 +5231,13 @@ pub(crate) mod tests {
         #[test]
         fn a_reference_that_steps_back_keeps_the_contract() {
             let mut world = World::alone();
+            world.take(&Step::Wait(5 * SECOND));
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
-            world.take(&Step::Sample(0, 10));
+            world.started();
             world.take(&Step::Relabel(0, -4));
-            (0..3).for_each(|_| {
-                world.take(&Step::Sample(0, 10));
+            (0..4).for_each(|_| {
                 world.take(&Step::Rollover(0, 0));
+                world.take(&Step::Sample(0, 10));
             });
             world.take(&Step::Sample(0, 10));
             world.keeps();

@@ -395,6 +395,16 @@ impl Reference {
     }
 }
 
+/// The segment time reference whose sample zero is the edge `reference` names, its serial empty
+/// where it is not UTF-8.
+impl From<Reference> for crate::data::Timeref {
+    fn from(reference: Reference) -> Self {
+        let identity = reference.identity;
+        let serial = core::str::from_utf8(identity.serial.as_bytes()).unwrap_or_default();
+        Self::new(identity.epoch, reference.second, identity.session, serial).unwrap_or_default()
+    }
+}
+
 /// Qualification state of packet-provided time.
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
