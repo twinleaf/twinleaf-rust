@@ -21,6 +21,7 @@ use crate::storage::conf;
 use crate::timeline::clock::{self, Clocks, Period};
 
 mod commits;
+mod laws;
 
 use commits::Guarded;
 
@@ -617,7 +618,7 @@ proptest! {
     }
 
     /// A cap moved below the level, or a floor moved above it, moves the level to it in the
-    /// same commit, announced after the bound, and moving the bound back leaves the level.
+    /// same commit, announced in table order, and moving the bound back leaves the level.
     #[test]
     fn a_bound_moved_past_its_request_moves_the_request(
         level in 0u32..=8,
@@ -632,8 +633,8 @@ proptest! {
             false => ("limits.least", defaults.least, 0, level.max(bound).min(defaults.most)),
         };
         let expected = [
-            (bound != was).then(|| announced(name, bound)),
             (moved != level).then(|| announced("limits.level", moved)),
+            (bound != was).then(|| announced(name, bound)),
         ];
         prop_assert_eq!(
             device.ask(name, &bound.to_le_bytes()).announced(),
