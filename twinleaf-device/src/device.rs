@@ -856,27 +856,23 @@ impl<S: Group> Device<S> {
             });
         });
         let committed = match found? {
-            Ok(Reached::Written) => {
-                let written = commit.write(
-                    &mut self.settings,
-                    &mut |settings, visit| {
-                        nth(settings, position, &mut |entry| match entry {
-                            Entry::Setting(cell) => visit(cell),
-                            Entry::View(view) => visit(view.request()),
-                            Entry::Action(action) => {
-                                if let Some(cell) = action.write(&mut Reply::new()) {
-                                    visit(cell)
-                                }
+            Ok(Reached::Written) => commit.write(
+                &mut self.settings,
+                &mut |settings, visit| {
+                    nth(settings, position, &mut |entry| match entry {
+                        Entry::Setting(cell) => visit(cell),
+                        Entry::View(view) => visit(view.request()),
+                        Entry::Action(action) => {
+                            if let Some(cell) = action.write(&mut Reply::new()) {
+                                visit(cell)
                             }
-                            Entry::Diagnostic(_) => {}
-                        })
-                    },
-                    &staged,
-                    out,
-                );
-                commit.settle(&mut self.settings);
-                written
-            }
+                        }
+                        Entry::Diagnostic(_) => {}
+                    })
+                },
+                &staged,
+                out,
+            ),
             Ok(Reached::Ran) => {
                 commit.settle(&mut self.settings);
                 Ok(())
@@ -1877,7 +1873,7 @@ impl Announcer<'_> {
     }
 
     /// Write `args` to the cell `at` reaches in `group`, replying what it holds into `out`, and
-    /// keep it if the group's rule takes it, or put it back and refuse.
+    /// keep it if the group's rule takes it once `group` settles, or put it back and refuse.
     fn write<G: Group + ?Sized>(
         &mut self,
         group: &mut G,
@@ -1885,26 +1881,29 @@ impl Announcer<'_> {
         args: &[u8],
         out: &mut Reply,
     ) -> Result<(), Refusal> {
-        let mut before = Reply::new();
-        let mut staged = Ok(None);
+        let (kept, mut before, mut staged) = (self.dirty, Reply::new(), Ok(None));
         at(group, &mut |cell| {
             staged = stage(cell, args, &mut before, out)
         });
         let Some(name) = staged? else {
             return Ok(());
         };
-        if let Err(refusal) = group.check() {
-            let mut restored = Ok(Changed::Unchanged);
-            at(group, &mut |cell| {
-                restored = cell.load(&before, &mut Reply::new())
-            });
-            let why = self.shown(refusal);
-            return restored
-                .map_err(Refusal::from)
-                .and(Err(Refusal { why, ..refusal }));
-        }
-        mark(&mut self.dirty, self.table, name);
-        Ok(())
+        self.settle(group);
+        let Err(refusal) = group.check() else {
+            mark(&mut self.dirty, self.table, name);
+            return Ok(());
+        };
+        let mut restored = Ok(Changed::Unchanged);
+        at(group, &mut |cell| {
+            restored = cell.load(&before, &mut Reply::new())
+        });
+        self.settle(group);
+        let (word, bit) = (self.table.len() / 32, 1 << (self.table.len() % 32));
+        self.dirty[word] = self.dirty[word] & !bit | kept[word] & bit;
+        let why = self.shown(refusal);
+        restored
+            .map_err(Refusal::from)
+            .and(Err(Refusal { why, ..refusal }))
     }
 
     /// Send `why` as a LOG packet where every port hears it.

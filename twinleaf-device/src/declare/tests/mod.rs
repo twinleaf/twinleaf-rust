@@ -1000,3 +1000,94 @@ fn a_locked_session_logs_a_privileged_repair_without_its_names() {
     device.drive(Input::Loaded(None, Ok(&image)), BOOT);
     assert_eq!(device.logged.pop().map(|(_, why)| why), Some(PRIVILEGED));
 }
+
+/// A total, shared with a task and with the group that refuses it past a most.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fed {
+    /// The whole.
+    total: u32,
+}
+
+/// A level a task holds back until it sees the total move.
+struct Withheld(u32);
+
+/// A task that signals the level it held back once the total it is handed moves.
+struct Relay;
+
+impl crate::rpc::Publish<Fed> for Relay {
+    fn publish(&self, fed: Fed) {
+        let moved = cell::<Fed>()
+            .lock()
+            .unwrap()
+            .replace(fed)
+            .is_some_and(|was| was != fed);
+        let _ = moved
+            .then(taken::<Withheld>)
+            .flatten()
+            .map(|Withheld(level)| cell::<u32>().lock().unwrap().replace(level));
+    }
+}
+
+crate::plan! {
+    cell Latest;
+    /// A total its task sees while the commit that writes it runs.
+    pub struct Feed as "feed" refuse {
+        /// The whole.
+        request total: u32 = 4, 0..=10;
+        /// The total, as the task sees it.
+        share relayed: Fed (total) => &Relay;
+        /// The total, as the cap reads it.
+        share fed: Fed (total);
+    }
+}
+
+crate::plan! {
+    /// A level a task signals.
+    pub struct Follow as "follow" refuse {
+        /// The level.
+        request level: u32 = 0, 0..=10;
+        input cell::<u32>() => level;
+    }
+}
+
+crate::plan! {
+    cell Latest;
+    /// A most the total is refused past.
+    pub struct Cap as "cap" refuse {
+        const fed = Feed::fed;
+        /// The most.
+        request most: u32 = 6, 0..=10;
+        room (most; fed) = most.checked_sub(fed.total).ok_or("the total passes the most")?;
+        /// What the total leaves.
+        view left as "room": u32 (room) = room;
+    }
+}
+
+crate::settings! {
+    /// A total, a level its task signals while a write of it runs, and the cap that refuses it.
+    pub struct Midway {
+        /// The total.
+        feed: Feed = Feed::new(),
+        /// The level.
+        follow: Follow = Follow::new(),
+        /// The cap.
+        cap: Cap = Cap::new(),
+    }
+}
+
+/// A level a task signals while a host's write the rule refuses runs is announced by that commit.
+#[test]
+fn a_signal_taken_during_a_refused_write_is_announced() {
+    let mut device = serving(Midway::new);
+    cell::<Withheld>().lock().unwrap().replace(Withheld(7));
+    let refused = device.ask("feed.total", &8u32.to_le_bytes());
+    let (error, heard) = (refused.error(), refused.announced());
+    assert_eq!(error, RpcError::Range);
+    assert_eq!(
+        read(&mut device, "follow.level"),
+        7u32.to_le_bytes(),
+        "{heard:?}"
+    );
+    assert!(heard.contains(&announced("follow.level", 7)), "{heard:?}");
+    assert_eq!(read(&mut device, "follow.level"), 7u32.to_le_bytes());
+}

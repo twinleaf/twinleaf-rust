@@ -10,7 +10,7 @@ use proptest::strategy::ValueTree;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use twinleaf_proto::rpc::RpcError;
 
-use super::{cell, taken, Draw, Drawn, Pool, Pooled, KEPT};
+use super::{cell, taken, Draw, Drawn, Latest, Pool, Pooled, KEPT};
 use crate::declare::Planned;
 use crate::device::tests::{harnessed, identity, opened, table, Harness, Heard, BOOT, PASSWORD};
 use crate::device::{Entry, Group, Reason, Refusal};
@@ -97,6 +97,37 @@ crate::plan! {
     }
 }
 
+/// What [`Supply`] shares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Supplied {
+    /// The whole.
+    total: u32,
+}
+
+crate::plan! {
+    cell Latest;
+    /// A supply, shared with the group that refuses a demand past it.
+    pub struct Supply as "supply" refuse {
+        /// The whole.
+        request total: u32 = 10, 1..=100;
+        /// The total, as the demand reads it.
+        share supplied: Supplied (total);
+    }
+}
+
+crate::plan! {
+    cell Latest;
+    /// A demand, refused past what [`Supply`] shares.
+    pub struct Demand as "demand" refuse {
+        const supplied = Supply::supplied;
+        /// The part.
+        request part: u32 = 4, 0..=100;
+        room (part; supplied) = supplied.total.checked_sub(part).ok_or("the part exceeds the supply")?;
+        /// What the part leaves.
+        view left as "room": u32 (room) = room;
+    }
+}
+
 crate::settings! {
     /// The bench's groups in the order their shares flow.
     pub struct Forward {
@@ -108,12 +139,20 @@ crate::settings! {
         guarded: Guarded = Guarded::new(),
         /// The refusing part.
         nudged: Nudged = Nudged::new(),
+        /// The supply.
+        supply: Supply = Supply::new(),
+        /// The demand refused past it.
+        demand: Demand = Demand::new(),
     }
 }
 
 crate::settings! {
     /// The bench's groups against the order their shares flow.
     pub struct Backward {
+        /// The demand refused past the supply.
+        demand: Demand = Demand::new(),
+        /// The supply.
+        supply: Supply = Supply::new(),
         /// The refusing part.
         nudged: Nudged = Nudged::new(),
         /// The guarded part, which reads what the draw leaves.
@@ -132,6 +171,9 @@ trait Table: Group + Default + 'static {
 
     /// Its groups.
     fn parts(&self) -> (&Guarded, &Nudged, &Pool, &Draw);
+
+    /// The demand.
+    fn demand(&self) -> &Demand;
 }
 
 impl Table for Forward {
@@ -140,6 +182,10 @@ impl Table for Forward {
     fn parts(&self) -> (&Guarded, &Nudged, &Pool, &Draw) {
         (&self.guarded, &self.nudged, &self.pool, &self.draw)
     }
+
+    fn demand(&self) -> &Demand {
+        &self.demand
+    }
 }
 
 impl Table for Backward {
@@ -147,6 +193,10 @@ impl Table for Backward {
 
     fn parts(&self) -> (&Guarded, &Nudged, &Pool, &Draw) {
         (&self.guarded, &self.nudged, &self.pool, &self.draw)
+    }
+
+    fn demand(&self) -> &Demand {
+        &self.demand
     }
 }
 
@@ -162,6 +212,8 @@ enum Name {
     NudgedPart,
     Pool,
     Draw,
+    Supply,
+    Demand,
 }
 
 impl Name {
@@ -177,6 +229,8 @@ impl Name {
             Self::NudgedPart => "nudged.part",
             Self::Pool => "pool.total",
             Self::Draw => "draw.part",
+            Self::Supply => "supply.total",
+            Self::Demand => "demand.part",
         }
     }
 
@@ -185,9 +239,14 @@ impl Name {
         match self {
             Self::Lock => vec![value as u8],
             Self::NudgedTotal | Self::NudgedPart => (value as u16).to_le_bytes().to_vec(),
-            Self::Total | Self::Part | Self::Margin | Self::Half | Self::Pool | Self::Draw => {
-                value.to_le_bytes().to_vec()
-            }
+            Self::Total
+            | Self::Part
+            | Self::Margin
+            | Self::Half
+            | Self::Pool
+            | Self::Draw
+            | Self::Supply
+            | Self::Demand => value.to_le_bytes().to_vec(),
         }
     }
 }
@@ -281,6 +340,23 @@ impl Drawing {
     }
 }
 
+/// The supply and the demand refused past it: a copy, as the demand's plan reads the supply
+/// through its share.
+#[derive(Debug, Clone)]
+struct Chaining {
+    supply: u32,
+    demand: u32,
+}
+
+impl Default for Chaining {
+    fn default() -> Self {
+        Self {
+            supply: Supply::new().requests().total,
+            demand: Demand::new().requests().part,
+        }
+    }
+}
+
 /// Whether the session is unlocked, and whether a privileged value moved while it was locked.
 #[derive(Debug, Clone, Default)]
 struct Session {
@@ -313,6 +389,8 @@ enum Target {
     OwnedWrite,
     /// A view that is no number.
     NoNumber,
+    /// A write of a share a refusing group reads, which its rule breaks.
+    RefusedShare,
 }
 
 /// A bench as the steps leave it: each group's requests, the session, and the targets reached.
@@ -320,6 +398,7 @@ enum Target {
 struct Bench {
     guarding: Guarding,
     drawing: Drawing,
+    chain: Chaining,
     refusing: Refusing,
     session: Session,
     reached: Vec<Target>,
@@ -330,6 +409,7 @@ impl Default for Bench {
         Self {
             guarding: Guarded::new().requests(),
             drawing: Drawing::default(),
+            chain: Chaining::default(),
             refusing: Nudged::new().requests(),
             session: Session::default(),
             reached: Vec::new(),
@@ -400,6 +480,8 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
                 Name::NudgedPart,
                 Name::Pool,
                 Name::Draw,
+                Name::Supply,
+                Name::Demand,
             ][..],
         );
         prop_oneof![
@@ -410,7 +492,7 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
             near(session.unlocked, 3) => (0..2u32).prop_map(|value| Step::Write(Name::Lock, value)),
             near(session.unlocked && refusing.part == 0, 4) => Just(Step::Write(Name::NudgedTotal, 0)),
             near(session.unlocked, 2) => Just(Step::Write(Name::NudgedPart, 0)),
-            3 => (0..12u32).prop_map(|value| Step::Signal(Task::Margin, value)),
+            near(!held, 4) => (0..12u32).prop_map(|value| Step::Signal(Task::Margin, value)),
             3 => (0..14u32).prop_map(|value| Step::Signal(Task::Part, value)),
             near(session.unlocked && moved, 4) => Just(Step::Reset(Reset::Margin)),
             near(guarding.lock || guarding.total != defaults.total, 3) => Just(Step::Reset(Reset::Total)),
@@ -418,6 +500,7 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
             near(!session.unlocked, 3 + 6 * u32::from(session.moved)) => Just(Step::Unlock),
             near(session.unlocked && moved, 4) => Just(Step::Lock),
             2 => read.prop_map(Step::Read),
+            3 => (0..6u32).prop_map(|value| Step::Write(Name::Supply, value)),
         ]
         .boxed()
     }
@@ -484,6 +567,18 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
                 false => bench.reach(Target::PastRange, true),
             },
             Step::Write(Name::Draw, value) => bench.drawing.part = value,
+            Step::Write(Name::Supply, value) => {
+                match ((1..=100).contains(&value), bench.chain.demand <= value) {
+                    (true, true) => bench.chain.supply = value,
+                    (true, false) => bench.reach(Target::RefusedShare, true),
+                    (false, true) | (false, false) => bench.reach(Target::PastRange, true),
+                }
+            }
+            Step::Write(Name::Demand, value) => match (value <= 100, value <= bench.chain.supply) {
+                (true, true) => bench.chain.demand = value,
+                (true, false) => bench.reach(Target::RefusedWrite, true),
+                (false, true) | (false, false) => bench.reach(Target::PastRange, true),
+            },
             Step::Read(_) => {}
             Step::Signal(Task::Margin, value) => {
                 if value <= 8 {
@@ -781,23 +876,38 @@ impl<B: Table> World<B> {
             .range
             .is_some_and(|range| !range.holds_int(number));
         let range = past.then(|| Refusal::from(RpcError::Range));
-        let mut requests = self.device.device.settings().parts().1.requests();
-        match name {
-            Name::NudgedTotal => requests.total = value as u16,
-            Name::NudgedPart => requests.part = value as u16,
+        let settings = self.device.device.settings();
+        let (mut nudged, mut demand) =
+            (settings.parts().1.requests(), settings.demand().requests());
+        let rule = match name {
+            Name::NudgedTotal => {
+                nudged.total = value as u16;
+                Nudged::plan(&nudged).err()
+            }
+            Name::NudgedPart => {
+                nudged.part = value as u16;
+                Nudged::plan(&nudged).err()
+            }
+            Name::Supply => {
+                let shared = Supply::supplied.get();
+                (Supply::supplied.keep)(Supplied { total: value });
+                let refused = Demand::plan(&demand).err();
+                (Supply::supplied.keep)(shared);
+                refused
+            }
+            Name::Demand => {
+                demand.part = value;
+                Demand::plan(&demand).err()
+            }
             Name::Lock
             | Name::Total
             | Name::Part
             | Name::Margin
             | Name::Half
             | Name::Pool
-            | Name::Draw => return (request.name, staged, range),
-        }
-        (
-            request.name,
-            staged,
-            range.or(Nudged::plan(&requests).err()),
-        )
+            | Name::Draw => None,
+        };
+        (request.name, staged, range.or(rule))
     }
 
     /// What the laws promise of a write of `value` to `name` from `before`, answered with
@@ -1080,6 +1190,7 @@ fn every_target_is_reached() {
         Target::UnlockAfterMove,
         Target::OwnedWrite,
         Target::NoNumber,
+        Target::RefusedShare,
     ];
     let reached = [
         reached::<Forward>(&every),

@@ -1136,10 +1136,7 @@ macro_rules! plan {
                 }
 
                 fn $fails(&self) -> Result<(), $crate::device::Refusal> {
-                    Self::plan(&Self::held(self.requests())).map(|Plan { $($output,)* .. }| {
-                        $crate::plan!(@bind self $bound);
-                        $($crate::plan!(@share $kind $target, $output);)*
-                    })
+                    Self::plan(&Self::held(self.requests())).map(drop)
                 }
             }
 
