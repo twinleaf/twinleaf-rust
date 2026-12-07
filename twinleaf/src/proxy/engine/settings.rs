@@ -28,7 +28,12 @@ pub(crate) enum DeviceEvent {
     /// A setting the device announced. An `rpc.hash` announcement arrives
     /// here as well as in [`NewHash`](Self::NewHash), and one whose name is
     /// not UTF-8 never arrives.
-    Setting(SettingChange),
+    Setting {
+        /// The change it announced.
+        change: SettingChange,
+        /// Whether it ends its commit, as each does of a device that does not mark where one ends.
+        ends: bool,
+    },
 }
 
 /// The counter a device raises on every setting announcement, numbering each.
@@ -52,12 +57,13 @@ pub(crate) enum CacheAction {
 ///
 /// It holds every readable, announced entry that is neither a capture nor
 /// privileged, as the registry describes them, read in one snapshot and kept
-/// by the numbered announcements after it. An announcement numbered at or
-/// before the last one applied is already held and changes nothing. One
-/// numbered past the next, or a heartbeat ahead of the last one applied,
-/// drops every value until the next snapshot. While it waits for a snapshot,
-/// every numbered announcement and every heartbeat that carries the count
-/// asks for one. A
+/// by the numbered announcements after it, each commit's applied together
+/// at the one that ends it. An announcement numbered at or before the last
+/// one heard is already held and changes nothing. One numbered past the
+/// next, or a heartbeat ahead of the last one applied, drops every value
+/// and the commit heard so far until the next snapshot. While it waits for
+/// a snapshot, every numbered announcement and every heartbeat that carries
+/// the count asks for one. A
 /// value it holds is at most one heartbeat old. A device without
 /// `settings.version`, or one that does not number its announcements, is
 /// never cached.
@@ -66,6 +72,9 @@ pub(crate) struct SettingsCache {
     cached: BTreeSet<String>,
     values: BTreeMap<String, Vec<u8>>,
     applied: Option<u32>,
+    /// The announcements heard since the last one applied, each of an entry held with its value,
+    /// which the one that ends their commit applies.
+    commit: Vec<Option<(String, Vec<u8>)>>,
 }
 
 impl SettingsCache {
@@ -89,6 +98,7 @@ impl SettingsCache {
             cached,
             values: BTreeMap::new(),
             applied: None,
+            commit: Vec::new(),
         }
     }
 
@@ -114,25 +124,32 @@ impl SettingsCache {
                     None => CacheAction::Snapshot,
                 }
             }
-            DeviceEvent::Setting(SettingChange { seq: None, .. }) => {
+            DeviceEvent::Setting {
+                change: SettingChange { seq: None, .. },
+                ..
+            } => {
                 self.forget();
                 CacheAction::Keep
             }
-            DeviceEvent::Setting(SettingChange {
-                name,
-                seq: Some(seq),
-                reply,
-                ..
-            }) => match self.applied {
+            DeviceEvent::Setting {
+                change: change @ SettingChange { seq: Some(seq), .. },
+                ends,
+            } => match self
+                .applied
+                .map(|at| at.wrapping_add(self.commit.len() as u32))
+            {
                 None => CacheAction::Snapshot,
-                Some(applied) if *seq == applied.wrapping_add(1) => {
-                    if self.cached.contains(name) {
-                        self.values.insert(name.clone(), reply.clone());
+                Some(heard) if *seq == heard.wrapping_add(1) => {
+                    let held = (change.name.clone(), change.reply.clone());
+                    self.commit
+                        .push(self.cached.contains(&change.name).then_some(held));
+                    if *ends {
+                        self.values.extend(self.commit.drain(..).flatten());
+                        self.applied = Some(*seq);
                     }
-                    self.applied = Some(*seq);
                     CacheAction::Keep
                 }
-                Some(applied) if ahead(*seq, applied) => self.drop_values(),
+                Some(heard) if ahead(*seq, heard) => self.drop_values(),
                 Some(_) => CacheAction::Keep,
             },
             DeviceEvent::Heartbeat {
@@ -206,6 +223,7 @@ impl SettingsCache {
     /// Drops every value until the next snapshot.
     fn drop_values(&mut self) -> CacheAction {
         self.values.clear();
+        self.commit.clear();
         self.applied = None;
         CacheAction::Snapshot
     }
@@ -213,8 +231,7 @@ impl SettingsCache {
     /// Stops caching for good, as the device cannot be kept exact.
     fn forget(&mut self) {
         self.cached.clear();
-        self.values.clear();
-        self.applied = None;
+        self.drop_values();
     }
 }
 
@@ -292,7 +309,8 @@ mod tests {
     }
 
     fn setting(name: &str, seq: Option<u32>, reply: u8) -> DeviceEvent {
-        DeviceEvent::Setting(SettingChange::new(name.to_string(), seq, vec![reply], None))
+        let change = SettingChange::new(name.to_string(), seq, vec![reply], None);
+        DeviceEvent::Setting { change, ends: true }
     }
 
     fn heartbeat(session: SessionId, settings: Option<u32>) -> DeviceEvent {

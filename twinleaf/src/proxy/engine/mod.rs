@@ -521,13 +521,19 @@ impl Engine {
                     self.tell(route, DeviceEvent::NewHash(Some(hash)));
                 }
                 if let Some(name) = setting.name_str() {
-                    let change = lock(&self.store).record_change(
-                        route,
-                        name.to_string(),
-                        setting.seq,
-                        setting.reply.to_vec(),
-                    );
-                    self.tell(route, DeviceEvent::Setting(change));
+                    let mut store = lock(&self.store);
+                    let (seq, reply) = (setting.seq, setting.reply.to_vec());
+                    let change = store.record_change(route, name.to_string(), seq, reply);
+                    let alone = match store.value(route, METADATA) {
+                        Some(MetadataState::Ready(snapshot)) => {
+                            !snapshot.device().declares_protocol()
+                        }
+                        Some(MetadataState::Unsupported) => true,
+                        Some(MetadataState::Pending) | None => false,
+                    };
+                    drop(store);
+                    let ends = setting.ends || alone;
+                    self.tell(route, DeviceEvent::Setting { change, ends });
                 }
             }
             packet::Payload::Samples(_) => return,
@@ -667,7 +673,8 @@ impl Engine {
 
 /// Returns each route the engine asks for metadata, given when each device
 /// was `heard` and the `demand` of the store's receivers. That is each
-/// device heard whose metadata a receiver follows. [`Engine::discover`]
+/// device heard that a receiver follows, whose settings wait on its device
+/// record to tell where a commit ends. [`Engine::discover`]
 /// asks these routes and [`Engine::next_wake`] wakes for their retries
 /// alone. A route that is not asked, as its device was lost or no receiver
 /// follows it, keeps its backoff, and sets no wake until it is asked again.
@@ -675,12 +682,7 @@ fn asked<'a>(
     heard: &'a BTreeMap<DeviceRoute, Instant>,
     demand: &'a BTreeSet<Watch>,
 ) -> impl Iterator<Item = DeviceRoute> + 'a {
-    let followed = |route: &DeviceRoute| {
-        demand.contains(&Watch {
-            route: *route,
-            table: false,
-        })
-    };
+    let followed = |route: &DeviceRoute| demand.iter().any(|watch| watch.route == *route);
     heard.keys().copied().filter(followed)
 }
 

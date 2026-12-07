@@ -1213,6 +1213,95 @@ fn the_table_and_settings_load_once_and_follow_announcements() {
     assert_eq!(answering.join().expect("the device answers"), 2);
 }
 
+/// The engine of a device whose record declares `protocol`, its settings read once and followed.
+fn described_settings(protocol: u8) -> (TestProxy, Receiver<Arc<Settings>>) {
+    let (store, proxy) = engine();
+    let root = DeviceRoute::root();
+    let described = metadata(&store, root);
+    for record in crate::data::fixtures::metadata_records(1) {
+        let record = match record {
+            wire::Metadata::Device(device) => {
+                wire::Metadata::Device(wire::Device { protocol, ..device })
+            }
+            wire::Metadata::Stream(_) | wire::Metadata::Segment(_) | wire::Metadata::Column(_) => {
+                record
+            }
+        };
+        proxy.send(broadcast(record, root));
+    }
+    while !matches!(
+        described.recv_timeout(Duration::from_secs(5)),
+        Ok(MetadataState::Ready(_))
+    ) {}
+    answer_table(&proxy);
+    let settings = follow(&store, root, SETTINGS);
+    let first = settings
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the settings are read");
+    assert_eq!(first.version(), Some(5));
+    (proxy, settings)
+}
+
+/// An announcement numbered `seq` that sets `name` to `value`, the last of its commit if it `ends`.
+fn commit_part(name: &str, seq: u32, value: u8, ends: bool) -> Packet {
+    let mut raw = [0u8; 64];
+    let setting = crate::proto::settings::Setting {
+        name: name.as_bytes(),
+        seq: Some(seq),
+        reply: &[value],
+        ends,
+    };
+    let len = setting.write(&mut raw).expect("the announcement fits");
+    Packet::from_slice_prefix(&raw[..len])
+        .expect("a valid packet")
+        .0
+}
+
+/// A device that marks where its commits end has its settings move once, at a commit's end, and
+/// a commit its link cuts short is never shown.
+#[test]
+fn settings_move_by_whole_commits_and_never_by_one_cut_short() {
+    let (proxy, settings) = described_settings(1);
+    let quiet = Duration::from_millis(300);
+    proxy.send(commit_part("test.amplitude", 6, 2, false));
+    assert!(
+        settings.recv_timeout(quiet).is_err(),
+        "half a commit was shown"
+    );
+    proxy.send(commit_part("test.other", 7, 9, true));
+    let whole = settings
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the commit is shown");
+    assert_eq!(
+        (whole.version(), whole.get("test.amplitude")),
+        (Some(7), Some(&[2u8][..]))
+    );
+
+    proxy.send(commit_part("test.amplitude", 8, 3, false));
+    proxy.send(Packet::link(LinkStatus::SensorDisconnected));
+    proxy.send(Packet::link(LinkStatus::SensorReconnected));
+    proxy.send(Packet::heartbeat(DeviceRoute::root()));
+    let reread = std::iter::from_fn(|| settings.recv_timeout(Duration::from_secs(5)).ok())
+        .inspect(|read| assert_ne!(read.get("test.amplitude"), Some(&[3u8][..]), "a cut commit"))
+        .find(|read| read.version() == Some(5));
+    assert!(reread.is_some(), "the settings are read again");
+}
+
+/// A device whose record declares no revision, as C firmware's does, has its settings move at each
+/// announcement.
+#[test]
+fn settings_move_at_each_announcement_of_a_device_that_marks_no_commit() {
+    let (proxy, settings) = described_settings(0);
+    proxy.send(commit_part("test.amplitude", 6, 2, false));
+    let moved = settings
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the announcement is shown");
+    assert_eq!(
+        (moved.version(), moved.get("test.amplitude")),
+        (Some(6), Some(&[2u8][..]))
+    );
+}
+
 /// A worker keeps its device's table while a receiver follows it and
 /// for the linger after, so a receiver that follows again soon finds it
 /// at once. Then the worker stops and the table is dropped, so a device

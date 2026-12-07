@@ -51,9 +51,12 @@
 //! of the session it read its registry in, or nothing, or unknown once the
 //! cache was handed what another session announced, which no cache can tell
 //! apart. A snapshot sets the claim from the counts it read. An announcement
-//! of the cache's session one past the claim moves it there, one at or
-//! behind it leaves it, and one further on drops it to nothing. A heartbeat
-//! ahead of the claim drops it too. A heartbeat of another session, or an
+//! of the cache's session one past the last it heard joins the commit after
+//! the claim, and moves the claim to it if it ends that commit. One at or
+//! behind the last it heard leaves the claim, and one further on drops it to
+//! nothing. A heartbeat ahead of the claim drops it too. A commit ends at an
+//! announcement with `ENDS`, and at every announcement of firmware that
+//! marks none, as the engine reads the device's record. A heartbeat of another session, or an
 //! event that shows legacy firmware, drops it until the host reads the
 //! registry again.
 //!
@@ -82,7 +85,8 @@
 //! 3. The claim, model based. After every event and snapshot, a cache whose
 //!    claim the model knows claims exactly the count at the model's position,
 //!    or claims no count and holds nothing. Each [`SettingsCache::observe`]
-//!    returns [`CacheAction::Keep`] while the claim stays or moves on,
+//!    returns [`CacheAction::Keep`] while the claim stays, waits on its
+//!    commit or moves on,
 //!    [`CacheAction::Snapshot`] when an announcement past a gap or a
 //!    heartbeat ahead drops it, [`CacheAction::Snapshot`] again for every
 //!    numbered announcement and every heartbeat of its session with the count
@@ -158,6 +162,11 @@
 //!    logged, and the cache asks for another at the next heartbeat". Rules
 //!    out a snapshot that keeps what it read before the error, or claims the
 //!    count it read first.
+//! 9. Whole commits, invariant. A cache whose claim the model knows claims a
+//!    position at which a commit ended, so under law 4 it holds no part of
+//!    one, whatever the links lose. Source, the doc of [`SettingsCache`],
+//!    "each commit's applied together at the one that ends it". Rules out a
+//!    cache that applies each announcement as it comes.
 //!
 //! # Generator obligations
 //!
@@ -165,7 +174,8 @@
 //! their counts and no op has a precondition, so a shrunk case stays valid.
 //! Each case draws how its links lose, duplicate, delay, reorder and hold
 //! back packets past the timeout, whether heartbeats fall freely among the
-//! other packets, and its firmware, legacy or wrapping or neither. Each op
+//! other packets, and its firmware, legacy or wrapping or neither, marking
+//! where its commits end or not. Each op
 //! carries its own seed, which every random choice draws from until the
 //! next op. Shrinking away one op keeps the seeds of the others, though the
 //! ops after it move earlier, as each op's time counts from the one before.
@@ -181,8 +191,8 @@
 //! fixed seed, so its floors are met or missed the same way every time. A
 //! run of at least [`FLOOR_CASES`] cases fails when a class falls short of
 //! its floor, which covers the reloads, the wraps, the replies that come
-//! after their call timed out, the snapshots that fail at one, and the own
-//! writes of law 7. It fails too when the checks that skip laws 3 and 4 for
+//! after their call timed out, the snapshots that fail at one, the own
+//! writes of law 7, and the commits held whole, cut short and unmarked. It fails too when the checks that skip laws 3 and 4 for
 //! an unknown claim number more than one in ten of the checks of law 4.
 //!
 //! # Exclusions
@@ -518,6 +528,8 @@ struct Firmware {
     numbered: bool,
     /// Whether each session's sequence starts a few short of wrapping.
     wrap: bool,
+    /// Whether it marks the last announcement of each commit.
+    ends: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -561,6 +573,12 @@ enum Class {
     Wrap,
     /// A cache dropped by an announcement past a gap.
     Gap,
+    /// An announcement a cache held for the one that ends its commit.
+    Held,
+    /// A commit a cache heard in part and dropped, at a gap, a heartbeat ahead or a reconnect.
+    Cut,
+    /// An announcement of firmware that marks no commit's end, applied alone.
+    Unmarked,
     /// A cache dropped by a heartbeat ahead of it.
     Behind,
     /// A cache dropped by a heartbeat of another session.
@@ -589,7 +607,7 @@ enum Class {
 }
 
 impl Class {
-    const ALL: [Class; 25] = [
+    const ALL: [Class; 28] = [
         Class::Dropped,
         Class::Late,
         Class::LateReply,
@@ -603,6 +621,9 @@ impl Class {
         Class::Reload,
         Class::Wrap,
         Class::Gap,
+        Class::Held,
+        Class::Cut,
+        Class::Unmarked,
         Class::Behind,
         Class::Foreign,
         Class::Unknown,
@@ -635,6 +656,9 @@ impl Class {
             Class::Reload => 3_000,
             Class::Wrap => 140,
             Class::Gap => 270,
+            Class::Held => 160,
+            Class::Cut => 9,
+            Class::Unmarked => 720,
             Class::Behind => 80,
             Class::Foreign => 90,
             Class::Unknown => 0,
@@ -741,6 +765,8 @@ struct Oracle {
     known: usize,
     /// The values at each position from `known` on.
     states: Vec<BTreeMap<String, Vec<u8>>>,
+    /// Whether a commit ends at each position from `known` on, as a host reads where one ends.
+    ended: Vec<bool>,
 }
 
 impl Oracle {
@@ -765,6 +791,11 @@ impl Oracle {
         &self.states[position - self.known]
     }
 
+    /// Whether a commit ends at `position`, which no law asks for before `known`.
+    fn ended(&self, position: usize) -> bool {
+        self.ended[position - self.known]
+    }
+
     /// The values at each position from `from` to `to`.
     fn window(&self, from: usize, to: usize) -> &[BTreeMap<String, Vec<u8>>] {
         &self.states[from - self.known..=to - self.known]
@@ -782,8 +813,9 @@ struct Stamp {
 /// What law 3 says a cache claims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Claim {
-    /// The count at this position of the session its registry was read in.
-    At(usize),
+    /// The count at this position of the session its registry was read in,
+    /// with this many announcements heard after it of a commit not yet ended.
+    At(usize, usize),
     /// No count and no value.
     Nothing,
     /// Whatever the cache could not tell from another session's announcement.
@@ -1211,6 +1243,7 @@ impl<'c> World<'c> {
             PacketType::SETTING => Announcement::parse(view.payload).and_then(|setting| {
                 Announcement {
                     seq: setting.seq.filter(|_| firmware.numbered).map(offset),
+                    ends: setting.ends && firmware.ends,
                     ..setting
                 }
                 .write(&mut buf)
@@ -1263,6 +1296,7 @@ impl<'c> World<'c> {
                 next.insert(name.clone(), setting.reply.to_vec());
             }
             oracle.states.push(next);
+            oracle.ended.push(setting.ends || !self.case.firmware.ends);
             self.note(format!(
                 "device announces #{expected} {name} = {:?}",
                 setting.reply
@@ -1347,6 +1381,7 @@ impl<'c> World<'c> {
                 first,
                 known,
                 states: vec![values],
+                ended: vec![true],
             },
         );
         self.off = false;
@@ -1494,12 +1529,15 @@ impl<'c> World<'c> {
                 settings: beat.settings(),
             },
             Payload::Setting(setting) => match setting.name_str() {
-                Some(name) => DeviceEvent::Setting(SettingChange::new(
-                    name.to_string(),
-                    setting.seq,
-                    setting.reply.to_vec(),
-                    None,
-                )),
+                Some(name) => DeviceEvent::Setting {
+                    change: SettingChange::new(
+                        name.to_string(),
+                        setting.seq,
+                        setting.reply.to_vec(),
+                        None,
+                    ),
+                    ends: setting.ends || !self.case.firmware.ends,
+                },
                 None => return,
             },
             _ => return,
@@ -1664,6 +1702,9 @@ impl<'c> World<'c> {
                 self.stats.bump(Class::Foreign);
             }
             if foreign || matches!(event, DeviceEvent::NewHash(_)) {
+                if matches!(self.clients[c].claim, Claim::At(_, 1..)) {
+                    self.stats.bump(Class::Cut);
+                }
                 let client = &mut self.clients[c];
                 client.cache = None;
                 client.claim = Claim::Nothing;
@@ -1718,34 +1759,46 @@ impl<'c> World<'c> {
                     return Ok(expected(Claim::Nothing, keep, None));
                 };
                 match client.claim {
-                    Claim::At(p) if position(*count)? > p => expected(
+                    Claim::At(p, heard) if position(*count)? > p => expected(
                         Claim::Nothing,
                         Some(CacheAction::Snapshot),
-                        Some(Class::Behind),
+                        Some(if heard > 0 { Class::Cut } else { Class::Behind }),
                     ),
-                    Claim::At(p) => expected(Claim::At(p), keep, None),
+                    Claim::At(p, heard) => expected(Claim::At(p, heard), keep, None),
                     Claim::Nothing if live => {
                         expected(Claim::Nothing, Some(CacheAction::Snapshot), None)
                     }
                     claim => expected(claim, None, None),
                 }
             }
-            DeviceEvent::Setting(SettingChange { seq: None, .. }) => {
-                expected(Claim::Nothing, keep, None)
-            }
-            DeviceEvent::Setting(SettingChange {
-                seq: Some(count), ..
-            }) => match client.claim {
-                Claim::At(p) if client.session == Some(stamp.session) => match position(*count)? {
-                    q if q <= p => expected(Claim::At(p), keep, None),
-                    q if q == p + 1 => expected(Claim::At(q), keep, None),
-                    _ => expected(
-                        Claim::Nothing,
-                        Some(CacheAction::Snapshot),
-                        Some(Class::Gap),
-                    ),
+            DeviceEvent::Setting {
+                change: SettingChange { seq: None, .. },
+                ..
+            } => expected(Claim::Nothing, keep, None),
+            DeviceEvent::Setting {
+                change: SettingChange {
+                    seq: Some(count), ..
                 },
-                Claim::At(_) | Claim::Unknown => {
+                ends,
+            } => match client.claim {
+                Claim::At(p, heard) if client.session == Some(stamp.session) => {
+                    match position(*count)? {
+                        q if q <= p + heard => expected(Claim::At(p, heard), keep, None),
+                        q if q == p + heard + 1 && *ends => {
+                            let unmarked = !self.case.firmware.ends;
+                            expected(Claim::At(q, 0), keep, unmarked.then_some(Class::Unmarked))
+                        }
+                        q if q == p + heard + 1 => {
+                            expected(Claim::At(p, heard + 1), keep, Some(Class::Held))
+                        }
+                        _ => expected(
+                            Claim::Nothing,
+                            Some(CacheAction::Snapshot),
+                            Some(if heard > 0 { Class::Cut } else { Class::Gap }),
+                        ),
+                    }
+                }
+                Claim::At(..) | Claim::Unknown => {
                     expected(Claim::Unknown, None, Some(Class::Unknown))
                 }
                 Claim::Nothing if live => {
@@ -1778,11 +1831,17 @@ impl<'c> World<'c> {
                 session_id: Some(_),
                 settings,
             } => client.legacy |= settings.is_none(),
-            DeviceEvent::Setting(SettingChange { seq: None, .. }) => client.legacy = true,
+            DeviceEvent::Setting {
+                change: SettingChange { seq: None, .. },
+                ..
+            } => client.legacy = true,
             DeviceEvent::Heartbeat {
                 session_id: None, ..
             }
-            | DeviceEvent::Setting(SettingChange { seq: Some(_), .. })
+            | DeviceEvent::Setting {
+                change: SettingChange { seq: Some(_), .. },
+                ..
+            }
             | DeviceEvent::NewHash(_) => {}
         }
         let before = client.cache.as_ref().and_then(SettingsCache::version);
@@ -1807,7 +1866,10 @@ impl<'c> World<'c> {
                 "heartbeat {:x?} {settings:?}",
                 session_id.map(SessionId::value)
             ),
-            DeviceEvent::Setting(SettingChange { name, seq, .. }) => format!("{name} {seq:?}"),
+            DeviceEvent::Setting {
+                change: SettingChange { name, seq, .. },
+                ends,
+            } => format!("{name} {seq:?} ends {ends}"),
             DeviceEvent::NewHash(_) => "another event".to_string(),
         };
         self.note(format!(
@@ -2117,7 +2179,7 @@ impl<'c> World<'c> {
             .and_then(|session| self.oracle(session))
             .and_then(|oracle| oracle.position(before))
         {
-            Some(position) => Claim::At(position),
+            Some(position) => Claim::At(position, 0),
             None => {
                 self.fail(format!(
                     "law 2, host {c}'s snapshot claims #{before}, which its session never reached"
@@ -2159,7 +2221,7 @@ impl<'c> World<'c> {
                     "law 3, host {c} claims {claimed:?} with {held} values, where it holds nothing"
                 ));
             }
-            Claim::At(p) => p,
+            Claim::At(p, _) => p,
         };
         let oracle = client
             .session
@@ -2170,6 +2232,9 @@ impl<'c> World<'c> {
             return self.fail(format!(
                 "law 3, host {c} claims {claimed:?}, where it is at #{count}"
             ));
+        }
+        if !oracle.ended(p) {
+            return self.fail(format!("law 9, host {c} claims #{count}, inside a commit"));
         }
         let last = client
             .settled
@@ -2380,7 +2445,7 @@ impl<'c> World<'c> {
         }
         let ordered = self.case.faults.ordered();
         let class = match client.claim {
-            Claim::At(p) if p >= w => {
+            Claim::At(p, _) if p >= w => {
                 let last = client
                     .settled
                     .and_then(|settled| oracle.position(settled))
@@ -2402,14 +2467,14 @@ impl<'c> World<'c> {
                     }
                 }
             }
-            Claim::At(p) if ordered => {
+            Claim::At(p, _) if ordered => {
                 return self.fail(format!(
                     "law 7, host {c} wrote {name} at #{}, but its cache is at #{} on links that keep order",
                     oracle.count(w),
                     oracle.count(p)
                 ));
             }
-            Claim::At(_) => Class::OwnShort,
+            Claim::At(..) => Class::OwnShort,
             Claim::Nothing => Class::OwnNothing,
             Claim::Unknown => return,
         };
@@ -2417,7 +2482,7 @@ impl<'c> World<'c> {
         if class == Class::OwnHeld && !ordered {
             self.stats.bump(Class::OwnHeldFaulty);
         }
-        if ordered && matches!(client.claim, Claim::At(_)) {
+        if ordered && matches!(client.claim, Claim::At(..)) {
             self.stats.bump(Class::OwnOrdered);
         }
     }
@@ -2519,23 +2584,26 @@ fn faults() -> impl Strategy<Value = Faults> {
 
 fn firmware() -> impl Strategy<Value = Firmware> {
     prop_oneof![
-        8 => any::<bool>().prop_map(|wrap| Firmware {
+        8 => any::<(bool, bool)>().prop_map(|(wrap, ends)| Firmware {
             counter: true,
             beat_settings: true,
             numbered: true,
             wrap,
+            ends,
         }),
         1 => Just(Firmware {
             counter: false,
             beat_settings: false,
             numbered: false,
             wrap: false,
+            ends: false,
         }),
         1 => any::<(bool, bool, bool)>().prop_map(|(counter, beat_settings, numbered)| Firmware {
             counter,
             beat_settings,
             numbered,
             wrap: false,
+            ends: true,
         }),
     ]
 }
