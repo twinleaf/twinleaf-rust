@@ -3,7 +3,7 @@
 use crate::proto::rpc::{RpcMetaFlags, RpcValueType};
 use crate::proto::SessionId;
 use crate::session::rpc::{
-    CallError, Outcome, PendingReply, ReadPipeline, RpcRegistry, READ_WINDOW,
+    until_settled, CallError, Outcome, PendingReply, ReadPipeline, RpcRegistry, READ_WINDOW,
 };
 use crate::session::SettingChange;
 use crate::tio::rpc::RpcReply;
@@ -160,7 +160,7 @@ impl SettingsCache {
         &self.values
     }
 
-    /// Reads `settings.version`, every cached value, and `settings.version`
+    /// Reads `settings.version`, then every cached value and `settings.version`
     /// again through `submit`, until both reads agree. If they never do, the
     /// last read is kept at the first version, and the announcements between
     /// the two, still to be observed, bring it up to date. A value the device
@@ -169,45 +169,38 @@ impl SettingsCache {
     /// timeout of one read, or any other error, ends the snapshot.
     pub(crate) async fn snapshot_with(
         &mut self,
-        mut submit: impl FnMut(&str, &[u8]) -> PendingReply,
+        submit: impl Fn(&str, &[u8]) -> PendingReply,
     ) -> Result<(), CallError> {
         if self.cached.is_empty() {
             return Ok(());
         }
-        let mut attempt = 1;
-        loop {
-            let before = version(submit(SETTINGS_VERSION, &[]).await)?;
+        let (submit, cached) = (&submit, &self.cached);
+        let first = version(submit(SETTINGS_VERSION, &[]).await)?;
+        let (at, values, _) = until_settled(first, SNAPSHOT_ATTEMPTS, |_| async move {
             let mut values = BTreeMap::new();
-            {
-                let mut replies = ReadPipeline::new(
-                    &self.cached,
-                    |name: &&String| submit(name, &[]),
-                    READ_WINDOW,
-                );
-                for name in &self.cached {
-                    let Some(reply) = replies.next().await else {
-                        break;
-                    };
-                    match reply {
-                        Ok(value) => {
-                            values.insert(name.clone(), value);
-                        }
-                        Err(error) => match Outcome::of_reply(RpcValueType::Unit, Err(error)) {
-                            Outcome::Error(CallError::DeviceError(_)) => {}
-                            Outcome::Error(error) | Outcome::Unknown(error) => return Err(error),
-                            _ => unreachable!("a call that failed is an error or unknown"),
-                        },
+            let mut replies =
+                ReadPipeline::new(cached, |name: &&String| submit(name, &[]), READ_WINDOW);
+            for name in cached {
+                let Some(reply) = replies.next().await else {
+                    break;
+                };
+                match reply {
+                    Ok(value) => {
+                        values.insert(name.clone(), value);
                     }
+                    Err(error) => match Outcome::of_reply(RpcValueType::Unit, Err(error)) {
+                        Outcome::Error(CallError::DeviceError(_)) => {}
+                        Outcome::Error(error) | Outcome::Unknown(error) => return Err(error),
+                        _ => unreachable!("a call that failed is an error or unknown"),
+                    },
                 }
             }
-            let after = version(submit(SETTINGS_VERSION, &[]).await)?;
-            if after == before || attempt == SNAPSHOT_ATTEMPTS {
-                self.values = values;
-                self.applied = Some(before);
-                return Ok(());
-            }
-            attempt += 1;
-        }
+            Ok((values, version(submit(SETTINGS_VERSION, &[]).await)?))
+        })
+        .await?;
+        self.values = values;
+        self.applied = Some(at);
+        Ok(())
     }
 
     /// Drops every value until the next snapshot.
@@ -240,6 +233,7 @@ mod tests {
     use super::*;
     use crate::proto::rpc::RpcError;
     use crate::session::rpc::{poll_once, resolved, timed_out, RpcDescriptor, RpcErrorPayload};
+    use std::cell::{Cell, RefCell};
     use std::task::Poll;
 
     /// The metadata words of an announced read-write byte, an announced
@@ -277,16 +271,16 @@ mod tests {
         cache: &mut SettingsCache,
         replies: &[&[u8]],
     ) -> (Vec<String>, Result<(), CallError>) {
-        let mut asked = Vec::new();
-        let mut replies = replies.iter().map(|reply| reply.to_vec());
+        let asked = RefCell::new(Vec::new());
+        let replies = RefCell::new(replies.iter().map(|reply| reply.to_vec()));
         let taken = poll_once(std::pin::pin!(cache.snapshot_with(|name, _| {
-            asked.push(name.to_string());
-            resolved(replies.next())
+            asked.borrow_mut().push(name.to_string());
+            resolved(replies.borrow_mut().next())
         })));
         let Poll::Ready(taken) = taken else {
             panic!("the snapshot waits on replies already resolved");
         };
-        (asked, taken)
+        (asked.into_inner(), taken)
     }
 
     /// A cache snapshotted at `version` with both values at 1.
@@ -339,16 +333,19 @@ mod tests {
             error: RpcError::State,
             extra: Vec::new(),
         });
-        let mut replies = [
-            Ok(vec![4, 0, 0, 0]),
-            Ok(vec![7]),
-            Err(refused),
-            Ok(vec![4, 0, 0, 0]),
-        ]
-        .into_iter();
+        let replies = RefCell::new(
+            [
+                Ok(vec![4, 0, 0, 0]),
+                Ok(vec![7]),
+                Err(refused),
+                Ok(vec![4, 0, 0, 0]),
+            ]
+            .into_iter(),
+        );
         let taken = poll_once(std::pin::pin!(cache.snapshot_with(|_, _| {
             let (resolve, reply) = crate::chan::bounded(1);
-            resolve.send(replies.next().expect("four reads")).unwrap();
+            let next = replies.borrow_mut().next();
+            resolve.send(next.expect("four reads")).unwrap();
             PendingReply { reply }
         })));
 
@@ -363,14 +360,11 @@ mod tests {
     #[test]
     fn a_snapshot_in_which_one_read_times_out_once_holds_every_value() {
         let mut cache = SettingsCache::new(&registry(true));
-        let mut first_ask = true;
+        let first_ask = Cell::new(true);
         let taken = poll_once(std::pin::pin!(cache.snapshot_with(|name, _| {
             match name {
                 SETTINGS_VERSION => resolved(Some(vec![4, 0, 0, 0])),
-                "test.amplitude" if first_ask => {
-                    first_ask = false;
-                    timed_out()
-                }
+                "test.amplitude" if first_ask.replace(false) => timed_out(),
                 "test.amplitude" => resolved(Some(vec![7])),
                 "test.status" => resolved(Some(vec![2])),
                 _ => resolved(None),
@@ -396,29 +390,40 @@ mod tests {
                 &[1],
                 &[1],
                 &[2, 0, 0, 0],
-                &[2, 0, 0, 0],
                 &[2],
                 &[2],
                 &[2, 0, 0, 0],
             ],
         );
         assert!(taken.is_ok());
-        assert_eq!(asked.len(), 8);
+        assert_eq!(
+            asked.len(),
+            7,
+            "the count read after one try opens the next"
+        );
         assert_eq!(cache.get("test.amplitude"), Some(&[2][..]));
         assert_eq!(cache.version(), Some(2));
 
         let mut cache = SettingsCache::new(&registry(true));
-        let moving: Vec<[u8; 4]> = (0..2 * SNAPSHOT_ATTEMPTS as u32)
+        let counts: Vec<[u8; 4]> = (0..=SNAPSHOT_ATTEMPTS as u32)
             .map(u32::to_le_bytes)
             .collect();
-        let replies: Vec<&[u8]> = moving
-            .chunks(2)
-            .flat_map(|pair| [&pair[0][..], &[3], &[3], &pair[1][..]])
+        let replies: Vec<&[u8]> = [&counts[0][..]]
+            .into_iter()
+            .chain(
+                counts[1..]
+                    .iter()
+                    .flat_map(|count| [&[3], &[3], &count[..]]),
+            )
             .collect();
         assert!(snapshot(&mut cache, &replies).1.is_ok());
-        assert_eq!(cache.version(), Some(2 * SNAPSHOT_ATTEMPTS as u32 - 2));
+        assert_eq!(cache.version(), Some(SNAPSHOT_ATTEMPTS as u32 - 1));
         assert_eq!(
-            cache.observe(&setting("test.amplitude", Some(5), 9)),
+            cache.observe(&setting(
+                "test.amplitude",
+                Some(SNAPSHOT_ATTEMPTS as u32),
+                9
+            )),
             CacheAction::Keep
         );
         assert_eq!(cache.get("test.amplitude"), Some(&[9][..]));

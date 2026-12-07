@@ -66,11 +66,11 @@
 //!    `test.secret`.
 //! 2. Snapshot reads, postcondition. A snapshot that succeeds reads the
 //!    counter, then every cacheable entry, then the counter again. Between
-//!    the two reads of the counter it reads every cacheable entry, each
+//!    two reads of the counter it reads every cacheable entry, each
 //!    once, and again only when its read timed out, with at most three
-//!    reads of one entry. It reads them all again while the two counts
-//!    differ, giving up only after more than one try. It claims the first
-//!    count of its last pair. A cache that caches nothing reads nothing.
+//!    reads of one entry. It reads them all and the counter again while the
+//!    last two counts differ, giving up only after more than one try. It
+//!    claims the first count of its last pair. A cache that caches nothing reads nothing.
 //!    Source, the doc of [`SettingsCache::snapshot_with`], "until both reads
 //!    agree. If they never do, the last read is kept at the first version"
 //!    and "A read that times out is asked again", the doc of `ReadPipeline`,
@@ -855,26 +855,28 @@ struct Read {
 }
 
 /// The two counts of each try of a snapshot that read `reads`, in the order
-/// submitted, or `None` where the reads break law 2. Each try reads the
-/// counter, then every cacheable entry, then the counter. Between the two
-/// counter reads each cacheable entry is answered exactly once, after at most
-/// two reads of it that timed out, and nothing else is read.
+/// submitted, or `None` where the reads break law 2. The snapshot reads the
+/// counter, then each try reads every cacheable entry and the counter, its
+/// counts the one before it and its own. Between two counter reads each
+/// cacheable entry is answered exactly once, after at most two reads of it
+/// that timed out, and nothing else is read.
 fn snapshot_tries(reads: &[Read]) -> Option<Vec<(u32, u32)>> {
+    let (first, mut rest) = reads.split_first()?;
+    let mut count = (first.name == COUNTER && !first.timed_out)
+        .then_some(first.count)
+        .flatten()?;
     let mut pairs = Vec::new();
-    let mut rest = reads;
-    while let Some((first, tail)) = rest.split_first() {
-        let end = tail.iter().position(|read| read.name == COUNTER)?;
-        let (between, last) = (&tail[..end], &tail[end]);
-        rest = &tail[end + 1..];
+    while !rest.is_empty() {
+        let end = rest.iter().position(|read| read.name == COUNTER)?;
+        let (between, last) = (&rest[..end], &rest[end]);
+        rest = &rest[end + 1..];
         let mut asks: BTreeMap<&str, Vec<bool>> = BTreeMap::new();
         for read in between {
             asks.entry(read.name.as_str())
                 .or_default()
                 .push(read.timed_out);
         }
-        let whole = first.name == COUNTER
-            && !first.timed_out
-            && !last.timed_out
+        let whole = !last.timed_out
             && asks.keys().copied().eq(cacheable().iter().copied())
             && asks.values().all(|timed_out| {
                 let (answered, before) = timed_out.split_last().expect("a read at least");
@@ -883,7 +885,9 @@ fn snapshot_tries(reads: &[Read]) -> Option<Vec<(u32, u32)>> {
         if !whole {
             return None;
         }
-        pairs.push((first.count?, last.count?));
+        let after = last.count?;
+        pairs.push((count, after));
+        count = after;
     }
     (!pairs.is_empty()).then_some(pairs)
 }

@@ -3,7 +3,7 @@
 
 use super::cache;
 use super::error::CallError;
-use super::reply::{PendingReply, ReadPipeline, READ_WINDOW};
+use super::reply::{until_settled, PendingReply, ReadPipeline, READ_WINDOW};
 use crate::proto::description::{self as wire, Description, Kind, Marks, Range};
 use crate::proto::rpc::{RpcAccess, RpcError, RpcMeta, RpcMetaFlags, RpcValueType};
 use crate::proto::SessionId;
@@ -237,27 +237,23 @@ impl RpcRegistry {
     /// then is it cached. Otherwise the table is walked again under the new
     /// hash, up to [`WALK_ATTEMPTS`] times.
     pub(crate) async fn load_with(
-        mut submit: impl FnMut(&str, &[u8]) -> PendingReply,
+        submit: impl Fn(&str, &[u8]) -> PendingReply,
     ) -> Result<Self, RpcRegistryError> {
         let name_reply = submit("dev.name", &[]);
         let hash_reply = submit("rpc.hash", &[]);
         let session_reply = submit(SESSION, &[]);
         let dev_name: String = decode(name_reply.await?)?;
-        let mut hash: u32 = decode(hash_reply.await?)?;
+        let (dev_name, submit) = (&dev_name, &submit);
+        let hash: u32 = decode(hash_reply.await?)?;
         let session = optional(session_reply.await)?.map(SessionId::new);
-        for _ in 0..WALK_ATTEMPTS {
-            let path = cache::path(&dev_name, hash);
-            if let Some((entries, description)) = path.as_deref().and_then(cache::load) {
-                return Ok(Self::from_entries(
-                    entries,
-                    description,
-                    Some(hash),
-                    session,
-                ));
-            }
-            let total: u16 = decode(submit("rpc.listinfo", &[]).await?)?;
-            let mut entries = cache::Entries::with_capacity(total.into());
-            {
+        let (hash, (entries, description), held) =
+            until_settled(hash, WALK_ATTEMPTS, |before| async move {
+                let path = cache::path(dev_name, before);
+                if let Some(cached) = path.as_deref().and_then(cache::load) {
+                    return Ok((cached, before));
+                }
+                let total: u16 = decode(submit("rpc.listinfo", &[]).await?)?;
+                let mut entries = cache::Entries::with_capacity(total.into());
                 let mut replies = ReadPipeline::new(
                     0..total,
                     |index: &u16| submit("rpc.listinfo", &index.to_le_bytes()),
@@ -267,39 +263,39 @@ impl RpcRegistry {
                     let (meta, name) = decode::<(u16, String)>(reply?)?;
                     entries.push((name, meta));
                 }
-            }
-            let length: u32 = match entries.iter().any(|(name, _)| name == DESCRIPTION) {
-                true => decode(submit(DESCRIPTION, &[]).await?)?,
-                false => 0,
-            };
-            let mut left = (length as usize).min(DESCRIPTION_MAX);
-            let mut description = Vec::with_capacity(left);
-            while left > 0 {
-                let offset = [(description.len() as u32).to_le_bytes()];
-                let read = |offset: &&[u8; 4]| submit(DESCRIPTION, *offset);
-                let block = ReadPipeline::new(offset.iter(), read, 1).next().await;
-                let block = block.transpose()?.unwrap_or_default();
-                left = match block.len() {
-                    0 => 0,
-                    read => left.saturating_sub(read),
+                let length: u32 = match entries.iter().any(|(name, _)| name == DESCRIPTION) {
+                    true => decode(submit(DESCRIPTION, &[]).await?)?,
+                    false => 0,
                 };
-                description.extend(block);
-            }
-            let after: u32 = decode(submit("rpc.hash", &[]).await?)?;
-            if after == hash {
-                if let Some(path) = &path {
+                let mut left = (length as usize).min(DESCRIPTION_MAX);
+                let mut description = Vec::with_capacity(left);
+                while left > 0 {
+                    let offset = [(description.len() as u32).to_le_bytes()];
+                    let read = |offset: &&[u8; 4]| submit(DESCRIPTION, *offset);
+                    let block = ReadPipeline::new(offset.iter(), read, 1).next().await;
+                    let block = block.transpose()?.unwrap_or_default();
+                    left = match block.len() {
+                        0 => 0,
+                        read => left.saturating_sub(read),
+                    };
+                    description.extend(block);
+                }
+                let after: u32 = decode(submit("rpc.hash", &[]).await?)?;
+                if let Some(path) = path.as_deref().filter(|_| after == before) {
                     cache::store(path, &entries, &description);
                 }
-                return Ok(Self::from_entries(
-                    entries,
-                    description,
-                    Some(hash),
-                    session,
-                ));
-            }
-            hash = after;
+                Ok::<_, RpcRegistryError>(((entries, description), after))
+            })
+            .await?;
+        match held {
+            true => Ok(Self::from_entries(
+                entries,
+                description,
+                Some(hash),
+                session,
+            )),
+            false => Err(RpcRegistryError::TableChanged),
         }
-        Err(RpcRegistryError::TableChanged)
     }
 
     /// Creates a registry of `entries` in the order the device lists them and of its `description`
@@ -478,6 +474,7 @@ mod tests {
     use super::super::error::RpcErrorPayload;
     use super::super::reply::{poll_once, resolved, timed_out};
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::task::Poll;
 
     fn descriptor(name: &str) -> Vec<u8> {
@@ -491,16 +488,16 @@ mod tests {
     /// Loads a registry that answers `replies` in order, recording what was
     /// asked. Each call after the last reply fails.
     fn load_recording(replies: Vec<Vec<u8>>) -> (Asked, Result<RpcRegistry, RpcRegistryError>) {
-        let mut asked = Vec::new();
-        let mut replies = replies.into_iter();
+        let asked = RefCell::new(Vec::new());
+        let replies = RefCell::new(replies.into_iter());
         let loaded = poll_once(std::pin::pin!(RpcRegistry::load_with(|name, arg| {
-            asked.push((name.to_string(), arg.to_vec()));
-            resolved(replies.next())
+            asked.borrow_mut().push((name.to_string(), arg.to_vec()));
+            resolved(replies.borrow_mut().next())
         })));
         let Poll::Ready(loaded) = loaded else {
             panic!("the load waits on a reply it was given");
         };
-        (asked, loaded)
+        (asked.into_inner(), loaded)
     }
 
     /// Loads as [`load_recording`] does, for a walk that runs out of replies.
@@ -832,17 +829,14 @@ mod tests {
     #[test]
     fn a_walk_in_which_one_entry_times_out_once_loads_every_entry() {
         let hash = 0x0bad_f00du32;
-        let mut first_ask = true;
+        let first_ask = Cell::new(true);
         let loaded = poll_once(std::pin::pin!(RpcRegistry::load_with(|name, arg| {
             match (name, arg) {
                 ("dev.name", _) => resolved(Some(b"test-device".to_vec())),
                 ("rpc.hash", _) => resolved(Some(hash.to_le_bytes().to_vec())),
                 (SESSION, _) => resolved(Some(7u32.to_le_bytes().to_vec())),
                 ("rpc.listinfo", []) => resolved(Some(3u16.to_le_bytes().to_vec())),
-                ("rpc.listinfo", [1, 0]) if first_ask => {
-                    first_ask = false;
-                    timed_out()
-                }
+                ("rpc.listinfo", [1, 0]) if first_ask.replace(false) => timed_out(),
                 ("rpc.listinfo", [index, 0]) => {
                     let names = ["dev.name", "dev.uptime", "test.amplitude"];
                     resolved(Some(descriptor(names[usize::from(*index)])))

@@ -215,6 +215,26 @@ impl<I: Iterator, S: FnMut(&I::Item) -> PendingReply> ReadPipeline<I, S> {
     }
 }
 
+/// Takes `walk` from `count`, each walk from the count the one before ended at, until a walk ends at
+/// the count it began at or `attempts` walks ran. Returns the last walk's count, what it read and whether it held.
+pub(crate) async fn until_settled<C: PartialEq + Copy, T, E, F>(
+    mut count: C,
+    attempts: usize,
+    mut walk: impl FnMut(C) -> F,
+) -> Result<(C, T, bool), E>
+where
+    F: Future<Output = Result<(T, C), E>>,
+{
+    let mut walks = 1;
+    loop {
+        let (read, after) = walk(count).await?;
+        if after == count || walks == attempts {
+            return Ok((count, read, after == count));
+        }
+        (count, walks) = (after, walks + 1);
+    }
+}
+
 /// Polls `future` once with a waker that does nothing.
 /// A future over replies already resolved is ready at once.
 #[cfg(test)]
