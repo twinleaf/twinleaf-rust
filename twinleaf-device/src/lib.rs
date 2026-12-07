@@ -22,6 +22,8 @@
 //!   requests still waiting for an answer.
 //! - [`storage`] — what outlives a boot: the configuration image and the
 //!   firmware upload cursor.
+//! - [`egress`] — what a device keeps for the hosts on its ports and the
+//!   order each port sends it in.
 //! - `sim`, with the `sim` feature — a host platform that runs a device to
 //!   the lane rules on a clock it is handed, for tools and tests.
 //!
@@ -56,6 +58,7 @@ pub mod data;
 pub mod sync;
 pub mod timeline;
 
+pub mod egress;
 pub mod hub;
 pub mod storage;
 

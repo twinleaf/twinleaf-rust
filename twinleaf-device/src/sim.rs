@@ -1,17 +1,18 @@
 //! A deterministic host platform for a [`Device`] and its streams, built to the lane rules.
 //!
-//! Each [`Port`] holds the control, data and event lanes it has yet to read, every packet in its
-//! lane's write order. A lane that outgrows its capacity drops its oldest packet and counts it, so
-//! a port that falls behind loses a contiguous run and delays no one. Time is the nanosecond each
-//! call is handed, never the system clock, and the configuration and firmware slot are memory.
+//! Its ports keep and send what the device writes as a board's do, by [`egress`] at a board's
+//! sizes, and a request waits for its port's credit. Time is the nanosecond each call is handed,
+//! never the system clock, and the configuration and firmware slot are memory.
 
 extern crate std;
 
-use std::collections::VecDeque;
+use std::boxed::Box;
+use std::vec;
 use std::vec::Vec;
 
+use heapless::deque::Deque;
 use twinleaf_proto::log::LogLevel;
-use twinleaf_proto::packet::{lane_of, Lane, PacketView};
+use twinleaf_proto::packet::{Lane, Packet, PacketType, PacketView};
 use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
@@ -20,6 +21,7 @@ use crate::data::{DataStream, Params, Timeref};
 use crate::device::{
     self, Actions, Deferred, Entries, FlashOp, Identity, Input, Lanes, Pending, SyncRequest,
 };
+use crate::egress::{self, Cursor, Egress, Next, Outbound, Place, Replies, Ring, Route};
 use crate::rpc::RpcSpec;
 use crate::storage::conf;
 use crate::storage::update::{Package, Take, Upload};
@@ -38,103 +40,149 @@ pub trait Board<const N: usize>: crate::declare::Board {
     fn streams(&self) -> Vec<DataStream<N>>;
 }
 
-/// One lane of one port: the packets written to it that the port has yet to read.
-#[derive(Debug, Default)]
-pub struct Queue {
-    packets: VecDeque<(u64, Vec<u8>)>,
-    capacity: usize,
-    /// The packets it dropped as the port fell behind.
-    pub dropped: u64,
-}
+/// Replies each port's queue holds, as the smallest board's.
+pub const DEPTH: usize = 8;
 
-impl Queue {
-    fn push(&mut self, written: u64, packet: &[u8]) {
-        self.packets.push_back((written, packet.to_vec()));
-        while self.packets.len() > self.capacity {
-            self.packets.pop_front();
-            self.dropped += 1;
-        }
-    }
+/// A request the device does not read yet: every credit of its port is held by a request whose
+/// reply its host has still to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
 
-    /// The oldest packet still queued.
-    pub fn pop(&mut self) -> Option<Vec<u8>> {
-        self.packets.pop_front().map(|(_, packet)| packet)
-    }
-
-    /// Whether no packet is queued.
-    pub fn is_empty(&self) -> bool {
-        self.packets.is_empty()
-    }
-}
-
-/// A port: its three lanes, and whether a host holds it open.
-#[derive(Debug)]
-pub struct Port {
-    /// Its announcements, heartbeats and device, stream and column records, with the replies to
-    /// what it asked.
-    pub control: Queue,
-    /// Every stream's rows and segment records.
-    pub data: Queue,
-    /// Logs.
-    pub event: Queue,
+/// One port: its places in the rings, its replies, and whether a host holds it open.
+struct Port {
+    egress: Egress,
+    replies: Replies<Deque<Packet, DEPTH>>,
+    fence: Option<Cursor>,
+    lost: u64,
     open: bool,
 }
 
 impl Port {
-    /// An open port whose every lane holds `capacity` packets.
-    pub fn new(capacity: usize) -> Self {
-        let queue = || Queue {
-            capacity,
-            ..Queue::default()
-        };
+    /// A port at the first packet of every ring since boot, its credits given.
+    fn new(open: bool) -> Self {
+        let mut replies = Replies::new();
+        (&mut replies as &mut Replies).open();
         Self {
-            control: queue(),
-            data: queue(),
-            event: queue(),
-            open: true,
+            egress: Egress::new(),
+            replies,
+            fence: None,
+            lost: 0,
+            open,
+        }
+    }
+}
+
+/// The rings every port reads, and each port's own replies and places, at a board's sizes.
+struct Ports {
+    control: Ring<Box<[u8]>>,
+    logs: Ring<Box<[u8]>>,
+    data: Ring<Box<[u8]>>,
+    ports: Vec<Port>,
+}
+
+impl Ports {
+    /// Empty rings, the data ring of `data` bytes, and `open` hosts' ports.
+    fn new(open: impl IntoIterator<Item = bool>, data: usize) -> Self {
+        let ring = |capacity| Ring::new(vec![0; capacity].into_boxed_slice());
+        Self {
+            control: ring(egress::CONTROL_CAPACITY),
+            logs: ring(egress::LOG_CAPACITY),
+            data: ring(data),
+            ports: open.into_iter().map(Port::new).collect(),
         }
     }
 
-    /// The queue of `lane`.
-    pub fn lane(&mut self, lane: Lane) -> &mut Queue {
-        match lane {
-            Lane::Control => &mut self.control,
-            Lane::Data => &mut self.data,
-            Lane::Event => &mut self.event,
-        }
+    /// Writes `packet` where [`egress::route`] sends it, a reply to `asking`.
+    fn write(&mut self, packet: &[u8], asking: Option<usize>) {
+        let kept = match egress::route(packet) {
+            Some(Route::Reply) => asking.is_none_or(|port| {
+                let replies: &mut Replies = &mut self.ports[port].replies;
+                let reply = Packet::from_slice(packet).expect("a reply fits a packet");
+                replies.push(reply)
+            }),
+            Some(Route::Control) => self.control.push(packet).is_ok(),
+            Some(Route::Data) => self.data.push(packet).is_ok(),
+            Some(Route::Event) => self.logs.push(packet).is_ok(),
+            None => false,
+        };
+        assert!(
+            kept,
+            "a credit holds every reply's slot and the device writes whole packets"
+        );
     }
 
-    /// Whether every lane is empty.
-    pub fn is_empty(&self) -> bool {
-        self.control.is_empty() && self.data.is_empty() && self.event.is_empty()
+    /// What `port` sends next into `out`.
+    fn next(&mut self, port: usize, out: &mut [u8; Packet::MAX_SIZE]) -> Next {
+        let Self {
+            control,
+            logs,
+            data,
+            ports,
+        } = self;
+        let Port {
+            egress,
+            replies,
+            fence,
+            lost,
+            open,
+        } = &mut ports[port];
+        let mut lanes = Reading {
+            control,
+            logs,
+            data,
+            replies,
+            fence,
+            lost,
+        };
+        egress.next(&mut lanes, *open, out)
+    }
+}
+
+/// One port's lanes as its egress reads them.
+struct Reading<'a> {
+    control: &'a Ring<Box<[u8]>>,
+    logs: &'a Ring<Box<[u8]>>,
+    data: &'a Ring<Box<[u8]>>,
+    replies: &'a mut Replies,
+    fence: &'a mut Option<Cursor>,
+    lost: &'a mut u64,
+}
+
+impl Outbound for Reading<'_> {
+    fn replied(&mut self) -> bool {
+        self.replies.queued()
     }
 
-    /// The packets its lanes dropped as it fell behind.
-    pub fn dropped(&self) -> u64 {
-        self.control.dropped + self.data.dropped + self.event.dropped
+    fn reply(&mut self, out: &mut [u8; Packet::MAX_SIZE]) -> Option<usize> {
+        let reply = self.replies.pop()?;
+        out[..reply.as_slice().len()].copy_from_slice(reply.as_slice());
+        Some(reply.as_slice().len())
     }
 
-    /// The packet written first of those queued on any lane.
-    pub fn written(&mut self) -> Option<Vec<u8>> {
-        [Lane::Control, Lane::Data, Lane::Event]
-            .into_iter()
-            .filter_map(|lane| Some((self.lane(lane).packets.front()?.0, lane)))
-            .min()
-            .and_then(|(_, lane)| self.lane(lane).pop())
+    fn read(
+        &mut self,
+        lane: Lane,
+        place: &mut Place,
+        out: &mut [u8; Packet::MAX_SIZE],
+    ) -> (u32, Option<usize>) {
+        let (skipped, read) = match lane {
+            Lane::Control => self.control.read(place, out),
+            Lane::Event => self.logs.read(place, out),
+            Lane::Data => self.data.read(place, out),
+        };
+        *self.lost += u64::from(skipped);
+        (skipped, read)
     }
 
-    /// The next packet as firmware egress sends it: control, then logs, then data.
-    pub fn egress(&mut self) -> Option<Vec<u8>> {
-        [Lane::Control, Lane::Event, Lane::Data]
-            .into_iter()
-            .find_map(|lane| self.lane(lane).pop())
+    fn fenced(&mut self) -> Option<Cursor> {
+        self.fence.take()
     }
+}
 
-    fn send(&mut self, lane: Lane, written: u64, packet: &[u8]) {
-        if self.open {
-            self.lane(lane).push(written, packet);
-        }
-    }
+/// A reset a request asked for, waiting until each port has drained or its deadline.
+struct Shutdown {
+    deadline: u64,
+    drained: usize,
 }
 
 /// A firmware slot, as the kind of device being simulated keeps it.
@@ -216,8 +264,6 @@ pub struct Sim<B: Board<N>, const N: usize> {
     pub device: Device<B>,
     /// Its streams, in id order.
     pub streams: Vec<DataStream<N>>,
-    /// Its ports.
-    pub ports: Vec<Port>,
     /// The configuration `dev.conf.save` or an autosave stored.
     pub stored: Option<Entries>,
     /// The firmware slot, or `None` for a device that refuses an upload.
@@ -228,15 +274,16 @@ pub struct Sim<B: Board<N>, const N: usize> {
     /// the clock's second zero by its `start_time`, or `None` for a device that free-runs.
     pub reference: Option<Timeref>,
     fresh: Box<dyn Fn() -> B>,
+    ports: Ports,
+    shutdown: Option<Shutdown>,
     sync: Synchronizer,
     started: Option<u64>,
     synced: u64,
-    written: u64,
 }
 
 impl<B: Board<N>, const N: usize> Sim<B, N> {
-    /// A device come up at `now_ns` in `session` on `ports`, its own clock its time reference,
-    /// `fresh` building its board as each boot does.
+    /// A device come up at `now_ns` in `session` with `ports` hosts on its ports, its own clock
+    /// its time reference, `fresh` building its board as each boot does.
     pub fn new(
         identity: Identity,
         session: SessionId,
@@ -244,11 +291,11 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         fresh: impl Fn() -> B + 'static,
         password: &str,
         now_ns: u64,
-        mut ports: Vec<Port>,
+        ports: usize,
     ) -> Self {
         let board = fresh();
         let streams = board.streams();
-        let mut written = 0;
+        let mut ports = Ports::new(vec![true; ports], data_capacity(&streams));
         let device = Device::new(
             identity,
             session,
@@ -257,7 +304,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             password,
             now_ns,
             &streams[..],
-            &mut Wires::new(&mut ports, &mut written, None),
+            &mut Wires::new(&mut ports, None),
         );
         let mut sim = Self {
             fresh: Box::new(fresh),
@@ -265,28 +312,55 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             device,
             streams,
             ports,
+            shutdown: None,
             stored: None,
             slot: None,
             upgraded: None,
             reference: None,
             started: None,
             synced: now_ns,
-            written,
         };
         sim.synchronize(now_ns);
         sim
     }
 
-    /// The device reads `packet` from `port`; a call no entry answers comes back.
-    pub fn request(&mut self, port: usize, packet: &[u8], now_ns: u64) -> Option<Call> {
-        let (view, _) = PacketView::parse_prefix(packet).ok()?;
+    /// The device reads `packet` from `port` once a credit of the port is free for a request's
+    /// reply; a call no entry answers comes back.
+    pub fn request(
+        &mut self,
+        port: usize,
+        packet: &[u8],
+        now_ns: u64,
+    ) -> Result<Option<Call>, Busy> {
+        let Ok((view, _)) = PacketView::parse_prefix(packet) else {
+            return Ok(None);
+        };
+        if view.header.ptype == PacketType::RPC_REQ {
+            self.credit(port)?;
+        }
         let actions = self.device.handle(
             &self.streams[..],
             Input::Packet(view),
             now_ns,
-            &mut Wires::new(&mut self.ports, &mut self.written, Some(port)),
+            &mut Wires::new(&mut self.ports, Some(port)),
         );
-        self.carry_out(port, actions, now_ns)
+        Ok(self.carry_out(port, actions, now_ns))
+    }
+
+    /// Takes a credit of `port` for a request it passes on to a child, given back once the
+    /// child's answer is sent, or by [`Sim::refund`] if none comes.
+    pub fn credit(&mut self, port: usize) -> Result<(), Busy> {
+        let replies: &mut Replies = &mut self.ports.ports[port].replies;
+        match replies.credit() {
+            true => Ok(()),
+            false => Err(Busy),
+        }
+    }
+
+    /// Gives back a credit of `port` whose request a child will not answer.
+    pub fn refund(&mut self, port: usize) {
+        let replies: &mut Replies = &mut self.ports.ports[port].replies;
+        replies.refund();
     }
 
     /// Answers `call` on the port that asked.
@@ -294,20 +368,53 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         device::answer(
             Pending::local(call.id),
             result,
-            &mut self.wires(Some(call.port)).reply_lane(),
+            &mut self.wires(Some(call.port)),
         );
+    }
+
+    /// The next packet `port` sends its host, in the order its egress takes the lanes, or `None`
+    /// until one is written; the host collects each.
+    pub fn egress(&mut self, port: usize, now_ns: u64) -> Option<Vec<u8>> {
+        let mut out = [0; Packet::MAX_SIZE];
+        loop {
+            match self.ports.next(port, &mut out) {
+                Next::Packet(len) => {
+                    self.ports.ports[port].egress.sent(true);
+                    return Some(out[..len].to_vec());
+                }
+                Next::Lagged { len, behind } => {
+                    self.ports.ports[port].egress.sent(true);
+                    self.log(LogLevel::WARNING, behind, egress::LAGGED);
+                    return Some(out[..len].to_vec());
+                }
+                Next::Flush => self.drained(now_ns),
+                Next::Idle => return None,
+            }
+        }
+    }
+
+    /// The packets the rings overwrote before `port` read them.
+    pub fn lost(&self, port: usize) -> u64 {
+        self.ports.ports[port].lost
     }
 
     /// Hands the synchronizer what is due by `now_ns`, sends what is due then, and stores what an
     /// autosave hands back.
     pub fn tick(&mut self, now_ns: u64) {
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.deadline <= now_ns)
+        {
+            self.reset(now_ns);
+        }
         self.synchronize(now_ns);
         let stored = self
             .device
             .tick(
                 now_ns,
                 &self.streams[..],
-                &mut Wires::new(&mut self.ports, &mut self.written, None),
+                &mut Wires::new(&mut self.ports, None),
             )
             .map(|image| self.store(&image));
         if stored == Some(Ok(())) {
@@ -317,19 +424,19 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 
     /// Stream `stream` takes one sample.
     pub fn push(&mut self, stream: usize, sample: &[u8]) {
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+        let mut data = Wires::new(&mut self.ports, None);
         self.streams[stream].push(sample, &mut data);
     }
 
     /// Stream `stream` loses `count` samples.
     pub fn skip(&mut self, stream: usize, count: u32) {
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+        let mut data = Wires::new(&mut self.ports, None);
         self.streams[stream].skip(count, &mut data);
     }
 
     /// Every stream sends the packet it is filling.
     pub fn flush(&mut self) {
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+        let mut data = Wires::new(&mut self.ports, None);
         self.streams
             .iter_mut()
             .for_each(|stream| stream.flush(&mut data));
@@ -337,13 +444,13 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 
     /// Stream `stream` acquires with `params` from its next segment.
     pub fn retune(&mut self, stream: usize, params: Params) {
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+        let mut data = Wires::new(&mut self.ports, None);
         self.streams[stream].retune(params, &mut data);
     }
 
     /// Stream `stream` begins a new segment.
     pub fn rollover(&mut self, stream: usize) {
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+        let mut data = Wires::new(&mut self.ports, None);
         self.streams[stream].rollover(&mut data);
     }
 
@@ -367,17 +474,68 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// Power-cycles into `session`: every lane empties, the board's entries go back to their
     /// defaults and then to what is stored, and the streams are built anew.
     pub fn reboot(&mut self, session: SessionId, now_ns: u64) {
-        self.ports.iter_mut().for_each(|port| {
-            [Lane::Control, Lane::Data, Lane::Event]
-                .into_iter()
-                .for_each(|lane| port.lane(lane).packets.clear())
-        });
+        let open = self
+            .ports
+            .ports
+            .iter()
+            .map(|port| port.open)
+            .collect::<Vec<_>>();
+        self.ports = Ports::new(open, data_capacity(&self.streams));
+        self.shutdown = None;
         self.boot(session, now_ns);
     }
 
-    /// Comes up in `session` behind what the ports still hold, as a reset a request asked for
-    /// does once each port has sent it. What a task signalled before it is lost, and each task is
-    /// handed the entries as the boot leaves them.
+    /// Fences every port at the logs written so far, to reset once each has sent what came
+    /// before, or at [`egress::FENCE_NS`] regardless; a closed port drains at once.
+    fn shut_down(&mut self, now_ns: u64) {
+        let head = self.ports.logs.head();
+        self.ports
+            .ports
+            .iter_mut()
+            .for_each(|port| port.fence = Some(head));
+        self.shutdown = Some(Shutdown {
+            deadline: now_ns + egress::FENCE_NS,
+            drained: 0,
+        });
+        let closed = (0..self.ports.ports.len())
+            .filter(|&port| !self.ports.ports[port].open)
+            .collect::<Vec<_>>();
+        closed
+            .into_iter()
+            .for_each(|port| self.discard(port, now_ns));
+    }
+
+    /// Counts a port drained, and resets once every port has.
+    fn drained(&mut self, now_ns: u64) {
+        let ports = self.ports.ports.len();
+        if let Some(shutdown) = &mut self.shutdown {
+            shutdown.drained += 1;
+            if shutdown.drained == ports {
+                self.reset(now_ns);
+            }
+        }
+    }
+
+    /// Resets into the next session, as a board does once its ports drained.
+    fn reset(&mut self, now_ns: u64) {
+        let session = SessionId::new(self.device.session.value().wrapping_add(1));
+        self.reboot(session, now_ns);
+    }
+
+    /// Takes everything `port` has to send and drops it, as a port no host holds does.
+    fn discard(&mut self, port: usize, now_ns: u64) {
+        let mut out = [0; Packet::MAX_SIZE];
+        loop {
+            match self.ports.next(port, &mut out) {
+                Next::Packet(_) | Next::Lagged { .. } => {}
+                Next::Flush => self.drained(now_ns),
+                Next::Idle => return,
+            }
+        }
+    }
+
+    /// Comes up in `session` on emptied lanes. What a task signalled before it is lost, and each
+    /// task is handed the entries as the boot leaves them.
     fn boot(&mut self, session: SessionId, now_ns: u64) {
         struct Lost;
         impl Sink for Lost {
@@ -393,14 +551,14 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             session,
             now_ns,
             &self.streams[..],
-            &mut Wires::new(&mut self.ports, &mut self.written, None),
+            &mut Wires::new(&mut self.ports, None),
         );
         let stored = self.stored.clone();
         let actions = self.device.handle(
             &self.streams[..],
             Input::Loaded(None, stored.as_deref().ok_or(RpcError::State)),
             now_ns,
-            &mut Wires::new(&mut self.ports, &mut self.written, None),
+            &mut Wires::new(&mut self.ports, None),
         );
         self.carry_out(0, actions, now_ns);
         if let Some(slot) = &mut self.slot {
@@ -411,31 +569,29 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         self.synchronize(now_ns);
     }
 
-    /// A host opens `port`, which hears a heartbeat and every record on their lanes.
+    /// A host opens `port`, which discarded what came while it was closed, and every port hears
+    /// a heartbeat and every record.
     pub fn connect(&mut self, port: usize, now_ns: u64) {
-        self.ports[port].open = true;
-        let mut wires = Wires::new(&mut self.ports, &mut self.written, Some(port));
-        self.device
-            .connected(&self.streams[..], now_ns, &mut wires.only());
+        self.discard(port, now_ns);
+        self.ports.ports[port].open = true;
+        let mut wires = Wires::new(&mut self.ports, Some(port));
+        self.device.connected(&self.streams[..], now_ns, &mut wires);
     }
 
     /// The host lets `port` go, and the port drops what it queued and discards what comes.
-    pub fn disconnect(&mut self, port: usize) {
-        let port = &mut self.ports[port];
-        port.open = false;
-        [Lane::Control, Lane::Data, Lane::Event]
-            .into_iter()
-            .for_each(|lane| port.lane(lane).packets.clear());
+    pub fn disconnect(&mut self, port: usize, now_ns: u64) {
+        self.ports.ports[port].open = false;
+        self.discard(port, now_ns);
     }
 
-    /// Sends `packet`, which a child sent up wearing its hop, on every port's lane [`lane_of`]
-    /// names, as a hub forwards it.
-    pub fn forward(&mut self, packet: &[u8]) {
-        self.wires(None).write(lane(packet), None, packet);
+    /// Sends `packet`, which a child sent up wearing its hop, where [`egress::route`] sends it, a
+    /// reply to `asking`, as a hub forwards it.
+    pub fn forward(&mut self, packet: &[u8], asking: Option<usize>) {
+        self.ports.write(packet, asking);
     }
 
     fn wires(&mut self, asking: Option<usize>) -> Wires<'_> {
-        Wires::new(&mut self.ports, &mut self.written, asking)
+        Wires::new(&mut self.ports, asking)
     }
 
     /// Hands the synchronizer, each at its instant, every edge of the reference with its SYNC
@@ -475,7 +631,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// Does at `at` what the synchronizer asks of a board, its counter on time for every arm.
     fn act(&mut self, at: u64) {
         while let Some(effect) = self.sync.effect((at % SECOND) as u32, at) {
-            let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+            let mut data = Wires::new(&mut self.ports, None);
             match effect {
                 Effect::Arm(_) | Effect::Disarm => {}
                 Effect::Start(timeref) => {
@@ -528,13 +684,12 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             Some((pending, Deferred::Flash(op))) => self.flash(port, pending.id, op, now_ns),
             Some((pending, Deferred::Acquire(request))) => {
                 let reply = self.acquire(request, now_ns).map(|()| &[][..]);
-                device::answer(pending, reply, &mut self.wires(Some(port)).reply_lane());
+                device::answer(pending, reply, &mut self.wires(Some(port)));
             }
             None => {}
         }
         if reboot {
-            let session = SessionId::new(self.device.session.value().wrapping_add(1));
-            self.boot(session, now_ns);
+            self.shut_down(now_ns);
         }
         call
     }
@@ -564,7 +719,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                         stored.as_deref().ok_or(RpcError::State),
                     ),
                     now_ns,
-                    &mut Wires::new(&mut self.ports, &mut self.written, Some(port)),
+                    &mut Wires::new(&mut self.ports, Some(port)),
                 );
                 self.carry_out(port, actions, now_ns);
                 return;
@@ -579,14 +734,9 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                     .as_mut()
                     .map_or(Err(RpcError::State), |slot| slot.upgrade(now_ns));
                 let reply = upgraded.map(|()| &[][..]);
-                device::answer(
-                    Pending::local(id),
-                    reply,
-                    &mut self.wires(Some(port)).reply_lane(),
-                );
+                device::answer(Pending::local(id), reply, &mut self.wires(Some(port)));
                 if upgraded.is_ok() {
-                    let session = SessionId::new(self.device.session.value().wrapping_add(1));
-                    self.boot(session, now_ns);
+                    self.shut_down(now_ns);
                 }
                 return;
             }
@@ -597,14 +747,14 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         device::answer(
             Pending::local(id),
             answered.as_deref().map_err(|&error| error),
-            &mut self.wires(Some(port)).reply_lane(),
+            &mut self.wires(Some(port)),
         );
     }
 
     /// Logs `message` with `data` on every port's event lane, as the device's threshold lets it.
     pub fn log(&mut self, level: LogLevel, data: u32, message: &str) {
-        let mut wires = Wires::new(&mut self.ports, &mut self.written, None);
-        self.device.log(level, data, message, &mut wires.events());
+        let mut wires = Wires::new(&mut self.ports, None);
+        self.device.log(level, data, message, &mut wires);
     }
 }
 
@@ -625,108 +775,49 @@ fn synchronizer<B: crate::declare::Board>(device: &Device<B>) -> Synchronizer {
     )
 }
 
+/// The bytes a board's data ring holds for `streams`.
+fn data_capacity<const N: usize>(streams: &[DataStream<N>]) -> usize {
+    egress::data_capacity(
+        streams
+            .iter()
+            .map(|stream| {
+                egress::stream_bytes(
+                    stream.current().params().rate.get(),
+                    stream.def().sample_size(),
+                )
+            })
+            .sum(),
+    )
+}
+
 /// Every port's lanes as the device writes into them, a reply going only to the port that asked.
 struct Wires<'a> {
-    ports: &'a mut [Port],
-    written: &'a mut u64,
+    ports: &'a mut Ports,
     asking: Option<usize>,
 }
 
 impl<'a> Wires<'a> {
-    fn new(ports: &'a mut [Port], written: &'a mut u64, asking: Option<usize>) -> Self {
-        Self {
-            ports,
-            written,
-            asking,
-        }
-    }
-
-    fn write(&mut self, lane: Lane, to: Option<usize>, packet: &[u8]) {
-        *self.written += 1;
-        let written = *self.written;
-        self.ports
-            .iter_mut()
-            .enumerate()
-            .filter(|(at, _)| to.is_none_or(|to| to == *at))
-            .for_each(|(_, port)| port.send(lane, written, packet));
-    }
-
-    fn reply_lane(&mut self) -> Wire<'_, 'a> {
-        Wire {
-            wires: self,
-            route: Route::Reply,
-        }
-    }
-
-    fn events(&mut self) -> Wire<'_, 'a> {
-        Wire {
-            wires: self,
-            route: Route::Event,
-        }
-    }
-
-    fn only(&mut self) -> Wire<'_, 'a> {
-        Wire {
-            wires: self,
-            route: Route::Only,
-        }
+    fn new(ports: &'a mut Ports, asking: Option<usize>) -> Self {
+        Self { ports, asking }
     }
 }
 
 impl Lanes for Wires<'_> {
     fn reply(&mut self, packet: &[u8]) {
-        if let Some(asking) = self.asking {
-            self.write(Lane::Control, Some(asking), packet);
-        }
+        self.ports.write(packet, self.asking);
     }
 
     fn announce(&mut self, packet: &[u8]) {
-        self.write(Lane::Control, None, packet);
+        self.ports.write(packet, self.asking);
     }
 
     fn event(&mut self, packet: &[u8]) {
-        self.write(Lane::Event, None, packet);
+        self.ports.write(packet, self.asking);
     }
 }
 
 impl Sink for Wires<'_> {
     fn send(&mut self, packet: &[u8]) {
-        self.write(Lane::Data, None, packet);
+        self.ports.write(packet, self.asking);
     }
-}
-
-/// Where a [`Wire`] sends: the asking port's replies, every port's events, or the asking port's
-/// lane [`lane_of`] names.
-#[derive(Clone, Copy)]
-enum Route {
-    Reply,
-    Event,
-    Only,
-}
-
-/// One route of [`Wires`] as a [`Sink`].
-struct Wire<'w, 'a> {
-    wires: &'w mut Wires<'a>,
-    route: Route,
-}
-
-impl Sink for Wire<'_, '_> {
-    fn send(&mut self, packet: &[u8]) {
-        match self.route {
-            Route::Reply => self.wires.reply(packet),
-            Route::Event => self.wires.event(packet),
-            Route::Only => {
-                let asking = self.wires.asking;
-                self.wires.write(lane(packet), asking, packet);
-            }
-        }
-    }
-}
-
-/// The lane [`lane_of`] names for `packet`, the event lane, which keeps no order, for any other.
-fn lane(packet: &[u8]) -> Lane {
-    PacketView::parse_prefix(packet)
-        .ok()
-        .and_then(|(view, _)| lane_of(view))
-        .unwrap_or(Lane::Event)
 }

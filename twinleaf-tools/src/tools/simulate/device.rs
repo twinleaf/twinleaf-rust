@@ -22,7 +22,7 @@ use twinleaf::proto::{BoardId, DeviceRoute, FirmwareMagic, HwRev, SessionId, Str
 use twinleaf_device::data::{filter, ColumnDef, DataStream, Params, StreamDef};
 use twinleaf_device::device::{Identity, SyncRequest};
 use twinleaf_device::rpc::{Access, Capture, Reply, RpcSpec, STANDARD};
-use twinleaf_device::sim::{self, Port, Sim, Slot};
+use twinleaf_device::sim::{self, Busy, Sim, Slot};
 use twinleaf_device::storage::update::{Package, Upload};
 use twinleaf_device::Sink;
 
@@ -72,8 +72,6 @@ pub(super) const FID_DELAY_NS: u64 = (1e9 / FID_REPETITION_RATE) as u64;
 const FID_WANDER: f64 = 1e-3;
 /// How long the wander takes to forget where it was, in seconds.
 const FID_WANDER_SECONDS: f64 = 1.0;
-/// Packets each lane of the host's port holds, more than one tick sends.
-const PORT_CAPACITY: usize = 1 << 16;
 
 /// What a signed package for the simulator names.
 pub(super) const PACKAGE: Package = Package {
@@ -350,7 +348,7 @@ impl SimDevice {
             },
             PASSWORD,
             now_ns,
-            vec![Port::new(PORT_CAPACITY)],
+            1,
         );
         sim.slot = Some(match cli.upload {
             UploadKind::Image => Slot::Image {
@@ -408,13 +406,17 @@ impl SimDevice {
     /// Sends what a host that just connected needs to know.
     pub(super) fn connected(&mut self, now_ns: u64, out: &mut impl Sink) {
         self.sim.connect(0, now_ns);
-        self.drain(out);
+        self.drain(now_ns, out);
     }
 
     /// Answers a packet addressed to this device, and the board answers what no entry does.
     pub(super) fn handle(&mut self, packet: &[u8], now_ns: u64, out: &mut impl Sink) {
         let session = self.sim.device.session;
-        if let Some(call) = self.sim.request(0, packet, now_ns) {
+        let call = match self.sim.request(0, packet, now_ns) {
+            Ok(call) => call,
+            Err(Busy) => unreachable!("the host reads every reply before it asks again"),
+        };
+        if let Some(call) = call {
             let capture = SHAPES.iter().position(|shape| shape.rpc == call.name);
             let answered = match (capture, call.name) {
                 (Some(which), _) => self.capture_rpc(which, &call.args, now_ns),
@@ -424,16 +426,24 @@ impl SimDevice {
             self.sim
                 .answer(&call, answered.as_deref().map_err(|&error| error));
         }
+        self.follow();
+        self.send(session, now_ns, out);
+    }
+
+    /// Sends the host what the port holds, and comes up as the board does if a reset since
+    /// `session` was waiting for the port to drain.
+    fn send(&mut self, session: SessionId, now_ns: u64, out: &mut impl Sink) {
+        self.drain(now_ns, out);
         if self.sim.device.session != session {
             self.booted(now_ns);
+            self.follow();
+            self.drain(now_ns, out);
         }
-        self.follow();
-        self.drain(out);
     }
 
     /// Sends the host what the port holds, as firmware egress does.
-    fn drain(&mut self, out: &mut impl Sink) {
-        while let Some(packet) = self.sim.ports[0].egress() {
+    fn drain(&mut self, now_ns: u64, out: &mut impl Sink) {
+        while let Some(packet) = self.sim.egress(0, now_ns) {
             out.send(&packet);
         }
     }
@@ -567,7 +577,7 @@ impl SimDevice {
         self.sim.reboot(session, now_ns);
         self.booted(now_ns);
         self.follow();
-        self.drain(out);
+        self.drain(now_ns, out);
     }
 
     /// Comes up as the board does, with an idle capture, an acquisition from boot and the records
@@ -608,6 +618,7 @@ impl SimDevice {
     /// Sends the heartbeat, log message and samples due at `now_ns`. A configuration left unsaved long
     /// enough is stored, as firmware's autosave does.
     pub(super) fn tick(&mut self, now_ns: u64, out: &mut impl Sink) {
+        let session = self.sim.device.session;
         self.ramping.run(self.sim.device.settings(), now_ns);
         self.sim.tick(now_ns);
         self.follow();
@@ -618,13 +629,15 @@ impl SimDevice {
             let (main_due, aux_due) = (self.main.due(elapsed_ns), self.aux.due(elapsed_ns));
             while self.main.taken < main_due {
                 self.sample_main();
+                self.drain(now_ns, out);
             }
             while self.aux.taken < aux_due {
                 self.sample_aux();
+                self.drain(now_ns, out);
             }
             self.sim.flush();
         }
-        self.drain(out);
+        self.send(session, now_ns, out);
     }
 
     /// Takes the next sine and status sample.
