@@ -41,6 +41,7 @@ pub(crate) fn announcement(
         name: name.as_bytes(),
         seq,
         reply,
+        ends: true,
     }
     .write(&mut raw)
     .expect("the announcement fits");

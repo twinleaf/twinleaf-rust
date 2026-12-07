@@ -820,6 +820,7 @@ mod tests {
             name: b"x",
             seq: None,
             reply: &[1],
+            ends: false,
         };
         let (buf, len) = written(|buf| setting.write(buf));
         assert!(matches!(
@@ -993,6 +994,7 @@ mod tests {
             name: b"x",
             seq: None,
             reply: &[1],
+            ends: false,
         };
         assert_eq!(check(|buf| setting.write(buf)), PacketType::SETTING);
         assert_eq!(

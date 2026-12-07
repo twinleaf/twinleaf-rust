@@ -76,6 +76,9 @@ pub enum Law {
     /// A reply to a request by name carries the value of that entry's latest announcement before
     /// it, a write's included, unless the settings sequence heard since skips a number.
     A3,
+    /// A commit's numbered announcements run back to back, the last with
+    /// [`ENDS`](crate::settings::ENDS), so nothing else on control comes between two of them.
+    A4,
     /// A segment's first row comes while its stream's latest record is that
     /// segment's.
     S1,
@@ -130,6 +133,7 @@ impl Law {
             | Self::D3
             | Self::T1
             | Self::M1 => 1,
+            Self::A4 => 2,
         }
     }
 }
@@ -209,6 +213,10 @@ fn a2(numbered: Option<u32>, seq: u32) -> bool {
 
 fn a3(announced: Option<&Vec<u8>>, value: &[u8]) -> bool {
     announced.is_none_or(|announced| announced == value)
+}
+
+fn a4(unended: bool, numbered: bool) -> bool {
+    !unended || numbered
 }
 
 fn s1(stream: &Stream, row: Row) -> bool {
@@ -534,6 +542,8 @@ struct Control {
     numbered: Option<u32>,
     /// Each entry's latest announced value, since the settings sequence heard last skipped.
     values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Whether the last numbered announcement left its commit unended.
+    unended: bool,
 }
 
 impl Control {
@@ -559,6 +569,7 @@ impl Control {
         .into_iter()
         .find_map(|(law, holds)| (!holds).then_some(law));
         self.numbered = Some(seq);
+        self.unended = !setting.ends;
         self.show(seq, 1);
         self.values
             .insert(setting.name.to_vec(), setting.reply.to_vec());
@@ -577,6 +588,16 @@ impl Control {
             self.values.clear();
         }
         self.shown = self.shown.max(Some(seq));
+    }
+
+    /// Whether `packet`, sent on control, breaks [`Law::A4`].
+    fn interleaved(&self, packet: PacketView<'_>) -> Option<(Law, String)> {
+        let numbered = packet.header.ptype == PacketType::SETTING
+            && Setting::parse(packet.payload).is_some_and(|setting| setting.seq.is_some());
+        (!a4(self.unended, numbered)).then(|| {
+            let ptype = packet.header.ptype;
+            (Law::A4, format!("{ptype:?} amid a commit's announcements"))
+        })
     }
 
     /// Whether a reply to a request by `name` breaks [`Law::A3`].
@@ -614,7 +635,7 @@ struct Route {
 impl Route {
     fn heard(&mut self, packet: PacketView<'_>) -> Option<(Law, String)> {
         match lane_of(packet)? {
-            Lane::Control => self.controlled(packet),
+            Lane::Control => self.control.interleaved(packet).or(self.controlled(packet)),
             Lane::Data => self.data(packet),
             Lane::Event => None,
         }
@@ -750,6 +771,7 @@ mod tests {
     use crate::data::MetadataFlags;
     use crate::packet::{Packet, WriteError};
     use crate::rpc::{self, Method};
+    use crate::settings::ENDS;
     use crate::SampleNumber;
 
     /// A packet the device at `/` sent or was sent.
@@ -894,8 +916,15 @@ mod tests {
             name: name.as_bytes(),
             seq: Some(seq),
             reply: value,
+            ends: true,
         };
         device(written(|buf| setting.write(buf)))
+    }
+
+    /// An announcement's step, with its commit left unended.
+    fn unended((route, sender, mut packet): Step) -> Step {
+        packet[Header::SIZE + 1] &= !ENDS;
+        (route, sender, packet)
     }
 
     fn ask(id: u16, name: &str, args: &[u8]) -> Step {
@@ -1041,6 +1070,23 @@ mod tests {
                     reply(1, b"a"),
                 ],
                 5,
+            ),
+            (
+                Law::A4,
+                vec![
+                    session(1, 0),
+                    declare(2),
+                    unended(announce("dev.name", 1, b"a")),
+                    announce("dev.desc", 2, b"d"),
+                    session(1, 2),
+                ],
+                vec![
+                    session(1, 0),
+                    declare(2),
+                    unended(announce("dev.name", 1, b"a")),
+                    session(1, 1),
+                ],
+                3,
             ),
             (
                 Law::S1,

@@ -3,8 +3,9 @@
 //! The payload is `{ name_len: u8, flags: u8 }`, then a `u32le` sequence
 //! number if `flags` has [`VERSION`], then the name, then the value. The value
 //! runs to the end of the payload. Neither is NUL-terminated. The value is the
-//! bytes the RPC of that name would return. The other `flags` bits are
-//! reserved and sent as zero. [`Setting`] parses and writes the packet.
+//! bytes the RPC of that name would return. [`ENDS`] marks the last
+//! announcement of a commit, and the other `flags` bits are reserved and sent
+//! as zero. [`Setting`] parses and writes the packet.
 
 use crate::packet::{Header, Packet, PacketType, WriteError};
 
@@ -15,6 +16,8 @@ pub const SETTING_HEADER_SIZE: usize = 2;
 pub const MAX_SETTING_SIZE: usize = Packet::MAX_PAYLOAD - SETTING_HEADER_SIZE;
 /// The `flags` bit saying a sequence number follows the head, 0x01.
 pub const VERSION: u8 = 0x01;
+/// The `flags` bit saying the announcement is the last of its commit, 0x02.
+pub const ENDS: u8 = 0x02;
 /// Size of the sequence number [`VERSION`] puts after the head.
 pub const SEQUENCE_SIZE: usize = 4;
 
@@ -29,6 +32,8 @@ pub struct Setting<'a> {
     pub seq: Option<u32>,
     /// The new value, as the RPC of that name would have replied it.
     pub reply: &'a [u8],
+    /// Whether it is the last announcement of its commit.
+    pub ends: bool,
 }
 
 impl<'a> Setting<'a> {
@@ -44,7 +49,12 @@ impl<'a> Setting<'a> {
                 .map(|(seq, rest)| (Some(u32::from_le_bytes(*seq)), rest))?,
         };
         let (name, reply) = rest.split_at_checked(name_len as usize)?;
-        Some(Self { name, seq, reply })
+        Some(Self {
+            name,
+            seq,
+            reply,
+            ends: flags & ENDS != 0,
+        })
     }
 
     /// Returns the name as text, or `None` if it is not UTF-8.
@@ -104,7 +114,7 @@ impl<'a> Setting<'a> {
                 VERSION
             }
             None => 0,
-        };
+        } | (ENDS * u8::from(self.ends));
         let name_start = self.head_len();
         let value_start = name_start + self.name.len();
         out[name_start..value_start].copy_from_slice(self.name);
@@ -212,8 +222,11 @@ mod tests {
         /// the buffer held before. Its name reads as text when the name is
         /// UTF-8 and as none otherwise.
         #[test]
-        fn a_setting_decodes_as_it_was_encoded(((name, text), seq, reply) in setting()) {
-            let setting = Setting { name: &name, seq, reply: &reply };
+        fn a_setting_decodes_as_it_was_encoded(
+            ((name, text), seq, reply) in setting(),
+            ends in any::<bool>(),
+        ) {
+            let setting = Setting { name: &name, seq, reply: &reply, ends };
             let head = SETTING_HEADER_SIZE + seq.map_or(0, |_| SEQUENCE_SIZE);
             let payload_len = head + name.len() + reply.len();
             prop_assert_eq!(setting.payload_len(), Ok(payload_len));
@@ -252,7 +265,7 @@ mod tests {
             let (len, written) = write_over_any(payload.len(), |out| setting.write_payload(out))?;
             prop_assert_eq!(len, Ok(payload.len()));
             let mut canonical = payload.clone();
-            canonical[1] = flags & VERSION;
+            canonical[1] = flags & (VERSION | ENDS);
             prop_assert_eq!(written, canonical);
         }
 
@@ -264,7 +277,7 @@ mod tests {
             (name, seq, reply) in any_size(),
             slack in slack(),
         ) {
-            let setting = Setting { name: &name, seq, reply: &reply };
+            let setting = Setting { name: &name, seq, reply: &reply, ends: false };
             let head = SETTING_HEADER_SIZE + seq.map_or(0, |_| SEQUENCE_SIZE);
             let payload_len = head + name.len() + reply.len();
             let valid = name.len() <= MAX_NAME && payload_len <= Packet::MAX_PAYLOAD;

@@ -1257,6 +1257,7 @@ fn announce(version: &mut u32, out: &mut impl Sink, name: &str, reply: &[u8]) {
         name: name.as_bytes(),
         seq: Some(*version),
         reply,
+        ends: false,
     };
     send(out, &[], |buf| setting.write(buf));
 }

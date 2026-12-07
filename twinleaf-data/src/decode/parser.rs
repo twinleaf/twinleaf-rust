@@ -3420,6 +3420,7 @@ mod tests {
             name: b"rpc.hash",
             seq: Some(1),
             reply: &0x1234_5678u32.to_le_bytes(),
+            ends: true,
         }
         .write(&mut raw)
         .expect("the announcement fits");
