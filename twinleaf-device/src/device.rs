@@ -4289,12 +4289,28 @@ pub(crate) mod tests {
                     PacketType::HEARTBEAT,
                     PacketType::METADATA,
                     PacketType::LOG,
+                    PacketType::LOG,
+                    PacketType::LOG,
                     PacketType::RPC_REQ,
                     PacketType::SETTING,
                     PacketType::RPC_REP
                 ]
             );
             world.keeps();
+        }
+
+        /// A device's `sync.status` is the time status its synchronizer last stated.
+        #[test]
+        fn sync_status_reads_what_the_synchronizer_stated() {
+            let mut world = World::alone();
+            world.take(&Step::Wait(5 * SECOND));
+            world.take(&Step::Ask(0, 0, "sync.status", Vec::new()));
+            let views = world.views();
+            let replied = views.last().unwrap();
+            assert_eq!(
+                rpc::Reply::parse(replied.payload).map(|reply| reply.value),
+                Some(&[crate::sync::TimeStatus::Locked.code()][..])
+            );
         }
     }
 }

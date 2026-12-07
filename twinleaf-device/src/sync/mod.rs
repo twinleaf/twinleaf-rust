@@ -2,8 +2,8 @@
 //!
 //! [`Synchronizer`] is the whole interface and the only thing that advances
 //! the reference timeline. A runtime turns its hardware events into these
-//! calls and performs the [`Actions`] that come back; nothing here knows about
-//! a counter peripheral, an executor, or a clock of its own.
+//! calls and performs the [`Actions`] and each [`Effect`] that come back;
+//! nothing here knows about a counter peripheral, an executor, or a clock of its own.
 //!
 //! The pieces it composes are below it: the wrapping-counter arithmetic, the
 //! timeref association, the oscillator servo, and the acquisition scheduler.
@@ -11,17 +11,17 @@
 mod acquisition;
 mod pulse;
 
-pub use acquisition::{
-    AcquisitionAction, AcquisitionError, AcquisitionMachine, AcquisitionState, ScheduledEdge,
-    StartPlan,
-};
+pub use acquisition::{AcquisitionError, AcquisitionState};
 pub use pulse::{ticks, PhaseEstimate, PulseConfig, PulseState};
 
 use core::mem::{discriminant, Discriminant};
 
+use twinleaf_proto::log::LogLevel;
 use twinleaf_proto::sync::{Clock, ClockAccuracy, Epoch, TimeSource, Timeref, MAX_SERIAL_SIZE};
 use twinleaf_proto::SessionId;
 
+use crate::device::SyncRequest;
+use acquisition::{AcquisitionMachine, ScheduledEdge};
 use pulse::{PulseTracker, SecondEvent};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -53,8 +53,6 @@ pub struct Actions {
     /// At least one second event was processed. A catch-up poll still reports
     /// one: historical SYNC packets must not follow their output edges.
     pub second: bool,
-    /// What the acquisition asks of the sampler.
-    pub local: AcquisitionAction,
     /// Frequency correction for the oscillator, present once per second event
     /// on a board that has an actuator.
     pub correction_ppm: Option<f32>,
@@ -62,25 +60,50 @@ pub struct Actions {
     pub announce: Option<Announce>,
     /// A counter value for the outgoing PPS compare, when the anchor moved.
     pub set_edge: Option<u32>,
-    /// The status to log and report, when it is no longer what was reported.
-    pub status_changed: Option<Status>,
 }
 
 impl Actions {
     /// Nothing to do.
     pub const NONE: Self = Self {
         second: false,
-        local: AcquisitionAction::None,
         correction_ppm: None,
         announce: None,
         set_edge: None,
-        status_changed: None,
     };
+}
 
-    pub(crate) const fn local(local: AcquisitionAction) -> Self {
-        Self {
-            local,
-            ..Self::NONE
+/// What the board is to do, handed one at a time by [`Synchronizer::effect`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Program the hardware-timed start at this counter value.
+    Arm(u32),
+    /// Cancel the compare an [`Self::Arm`] programmed; no start is coming.
+    Disarm,
+    /// The target edge occurred: start every stream, sample zero on this time reference.
+    Start(crate::data::Timeref),
+    /// Stop or drain the acquisition a [`Self::Start`] began.
+    Stop,
+    /// A new reference names the same edges; streams relabel from their next
+    /// segment without stopping.
+    Relabel {
+        /// The second the replaced reference gave the edge.
+        from: u32,
+        /// The new reference of that edge.
+        to: crate::data::Timeref,
+    },
+    /// The status to report, which is no longer what was last reported.
+    Status(Status),
+    /// Whether streams mark their segments held over, from a new segment on.
+    Holdover(bool),
+    /// A line for the device log: its level, its text and its data.
+    Log(LogLevel, &'static str, Option<u32>),
+}
+
+impl Effect {
+    fn relabel((from, to): (u32, Reference)) -> Self {
+        Self::Relabel {
+            from,
+            to: to.into(),
         }
     }
 }
@@ -193,8 +216,6 @@ pub struct Status {
     pub refused_references: u32,
     /// Seconds that did not reconcile; see [`Synchronizer::poll`].
     pub divergences: u32,
-    /// Acknowledgements that named a superseded start plan.
-    pub stale_acks: u32,
     /// Staged starts whose target second never arrived.
     pub superseded_plans: u32,
     /// Timestamps that preceded the previous one.
@@ -634,6 +655,20 @@ impl ReferenceTracker {
 mod reference_tests {
     use super::*;
 
+    #[test]
+    fn a_reference_names_its_segments_epoch_second_session_and_serial() {
+        let reference = Reference {
+            identity: ReferenceIdentity::new(Epoch::UNIX, SessionId::new(9), b"upstream"),
+            second: 1_700_000_000,
+            clock: Clock::root(TimeSource::Gnss),
+        };
+        assert_eq!(
+            crate::data::Timeref::from(reference),
+            crate::data::Timeref::new(Epoch::UNIX, 1_700_000_000, SessionId::new(9), "upstream")
+                .unwrap()
+        );
+    }
+
     fn local() -> Reference {
         Reference {
             identity: ReferenceIdentity::new(Epoch::SYSTIME, SessionId::new(1), b"local"),
@@ -1007,6 +1042,14 @@ struct Summary {
     announced: TimeStatus,
 }
 
+/// What the log last said of the status, so each change of it is said once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Logged {
+    announced: Option<TimeStatus>,
+    acquisition: Option<AcquisitionState>,
+    adopted: bool,
+}
+
 /// Everything a device needs to follow a PPS input and schedule acquisitions.
 ///
 /// A runtime translates its events into these calls and performs the
@@ -1026,7 +1069,9 @@ pub struct Synchronizer {
     /// hold over, and a later absence is still free-run.
     qualified_once: bool,
     sequence: Option<Sequence>,
-    reported: Option<Summary>,
+    stated: Option<Summary>,
+    held: bool,
+    logged: Logged,
     /// Second events processed since construction. Bootstrap happens on the
     /// first wake, so this tracks uptime closely enough to time the autostart.
     seconds: u32,
@@ -1059,7 +1104,13 @@ impl Synchronizer {
             upstream: TimeStatus::Legacy,
             qualified_once: false,
             sequence: None,
-            reported: None,
+            stated: None,
+            held: false,
+            logged: Logged {
+                announced: None,
+                acquisition: None,
+                adopted: false,
+            },
             seconds: 0,
             last_second_ns: None,
             labelled_ns: None,
@@ -1088,7 +1139,6 @@ impl Synchronizer {
             late_references: self.late_references,
             refused_references: self.refused_references,
             divergences: self.divergences,
-            stale_acks: self.acquisition.stale_acks(),
             superseded_plans: self.acquisition.superseded_plans(),
             backward_time: self.pulses.backward_time_count(),
         }
@@ -1192,22 +1242,11 @@ impl Synchronizer {
     pub fn poll(&mut self, monotonic_ns: u64) -> Actions {
         let mut actions = Actions::NONE;
         while let Some(event) = self.pulses.poll(monotonic_ns) {
-            let mut next = self.second(event, monotonic_ns);
-            if let (
-                AcquisitionAction::Arm(_) | AcquisitionAction::Rearm(_),
-                AcquisitionAction::Start(edge),
-            ) = (actions.local, next.local)
-            {
-                next.local = self.acquisition.rearm_from(edge, monotonic_ns);
-            }
-            if next.local != AcquisitionAction::None {
-                actions.local = next.local;
-            }
+            let next = self.second(event, monotonic_ns);
             actions.second |= next.second;
             actions.correction_ppm = next.correction_ppm.or(actions.correction_ppm);
             actions.announce = next.announce.or(actions.announce);
             actions.set_edge = next.set_edge.or(actions.set_edge);
-            actions.status_changed = next.status_changed.or(actions.status_changed);
         }
         actions
     }
@@ -1275,44 +1314,80 @@ impl Synchronizer {
             .for_each(|servo| servo.set_steering(steering));
     }
 
-    /// `dev.start`.
-    pub fn start(&mut self) -> Result<Actions, AcquisitionError> {
-        let actions = self.acquisition.request_start()?;
-        Ok(self.report(actions))
-    }
-
-    /// `dev.stop`.
-    pub fn stop(&mut self) -> Result<Actions, AcquisitionError> {
-        let actions = self.acquisition.request_stop()?;
-        Ok(self.report(actions))
-    }
-
-    /// `dev.restart`: rebase the phase anchor onto the pulses as observed now.
-    /// Keeps the learned frequency correction, and is deliberately not a
-    /// synchronization change: the new segment starts against the new anchor.
-    pub fn restart(&mut self) -> Result<Actions, AcquisitionError> {
-        let actions = self.acquisition.request_restart()?;
-        self.pulses.rebase();
-        if let Some(edge) = self.anchor_edge() {
-            self.anchor = Some(edge);
+    /// `dev.start`, `dev.stop` or `dev.restart`, which rebases the phase anchor onto the pulses
+    /// as observed now, keeping the learned correction: deliberately no synchronization change.
+    pub fn request(&mut self, request: SyncRequest) -> Result<(), AcquisitionError> {
+        match request {
+            SyncRequest::Start => self.acquisition.request_start(),
+            SyncRequest::Stop => self.acquisition.request_stop(),
+            SyncRequest::Restart => {
+                self.acquisition.request_restart();
+                self.pulses.rebase();
+                if let Some(edge) = self.anchor_edge() {
+                    self.anchor = Some(edge);
+                }
+                Ok(())
+            }
         }
-        Ok(self.report(actions))
     }
 
-    /// Confirm that the peripheral produced the first sample of `plan`.
-    pub fn mark_running(&mut self, plan: u16) -> Result<(), AcquisitionError> {
-        self.acquisition.mark_running(plan)
-    }
-
-    /// Report that `plan`'s staging window was already past when the board
-    /// went to program it.
-    pub fn missed(&mut self, plan: u16) -> Result<(), AcquisitionError> {
-        self.acquisition.missed(plan)
-    }
-
-    /// Confirm that the board-specific stop completed.
-    pub fn finish_stop(&mut self) -> Result<(), AcquisitionError> {
-        self.acquisition.finish_stop()
+    /// What the board is to do next with its counter at `counter_now` at `now_ns`, until `None`;
+    /// taking an effect is the board's word that it performs it before it asks again.
+    pub fn effect(&mut self, counter_now: u32, now_ns: u64) -> Option<Effect> {
+        let status = self.status();
+        let summary = Summary {
+            pulse: discriminant(&status.pulse),
+            reference: discriminant(&status.reference),
+            acquisition: status.acquisition,
+            announced: status.announced,
+        };
+        if self.stated.replace(summary) != Some(summary) {
+            return Some(Effect::Status(status));
+        }
+        if self.logged.announced.replace(status.announced) != Some(status.announced) {
+            let said = match status.announced {
+                TimeStatus::Legacy => "sync: this device's time says nothing for itself",
+                TimeStatus::FreeRun => "sync: this device's time is free-running",
+                TimeStatus::Holdover => "sync: this device's time is in holdover",
+                TimeStatus::Locked => "sync: this device's time is locked",
+            };
+            return Some(Effect::Log(LogLevel::INFO, said, None));
+        }
+        if self.logged.acquisition.replace(status.acquisition) != Some(status.acquisition) {
+            let said = match status.acquisition {
+                AcquisitionState::Autostart => "sync: acquisition is waiting to autostart",
+                AcquisitionState::Idle => "sync: acquisition is idle",
+                AcquisitionState::WaitingForEdge => "sync: acquisition is waiting for an edge",
+                AcquisitionState::Armed => "sync: acquisition is armed",
+                AcquisitionState::Starting => "sync: acquisition is starting",
+                AcquisitionState::Running => "sync: acquisition is running",
+                AcquisitionState::Stopping => "sync: acquisition is stopping",
+            };
+            return Some(Effect::Log(LogLevel::INFO, said, None));
+        }
+        let adopted = status.reference == ReferenceState::Upstream;
+        if core::mem::replace(&mut self.logged.adopted, adopted) != adopted {
+            let identity = status.active.identity;
+            let said = match adopted {
+                false => "sync: a new reference is being qualified",
+                true => match identity.epoch {
+                    Epoch::ZERO => "sync: a reference was adopted, counting from an arbitrary zero",
+                    Epoch::SYSTIME => "sync: a reference was adopted, counting from its own boot",
+                    Epoch::UNIX => "sync: a reference was adopted, counting from 1970",
+                    _ => "sync: a reference was adopted, on a timescale it cannot name",
+                },
+            };
+            return Some(Effect::Log(
+                LogLevel::INFO,
+                said,
+                Some(identity.session.value()),
+            ));
+        }
+        let held = status.announced == TimeStatus::Holdover;
+        if core::mem::replace(&mut self.held, held) != held {
+            return Some(Effect::Holdover(held));
+        }
+        self.acquisition.effect(counter_now, now_ns, self.domain())
     }
 
     /// The one place the reference timeline moves: one second per second event,
@@ -1334,7 +1409,7 @@ impl Synchronizer {
             }
         };
         if steps == 0 {
-            return self.report(Actions::NONE);
+            return Actions::NONE;
         }
 
         self.qualified_once |= qualified;
@@ -1354,13 +1429,13 @@ impl Synchronizer {
         let displaced = self.references.active().advance(1);
         let adopted = self.references.on_edge(qualified);
 
-        let mut actions = if qualified && self.anchor_edge() != self.anchor {
+        if qualified && self.anchor_edge() != self.anchor {
             self.anchor = self.anchor_edge();
             self.generation = self.generation.wrapping_add(1);
-            self.acquisition.synchronization_changed()
+            self.acquisition.synchronization_changed();
         } else if adopted {
             self.acquisition
-                .reference_changed(displaced.second, self.references.active())
+                .reference_changed(displaced.second, self.references.active());
         } else if let Some(counter_edge) = self.anchor {
             self.acquisition.on_edge(
                 ScheduledEdge {
@@ -1368,10 +1443,8 @@ impl Synchronizer {
                     counter_edge,
                 },
                 monotonic_ns,
-            )
-        } else {
-            Actions::NONE
-        };
+            );
+        }
 
         self.acquisition.advance_autostart(self.seconds);
 
@@ -1382,17 +1455,19 @@ impl Synchronizer {
             }),
             ..self.references.own()
         });
-        actions.second = true;
-        actions.correction_ppm = self.servo.as_mut().map(|servo| servo.observe(estimate));
-        if let Some(correction_ppm) = actions.correction_ppm {
+        let correction_ppm = self.servo.as_mut().map(|servo| servo.observe(estimate));
+        if let Some(correction_ppm) = correction_ppm {
             self.pulses.steer(correction_ppm, monotonic_ns);
         }
-        actions.set_edge = self.anchor.filter(|edge| Some(*edge) != anchored_at);
-        actions.announce = self.anchor.map(|_| Announce {
-            timeref: self.references.active(),
-            pad: self.pad(),
-        });
-        self.report(actions)
+        Actions {
+            second: true,
+            correction_ppm,
+            announce: self.anchor.map(|_| Announce {
+                timeref: self.references.active(),
+                pad: self.pad(),
+            }),
+            set_edge: self.anchor.filter(|edge| Some(*edge) != anchored_at),
+        }
     }
 
     /// What this device announces its time is worth: the poorer of what its
@@ -1436,27 +1511,12 @@ impl Synchronizer {
         self.references.discard_candidate();
         false
     }
-
-    /// Report the status once per change of it, which is what a runtime logs
-    /// and what rolls its segments over.
-    fn report(&mut self, mut actions: Actions) -> Actions {
-        let summary = Summary {
-            pulse: discriminant(&self.pulses.state()),
-            reference: discriminant(&self.references.state()),
-            acquisition: self.acquisition.state(),
-            announced: self.announced(),
-        };
-        if self.reported != Some(summary) {
-            self.reported = Some(summary);
-            actions.status_changed = Some(self.status());
-        }
-        actions
-    }
 }
 
 #[cfg(test)]
 mod synchronizer_tests {
     use super::*;
+    use proptest::prelude::*;
 
     const PERIOD: u32 = 1_000_000;
     const EDGE: u32 = 100;
@@ -1505,6 +1565,45 @@ mod synchronizer_tests {
         (sequence & SEQUENCE_MASK) | status.bits()
     }
 
+    /// The counter of a microsecond-tick board at monotonic nanosecond `ns`.
+    fn counter_at(ns: u64) -> u32 {
+        (ns / 1_000 % PERIOD as u64) as u32
+    }
+
+    /// Every effect a board takes from `sync` at `ns`, its counter in step with its clock.
+    fn drain(sync: &mut Synchronizer, ns: u64) -> Vec<Effect> {
+        core::iter::from_fn(|| sync.effect(counter_at(ns), ns)).collect()
+    }
+
+    /// The acquisition effects among `effects`, without the status and log lines.
+    fn acquiring(effects: Vec<Effect>) -> impl Iterator<Item = Effect> {
+        effects.into_iter().filter(|effect| match effect {
+            Effect::Arm(_)
+            | Effect::Disarm
+            | Effect::Start(_)
+            | Effect::Stop
+            | Effect::Relabel { .. } => true,
+            Effect::Status(_) | Effect::Holdover(_) | Effect::Log(..) => false,
+        })
+    }
+
+    /// Three clean pulses, a start, and clean pulses a board takes every effect of until the
+    /// acquisition runs; the second it got to.
+    fn started(sync: &mut Synchronizer) -> u64 {
+        run(sync, 3);
+        sync.request(SyncRequest::Start).unwrap();
+        (3..8u64)
+            .find(|second| {
+                let now = second * NANOS_PER_SECOND + EDGE as u64 * 1_000;
+                sync.poll(now);
+                sync.capture(EDGE, now);
+                drain(sync, now);
+                sync.status().acquisition == AcquisitionState::Running
+            })
+            .expect("never started")
+            + 1
+    }
+
     /// One clean pulse per second, on the same counter edge.
     fn run(sync: &mut Synchronizer, seconds: u64) {
         for second in 0..seconds {
@@ -1542,10 +1641,10 @@ mod synchronizer_tests {
     }
 
     #[test]
-    fn non_timeline_actions_do_not_manufacture_a_second_event() {
+    fn a_request_manufactures_no_second_event() {
         let mut sync = synchronizer();
-        let actions = sync.start().unwrap();
-        assert!(!actions.second);
+        sync.request(SyncRequest::Start).unwrap();
+        assert!(acquiring(drain(&mut sync, 0)).next().is_none());
         assert_eq!(sync.status().acquisition, AcquisitionState::WaitingForEdge);
     }
 
@@ -1693,29 +1792,7 @@ mod synchronizer_tests {
     #[test]
     fn a_reference_change_relabels_a_running_acquisition() {
         let mut sync = synchronizer();
-        run(&mut sync, 3);
-        sync.start().unwrap();
-
-        let mut second = 3u64;
-        let mut plan = 0;
-        loop {
-            let now = second * NANOS_PER_SECOND;
-            sync.poll(now);
-            let actions = sync.capture(EDGE, now);
-            second += 1;
-            match actions.local {
-                AcquisitionAction::Arm(staged) | AcquisitionAction::Rearm(staged) => {
-                    plan = staged.id
-                }
-                AcquisitionAction::Start(_) => break,
-                AcquisitionAction::None
-                | AcquisitionAction::Disarm
-                | AcquisitionAction::Stop
-                | AcquisitionAction::Relabel { .. } => assert!(second < 8, "never started"),
-            }
-        }
-        sync.mark_running(plan).unwrap();
-        assert_eq!(sync.status().acquisition, AcquisitionState::Running);
+        let mut second = started(&mut sync);
 
         for _ in 0..3 {
             let now = second * NANOS_PER_SECOND;
@@ -1727,13 +1804,13 @@ mod synchronizer_tests {
         let now = second * NANOS_PER_SECOND;
         sync.poll(now);
         let from = sync.status().active.second + 1;
-        let actions = sync.capture(EDGE, now);
+        sync.capture(EDGE, now);
         assert_eq!(
-            actions.local,
-            AcquisitionAction::Relabel {
+            acquiring(drain(&mut sync, now)).collect::<Vec<_>>(),
+            [Effect::Relabel {
                 from,
-                to: sync.status().active,
-            }
+                to: sync.status().active.into(),
+            }]
         );
         assert_eq!(sync.status().active.second, 900 + second as u32);
         assert_eq!(sync.status().acquisition, AcquisitionState::Running);
@@ -1745,24 +1822,24 @@ mod synchronizer_tests {
     #[test]
     fn a_switchover_moves_the_anchor_and_restarts_the_segment() {
         let mut sync = synchronizer();
-        run(&mut sync, 3);
-        sync.start().unwrap();
+        let first = started(&mut sync);
         let generation = sync.status().generation;
 
         let alternate = PERIOD * 2 / 5;
-        let mut switched = None;
-        for second in 3..16u64 {
-            let now = second * NANOS_PER_SECOND;
-            sync.capture(alternate, now + NANOS_PER_SECOND * 2 / 5);
-            sync.poll(now + NANOS_PER_SECOND);
-            if sync.status().counter_edge == Some(alternate) {
-                switched = Some(second);
-                break;
-            }
-        }
-        let second = switched.expect("no switchover");
+        let mut taken = Vec::new();
+        let second = (first..first + 13)
+            .find(|second| {
+                let now = second * NANOS_PER_SECOND;
+                sync.capture(alternate, now + NANOS_PER_SECOND * 2 / 5);
+                taken.extend(acquiring(drain(&mut sync, now + NANOS_PER_SECOND * 2 / 5)));
+                sync.poll(now + NANOS_PER_SECOND);
+                taken.extend(acquiring(drain(&mut sync, now + NANOS_PER_SECOND)));
+                sync.status().counter_edge == Some(alternate)
+            })
+            .expect("no switchover");
         assert_eq!(sync.status().generation, generation + 1);
-        assert_eq!(sync.status().acquisition, AcquisitionState::Stopping);
+        assert_eq!(taken, [Effect::Stop]);
+        assert_eq!(sync.status().acquisition, AcquisitionState::WaitingForEdge);
         assert_eq!(
             sync.status().active.second,
             local().second + second as u32 + 1
@@ -1885,7 +1962,7 @@ mod synchronizer_tests {
         assert_eq!(status.counter_edge, Some(EDGE));
         assert!(status.phase_error_ns.unwrap() > 0.0);
 
-        sync.restart().unwrap();
+        sync.request(SyncRequest::Restart).unwrap();
         let after = sync.status();
         assert_eq!(after.counter_edge, Some(EDGE + 40));
         assert_eq!(after.phase_error_ns, Some(0.0));
@@ -1914,20 +1991,21 @@ mod synchronizer_tests {
         assert_eq!(sync.status().generation, 1);
         assert_eq!(bootstrapped.set_edge, Some(100_000));
 
-        sync.start().unwrap();
-        let mut started = false;
+        sync.request(SyncRequest::Start).unwrap();
+        let mut armed = Vec::new();
         for second in 6..12u64 {
-            let actions = sync.poll(second * NANOS_PER_SECOND + 500_000_000);
+            let now = second * NANOS_PER_SECOND + 120_000_000;
+            let actions = sync.poll(now);
             assert!(actions.second);
             assert_eq!(actions.set_edge, None);
             assert_eq!(sync.status().pulse, PulseState::FreeRunning);
             assert_eq!(sync.bootstrap(0, second * NANOS_PER_SECOND), Actions::NONE);
-            if let AcquisitionAction::Start(edge) = actions.local {
-                assert_eq!(edge.counter_edge, 100_000);
-                started = true;
-            }
+            armed.extend(acquiring(drain(&mut sync, now)));
         }
-        assert!(started, "a free-running board never started");
+        assert!(
+            matches!(armed[..], [Effect::Arm(100_000), Effect::Start(_)]),
+            "a free-running board never started: {armed:?}"
+        );
         assert_eq!(sync.status().active.second, 11);
     }
 
@@ -1937,25 +2015,22 @@ mod synchronizer_tests {
     fn a_catchup_that_spans_a_staged_start_re_arms_instead() {
         let mut sync = plain();
         sync.bootstrap(100_000, 5_100_000_000);
-        sync.start().unwrap();
+        sync.request(SyncRequest::Start).unwrap();
         assert_eq!(sync.status().acquisition, AcquisitionState::WaitingForEdge);
 
-        let actions = sync.poll(7_500_000_000);
-        assert!(actions.second);
-        let plan = match actions.local {
-            AcquisitionAction::Rearm(plan) => plan,
-            action => panic!("unexpected action: {action:?}"),
-        };
+        assert!(sync.poll(7_120_000_000).second);
+        assert_eq!(sync.status().acquisition, AcquisitionState::Starting);
+        assert_eq!(
+            acquiring(drain(&mut sync, 7_120_000_000)).collect::<Vec<_>>(),
+            [Effect::Arm(100_000)]
+        );
         assert_eq!(sync.status().acquisition, AcquisitionState::Armed);
 
-        let started = sync.poll(8_500_000_000);
-        let AcquisitionAction::Start(target) = started.local else {
-            panic!("a start");
-        };
-        assert_eq!(target.reference, plan.target);
-        assert_eq!(target.counter_edge, plan.counter_edge);
-        assert_eq!(sync.status().acquisition, AcquisitionState::Starting);
-        sync.mark_running(plan.id).unwrap();
+        sync.poll(8_120_000_000);
+        assert_eq!(
+            acquiring(drain(&mut sync, 8_120_000_000)).collect::<Vec<_>>(),
+            [Effect::Start(sync.status().active.into())]
+        );
         assert_eq!(sync.status().acquisition, AcquisitionState::Running);
     }
 
@@ -2028,12 +2103,10 @@ mod synchronizer_tests {
         );
 
         let staged = (5..10u64).any(|second| {
-            let now = second * NANOS_PER_SECOND;
+            let now = second * NANOS_PER_SECOND + EDGE as u64 * 1_000;
             enabled.poll(now);
-            matches!(
-                enabled.capture(EDGE, now).local,
-                AcquisitionAction::Arm(_) | AcquisitionAction::Rearm(_)
-            )
+            enabled.capture(EDGE, now);
+            acquiring(drain(&mut enabled, now)).any(|effect| effect == Effect::Arm(EDGE))
         });
         assert!(staged, "autostart never staged an acquisition");
     }
@@ -2231,16 +2304,30 @@ mod synchronizer_tests {
         run(&mut sync, 4);
         assert_eq!(sync.status().announced, TimeStatus::Locked);
 
+        drain(&mut sync, 0);
+        let stated = |sync: &mut Synchronizer, now| {
+            sync.poll(now);
+            drain(sync, now)
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Status(status) => Some(status),
+                    Effect::Arm(_)
+                    | Effect::Disarm
+                    | Effect::Start(_)
+                    | Effect::Stop
+                    | Effect::Relabel { .. }
+                    | Effect::Holdover(_)
+                    | Effect::Log(..) => None,
+                })
+                .collect::<Vec<_>>()
+        };
         let lost = (4..8u64)
-            .map(|second| sync.poll(second * NANOS_PER_SECOND + NANOS_PER_SECOND / 2))
-            .find_map(|actions| actions.status_changed)
+            .flat_map(|second| stated(&mut sync, second * NANOS_PER_SECOND + NANOS_PER_SECOND / 2))
+            .next()
             .expect("holdover is a status change");
         assert_eq!(lost.announced, TimeStatus::Holdover);
         assert_eq!(lost.pulse, PulseState::Holdover { missed_pulses: 1 });
-        assert!((8..12u64).all(|second| sync
-            .poll(second * NANOS_PER_SECOND)
-            .status_changed
-            .is_none()));
+        assert!((8..12u64).all(|second| stated(&mut sync, second * NANOS_PER_SECOND).is_empty()));
     }
 
     /// D8: pulses that come back are not a reference until they qualify, so a
@@ -2305,16 +2392,6 @@ mod synchronizer_tests {
         assert_eq!(child_of(TimeStatus::Locked), TimeStatus::Locked);
     }
 
-    /// Every poll a runtime makes up to `until`, each as its deadline comes due.
-    fn wake_until(sync: &mut Synchronizer, until: u64) -> Vec<Actions> {
-        core::iter::from_fn(|| {
-            sync.next_poll_deadline_ns()
-                .filter(|&deadline| deadline <= until)
-                .map(|deadline| sync.poll(deadline))
-        })
-        .collect()
-    }
-
     /// A child acquiring from a locked parent that reboots at second 12: three
     /// silent seconds, `free_run` at another phase whose last two already
     /// announce its lock, then its pulses at `returned`. Returns the child and
@@ -2323,10 +2400,7 @@ mod synchronizer_tests {
     fn parent_reboot(
         free_run: u32,
         returned: u32,
-    ) -> (
-        Synchronizer,
-        Vec<(u32, Option<TimeStatus>, AcquisitionAction)>,
-    ) {
+    ) -> (Synchronizer, Vec<(u32, Option<TimeStatus>, Effect)>) {
         let booted = |time| Timeref {
             epoch: Epoch::SYSTIME,
             session: SessionId::new(100),
@@ -2351,33 +2425,35 @@ mod synchronizer_tests {
             );
 
         let mut sync = plain();
-        sync.start().unwrap();
-        let mut plan = 0;
+        sync.request(SyncRequest::Start).unwrap();
         let mut taken = Vec::new();
         for (second, sent) in (0u32..).zip(schedule) {
             let now = second as u64 * NANOS_PER_SECOND;
-            let mut actions = Vec::new();
+            let mut effects = Vec::new();
+            let mut woken = |sync: &mut Synchronizer, until| {
+                while let Some(deadline) = sync
+                    .next_poll_deadline_ns()
+                    .filter(|&deadline| deadline <= until)
+                {
+                    sync.poll(deadline);
+                    effects.extend(acquiring(drain(sync, deadline)));
+                }
+                effects.extend(acquiring(drain(sync, until)));
+            };
             if let Some((edge, timeref, status)) = sent {
                 let at = now + edge as u64 * 1_000;
-                actions.extend(wake_until(&mut sync, at));
-                actions.push(sync.capture(edge, at));
-                actions.extend(wake_until(&mut sync, at + 1_000_000));
+                woken(&mut sync, at);
+                sync.capture(edge, at);
+                woken(&mut sync, at + 1_000_000);
                 sync.observe_parent(timeref, pad(second as u8, status), at + 1_000_000);
             }
-            actions.extend(wake_until(&mut sync, now + NANOS_PER_SECOND - 1));
-            for action in actions.into_iter().map(|actions| actions.local) {
-                match action {
-                    AcquisitionAction::None => continue,
-                    AcquisitionAction::Arm(staged) | AcquisitionAction::Rearm(staged) => {
-                        plan = staged.id
-                    }
-                    AcquisitionAction::Start(_) => sync.mark_running(plan).unwrap(),
-                    AcquisitionAction::Stop => sync.finish_stop().unwrap(),
-                    AcquisitionAction::Disarm | AcquisitionAction::Relabel { .. } => {}
-                }
-                if second >= 12 {
-                    taken.push((second, sent.map(|(_, _, status)| status), action));
-                }
+            woken(&mut sync, now + NANOS_PER_SECOND - 1);
+            if second >= 12 {
+                taken.extend(
+                    effects
+                        .into_iter()
+                        .map(|effect| (second, sent.map(|(_, _, status)| status), effect)),
+                );
             }
         }
         assert_eq!(sync.status().acquisition, AcquisitionState::Running);
@@ -2392,11 +2468,7 @@ mod synchronizer_tests {
         assert!(
             matches!(
                 taken[..],
-                [] | [(
-                    _,
-                    Some(TimeStatus::Locked),
-                    AcquisitionAction::Relabel { .. }
-                )]
+                [] | [(_, Some(TimeStatus::Locked), Effect::Relabel { .. })]
             ),
             "{taken:?}"
         );
@@ -2414,7 +2486,7 @@ mod synchronizer_tests {
         let (sync, taken) = parent_reboot(6, EDGE + 300);
         let restarts: Vec<_> = taken
             .iter()
-            .filter(|(_, _, action)| *action == AcquisitionAction::Stop)
+            .filter(|(_, _, effect)| *effect == Effect::Stop)
             .collect();
         assert!(
             matches!(restarts[..], [(second, Some(TimeStatus::Locked), _)] if *second >= 21),
@@ -2430,7 +2502,7 @@ mod synchronizer_tests {
         let (sync, taken) = parent_reboot(90, PERIOD * 2 / 5);
         let restarts: Vec<_> = taken
             .iter()
-            .filter(|(_, _, action)| *action == AcquisitionAction::Stop)
+            .filter(|(_, _, effect)| *effect == Effect::Stop)
             .collect();
         assert!(
             matches!(
@@ -3195,6 +3267,202 @@ mod synchronizer_tests {
                         trace[trace.len() - 1].status.spurs - trace[SETTLE - 1].status.spurs,
                         rms(after.iter().filter_map(|second| second.status.time_error_ns.map(|ns| ns as f64))),
                     );
+                }
+            }
+        }
+    }
+
+    /// What a board does to its synchronizer between taking its effects.
+    #[derive(Debug, Clone)]
+    enum Op {
+        /// A host asks for an acquisition transition.
+        Ask(SyncRequest),
+        /// The next second passes, its pulse captured or lost and its parent's packet sent or
+        /// not, and the board takes its effects at once or half a second late.
+        Second {
+            pulse: bool,
+            parent: bool,
+            late: bool,
+        },
+        /// The board sleeps through this many seconds and polls once.
+        Sleep(u64),
+        /// The parent's timeline jumps, so a child following it adopts a new reference.
+        Jump,
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        let request = prop_oneof![
+            Just(SyncRequest::Start),
+            Just(SyncRequest::Stop),
+            Just(SyncRequest::Restart),
+        ];
+        let second = (
+            proptest::bool::weighted(0.9),
+            proptest::bool::weighted(0.8),
+            proptest::bool::weighted(0.1),
+        );
+        prop_oneof![
+            2 => request.prop_map(Op::Ask),
+            12 => second.prop_map(|(pulse, parent, late)| Op::Second { pulse, parent, late }),
+            1 => (1..4u64).prop_map(Op::Sleep),
+            1 => Just(Op::Jump),
+        ]
+    }
+
+    /// What a board holds as it takes effects: its compare, the time reference its running
+    /// segment is labelled by, and which changes of the last status it took its log has yet to
+    /// say, of the acquisition, the announced time and the adopted reference.
+    #[derive(Default)]
+    struct Board {
+        armed: bool,
+        running: Option<crate::data::Timeref>,
+        stated: Option<Status>,
+        held: bool,
+        unsaid: [bool; 3],
+    }
+
+    impl Board {
+        /// Takes every effect `sync` has at `ns`, holding each to what the board was told.
+        fn take(&mut self, sync: &mut Synchronizer, ns: u64) {
+            let adopted = |status: &Status| status.reference == ReferenceState::Upstream;
+            while let Some(effect) = sync.effect(counter_at(ns), ns) {
+                if !matches!(effect, Effect::Log(..)) {
+                    assert_eq!(
+                        self.unsaid, [false; 3],
+                        "{effect:?} before its status was said"
+                    );
+                }
+                match effect {
+                    Effect::Status(status) => {
+                        assert_eq!(status, sync.status());
+                        self.unsaid =
+                            self.stated
+                                .map_or([true, true, adopted(&status)], |stated| {
+                                    [
+                                        stated.acquisition != status.acquisition,
+                                        stated.announced != status.announced,
+                                        adopted(&stated) != adopted(&status),
+                                    ]
+                                });
+                        self.stated = Some(status);
+                    }
+                    Effect::Log(_, text, _) => {
+                        let field = [
+                            text.starts_with("sync: acquisition is "),
+                            text.starts_with("sync: this device's time "),
+                            text.contains("reference"),
+                        ]
+                        .iter()
+                        .position(|&names| names);
+                        match field {
+                            Some(field) => {
+                                assert!(self.unsaid[field], "{text:?} said of no change");
+                                self.unsaid[field] = false;
+                            }
+                            None => assert_eq!(self.unsaid, [false; 3], "{text:?} too early"),
+                        }
+                    }
+                    Effect::Arm(edge) => {
+                        let since = sync.domain().signed_delta(counter_at(ns), edge);
+                        assert!(
+                            (0..i64::from(PERIOD / 8)).contains(&since),
+                            "armed {since} late"
+                        );
+                        assert!(self.running.is_none());
+                        assert_eq!(Some(edge), sync.status().counter_edge);
+                        self.armed = true;
+                    }
+                    Effect::Disarm => {
+                        assert!(self.armed);
+                        self.armed = false;
+                    }
+                    Effect::Start(timeref) => {
+                        assert!(self.armed, "a start with no arm of its own");
+                        assert!(self.running.replace(timeref).is_none());
+                        self.armed = false;
+                    }
+                    Effect::Stop => assert!(self.running.take().is_some()),
+                    Effect::Holdover(held) => {
+                        assert_ne!(core::mem::replace(&mut self.held, held), held);
+                    }
+                    Effect::Relabel { to, .. } => {
+                        assert!(self.running.replace(to).is_some());
+                    }
+                }
+            }
+            let status = sync.status();
+            let stated = self.stated.expect("a status is stated first");
+            assert_eq!(self.unsaid, [false; 3]);
+            assert_eq!(self.held, status.announced == TimeStatus::Holdover);
+            assert_eq!(
+                (stated.acquisition, stated.announced, adopted(&stated)),
+                (status.acquisition, status.announced, adopted(&status))
+            );
+            assert_eq!(
+                (self.armed, self.running.is_some()),
+                (
+                    status.acquisition == AcquisitionState::Armed,
+                    status.acquisition == AcquisitionState::Running
+                ),
+                "{:?} acknowledged otherwise than the board took it",
+                status.acquisition
+            );
+            let following = crate::data::Timeref::from(status.active);
+            if let Some(running) = &self.running {
+                assert_eq!(
+                    (running.epoch, running.session, &running.serial),
+                    (following.epoch, following.session, &following.serial),
+                    "a running segment labelled by a reference no longer followed"
+                );
+            }
+        }
+    }
+
+    proptest! {
+        /// A board taking every effect, at once or late, through requests, lost pulses, sleeps
+        /// and new references: it arms only in time, every start follows an arm of its own and
+        /// every stop a start, the machine waits on nothing once the board has taken all, the
+        /// running segment is labelled by the reference followed, each status is the one
+        /// [`Synchronizer::status`] gives, and each change of it is logged once, after it.
+        #[test]
+        fn a_board_taking_every_effect_is_told_the_truth_once(
+            ops in proptest::collection::vec(op(), 1..80)
+        ) {
+            let mut sync = plain();
+            let mut board = Board::default();
+            let edge_ns = |second: u64| second * NANOS_PER_SECOND + EDGE as u64 * 1_000;
+            sync.bootstrap(EDGE, edge_ns(0));
+            board.take(&mut sync, edge_ns(0));
+            let (mut second, mut base) = (0u64, 500u32);
+            for op in ops {
+                match op {
+                    Op::Ask(request) => {
+                        let _ = sync.request(request);
+                        board.take(&mut sync, edge_ns(second) + 1_000_000);
+                    }
+                    Op::Second { pulse, parent, late } => {
+                        second += 1;
+                        let at = edge_ns(second);
+                        sync.poll(at);
+                        if pulse {
+                            sync.capture(EDGE, at);
+                        }
+                        if parent {
+                            let timeref = packet(base.wrapping_add(second as u32));
+                            sync.observe_parent(timeref, TimeStatus::Legacy.bits(), at + 1_000);
+                        }
+                        let taken = match late {
+                            true => NANOS_PER_SECOND / 2,
+                            false => 2_000,
+                        };
+                        board.take(&mut sync, at + taken);
+                    }
+                    Op::Sleep(seconds) => {
+                        second += seconds;
+                        sync.poll(edge_ns(second));
+                        board.take(&mut sync, edge_ns(second) + 1_000);
+                    }
+                    Op::Jump => base = base.wrapping_add(1_000),
                 }
             }
         }

@@ -3,7 +3,9 @@
 //! A start waits for a second edge, stages there, and schedules sample zero on
 //! the following edge, so the board has nearly a second to program hardware.
 
-use super::{Actions, CounterDomain, Reference};
+use twinleaf_proto::log::LogLevel;
+
+use super::{CounterDomain, Effect, Reference};
 
 /// How far past the staging edge a plan may still be programmed: an eighth of
 /// a second, as `tlfw_acq.c` allows.
@@ -14,42 +16,39 @@ const ARM_WINDOW_NS: u64 = 125_000_000;
 
 /// A named second edge in both the reference and hardware counter domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScheduledEdge {
+pub(crate) struct ScheduledEdge {
     /// The second this edge carries.
     pub reference: Reference,
     /// Counter value of the edge.
     pub counter_edge: u32,
 }
 
-impl ScheduledEdge {
-    /// The following second has the same counter value on a one-second timer.
-    pub const fn next_second(self) -> Self {
-        Self {
-            reference: self.reference.advance(1),
-            counter_edge: self.counter_edge,
-        }
-    }
-}
-
 /// What a board programs for a legacy-compatible start: the compare one
 /// second after the edge the plan was made at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StartPlan {
-    /// Identifies this plan in the acknowledgements it draws.
-    pub id: u16,
+struct StartPlan {
     /// The second sample zero belongs to.
-    pub target: Reference,
+    target: Reference,
     /// Counter value of the staging edge, and of the target edge a second on.
-    pub counter_edge: u32,
+    counter_edge: u32,
     /// Monotonic nanosecond of the staging edge.
-    pub staging_ns: u64,
+    staging_ns: u64,
 }
 
 impl StartPlan {
+    /// A plan staged at `staging`, at monotonic nanosecond `staging_ns`.
+    const fn staged_at(staging: ScheduledEdge, staging_ns: u64) -> Self {
+        Self {
+            target: staging.reference.advance(1),
+            counter_edge: staging.counter_edge,
+            staging_ns,
+        }
+    }
+
     /// Whether the board is still early enough in the staging second to
     /// program the target edge. The counter alone cannot tell a board an
     /// eighth of a second late from one a whole second late.
-    pub fn armable(&self, counter_now: u32, now_ns: u64, domain: CounterDomain) -> bool {
+    fn armable(&self, counter_now: u32, now_ns: u64, domain: CounterDomain) -> bool {
         let since = domain.signed_delta(counter_now, self.counter_edge);
         (0..(domain.period() / ARM_WINDOW_DIVISOR) as i64).contains(&since)
             && now_ns.saturating_sub(self.staging_ns) < ARM_WINDOW_NS
@@ -76,80 +75,68 @@ pub enum AcquisitionState {
     Stopping,
 }
 
-/// Work for the board-specific acquisition adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AcquisitionAction {
-    /// Nothing for the board this pass.
-    None,
-    /// Program hardware compares for this future start.
-    Arm(StartPlan),
-    /// The staged target never arrived and this edge replaces it. Boards treat
-    /// it like [`Self::Arm`]; the variant makes repeated re-arms visible.
-    Rearm(StartPlan),
-    /// Cancel the compares an [`Self::Arm`] programmed; no start is coming.
-    Disarm,
-    /// The target edge occurred. Enable any software-side acquisition path.
-    Start(ScheduledEdge),
-    /// Stop or drain the hardware acquisition path.
-    Stop,
-    /// A new reference names the same edges; streams relabel from their next
-    /// segment without stopping.
-    Relabel {
-        /// The second the replaced reference gave the edge.
-        from: u32,
-        /// The new reference of that edge.
-        to: Reference,
-    },
-}
-
 /// The requested transition is not valid in the reported state. It is the only
 /// runtime error here, and maps to the `State` RPC error.
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcquisitionError(pub AcquisitionState);
 
+/// Each [`AcquisitionState`] with what it schedules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Autostart,
+    Idle,
+    WaitingForEdge,
+    Armed(StartPlan),
+    Starting(ScheduledEdge),
+    Running,
+    Stopping,
+}
+
 /// Pure state machine for `dev.start`, `dev.stop`, `dev.restart`, and
-/// `dev.autostart`. It owns no timer: [`Synchronizer`](super::Synchronizer)
-/// feeds it qualified second edges and the board confirms each transition.
-pub struct AcquisitionMachine {
-    state: AcquisitionState,
+/// `dev.autostart`. It owns no timer: the synchronizer feeds it qualified
+/// second edges, and it hands the board each [`Effect`] its state calls for.
+pub(crate) struct AcquisitionMachine {
+    phase: Phase,
     autostart_seconds: u8,
-    /// Only the reference: the counter anchor can move by a tick between
-    /// staging and target without invalidating the plan.
-    target: Option<Reference>,
-    plan: u16,
     restart_after_stop: bool,
-    stale_acks: u32,
     superseded_plans: u32,
+    /// The target of the start compare the board holds.
+    programmed: Option<Reference>,
+    relabel: Option<(u32, Reference)>,
+    said: Option<(&'static str, Option<u32>)>,
 }
 
 impl AcquisitionMachine {
     /// A machine in its boot-time autostart delay.
     pub const fn new(autostart_seconds: u8) -> Self {
         Self {
-            state: AcquisitionState::Autostart,
+            phase: Phase::Autostart,
             autostart_seconds,
-            target: None,
-            plan: 0,
             restart_after_stop: false,
-            stale_acks: 0,
             superseded_plans: 0,
+            programmed: None,
+            relabel: None,
+            said: None,
         }
     }
 
     /// Where the acquisition stands.
     pub const fn state(&self) -> AcquisitionState {
-        self.state
+        match self.phase {
+            Phase::Autostart => AcquisitionState::Autostart,
+            Phase::Idle => AcquisitionState::Idle,
+            Phase::WaitingForEdge => AcquisitionState::WaitingForEdge,
+            Phase::Armed(_) => AcquisitionState::Armed,
+            Phase::Starting(_) => AcquisitionState::Starting,
+            Phase::Running => AcquisitionState::Running,
+            Phase::Stopping => AcquisitionState::Stopping,
+        }
     }
 
     /// `dev.autostart`.
     pub const fn autostart_seconds(&self) -> u8 {
         self.autostart_seconds
-    }
-
-    /// Acknowledgements that named a plan the machine had replaced.
-    pub const fn stale_acks(&self) -> u32 {
-        self.stale_acks
     }
 
     /// Staged starts whose target second never arrived.
@@ -166,224 +153,187 @@ impl AcquisitionMachine {
     /// Advance the boot-time autostart from a count of elapsed seconds. The
     /// comparison is strict: a value of four starts after four whole seconds.
     pub fn advance_autostart(&mut self, seconds: u32) {
-        if self.state != AcquisitionState::Autostart {
+        if self.phase != Phase::Autostart {
             return;
         }
         if self.autostart_seconds == 0 {
-            self.state = AcquisitionState::Idle;
+            self.phase = Phase::Idle;
         } else if seconds > self.autostart_seconds as u32 {
-            self.state = AcquisitionState::WaitingForEdge;
+            self.phase = Phase::WaitingForEdge;
         }
     }
 
     /// Handle `dev.start`.
-    pub fn request_start(&mut self) -> Result<Actions, AcquisitionError> {
-        match self.state {
-            AcquisitionState::Autostart | AcquisitionState::Idle => {
-                self.target = None;
+    pub fn request_start(&mut self) -> Result<(), AcquisitionError> {
+        match self.phase {
+            Phase::Autostart | Phase::Idle => {
                 self.restart_after_stop = false;
-                self.state = AcquisitionState::WaitingForEdge;
-                Ok(Actions::NONE)
+                self.phase = Phase::WaitingForEdge;
+                Ok(())
             }
-            AcquisitionState::WaitingForEdge
-            | AcquisitionState::Armed
-            | AcquisitionState::Starting
-            | AcquisitionState::Running
-            | AcquisitionState::Stopping => Err(AcquisitionError(self.state)),
+            Phase::WaitingForEdge
+            | Phase::Armed(_)
+            | Phase::Starting(_)
+            | Phase::Running
+            | Phase::Stopping => Err(AcquisitionError(self.state())),
         }
     }
 
     /// Feed one qualified second edge to the scheduler.
-    pub fn on_edge(&mut self, edge: ScheduledEdge, staging_ns: u64) -> Actions {
-        match self.state {
-            AcquisitionState::WaitingForEdge => {
-                Actions::local(self.arm_from(edge, staging_ns, false))
+    pub fn on_edge(&mut self, edge: ScheduledEdge, staging_ns: u64) {
+        match self.phase {
+            Phase::WaitingForEdge => {
+                self.phase = Phase::Armed(StartPlan::staged_at(edge, staging_ns))
             }
-            AcquisitionState::Armed if self.target == Some(edge.reference) => {
-                self.state = AcquisitionState::Starting;
-                Actions::local(AcquisitionAction::Start(edge))
+            Phase::Armed(plan) if plan.target == edge.reference => {
+                self.phase = Phase::Starting(edge)
             }
-            AcquisitionState::Armed => {
+            Phase::Armed(_) => {
                 self.superseded_plans = self.superseded_plans.saturating_add(1);
-                Actions::local(self.arm_from(edge, staging_ns, true))
+                self.phase = Phase::Armed(StartPlan::staged_at(edge, staging_ns));
             }
-            AcquisitionState::Autostart
-            | AcquisitionState::Idle
-            | AcquisitionState::Starting
-            | AcquisitionState::Running
-            | AcquisitionState::Stopping => Actions::NONE,
+            Phase::Autostart
+            | Phase::Idle
+            | Phase::Starting(_)
+            | Phase::Running
+            | Phase::Stopping => {}
         }
-    }
-
-    /// Rewind a start to [`AcquisitionState::Armed`]. Only valid immediately
-    /// after [`Self::on_edge`] returned a start the board has not been given.
-    pub fn rearm_from(&mut self, staging: ScheduledEdge, staging_ns: u64) -> AcquisitionAction {
-        self.arm_from(staging, staging_ns, true)
-    }
-
-    /// Confirm that the peripheral has produced the first sample of `plan`.
-    pub fn mark_running(&mut self, plan: u16) -> Result<(), AcquisitionError> {
-        if plan != self.plan {
-            self.stale_acks = self.stale_acks.saturating_add(1);
-            return Ok(());
-        }
-        if self.state != AcquisitionState::Starting {
-            return Err(AcquisitionError(self.state));
-        }
-        self.state = AcquisitionState::Running;
-        Ok(())
-    }
-
-    /// Report that the board found `plan`'s staging window already past. The
-    /// next qualified edge stages a new one.
-    pub fn missed(&mut self, plan: u16) -> Result<(), AcquisitionError> {
-        if plan != self.plan {
-            self.stale_acks = self.stale_acks.saturating_add(1);
-            return Ok(());
-        }
-        if self.state != AcquisitionState::Armed {
-            return Err(AcquisitionError(self.state));
-        }
-        self.target = None;
-        self.state = AcquisitionState::WaitingForEdge;
-        Ok(())
     }
 
     /// Handle `dev.stop`.
-    pub fn request_stop(&mut self) -> Result<Actions, AcquisitionError> {
+    pub fn request_stop(&mut self) -> Result<(), AcquisitionError> {
         self.restart_after_stop = false;
-        self.target = None;
-        match self.state {
-            AcquisitionState::Autostart
-            | AcquisitionState::Idle
-            | AcquisitionState::WaitingForEdge => {
-                self.state = AcquisitionState::Idle;
-                Ok(Actions::NONE)
+        match self.phase {
+            Phase::Autostart
+            | Phase::Idle
+            | Phase::WaitingForEdge
+            | Phase::Armed(_)
+            | Phase::Starting(_) => {
+                self.phase = Phase::Idle;
+                Ok(())
             }
-            AcquisitionState::Armed => {
-                self.state = AcquisitionState::Idle;
-                Ok(Actions::local(AcquisitionAction::Disarm))
+            Phase::Running => {
+                self.phase = Phase::Stopping;
+                Ok(())
             }
-            AcquisitionState::Starting | AcquisitionState::Running => {
-                self.state = AcquisitionState::Stopping;
-                Ok(Actions::local(AcquisitionAction::Stop))
-            }
-            AcquisitionState::Stopping => Err(AcquisitionError(self.state)),
+            Phase::Stopping => Err(AcquisitionError(self.state())),
         }
     }
 
     /// Handle `dev.restart`.
-    pub fn request_restart(&mut self) -> Result<Actions, AcquisitionError> {
-        self.target = None;
-        match self.state {
-            AcquisitionState::Starting | AcquisitionState::Running => {
+    pub fn request_restart(&mut self) {
+        match self.phase {
+            Phase::Running | Phase::Stopping => {
                 self.restart_after_stop = true;
-                self.state = AcquisitionState::Stopping;
-                Ok(Actions::local(AcquisitionAction::Stop))
+                self.phase = Phase::Stopping;
             }
-            AcquisitionState::Stopping => {
-                self.restart_after_stop = true;
-                Ok(Actions::NONE)
-            }
-            AcquisitionState::Armed => {
+            Phase::Autostart
+            | Phase::Idle
+            | Phase::WaitingForEdge
+            | Phase::Armed(_)
+            | Phase::Starting(_) => {
                 self.restart_after_stop = false;
-                self.state = AcquisitionState::WaitingForEdge;
-                Ok(Actions::local(AcquisitionAction::Disarm))
-            }
-            AcquisitionState::Autostart
-            | AcquisitionState::Idle
-            | AcquisitionState::WaitingForEdge => {
-                self.restart_after_stop = false;
-                self.state = AcquisitionState::WaitingForEdge;
-                Ok(Actions::NONE)
+                self.phase = Phase::WaitingForEdge;
             }
         }
     }
 
-    /// React to a phase-anchor change: an armed start is re-planned, and a
-    /// running acquisition stops and stages a new segment.
-    pub fn synchronization_changed(&mut self) -> Actions {
-        self.target = None;
-        match self.state {
-            AcquisitionState::Armed => {
-                self.state = AcquisitionState::WaitingForEdge;
-                Actions::local(AcquisitionAction::Disarm)
-            }
-            AcquisitionState::WaitingForEdge => Actions::NONE,
-            AcquisitionState::Starting | AcquisitionState::Running => {
+    /// React to a phase-anchor change: a start not yet begun is re-planned, and
+    /// a running acquisition stops and stages a new segment.
+    pub fn synchronization_changed(&mut self) {
+        match self.phase {
+            Phase::Armed(_) | Phase::Starting(_) => self.phase = Phase::WaitingForEdge,
+            Phase::Running | Phase::Stopping => {
                 self.restart_after_stop = true;
-                self.state = AcquisitionState::Stopping;
-                Actions::local(AcquisitionAction::Stop)
+                self.phase = Phase::Stopping;
             }
-            AcquisitionState::Stopping => {
-                self.restart_after_stop = true;
-                Actions::NONE
-            }
-            AcquisitionState::Autostart | AcquisitionState::Idle => Actions::NONE,
+            Phase::Autostart | Phase::Idle | Phase::WaitingForEdge => {}
         }
     }
 
-    /// React to a new reference naming the same edges, `from` becoming `to`:
-    /// an armed start is re-planned, and a running acquisition relabels.
-    pub fn reference_changed(&mut self, from: u32, to: Reference) -> Actions {
-        match self.state {
-            AcquisitionState::Armed => self.synchronization_changed(),
-            AcquisitionState::Starting | AcquisitionState::Running => {
-                Actions::local(AcquisitionAction::Relabel { from, to })
+    /// React to a new reference naming the same edges, `from` becoming `to`: a
+    /// start not yet begun is re-planned, and a running acquisition relabels.
+    pub fn reference_changed(&mut self, from: u32, to: Reference) {
+        match self.phase {
+            Phase::Armed(_) | Phase::Starting(_) => self.synchronization_changed(),
+            Phase::Running => {
+                self.relabel = Some(match self.relabel.take() {
+                    Some((first, then)) => (first, to.advance(then.second.wrapping_sub(from))),
+                    None => (from, to),
+                })
             }
-            AcquisitionState::Autostart
-            | AcquisitionState::Idle
-            | AcquisitionState::WaitingForEdge
-            | AcquisitionState::Stopping => Actions::NONE,
+            Phase::Autostart | Phase::Idle | Phase::WaitingForEdge | Phase::Stopping => {}
         }
     }
 
-    /// Confirm that the board-specific stop operation has completed.
-    pub fn finish_stop(&mut self) -> Result<(), AcquisitionError> {
-        if self.state != AcquisitionState::Stopping {
-            return Err(AcquisitionError(self.state));
-        }
-        self.state = if self.restart_after_stop {
-            AcquisitionState::WaitingForEdge
-        } else {
-            AcquisitionState::Idle
-        };
-        self.restart_after_stop = false;
-        Ok(())
-    }
-
-    fn arm_from(
+    /// What the board is to do next with its counter at `counter_now` at `now_ns`; taking an
+    /// effect is the board's word that it performs it before it asks again.
+    pub fn effect(
         &mut self,
-        staging: ScheduledEdge,
-        staging_ns: u64,
-        replacing: bool,
-    ) -> AcquisitionAction {
-        let target = staging.next_second();
-        self.plan = self.plan.wrapping_add(1);
-        let plan = StartPlan {
-            id: self.plan,
-            target: target.reference,
-            counter_edge: staging.counter_edge,
-            staging_ns,
-        };
-        self.target = Some(target.reference);
-        self.state = AcquisitionState::Armed;
-        if replacing {
-            AcquisitionAction::Rearm(plan)
-        } else {
-            AcquisitionAction::Arm(plan)
+        counter_now: u32,
+        now_ns: u64,
+        domain: CounterDomain,
+    ) -> Option<Effect> {
+        if let Some((message, data)) = self.said.take() {
+            return Some(Effect::Log(LogLevel::INFO, message, data));
+        }
+        match self.phase {
+            Phase::Autostart | Phase::Idle | Phase::WaitingForEdge => {
+                self.programmed.take().map(|_| Effect::Disarm)
+            }
+            Phase::Armed(plan) if self.programmed == Some(plan.target) => None,
+            Phase::Armed(plan) if plan.armable(counter_now, now_ns, domain) => {
+                self.programmed = Some(plan.target);
+                Some(Effect::Arm(plan.counter_edge))
+            }
+            Phase::Armed(_) => {
+                self.phase = Phase::WaitingForEdge;
+                Some(Effect::Log(
+                    LogLevel::WARNING,
+                    "sync: a start was staged too late to program",
+                    None,
+                ))
+            }
+            Phase::Starting(edge) if self.programmed == Some(edge.reference) => {
+                self.programmed = None;
+                self.phase = Phase::Running;
+                self.said = Some(("sync: acquisition started", Some(edge.reference.second)));
+                Some(Effect::Start(edge.reference.into()))
+            }
+            Phase::Starting(edge) => {
+                self.phase = Phase::Armed(StartPlan::staged_at(edge, now_ns));
+                self.effect(counter_now, now_ns, domain)
+            }
+            Phase::Running => self.relabel.take().map(Effect::relabel),
+            Phase::Stopping => match self.relabel.take() {
+                Some(relabel) => Some(Effect::relabel(relabel)),
+                None => {
+                    self.phase = match self.restart_after_stop {
+                        true => Phase::WaitingForEdge,
+                        false => Phase::Idle,
+                    };
+                    self.restart_after_stop = false;
+                    self.said = Some(("sync: acquisition stopped", None));
+                    Some(Effect::Stop)
+                }
+            },
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
     use crate::sync::ReferenceIdentity;
     use twinleaf_proto::sync::{Clock, Epoch, TimeSource};
     use twinleaf_proto::SessionId;
 
     const PERIOD: u32 = 1_000_000;
+    const DOMAIN: CounterDomain = CounterDomain::new(PERIOD);
 
     fn at(second: u32, counter_edge: u32) -> ScheduledEdge {
         ScheduledEdge {
@@ -400,35 +350,9 @@ mod tests {
         at(second, 1234)
     }
 
-    fn armed(machine: &mut AcquisitionMachine, second: u32) -> StartPlan {
-        match machine.on_edge(edge(second), 0).local {
-            AcquisitionAction::Arm(plan) | AcquisitionAction::Rearm(plan) => plan,
-            action => panic!("unexpected action: {action:?}"),
-        }
-    }
-
-    #[test]
-    fn legacy_start_stages_one_edge_ahead() {
-        let mut machine = AcquisitionMachine::new(0);
-        machine.request_start().unwrap();
-
-        let staging = edge(100);
-        let plan = match machine.on_edge(staging, 7_000_000_000).local {
-            AcquisitionAction::Arm(plan) => plan,
-            action => panic!("unexpected action: {action:?}"),
-        };
-        assert_eq!(plan.target, edge(101).reference);
-        assert_eq!(plan.counter_edge, staging.counter_edge);
-        assert_eq!(plan.staging_ns, 7_000_000_000);
-        assert_eq!(machine.state(), AcquisitionState::Armed);
-
-        assert_eq!(
-            machine.on_edge(edge(101), 8_000_000_000).local,
-            AcquisitionAction::Start(edge(101))
-        );
-        assert_eq!(machine.state(), AcquisitionState::Starting);
-        machine.mark_running(plan.id).unwrap();
-        assert_eq!(machine.state(), AcquisitionState::Running);
+    /// Every effect the machine has for a board on time at the counter edge.
+    fn drain(machine: &mut AcquisitionMachine) -> Vec<Effect> {
+        core::iter::from_fn(|| machine.effect(1234, 0, DOMAIN)).collect()
     }
 
     #[test]
@@ -436,72 +360,22 @@ mod tests {
         let mut machine = AcquisitionMachine::new(0);
         machine.request_start().unwrap();
         machine.on_edge(at(100, 1234), 0);
+        assert_eq!(drain(&mut machine), [Effect::Arm(1234)]);
+        machine.on_edge(at(101, 1235), 0);
         assert_eq!(
-            machine.on_edge(at(101, 1235), 0).local,
-            AcquisitionAction::Start(at(101, 1235))
+            drain(&mut machine)[0],
+            Effect::Start(at(101, 1235).reference.into())
         );
     }
 
     #[test]
-    fn stop_before_target_cancels_start() {
+    fn a_skipped_target_second_arms_its_replacement() {
         let mut machine = AcquisitionMachine::new(0);
         machine.request_start().unwrap();
         machine.on_edge(edge(10), 0);
-        assert_eq!(
-            machine.request_stop().unwrap(),
-            Actions::local(AcquisitionAction::Disarm)
-        );
-        assert_eq!(machine.state(), AcquisitionState::Idle);
-        assert_eq!(machine.target, None);
-    }
-
-    #[test]
-    fn synchronization_change_restarts_an_active_segment() {
-        let mut machine = AcquisitionMachine::new(0);
-        machine.request_start().unwrap();
-        let plan = armed(&mut machine, 10);
-        machine.on_edge(edge(11), 0);
-        machine.mark_running(plan.id).unwrap();
-
-        assert_eq!(
-            machine.synchronization_changed(),
-            Actions::local(AcquisitionAction::Stop)
-        );
-        machine.finish_stop().unwrap();
-        assert_eq!(machine.state(), AcquisitionState::WaitingForEdge);
-    }
-
-    #[test]
-    fn a_reference_change_relabels_an_active_segment_and_nothing_else() {
-        let mut machine = AcquisitionMachine::new(0);
-        machine.request_start().unwrap();
-        let plan = armed(&mut machine, 10);
-        machine.on_edge(edge(11), 0);
-        let to = edge(500).reference;
-        let relabel = Actions::local(AcquisitionAction::Relabel { from: 12, to });
-        assert_eq!(machine.reference_changed(12, to), relabel);
-        machine.mark_running(plan.id).unwrap();
-        assert_eq!(machine.reference_changed(12, to), relabel);
-        assert_eq!(machine.state(), AcquisitionState::Running);
-
-        machine.request_stop().unwrap();
-        assert_eq!(machine.reference_changed(12, to), Actions::NONE);
-        machine.finish_stop().unwrap();
-        assert_eq!(machine.state(), AcquisitionState::Idle);
-    }
-
-    #[test]
-    fn a_skipped_target_second_is_reported_as_a_rearm() {
-        let mut machine = AcquisitionMachine::new(0);
-        machine.request_start().unwrap();
-        let plan = armed(&mut machine, 10);
-
-        let replacement = match machine.on_edge(edge(50), 0).local {
-            AcquisitionAction::Rearm(plan) => plan,
-            action => panic!("unexpected action: {action:?}"),
-        };
-        assert_eq!(replacement.target, edge(51).reference);
-        assert_ne!(replacement.id, plan.id);
+        drain(&mut machine);
+        machine.on_edge(at(50, 4321), 0);
+        assert_eq!(machine.effect(4321, 0, DOMAIN), Some(Effect::Arm(4321)));
         assert_eq!(machine.superseded_plans(), 1);
     }
 
@@ -513,10 +387,6 @@ mod tests {
             machine.request_start(),
             Err(AcquisitionError(AcquisitionState::WaitingForEdge))
         );
-        assert_eq!(
-            machine.mark_running(0),
-            Err(AcquisitionError(AcquisitionState::WaitingForEdge))
-        );
     }
 
     /// A stop from idle succeeds, a restart from idle starts, and a restart
@@ -526,14 +396,15 @@ mod tests {
         let mut machine = AcquisitionMachine::new(0);
         machine.advance_autostart(1);
         assert_eq!(machine.state(), AcquisitionState::Idle);
-        assert_eq!(machine.request_stop(), Ok(Actions::NONE));
+        assert_eq!(machine.request_stop(), Ok(()));
         assert_eq!(machine.state(), AcquisitionState::Idle);
 
-        assert_eq!(machine.request_restart(), Ok(Actions::NONE));
+        machine.request_restart();
         assert_eq!(machine.state(), AcquisitionState::WaitingForEdge);
-        let plan = armed(&mut machine, 10);
+        machine.on_edge(edge(10), 0);
+        drain(&mut machine);
         machine.on_edge(edge(11), 0);
-        machine.mark_running(plan.id).unwrap();
+        drain(&mut machine);
 
         machine.request_stop().unwrap();
         assert_eq!(machine.state(), AcquisitionState::Stopping);
@@ -541,80 +412,105 @@ mod tests {
             machine.request_stop(),
             Err(AcquisitionError(AcquisitionState::Stopping))
         );
-        assert_eq!(machine.request_restart(), Ok(Actions::NONE));
-        machine.finish_stop().unwrap();
+        machine.request_restart();
+        drain(&mut machine);
         assert_eq!(machine.state(), AcquisitionState::WaitingForEdge);
     }
 
     /// R1: a board that programmed a compare at `Arm` is told to cancel it.
     #[test]
     fn every_way_out_of_armed_disarms_the_board() {
-        let disarming: [fn(&mut AcquisitionMachine) -> Actions; 4] = [
+        let leaving: [fn(&mut AcquisitionMachine); 4] = [
             |machine| machine.request_stop().unwrap(),
-            |machine| machine.request_restart().unwrap(),
+            AcquisitionMachine::request_restart,
             AcquisitionMachine::synchronization_changed,
             |machine| machine.reference_changed(10, edge(500).reference),
         ];
-        for leave in disarming {
+        for leave in leaving {
             let mut machine = AcquisitionMachine::new(0);
             machine.request_start().unwrap();
-            armed(&mut machine, 10);
-            assert_eq!(leave(&mut machine).local, AcquisitionAction::Disarm);
+            machine.on_edge(edge(10), 0);
+            drain(&mut machine);
+            leave(&mut machine);
+            assert_eq!(drain(&mut machine), [Effect::Disarm]);
         }
     }
 
-    /// R1: a plan the board could not program is staged again from scratch.
+    /// R1: a plan the board finds too late is never programmed, and the next edge stages
+    /// another it is in time for.
     #[test]
-    fn a_missed_plan_waits_for_the_next_edge_and_arms_it() {
+    fn a_plan_too_late_to_program_is_staged_again_on_the_next_edge() {
         let mut machine = AcquisitionMachine::new(0);
         machine.request_start().unwrap();
-        let plan = armed(&mut machine, 10);
-
-        machine.missed(plan.id).unwrap();
-        assert_eq!(machine.state(), AcquisitionState::WaitingForEdge);
-        let next = match machine.on_edge(edge(11), 0).local {
-            AcquisitionAction::Arm(plan) => plan,
-            action => panic!("unexpected action: {action:?}"),
-        };
-        assert_eq!(next.target, edge(12).reference);
-        assert_ne!(next.id, plan.id);
-        assert_eq!(machine.superseded_plans(), 0);
-    }
-
-    /// D10: an acknowledgement that names a replaced plan changes nothing.
-    #[test]
-    fn a_stale_plan_id_is_ignored_and_counted() {
-        let mut machine = AcquisitionMachine::new(0);
-        machine.request_start().unwrap();
-        let first = armed(&mut machine, 10);
-        machine.missed(first.id).unwrap();
-        let second = armed(&mut machine, 11);
-
-        assert_eq!(machine.missed(first.id), Ok(()));
-        assert_eq!(machine.mark_running(first.id), Ok(()));
-        assert_eq!(machine.state(), AcquisitionState::Armed);
-        assert_eq!(machine.stale_acks(), 2);
-
-        machine.on_edge(edge(12), 0);
-        assert_eq!(machine.mark_running(second.id), Ok(()));
-        assert_eq!(machine.state(), AcquisitionState::Running);
+        machine.on_edge(edge(10), 0);
+        assert_eq!(
+            machine.effect(1234 + PERIOD / 2, 0, DOMAIN),
+            Some(Effect::Log(
+                LogLevel::WARNING,
+                "sync: a start was staged too late to program",
+                None
+            ))
+        );
+        assert_eq!(drain(&mut machine), []);
+        machine.on_edge(edge(11), 0);
+        assert_eq!(drain(&mut machine), [Effect::Arm(1234)]);
     }
 
     /// R9: the counter alone cannot tell an eighth of a second late from a
     /// whole second late, so the plan carries its wall time too.
     #[test]
     fn a_plan_is_armable_only_just_after_its_staging_edge() {
-        let domain = CounterDomain::new(PERIOD);
         let plan = StartPlan {
-            id: 1,
             target: at(11, PERIOD - 10).reference,
             counter_edge: PERIOD - 10,
             staging_ns: 5_000_000_000,
         };
-        assert!(plan.armable(PERIOD - 10, 5_000_000_000, domain));
-        assert!(plan.armable(PERIOD / 16, 5_060_000_000, domain));
-        assert!(!plan.armable(PERIOD / 4, 5_060_000_000, domain));
-        assert!(!plan.armable(PERIOD - 11, 5_000_000_000, domain));
-        assert!(!plan.armable(PERIOD - 10, 6_000_000_000, domain));
+        assert!(plan.armable(PERIOD - 10, 5_000_000_000, DOMAIN));
+        assert!(plan.armable(PERIOD / 16, 5_060_000_000, DOMAIN));
+        assert!(!plan.armable(PERIOD / 4, 5_060_000_000, DOMAIN));
+        assert!(!plan.armable(PERIOD - 11, 5_000_000_000, DOMAIN));
+        assert!(!plan.armable(PERIOD - 10, 6_000_000_000, DOMAIN));
+    }
+
+    proptest::proptest! {
+        /// A board that takes the relabels of two reference changes together labels its segment
+        /// as one that took each as it came.
+        #[test]
+        fn relabels_taken_together_label_as_each_taken_in_turn(
+            start: u32, a: u32, b: u32, b2: u32, c: u32,
+        ) {
+            let running = || {
+                let mut machine = AcquisitionMachine::new(0);
+                machine.request_start().unwrap();
+                machine.on_edge(edge(10), 0);
+                drain(&mut machine);
+                machine.on_edge(edge(11), 0);
+                drain(&mut machine);
+                machine
+            };
+            let (mut together, mut in_turn) = (running(), running());
+            together.reference_changed(a, edge(b).reference);
+            together.reference_changed(b2, edge(c).reference);
+            in_turn.reference_changed(a, edge(b).reference);
+            let mut taken = drain(&mut in_turn);
+            in_turn.reference_changed(b2, edge(c).reference);
+            taken.extend(drain(&mut in_turn));
+            let labelled = |effects: Vec<Effect>| {
+                let mut segments = crate::data::Segments::<4>::new(crate::data::Params {
+                    rate: core::num::NonZeroU32::MIN,
+                    decimation: core::num::NonZeroU32::MIN,
+                    enabled: true,
+                });
+                segments.start(edge(start).reference.into()).unwrap();
+                segments.issue();
+                effects.into_iter().for_each(|effect| match effect {
+                    Effect::Relabel { from, to } => segments.relabel(from, to),
+                    effect => panic!("a running machine only relabels, not {effect:?}"),
+                });
+                segments.issue();
+                segments.current().timeref().start_time
+            };
+            proptest::prop_assert_eq!(labelled(drain(&mut together)), labelled(taken));
+        }
     }
 }

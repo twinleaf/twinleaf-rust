@@ -24,8 +24,8 @@ use crate::rpc::RpcSpec;
 use crate::storage::conf;
 use crate::storage::update::{Package, Take, Upload};
 use crate::sync::{
-    self, AcquisitionAction, AcquisitionError, CounterDomain, PulseConfig, Reference,
-    ReferenceIdentity, Synchronizer, TimeStatus,
+    AcquisitionError, CounterDomain, Effect, PulseConfig, Reference, ReferenceIdentity,
+    Synchronizer, TimeStatus,
 };
 use crate::{Device, Sink};
 
@@ -229,7 +229,6 @@ pub struct Sim<B: Board<N>, const N: usize> {
     pub reference: Option<Timeref>,
     fresh: Box<dyn Fn() -> B>,
     sync: Synchronizer,
-    plan: Option<u16>,
     started: Option<u64>,
     synced: u64,
     written: u64,
@@ -270,7 +269,6 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             slot: None,
             upgraded: None,
             reference: None,
-            plan: None,
             started: None,
             synced: now_ns,
             written,
@@ -353,14 +351,12 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// `dev.restart` do.
     pub fn acquire(&mut self, request: SyncRequest, now_ns: u64) -> Result<(), RpcError> {
         self.synchronize(now_ns);
-        let actions = match request {
-            SyncRequest::Start => self.sync.start(),
-            SyncRequest::Stop => self.sync.stop(),
-            SyncRequest::Restart => self.sync.restart(),
-        }
-        .map_err(|AcquisitionError(_)| RpcError::State)?;
-        self.act(actions, now_ns);
-        Ok(())
+        let requested = self
+            .sync
+            .request(request)
+            .map_err(|AcquisitionError(_)| RpcError::State);
+        self.act(now_ns);
+        requested
     }
 
     /// When the acquisition under way began, `None` while stopped.
@@ -411,7 +407,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             slot.emptied();
         }
         self.sync = synchronizer(&self.device);
-        (self.plan, self.started, self.synced) = (None, None, now_ns);
+        (self.started, self.synced) = (None, now_ns);
         self.synchronize(now_ns);
     }
 
@@ -457,11 +453,11 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             self.sync.set_autostart_seconds(self.device.autostart());
             self.sync.set_input_delay_ns(self.device.sync_delay_ns());
             let counter = (at % SECOND) as u32;
-            let actions = match pulsed {
+            match pulsed {
                 true => self.sync.capture(counter, at),
                 false => self.sync.wake(counter, at),
             };
-            self.act(actions, at);
+            self.act(at);
             if let Some(reference) = self.reference.as_ref().filter(|_| pulsed) {
                 let timeref = wire::Timeref {
                     epoch: reference.epoch,
@@ -476,55 +472,38 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         }
     }
 
-    /// Does at `at` what the synchronizer asks of a board's sampler, and acknowledges it.
-    fn act(&mut self, actions: sync::Actions, at: u64) {
-        if let Some(status) = actions.status_changed {
-            let holdover = status.announced == TimeStatus::Holdover;
-            self.streams
-                .iter_mut()
-                .for_each(|stream| stream.set_holdover(holdover));
+    /// Does at `at` what the synchronizer asks of a board, its counter on time for every arm.
+    fn act(&mut self, at: u64) {
+        while let Some(effect) = self.sync.effect((at % SECOND) as u32, at) {
+            let mut data = Wires::new(&mut self.ports, &mut self.written, None);
+            match effect {
+                Effect::Arm(_) | Effect::Disarm => {}
+                Effect::Start(timeref) => {
+                    self.streams.iter_mut().for_each(|stream| {
+                        stream
+                            .start(timeref.clone(), &mut data)
+                            .expect("a stopped stream starts")
+                    });
+                    self.started = Some(at);
+                }
+                Effect::Stop => {
+                    self.streams
+                        .iter_mut()
+                        .for_each(|stream| stream.stop(&mut data));
+                    self.started = None;
+                }
+                Effect::Relabel { from, to } => self
+                    .streams
+                    .iter_mut()
+                    .for_each(|stream| stream.relabel(from, to.clone(), &mut data)),
+                Effect::Status(status) => self.device.set_time_status(status.announced.code()),
+                Effect::Holdover(held) => self
+                    .streams
+                    .iter_mut()
+                    .for_each(|stream| stream.set_holdover(held)),
+                Effect::Log(level, message, value) => self.log(level, value.unwrap_or(0), message),
+            }
         }
-        let mut data = Wires::new(&mut self.ports, &mut self.written, None);
-        let acknowledged = match actions.local {
-            AcquisitionAction::None => Ok(()),
-            AcquisitionAction::Arm(plan) | AcquisitionAction::Rearm(plan) => {
-                self.plan = Some(plan.id);
-                Ok(())
-            }
-            AcquisitionAction::Disarm => {
-                self.plan = None;
-                Ok(())
-            }
-            AcquisitionAction::Start(edge) => {
-                let timeref = Timeref::from(edge.reference);
-                self.streams.iter_mut().for_each(|stream| {
-                    stream
-                        .start(timeref.clone(), &mut data)
-                        .expect("a stopped stream starts")
-                });
-                self.started = Some(at);
-                let plan = self
-                    .plan
-                    .take()
-                    .expect("a start follows the plan armed for it");
-                self.sync.mark_running(plan)
-            }
-            AcquisitionAction::Stop => {
-                self.streams
-                    .iter_mut()
-                    .for_each(|stream| stream.stop(&mut data));
-                self.started = None;
-                self.sync.finish_stop()
-            }
-            AcquisitionAction::Relabel { from, to } => {
-                let to = Timeref::from(to);
-                self.streams
-                    .iter_mut()
-                    .for_each(|stream| stream.relabel(from, to.clone(), &mut data));
-                Ok(())
-            }
-        };
-        acknowledged.expect("the synchronizer takes what it asked for");
     }
 
     /// Does what the device left to its platform for a request from `port`.
