@@ -22,7 +22,7 @@ use twinleaf::proto::{BoardId, DeviceRoute, FirmwareMagic, HwRev, SessionId, Str
 use twinleaf_device::data::{filter, ColumnDef, DataStream, Params, StreamDef};
 use twinleaf_device::device::{Identity, SyncRequest};
 use twinleaf_device::rpc::{Access, Capture, Reply, RpcSpec, STANDARD};
-use twinleaf_device::sim::{self, Busy, Sim, Slot};
+use twinleaf_device::sim::{self, Link, Sim, Slot};
 use twinleaf_device::storage::update::{Package, Upload};
 use twinleaf_device::Sink;
 
@@ -348,7 +348,7 @@ impl SimDevice {
             },
             PASSWORD,
             now_ns,
-            1,
+            [Link::Tcp],
         );
         sim.slot = Some(match cli.upload {
             UploadKind::Image => Slot::Image {
@@ -412,20 +412,8 @@ impl SimDevice {
     /// Answers a packet addressed to this device, and the board answers what no entry does.
     pub(super) fn handle(&mut self, packet: &[u8], now_ns: u64, out: &mut impl Sink) {
         let session = self.sim.device.session;
-        let call = match self.sim.request(0, packet, now_ns) {
-            Ok(call) => call,
-            Err(Busy) => unreachable!("the host reads every reply before it asks again"),
-        };
-        if let Some(call) = call {
-            let capture = SHAPES.iter().position(|shape| shape.rpc == call.name);
-            let answered = match (capture, call.name) {
-                (Some(which), _) => self.capture_rpc(which, &call.args, now_ns),
-                (None, "test.drop") => self.drop_rpc(&call.args),
-                (None, _) => Err(RpcError::NotFound),
-            };
-            self.sim
-                .answer(&call, answered.as_deref().map_err(|&error| error));
-        }
+        self.sim.send(0, packet);
+        self.drain(now_ns, out);
         self.follow();
         self.send(session, now_ns, out);
     }
@@ -441,9 +429,23 @@ impl SimDevice {
         }
     }
 
-    /// Sends the host what the port holds, as firmware egress does.
+    /// Sends the host what the port holds as the board's task runs, the board answering what no
+    /// entry does.
     fn drain(&mut self, now_ns: u64, out: &mut impl Sink) {
-        while let Some(packet) = self.sim.egress(0, now_ns) {
+        loop {
+            while let Some(call) = self.sim.run(now_ns) {
+                let capture = SHAPES.iter().position(|shape| shape.rpc == call.name);
+                let answered = match (capture, call.name) {
+                    (Some(which), _) => self.capture_rpc(which, &call.args, now_ns),
+                    (None, "test.drop") => self.drop_rpc(&call.args),
+                    (None, _) => Err(RpcError::NotFound),
+                };
+                self.sim
+                    .answer(&call, answered.as_deref().map_err(|&error| error));
+            }
+            let Some(packet) = self.sim.collect(0) else {
+                return;
+            };
             out.send(&packet);
         }
     }

@@ -3417,7 +3417,7 @@ pub(crate) mod tests {
         use super::*;
         use crate::data::Timeref;
         use crate::egress;
-        use crate::sim::{self, Sim};
+        use crate::sim::{self, Link, Sim};
         use proptest::prelude::*;
         use proptest::strategy::ValueTree;
         use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
@@ -3444,15 +3444,15 @@ pub(crate) mod tests {
             Sample(usize, u32),
             /// A device's every stream loses this many samples.
             Skip(usize, u32),
-            /// A host asks a device this RPC with these argument bytes, and it is read as soon as
-            /// the port has credit for it.
+            /// A host asks a device this RPC with these argument bytes, writing it onto its link
+            /// with every request it kept.
             Ask(usize, usize, &'static str, Vec<u8>),
-            /// A host asks a device this RPC with these argument bytes, and it is in flight.
+            /// A host asks a device this RPC with these argument bytes, and keeps it to write later.
             Send(usize, usize, &'static str, Vec<u8>),
-            /// The request a host has had in flight longest is read, if its port has credit.
+            /// A host writes the request it has kept longest onto its link.
             Deliver(usize),
-            /// A host asks a device `board.count` this many times without reading, each read as
-            /// the port has credit for it.
+            /// A host asks a device `board.count` this many times without reading, writing them
+            /// onto its link at once.
             Flood(usize, usize, usize),
             /// A host asks a device for `dev.restart` this many times, one after another.
             Restarts(usize, usize, usize),
@@ -3465,9 +3465,9 @@ pub(crate) mod tests {
             Relabel(usize, i32),
             /// The clock moves this many nanoseconds on.
             Wait(u64),
-            /// A host reads this many packets its port sends.
+            /// A host collects this many packets from its link.
             Read(usize, usize),
-            /// The hub forwards this many packets a child's port sends.
+            /// The hub forwards this many packets from a child's link.
             Forward(usize, usize),
             /// A host lets its port go and opens it again.
             Reconnect(usize),
@@ -3492,7 +3492,7 @@ pub(crate) mod tests {
             [stream(1).batched(16), stream(2)]
         }
 
-        fn booted(session: u32, ports: usize) -> Sim<Board, 4> {
+        fn booted(session: u32, links: &[Link]) -> Sim<Board, 4> {
             let identity = identity().hardware("COMM-USB", "STM32G484xE", &[0xAB; 12], 8);
             let mut sim = Sim::new(
                 identity,
@@ -3501,15 +3501,15 @@ pub(crate) mod tests {
                 Board::new,
                 PASSWORD,
                 BOOT,
-                ports,
+                links.iter().copied(),
             );
             sim.reference = Timeref::new(Epoch::UNIX, 0, SessionId::new(1), "REF");
             sim
         }
 
         /// One host on a port of the hub: what it heard and asked in the order it did, cut where
-        /// it lost its link or fell behind, its requests still in flight and those the device read
-        /// since the last cut, and the packets lost before it when it connected.
+        /// it lost its link or fell behind, the requests it kept and those it wrote since the last
+        /// cut, and the packets lost before what it heard last.
         #[derive(Default)]
         struct Host {
             heard: Vec<(Sender, Vec<u8>)>,
@@ -3548,8 +3548,8 @@ pub(crate) mod tests {
             fn new(children: usize, ports: usize) -> Self {
                 let devices = (0..=children)
                     .map(|at| match at {
-                        0 => booted(1, ports),
-                        child => booted(0x100 * child as u32, 1),
+                        0 => booted(1, &vec![Link::Tcp; ports]),
+                        child => booted(0x100 * child as u32, &[Link::Uart]),
                     })
                     .collect();
                 let hosts = (0..ports)
@@ -3587,6 +3587,7 @@ pub(crate) mod tests {
                         self.tick();
                         let device = &mut self.devices[at % devices];
                         (0..2).for_each(|stream| device.push(stream, &1.0f32.to_le_bytes()));
+                        self.run();
                         if self.eager {
                             (0..hosts).for_each(|port| self.drain(port));
                         }
@@ -3641,6 +3642,7 @@ pub(crate) mod tests {
                     Step::Reconnect(port) => self.reconnect(port % hosts),
                     Step::Reboot(at) => self.reboot(at % devices),
                 }
+                self.run();
                 if self.eager {
                     (0..hosts).for_each(|port| self.drain(port));
                 }
@@ -3692,50 +3694,49 @@ pub(crate) mod tests {
                 host.in_flight.push_back((id, buf[..len].to_vec()));
             }
 
-            /// The request a host has had in flight longest reaches the device its route names,
-            /// through the hub's hop for a child, once each port on the way has credit for it, and
-            /// a call no entry answers is refused; whether it was read.
+            /// The request a host has kept longest goes onto its port's link; whether it kept one.
             fn deliver(&mut self, port: usize) -> bool {
-                let Some((id, sent)) = self.hosts[port].in_flight.pop_front() else {
+                let Some((id, request)) = self.hosts[port].in_flight.pop_front() else {
                     return false;
                 };
-                let mut request = sent.clone();
-                let (at, from) = match route::pop_hop(&mut request) {
-                    Ok((hop, len)) => {
-                        request.truncate(len);
-                        (usize::from(hop), 0)
-                    }
-                    Err(_) => (0, port),
-                };
-                if at > 0 && self.devices[0].credit(port).is_err() {
-                    self.hosts[port].in_flight.push_front((id, sent));
-                    return false;
-                }
-                let call = match self.devices[at].request(from, &request, self.now) {
-                    Ok(call) => call,
-                    Err(sim::Busy) => {
-                        if at > 0 {
-                            self.devices[0].refund(port);
-                        }
-                        self.hosts[port].in_flight.push_front((id, sent));
-                        return false;
-                    }
-                };
-                if let Some(call) = call {
-                    self.devices[at].answer(&call, Err(RpcError::NotFound));
-                }
-                if at > 0 {
-                    self.askers[at].push((id, port));
-                }
+                self.devices[0].send(port, &request);
                 self.hosts[port].delivered.push(id);
                 true
             }
 
-            /// The hub sends up the next packet a child's port sends, wearing the child's hop, a
-            /// reply to the port that asked; whether there was one.
+            /// Every device runs until it waits on its links, the hub's switch handing each child
+            /// what a host sent it through the child's hop, and a call no entry answers is refused.
+            fn run(&mut self) {
+                loop {
+                    let now = self.now;
+                    self.devices.iter_mut().for_each(|device| {
+                        while let Some(call) = device.run(now) {
+                            device.answer(&call, Err(RpcError::NotFound));
+                        }
+                    });
+                    let routed: Vec<_> = core::iter::from_fn(|| self.devices[0].routed()).collect();
+                    if routed.is_empty() {
+                        return;
+                    }
+                    routed.into_iter().for_each(|(port, mut packet)| {
+                        let (hop, len) =
+                            route::pop_hop(&mut packet).expect("a routed packet's hop");
+                        packet.truncate(len);
+                        let child = usize::from(hop);
+                        if let Some(request) = asked(&packet) {
+                            self.askers[child].push((request, port));
+                        }
+                        self.devices[child].send(0, &packet);
+                    });
+                }
+            }
+
+            /// The hub forwards the next packet on a child's link, wearing the child's hop, a reply
+            /// to the port that asked; whether there was one.
             fn forward(&mut self, child: usize) -> bool {
+                self.run();
                 let lost = self.devices[child].lost(0);
-                let packet = self.devices[child].egress(0, self.now);
+                let packet = self.devices[child].collect(0);
                 self.gaps += u64::from(self.devices[child].lost(0) != lost);
                 let Some(mut packet) = packet else {
                     return false;
@@ -3751,10 +3752,11 @@ pub(crate) mod tests {
                 true
             }
 
-            /// A host reads the next packet its port sends, reconnecting instead when a packet
+            /// A host collects the next packet on its link, reconnecting instead when a packet
             /// before it was lost; whether there was one.
             fn read(&mut self, port: usize) -> bool {
-                let Some(packet) = self.devices[0].egress(port, self.now) else {
+                self.run();
+                let Some(packet) = self.devices[0].collect(port) else {
                     return false;
                 };
                 match self.lost(port) == self.hosts[port].lost {
@@ -3764,7 +3766,7 @@ pub(crate) mod tests {
                 true
             }
 
-            /// A host reads everything its port sends.
+            /// A host collects everything its link brings.
             fn drain(&mut self, port: usize) {
                 while self.read(port) {}
             }
@@ -3785,29 +3787,25 @@ pub(crate) mod tests {
                 }
             }
 
-            /// The hub forwards all its children send, and every host reads all its port sends.
+            /// The hub forwards all its children send, and every host collects all it is sent.
             fn settle(&mut self) {
-                (1..self.devices.len()).for_each(|child| while self.forward(child) {});
-                (0..self.hosts.len()).for_each(|port| self.drain(port));
-            }
-
-            /// Every request in flight is read as credits come back, and every host reads all.
-            fn finish(&mut self) {
-                self.settle();
-                let in_flight =
-                    |hosts: &[Host]| hosts.iter().map(|host| host.in_flight.len()).sum::<usize>();
                 loop {
-                    let before = in_flight(&self.hosts);
-                    if before == 0 {
+                    let forwarded = (1..self.devices.len())
+                        .filter(|&child| self.forward(child))
+                        .count();
+                    let read = (0..self.hosts.len())
+                        .filter(|&port| self.read(port))
+                        .count();
+                    if forwarded + read == 0 {
                         return;
                     }
-                    (0..self.hosts.len()).for_each(|port| while self.deliver(port) {});
-                    self.settle();
-                    assert!(
-                        in_flight(&self.hosts) < before,
-                        "a request waits on a credit no reply gives back"
-                    );
                 }
+            }
+
+            /// Every host writes each request it kept, and all settles.
+            fn finish(&mut self) {
+                (0..self.hosts.len()).for_each(|port| while self.deliver(port) {});
+                self.settle();
             }
 
             /// Every packet the first host heard, as views.
@@ -3847,7 +3845,7 @@ pub(crate) mod tests {
             }
 
             /// Each host hears at most one answer to a request, only to requests it sent, and one
-            /// to each request read in its last trace that no reboot excused.
+            /// to each request it wrote in its last trace that no reboot excused.
             fn answers_each_request_once(&mut self) {
                 self.finish();
                 self.hosts.iter().for_each(|host| {
@@ -3876,7 +3874,7 @@ pub(crate) mod tests {
                     let last = ids(&host.heard);
                     assert!(
                         host.delivered.iter().all(|id| last.contains(id)),
-                        "a request read but not answered: {:?} of {last:?}",
+                        "a request written but not answered: {:?} of {last:?}",
                         host.delivered
                     );
                 });
@@ -3886,6 +3884,15 @@ pub(crate) mod tests {
             fn keeps(&mut self) {
                 assert_eq!(self.broken(), []);
             }
+        }
+
+        /// The request `packet` is, if it is one.
+        fn asked(packet: &[u8]) -> Option<RpcRequestId> {
+            let (view, _) = PacketView::parse_prefix(packet).ok()?;
+            (view.header.ptype == PacketType::RPC_REQ)
+                .then(|| rpc::Request::parse(view.payload))
+                .flatten()
+                .map(|request| request.id)
         }
 
         /// The request `packet` answers, if it is an answer.
@@ -3934,10 +3941,10 @@ pub(crate) mod tests {
             CreditsSpent,
         }
 
-        /// The samples a hub takes that fill its data ring, at the bytes its every-sample stream
-        /// sends alone.
-        fn lap() -> u32 {
-            (egress::DATA_FLOOR / egress::stream_bytes(1, AUX.sample_size())) as u32
+        /// The samples a hub takes that fill `bytes`, at the bytes its every-sample stream sends
+        /// alone.
+        fn samples(bytes: usize) -> u32 {
+            (bytes / egress::stream_bytes(1, AUX.sample_size())) as u32
         }
 
         /// What a device is doing, as far as the contract cares.
@@ -3977,11 +3984,12 @@ pub(crate) mod tests {
             }
         }
 
-        /// What a host has asked and not had read, the requests read since it last read, and
-        /// whether its port holds unread packets.
+        /// What a host has asked and kept, what waits on its link, the requests read while its
+        /// link was full, and whether its port holds unread packets.
         #[derive(Debug, Clone, Default)]
         struct Listening {
             asked: VecDeque<(usize, &'static str)>,
+            linked: VecDeque<(usize, &'static str)>,
             owed: usize,
             behind: bool,
             unread: u32,
@@ -4041,27 +4049,38 @@ pub(crate) mod tests {
                 self.hosts.iter().any(|host| host.behind)
             }
 
-            /// The request a host has had in flight longest is read if its port has credit, and
-            /// reaches what it asked; whether it was read.
+            /// The request a host kept longest goes onto its link; whether it kept one.
             fn deliver(&mut self, port: usize) -> bool {
-                self.reach(Target::CreditsSpent, self.hosts[port].owed >= sim::DEPTH);
-                if self.hosts[port].owed >= sim::DEPTH {
-                    return false;
-                }
                 let Some(asked) = self.hosts[port].asked.pop_front() else {
                     return false;
                 };
-                self.hosts[port].owed += 1;
-                match asked {
-                    (at, "dev.stop") => {
-                        self.reach(Target::StopAcrossSwitch, self.devices[at].switching);
-                        self.control(at, "dev.stop");
-                    }
-                    (at, name @ ("dev.start" | "dev.restart")) => self.control(at, name),
-                    (_, "board.first") => self.reach(Target::ReplyToAnnounced, self.announced),
-                    (_, _) => {}
-                }
+                self.hosts[port].linked.push_back(asked);
+                self.read(port);
                 true
+            }
+
+            /// A host's requests on its link are read while its port has credit, a full link
+            /// holding back the replies that give credits back, each reaching what it asked.
+            fn read(&mut self, port: usize) {
+                while let Some(&asked) = self.hosts[port].linked.front() {
+                    let full = self.hosts[port].unread >= samples(egress::SOCKET_BYTES);
+                    let spent = full && self.hosts[port].owed >= sim::DEPTH;
+                    self.reach(Target::CreditsSpent, spent);
+                    if spent {
+                        return;
+                    }
+                    self.hosts[port].linked.pop_front();
+                    self.hosts[port].owed += usize::from(full);
+                    match asked {
+                        (at, "dev.stop") => {
+                            self.reach(Target::StopAcrossSwitch, self.devices[at].switching);
+                            self.control(at, "dev.stop");
+                        }
+                        (at, name @ ("dev.start" | "dev.restart")) => self.control(at, name),
+                        (_, "board.first") => self.reach(Target::ReplyToAnnounced, self.announced),
+                        (_, _) => {}
+                    }
+                }
             }
         }
 
@@ -4114,6 +4133,10 @@ pub(crate) mod tests {
                 let beaten = !ripe.is_empty();
                 let ripe = if beaten { ripe } else { vec![0] };
                 let lapping = bench.devices[0].on && bench.behind();
+                let full = bench
+                    .hosts
+                    .iter()
+                    .any(|host| host.unread >= samples(egress::SOCKET_BYTES));
                 let at = move || (0..ports, 0..devices);
                 let control =
                     || prop::sample::select(&["dev.start", "dev.stop", "dev.restart"][..]);
@@ -4125,7 +4148,7 @@ pub(crate) mod tests {
                     near(bench.announced, 4) => (at(), read).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
                     3 => (at(), any::<u32>()).prop_map(|((port, at), value)| Step::Ask(port, at, "board.first", value.to_le_bytes().to_vec())),
                     near(asked, 4 + 8 * u32::from(switching)) => (0..ports).prop_map(Step::Deliver),
-                    2 => (at(), sim::DEPTH / 2..=2 * sim::DEPTH).prop_map(|((port, at), count)| Step::Flood(port, at, count)),
+                    near(!KEEP_UP && full, 8) => (at(), sim::DEPTH / 2..=2 * sim::DEPTH).prop_map(|((port, at), count)| Step::Flood(port, at, count)),
                     near(on || pending, 8) => (0..devices, 1..30u32).prop_map(|(at, count)| Step::Sample(at, count)),
                     near(staged, 8) => (0..devices, 1..20u32).prop_map(|(at, count)| Step::Skip(at, count)),
                     near(on, 3) => (0..devices, 0..2usize, 1..=3u32, any::<bool>()).prop_map(|(at, stream, decimation, enabled)| Step::Retune(at, stream, decimation, enabled)),
@@ -4134,7 +4157,7 @@ pub(crate) mod tests {
                     1 => (at(), 2..6usize).prop_map(|((port, at), count)| Step::Restarts(port, at, count)),
                     2 => (0..2 * HEARTBEAT_INTERVAL).prop_map(Step::Wait),
                     near(pending, 8) => Just(Step::Wait(due.unwrap_or(0))),
-                    near(!KEEP_UP && lapping, 4) => (lap()..lap() + 30).prop_map(|count| Step::Sample(0, count)),
+                    near(!KEEP_UP && lapping, 4) => (samples(egress::DATA_FLOOR)..samples(egress::DATA_FLOOR) + 30).prop_map(|count| Step::Sample(0, count)),
                     near(!KEEP_UP, 6) => (0..ports, 1..32usize).prop_map(|(port, count)| Step::Read(port, count)),
                     near(!KEEP_UP, 6) => (0..devices, 1..32usize).prop_map(|(at, count)| Step::Forward(at, count)),
                     near(!KEEP_UP && unforwarded && !beaten, 6) => Just(Step::Wait(HEARTBEAT_INTERVAL)),
@@ -4208,11 +4231,18 @@ pub(crate) mod tests {
                         bench.reach(Target::ChangeWhileBehind, behind && bench.devices[at].on)
                     }
                     Step::Read(port, _) => {
-                        bench.reach(Target::ReadAfterLap, bench.hosts[port].unread > lap());
+                        bench.reach(
+                            Target::ReadAfterLap,
+                            bench.hosts[port].unread > samples(egress::DATA_FLOOR),
+                        );
+                        let Listening { asked, linked, .. } =
+                            core::mem::take(&mut bench.hosts[port]);
                         bench.hosts[port] = Listening {
-                            asked: core::mem::take(&mut bench.hosts[port].asked),
+                            asked,
+                            linked,
                             ..Listening::default()
                         };
+                        bench.read(port);
                     }
                     Step::Forward(at, _) => {
                         let clock = bench.clock;
@@ -4238,6 +4268,7 @@ pub(crate) mod tests {
                 bench.hosts.iter_mut().for_each(|host| {
                     host.behind |= moved && !KEEP_UP;
                     host.owed *= usize::from(!KEEP_UP);
+                    host.unread *= u32::from(!KEEP_UP);
                 });
                 bench
             }
@@ -4328,6 +4359,62 @@ pub(crate) mod tests {
                 reached.iter().all(|&(_, runs)| runs >= 20),
                 "runs of 200 per target: {reached:?}"
             );
+        }
+
+        /// Two writes sent at once reach a child whose UART is busy with the first's announcement,
+        /// so the second's announcement leaves ahead of the first's reply.
+        #[test]
+        #[ignore = "A3 breaks while a port's link is busy: the user decides"]
+        fn a_child_announces_a_second_write_ahead_of_the_first_s_reply() {
+            let mut world = World::new(1, 1);
+            world.settle();
+            [
+                Step::Send(0, 1, "board.first", vec![1, 0, 0, 0]),
+                Step::Ask(0, 1, "board.first", vec![2, 0, 0, 0]),
+            ]
+            .iter()
+            .for_each(|step| {
+                world.take(step);
+                world.keeps();
+            });
+        }
+
+        /// Two writes to a port whose host stalled long enough to queue more control than its link
+        /// frees at once are both announced, behind that backlog, before the first one's reply.
+        #[test]
+        #[ignore = "A3 breaks while a port's link is full: the user decides"]
+        fn writes_to_a_full_link_are_announced_ahead_of_their_replies() {
+            let mut world = World::new(0, 1);
+            [
+                Step::Read(0, 1),
+                Step::Sample(0, 341),
+                Step::Ask(0, 0, "board.first", vec![0; 4]),
+                Step::Ask(0, 0, "board.first", vec![1, 0, 0, 0]),
+            ]
+            .iter()
+            .for_each(|step| world.take(step));
+            world.keeps();
+        }
+
+        /// A stalled host's read waits behind its full link while another host writes, and the
+        /// write's announcement reaches the stalled host ahead of the read's reply.
+        #[test]
+        #[ignore = "A3 breaks while a port's link is full: the user decides"]
+        fn a_stalled_host_hears_another_host_s_write_before_its_read() {
+            let mut world = World::new(0, 2);
+            world.settle();
+            world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
+            world.started();
+            [
+                Step::Sample(0, samples(egress::SOCKET_BYTES) + 10),
+                Step::Read(1, 4096),
+                Step::Ask(0, 0, "board.first", Vec::new()),
+                Step::Read(0, 50),
+                Step::Ask(1, 0, "board.first", vec![5, 0, 0, 0]),
+            ]
+            .iter()
+            .for_each(|step| world.take(step));
+            world.keeps();
         }
 
         /// A gap sends each stream's rows from before it ahead of any row after it, so a stream

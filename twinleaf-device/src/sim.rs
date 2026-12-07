@@ -1,12 +1,14 @@
 //! A deterministic host platform for a [`Device`] and its streams, built to the lane rules.
 //!
-//! Its ports keep and send what the device writes as a board's do, by [`egress`] at a board's
-//! sizes, and a request waits for its port's credit. Time is the nanosecond each call is handed,
-//! never the system clock, and the configuration and firmware slot are memory.
+//! It runs as a board's task does: the device handles what its inbox holds, then each port sends
+//! by [`egress`] into its host's [`Link`] while it has room and reads what the inbox takes. Time
+//! is the nanosecond each call is handed, never the system clock, and the configuration and
+//! firmware slot are memory.
 
 extern crate std;
 
 use std::boxed::Box;
+use std::collections::VecDeque;
 use std::vec;
 use std::vec::Vec;
 
@@ -43,23 +45,53 @@ pub trait Board<const N: usize>: crate::declare::Board {
 /// Replies each port's queue holds, as the smallest board's.
 pub const DEPTH: usize = 8;
 
-/// A request the device does not read yet: every credit of its port is held by a request whose
-/// reply its host has still to read.
+/// What carries a port's packets to its host, holding those the host has not collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Busy;
+pub enum Link {
+    /// A TCP socket, taking a packet while its send buffer of [`egress::SOCKET_BYTES`] has room.
+    Tcp,
+    /// A UART, whose DMA sends one frame at a time.
+    Uart,
+}
 
-/// One port: its places in the rings, its replies, and whether a host holds it open.
+impl Link {
+    /// Whether a link holding `held` bytes takes another packet.
+    fn room(self, held: usize) -> bool {
+        match self {
+            Self::Tcp => held < egress::SOCKET_BYTES,
+            Self::Uart => held == 0,
+        }
+    }
+
+    /// Whether the board sees the room of `freed` collected bytes while the link holds `held`, as
+    /// a TCP host acknowledges at least half a window at a time (RFC 9293 §3.8.6.2.2).
+    fn frees(self, freed: usize, held: usize) -> bool {
+        match self {
+            Self::Tcp => freed >= egress::SOCKET_BYTES / 2 || held == 0,
+            Self::Uart => true,
+        }
+    }
+}
+
+/// One port: its places in the rings, its replies, its link each way, and whether a host holds
+/// it open.
 struct Port {
     egress: Egress,
     replies: Replies<Deque<Packet, DEPTH>>,
     fence: Option<Cursor>,
     lost: u64,
     open: bool,
+    link: Link,
+    inbound: VecDeque<Vec<u8>>,
+    outbound: VecDeque<(u64, Vec<u8>)>,
+    freed: usize,
+    collected: u64,
+    flushing: bool,
 }
 
 impl Port {
-    /// A port at the first packet of every ring since boot, its credits given.
-    fn new(open: bool) -> Self {
+    /// A port at the first packet of every ring since boot, its credits given and its links empty.
+    fn new((open, link): (bool, Link)) -> Self {
         let mut replies = Replies::new();
         (&mut replies as &mut Replies).open();
         Self {
@@ -68,27 +100,57 @@ impl Port {
             fence: None,
             lost: 0,
             open,
+            link,
+            inbound: VecDeque::new(),
+            outbound: VecDeque::new(),
+            freed: 0,
+            collected: 0,
+            flushing: false,
         }
     }
 }
 
-/// The rings every port reads, and each port's own replies and places, at a board's sizes.
+impl Port {
+    /// The bytes its link holds that the host has not collected.
+    fn held(&self) -> usize {
+        self.outbound.iter().map(|(_, packet)| packet.len()).sum()
+    }
+
+    /// Whether the port waits on its link, writing a packet it has no room for or flushing what
+    /// its host has not collected.
+    fn blocked(&self) -> bool {
+        let held = self.held() + self.freed;
+        self.open
+            && match self.flushing {
+                true => held > 0,
+                false => !self.link.room(held),
+            }
+    }
+}
+
+/// The rings every port reads, each port's own replies, places and links, the inbox every port
+/// hands requests to, and what the hub's switch takes toward a child, at a board's sizes.
 struct Ports {
     control: Ring<Box<[u8]>>,
     logs: Ring<Box<[u8]>>,
     data: Ring<Box<[u8]>>,
     ports: Vec<Port>,
+    inbox: Deque<(usize, Packet), { egress::INBOX }>,
+    routed: VecDeque<(usize, Vec<u8>)>,
 }
 
 impl Ports {
-    /// Empty rings, the data ring of `data` bytes, and `open` hosts' ports.
-    fn new(open: impl IntoIterator<Item = bool>, data: usize) -> Self {
+    /// Empty rings, the data ring of `data` bytes, and a port for each of `hosts`, open or not on
+    /// its link.
+    fn new(hosts: impl IntoIterator<Item = (bool, Link)>, data: usize) -> Self {
         let ring = |capacity| Ring::new(vec![0; capacity].into_boxed_slice());
         Self {
             control: ring(egress::CONTROL_CAPACITY),
             logs: ring(egress::LOG_CAPACITY),
             data: ring(data),
-            ports: open.into_iter().map(Port::new).collect(),
+            ports: hosts.into_iter().map(Port::new).collect(),
+            inbox: Deque::new(),
+            routed: VecDeque::new(),
         }
     }
 
@@ -111,6 +173,48 @@ impl Ports {
         );
     }
 
+    /// Takes a credit of `port` for a request it reads, if one is free.
+    fn credit(&mut self, port: usize) -> bool {
+        let replies: &mut Replies = &mut self.ports[port].replies;
+        replies.credit()
+    }
+
+    /// `port` reads what its host sent while the inbox and its credits take it, handing a request
+    /// to the inbox, one toward a child to the switch, and dropping the rest; whether it read any.
+    fn read(&mut self, port: usize) -> bool {
+        let mut read = false;
+        while let Some(packet) = self.ports[port].inbound.front() {
+            let heading = PacketView::parse_prefix(packet).ok().map(|(view, _)| {
+                (
+                    view.routing.is_empty(),
+                    view.header.ptype == PacketType::RPC_REQ,
+                )
+            });
+            let held = match heading {
+                Some((true, true)) => self.inbox.is_full() || !self.credit(port),
+                Some((false, true)) => !self.credit(port),
+                Some((false, false) | (true, false)) | None => false,
+            };
+            if held {
+                return read;
+            }
+            let packet = self.ports[port]
+                .inbound
+                .pop_front()
+                .expect("a packet waits");
+            match heading {
+                Some((true, true)) => {
+                    let request = Packet::from_slice(&packet).expect("a request fits a packet");
+                    assert!(self.inbox.push_back((port, request)).is_ok());
+                }
+                Some((false, true | false)) => self.routed.push_back((port, packet)),
+                Some((true, false)) | None => {}
+            }
+            read = true;
+        }
+        read
+    }
+
     /// What `port` sends next into `out`.
     fn next(&mut self, port: usize, out: &mut [u8; Packet::MAX_SIZE]) -> Next {
         let Self {
@@ -118,6 +222,7 @@ impl Ports {
             logs,
             data,
             ports,
+            ..
         } = self;
         let Port {
             egress,
@@ -125,6 +230,7 @@ impl Ports {
             fence,
             lost,
             open,
+            ..
         } = &mut ports[port];
         let mut lanes = Reading {
             control,
@@ -258,6 +364,16 @@ pub struct Call {
     pub args: Vec<u8>,
 }
 
+/// What one turn of a board's task did.
+enum Turn {
+    /// Nothing, every port waiting on its link, its host or the inbox.
+    Waiting,
+    /// It handled a request, or a port sent or read.
+    Moved,
+    /// It handed back a call no entry answers.
+    Call(Call),
+}
+
 /// A device, its streams and its ports, with the storage and acquisition a board would own.
 pub struct Sim<B: Board<N>, const N: usize> {
     /// The device.
@@ -282,8 +398,8 @@ pub struct Sim<B: Board<N>, const N: usize> {
 }
 
 impl<B: Board<N>, const N: usize> Sim<B, N> {
-    /// A device come up at `now_ns` in `session` with `ports` hosts on its ports, its own clock
-    /// its time reference, `fresh` building its board as each boot does.
+    /// A device come up at `now_ns` in `session` with a host on a port at the end of each of
+    /// `links`, its own clock its time reference, `fresh` building its board as each boot does.
     pub fn new(
         identity: Identity,
         session: SessionId,
@@ -291,11 +407,12 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         fresh: impl Fn() -> B + 'static,
         password: &str,
         now_ns: u64,
-        ports: usize,
+        links: impl IntoIterator<Item = Link>,
     ) -> Self {
         let board = fresh();
         let streams = board.streams();
-        let mut ports = Ports::new(vec![true; ports], data_capacity(&streams));
+        let hosts = links.into_iter().map(|link| (true, link));
+        let mut ports = Ports::new(hosts, data_capacity(&streams));
         let device = Device::new(
             identity,
             session,
@@ -324,37 +441,96 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         sim
     }
 
-    /// The device reads `packet` from `port` once a credit of the port is free for a request's
-    /// reply; a call no entry answers comes back.
-    pub fn request(
-        &mut self,
-        port: usize,
-        packet: &[u8],
-        now_ns: u64,
-    ) -> Result<Option<Call>, Busy> {
-        let Ok((view, _)) = PacketView::parse_prefix(packet) else {
-            return Ok(None);
-        };
-        if view.header.ptype == PacketType::RPC_REQ {
-            self.credit(port)?;
-        }
-        let actions = self.device.handle(
-            &self.streams[..],
-            Input::Packet(view),
-            now_ns,
-            &mut Wires::new(&mut self.ports, Some(port)),
-        );
-        Ok(self.carry_out(port, actions, now_ns))
+    /// `port`'s host sends `packet`, which waits on its link until the port reads it.
+    pub fn send(&mut self, port: usize, packet: &[u8]) {
+        self.ports.ports[port].inbound.push_back(packet.to_vec());
     }
 
-    /// Takes a credit of `port` for a request it passes on to a child, given back once the
-    /// child's answer is sent, or by [`Sim::refund`] if none comes.
-    pub fn credit(&mut self, port: usize) -> Result<(), Busy> {
-        let replies: &mut Replies = &mut self.ports.ports[port].replies;
-        match replies.credit() {
-            true => Ok(()),
-            false => Err(Busy),
+    /// Runs the board's task until it waits on its links, or hands back a call no entry answers
+    /// for the board to answer before it runs on.
+    pub fn run(&mut self, now_ns: u64) -> Option<Call> {
+        loop {
+            match self.turn(now_ns) {
+                Turn::Waiting => return None,
+                Turn::Moved => {}
+                Turn::Call(call) => return Some(call),
+            }
         }
+    }
+
+    /// One turn in a board's order: the device handles what the inbox holds, then each port in
+    /// turn sends into its link while it has room and reads what the inbox takes.
+    fn turn(&mut self, now_ns: u64) -> Turn {
+        let mut handled = false;
+        while let Some((port, request)) = self.ports.inbox.pop_front() {
+            handled = true;
+            let (view, _) = PacketView::parse_prefix(request.as_slice()).expect("a read packet");
+            let actions = self.device.handle(
+                &self.streams[..],
+                Input::Packet(view),
+                now_ns,
+                &mut Wires::new(&mut self.ports, Some(port)),
+            );
+            if let Some(call) = self.carry_out(port, actions, now_ns) {
+                return Turn::Call(call);
+            }
+        }
+        let served = (0..self.ports.ports.len())
+            .filter(|&port| self.serve(port, now_ns))
+            .count();
+        match handled || served > 0 {
+            true => Turn::Moved,
+            false => Turn::Waiting,
+        }
+    }
+
+    /// `port` reads what the inbox takes from its host and then sends one packet, by turns, until
+    /// it has nothing to send or waits on its link; whether it did either.
+    fn serve(&mut self, port: usize, now_ns: u64) -> bool {
+        let mut moved = false;
+        while !self.ports.ports[port].blocked() {
+            let read = self.ports.read(port);
+            let sent = match self.ports.ports[port].open {
+                true => self.transmit(port, now_ns),
+                false => self.discard(port, now_ns),
+            };
+            moved |= read | sent;
+            if !sent {
+                break;
+            }
+        }
+        moved
+    }
+
+    /// Hands `port`'s link the packet its egress sends next, or reports the port drained once a
+    /// fence's flush found the link empty; whether there was either.
+    fn transmit(&mut self, port: usize, now_ns: u64) -> bool {
+        if core::mem::take(&mut self.ports.ports[port].flushing) {
+            self.drained(now_ns);
+            return true;
+        }
+        let mut out = [0; Packet::MAX_SIZE];
+        let (len, lagged) = match self.ports.next(port, &mut out) {
+            Next::Packet(len) => (len, None),
+            Next::Lagged { len, behind } => (len, Some(behind)),
+            Next::Flush => {
+                self.ports.ports[port].flushing = true;
+                return true;
+            }
+            Next::Idle => return false,
+        };
+        let Port {
+            egress,
+            lost,
+            outbound,
+            ..
+        } = &mut self.ports.ports[port];
+        outbound.push_back((*lost, out[..len].to_vec()));
+        egress.sent(true);
+        if let Some(behind) = lagged {
+            self.log(LogLevel::WARNING, behind, egress::LAGGED);
+        }
+        true
     }
 
     /// Gives back a credit of `port` whose request a child will not answer.
@@ -372,30 +548,28 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         );
     }
 
-    /// The next packet `port` sends its host, in the order its egress takes the lanes, or `None`
-    /// until one is written; the host collects each.
-    pub fn egress(&mut self, port: usize, now_ns: u64) -> Option<Vec<u8>> {
-        let mut out = [0; Packet::MAX_SIZE];
-        loop {
-            match self.ports.next(port, &mut out) {
-                Next::Packet(len) => {
-                    self.ports.ports[port].egress.sent(true);
-                    return Some(out[..len].to_vec());
-                }
-                Next::Lagged { len, behind } => {
-                    self.ports.ports[port].egress.sent(true);
-                    self.log(LogLevel::WARNING, behind, egress::LAGGED);
-                    return Some(out[..len].to_vec());
-                }
-                Next::Flush => self.drained(now_ns),
-                Next::Idle => return None,
-            }
+    /// The oldest packet on `port`'s link, which its host collects.
+    pub fn collect(&mut self, port: usize) -> Option<Vec<u8>> {
+        let port = &mut self.ports.ports[port];
+        let (lost, packet) = port.outbound.pop_front()?;
+        port.collected = lost;
+        port.freed += packet.len();
+        if port.link.frees(port.freed, port.held()) {
+            port.freed = 0;
         }
+        Some(packet)
     }
 
-    /// The packets the rings overwrote before `port` read them.
+    /// The oldest packet a host sent toward a child, with the port it came in on, as the hub's
+    /// switch takes it.
+    pub fn routed(&mut self) -> Option<(usize, Vec<u8>)> {
+        self.ports.routed.pop_front()
+    }
+
+    /// The packets the rings overwrote before what `port`'s host collected last, or before it
+    /// opened the port.
     pub fn lost(&self, port: usize) -> u64 {
-        self.ports.ports[port].lost
+        self.ports.ports[port].collected
     }
 
     /// Hands the synchronizer what is due by `now_ns`, sends what is due then, and stores what an
@@ -474,19 +648,19 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// Power-cycles into `session`: every lane empties, the board's entries go back to their
     /// defaults and then to what is stored, and the streams are built anew.
     pub fn reboot(&mut self, session: SessionId, now_ns: u64) {
-        let open = self
+        let hosts = self
             .ports
             .ports
             .iter()
-            .map(|port| port.open)
+            .map(|port| (port.open, port.link))
             .collect::<Vec<_>>();
-        self.ports = Ports::new(open, data_capacity(&self.streams));
+        self.ports = Ports::new(hosts, data_capacity(&self.streams));
         self.shutdown = None;
         self.boot(session, now_ns);
     }
 
     /// Fences every port at the logs written so far, to reset once each has sent what came
-    /// before, or at [`egress::FENCE_NS`] regardless; a closed port drains at once.
+    /// before, or at [`egress::FENCE_NS`] regardless; a closed port drains on its turn.
     fn shut_down(&mut self, now_ns: u64) {
         let head = self.ports.logs.head();
         self.ports
@@ -497,12 +671,6 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             deadline: now_ns + egress::FENCE_NS,
             drained: 0,
         });
-        let closed = (0..self.ports.ports.len())
-            .filter(|&port| !self.ports.ports[port].open)
-            .collect::<Vec<_>>();
-        closed
-            .into_iter()
-            .for_each(|port| self.discard(port, now_ns));
     }
 
     /// Counts a port drained, and resets once every port has.
@@ -522,15 +690,18 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         self.reboot(session, now_ns);
     }
 
-    /// Takes everything `port` has to send and drops it, as a port no host holds does.
-    fn discard(&mut self, port: usize, now_ns: u64) {
+    /// Takes everything `port` has to send and drops it, as a port no host holds does; whether
+    /// it had anything.
+    fn discard(&mut self, port: usize, now_ns: u64) -> bool {
         let mut out = [0; Packet::MAX_SIZE];
+        let mut discarded = false;
         loop {
             match self.ports.next(port, &mut out) {
                 Next::Packet(_) | Next::Lagged { .. } => {}
                 Next::Flush => self.drained(now_ns),
-                Next::Idle => return,
+                Next::Idle => return discarded,
             }
+            discarded = true;
         }
     }
 
@@ -573,14 +744,23 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// a heartbeat and every record.
     pub fn connect(&mut self, port: usize, now_ns: u64) {
         self.discard(port, now_ns);
-        self.ports.ports[port].open = true;
+        let opened = &mut self.ports.ports[port];
+        (opened.open, opened.collected) = (true, opened.lost);
         let mut wires = Wires::new(&mut self.ports, Some(port));
         self.device.connected(&self.streams[..], now_ns, &mut wires);
     }
 
-    /// The host lets `port` go, and the port drops what it queued and discards what comes.
+    /// The host lets `port` go, its link losing what either end had not read, and the port drops
+    /// what it queued, reports a flush under way drained, and discards what comes.
     pub fn disconnect(&mut self, port: usize, now_ns: u64) {
-        self.ports.ports[port].open = false;
+        let closed = &mut self.ports.ports[port];
+        closed.open = false;
+        closed.inbound.clear();
+        closed.outbound.clear();
+        closed.freed = 0;
+        if core::mem::take(&mut closed.flushing) {
+            self.drained(now_ns);
+        }
         self.discard(port, now_ns);
     }
 

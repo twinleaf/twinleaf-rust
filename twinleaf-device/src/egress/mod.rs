@@ -27,6 +27,11 @@ pub const STALL_MS: usize = 100;
 pub const DATA_FLOOR: usize = 8 * Packet::MAX_SIZE;
 /// The most bytes a data ring holds, an eighth of the smallest board's RAM.
 pub const DATA_CEILING: usize = 16 * 1024;
+/// Requests the device's inbox holds from all its ports, so it reads one before a port hands on
+/// the next.
+pub const INBOX: usize = 1;
+/// Bytes each of a TCP port's socket buffers holds, four of the largest packets.
+pub const SOCKET_BYTES: usize = 4 * Packet::MAX_SIZE;
 /// Nanoseconds a shutdown waits for every port to drain before it resets regardless.
 pub const FENCE_NS: u64 = 250_000_000;
 /// What a port that the data ring overtook warns of, with how many samples it missed.
