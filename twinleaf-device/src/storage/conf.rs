@@ -103,10 +103,17 @@ impl<'a> Iterator for Entries<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
     use super::*;
 
     /// As much flash as the tests give a configuration.
     const FLASH: usize = 1024;
+
+    /// Names and the values stored under them.
+    type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 
     fn image(entries: &[(&str, &[u8])]) -> Image<FLASH> {
         let mut image = Image::new();
@@ -121,6 +128,20 @@ mod tests {
         entries(bytes)
             .map(|entry| entry.map(|entry| (entry.name.to_vec(), entry.value.to_vec())))
             .collect()
+    }
+
+    /// Up to two dozen names, each with a value of up to sixty letters.
+    fn maps() -> impl Strategy<Value = Map> {
+        let name = prop::collection::vec(b'a'..=b'd', 1..8);
+        let value = prop::collection::vec(b'a'..=b'z', 0..60);
+        prop::collection::btree_map(name, value, 0..24)
+    }
+
+    /// The bytes `map` takes stored.
+    fn size(map: &Map) -> usize {
+        map.iter()
+            .map(|(name, value)| 2 + name.len() + value.len())
+            .sum()
     }
 
     #[test]
@@ -148,69 +169,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_empty_image_has_no_entries() {
-        assert_eq!(decoded(&[]), []);
-        assert_eq!(image(&[]), Image::<FLASH>::new());
-    }
-
-    #[test]
-    fn an_image_that_does_not_add_up_ends_in_a_load_error() {
-        let image = image(&[("app.gain", &7u16.to_le_bytes())]);
-
-        for truncated in 1..image.len() {
-            assert_eq!(
-                decoded(&image[..truncated]).last(),
-                Some(&Err(RpcError::Load)),
-                "{truncated} bytes"
+    proptest! {
+        /// An image is a map of names to values: a map reads back as itself unless it has no
+        /// room, a cut between entries reads as the ones before it and any other as a load
+        /// error, and each entry a merge names is stored over the rest until one has no room.
+        #[test]
+        fn an_image_is_a_map_of_names_to_values(
+            stored in maps(),
+            moved in maps(),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let encoded = |map: &Map| {
+                map.iter().try_fold(Image::<FLASH>::new(), |mut image, (name, value)| {
+                    put(&mut image, name, value).map(|()| image)
+                })
+            };
+            let read = |bytes: &[u8]| decoded(bytes).into_iter().collect::<Result<Map, _>>();
+            let fits = size(&stored) <= FLASH;
+            prop_assert_eq!(
+                encoded(&stored).map(|image| read(&image)),
+                fits.then(|| Ok(stored.clone())).ok_or(RpcError::NoBufs)
             );
+            let (Ok(mut image), Ok(other)) = (encoded(&stored), encoded(&moved)) else {
+                return Ok(());
+            };
+
+            let cut = cut.index(image.len() + 1);
+            let before: Map = stored
+                .iter()
+                .scan(0, |end, (name, value)| {
+                    *end += 2 + name.len() + value.len();
+                    Some((*end, (name.clone(), value.clone())))
+                })
+                .take_while(|&(end, _)| end <= cut)
+                .map(|(_, entry)| entry)
+                .collect();
+            match size(&before) == cut {
+                true => prop_assert_eq!(read(&image[..cut]), Ok(before)),
+                false => prop_assert_eq!(read(&image[..cut]), Err(RpcError::Load)),
+            }
+
+            let folded = moved.iter().try_fold(stored.clone(), |map, (name, value)| {
+                let mut next = map.clone();
+                next.insert(name.clone(), value.clone());
+                match size(&next) <= FLASH {
+                    true => Ok(next),
+                    false => Err(map),
+                }
+            });
+            let merged = merge(&mut image, &other);
+            prop_assert_eq!(read(&image), Ok(folded.clone().unwrap_or_else(|map| map)));
+            prop_assert_eq!(merged, folded.map(drop).map_err(|_| RpcError::NoBufs));
         }
-        assert_eq!(decoded(&[1]), [Err(RpcError::Load)]);
-    }
-
-    #[test]
-    fn a_merge_replaces_each_entry_it_names_and_keeps_the_rest_as_stored() {
-        let mut stored = image(&[("app.gain", &7u16.to_le_bytes()), ("app.old", &[3])]);
-        let moved = image(&[("app.gain", &9u16.to_le_bytes())]);
-        merge(&mut stored, &moved).unwrap();
-        assert_eq!(
-            decoded(&stored),
-            [
-                Ok((b"app.old".to_vec(), vec![3])),
-                Ok((b"app.gain".to_vec(), 9u16.to_le_bytes().to_vec())),
-            ]
-        );
-        assert_eq!(merge(&mut stored, &[1]), Err(RpcError::Load));
-    }
-
-    #[test]
-    fn a_put_replaces_the_entry_it_names_and_keeps_every_other_as_stored() {
-        let mut image = image(&[("app.gain", &7u16.to_le_bytes()), ("app.old", &[3])]);
-        put(&mut image, b"app.gain", &[9]).unwrap();
-        put(&mut image, b"app.rate", &[1, 2]).unwrap();
-        assert_eq!(
-            decoded(&image),
-            [
-                Ok((b"app.old".to_vec(), vec![3])),
-                Ok((b"app.gain".to_vec(), vec![9])),
-                Ok((b"app.rate".to_vec(), vec![1, 2])),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_put_with_no_room_leaves_the_image_as_it_was_and_counts_the_entry_it_replaces() {
-        let mut image = Image::<FLASH>::new();
-        ["app.one", "app.two", "app.six"]
-            .iter()
-            .for_each(|name| put(&mut image, name.as_bytes(), &[1; 250]).unwrap());
-        let held = image.clone();
-        assert_eq!(
-            put(&mut image, b"app.ten", &[2; 240]),
-            Err(RpcError::NoBufs)
-        );
-        assert_eq!(image, held);
-        assert_eq!(put(&mut image, b"app.two", &[2; 255]), Ok(()));
-        assert_eq!(decoded(&image)[2], Ok((b"app.two".to_vec(), vec![2; 255])));
     }
 }

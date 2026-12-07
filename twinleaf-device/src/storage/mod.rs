@@ -8,3 +8,6 @@
 
 pub mod conf;
 pub mod update;
+
+#[cfg(test)]
+mod machine;

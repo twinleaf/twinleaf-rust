@@ -1620,17 +1620,6 @@ pub(crate) mod tests {
         .group(&BOARD);
     static SECRET: Facts = Facts::new(Role::Request).group(&LAB);
 
-    /// More settings than one plan of the tests holds, each a stored `u32` at 0.
-    fn fat<const N: usize, const D: usize, const E: usize>(
-        names: [&'static str; E],
-    ) -> Alone<Cells<N, D, E>> {
-        let fields = core::array::from_fn(|at| Field {
-            at: 4 * at,
-            ..cell(names[at], STORED, &Facts::UNSTATED)
-        });
-        Alone::new(Cells::new(Box::leak(Box::new(fields)), [0; D], |_| {}))
-    }
-
     crate::plan! {
         /// A count a host writes directly or through `board.twice`, the twice-as-large view of it.
         struct Twice as "board" refuse {
@@ -1919,7 +1908,7 @@ pub(crate) mod tests {
         streams: [DataStream<4>; 1],
         pub(crate) lanes: Both,
         reboot: bool,
-        deferred: Option<(RpcRequestId, Deferred)>,
+        pub(crate) deferred: Option<(RpcRequestId, Deferred)>,
         pub(crate) logged: Vec<(LogLevel, &'static str)>,
         loglevel: LogLevel,
     }
@@ -2515,27 +2504,6 @@ pub(crate) mod tests {
         assert_eq!(written.announced(), []);
     }
 
-    /// `dev.autostart` boots at five seconds, and a written value
-    /// is announced and restored at the next boot.
-    #[test]
-    fn a_written_autostart_is_announced_and_restored_at_the_next_boot() {
-        let mut device = harness();
-        assert_eq!(
-            device.ask("dev.autostart", &[]).value(),
-            [DEFAULT_AUTOSTART]
-        );
-        assert_eq!(
-            device.ask("dev.autostart", &[0]).announced(),
-            [("dev.autostart".to_owned(), vec![0])]
-        );
-        let image = saved(&mut device);
-
-        device.boot(SessionId::new(2), BOOT);
-        assert_eq!(device.device.autostart(), DEFAULT_AUTOSTART);
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        assert_eq!(device.device.autostart(), 0);
-    }
-
     /// A read-only setting refuses a host's write, and what its task measures
     /// reaches a read at once and every port once per change.
     #[test]
@@ -2553,28 +2521,6 @@ pub(crate) mod tests {
             device.lanes.events.announced(),
             [("board.live".to_owned(), 4u32.to_le_bytes().to_vec())],
             "every port hears it, once per change"
-        );
-    }
-
-    /// `sync.delay` boots at zero, and a written value is announced and
-    /// restored at the next boot.
-    #[test]
-    fn a_written_sync_delay_is_announced_and_restored_at_the_next_boot() {
-        let mut device = harness();
-        let delay = 12.5f32.to_le_bytes();
-        assert_eq!(
-            device.ask("sync.delay", &delay).announced(),
-            [("sync.delay".to_owned(), delay.to_vec())]
-        );
-        let image = saved(&mut device);
-
-        device.boot(SessionId::new(2), BOOT);
-        assert_eq!(device.device.sync_delay_ns(), 0.0);
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        assert_eq!(device.device.sync_delay_ns(), 12.5);
-        assert_eq!(
-            device.ask("sync.delay", &f32::NAN.to_le_bytes()).error(),
-            RpcError::Invalid
         );
     }
 
@@ -3099,9 +3045,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A view is listed read-write and announced, and never saved: its request is.
+    /// A view is listed read-write and announced.
     #[test]
-    fn a_view_is_listed_writable_and_saved_only_through_its_request() {
+    fn a_view_is_listed_writable_and_announced() {
         let mut device = Twice::harness();
         let spec = device
             .table()
@@ -3109,78 +3055,6 @@ pub(crate) mod tests {
             .find(|spec| spec.name == "board.twice");
         assert_eq!(spec.unwrap().access, Access::RW | Access::ANNOUNCED);
         assert!(device.listing().contains(&"board.twice".to_string()));
-
-        device.ask("board.twice", &30u32.to_le_bytes());
-        assert_eq!(
-            stored(&saved(&mut device)),
-            [(&b"board.count"[..], &15u32.to_le_bytes()[..])]
-        );
-    }
-
-    /// What a held budget reads back: its total, part, room and conflict, and what its task runs.
-    fn budget(device: &mut Harness<Alone<Budget>>) -> (Vec<Vec<u8>>, u32) {
-        let read = [
-            "budget.total",
-            "budget.part",
-            "budget.room",
-            "budget.conflict",
-        ]
-        .map(|name| device.ask(name, &[]).value().to_vec());
-        (
-            read.into(),
-            device.device.settings().0.running.0.load(Relaxed),
-        )
-    }
-
-    /// A restored pair the plan cannot run puts the group back at its defaults, which moves
-    /// nothing a host reads, and says why.
-    #[test]
-    fn a_restored_conflict_resets_the_group_and_says_why() {
-        let mut device = Budget::harness();
-        let image = image(&[
-            ("budget.total", &3u32.to_le_bytes()[..]),
-            ("budget.part", &5u32.to_le_bytes()[..]),
-        ]);
-
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        assert_eq!(device.lanes.events.announced(), []);
-        assert_eq!(
-            device.logged,
-            [(LogLevel::WARNING, "the part exceeds the total")]
-        );
-        assert_eq!(
-            budget(&mut device),
-            (
-                vec![
-                    10u32.to_le_bytes().to_vec(),
-                    4u32.to_le_bytes().to_vec(),
-                    6u32.to_le_bytes().to_vec(),
-                    Vec::new(),
-                ],
-                6
-            )
-        );
-    }
-
-    /// A write to one setting of a group its restore repaired stores the whole group as it now
-    /// stands, never half what was stored and half what was written.
-    #[test]
-    fn a_write_to_a_repaired_group_stores_the_whole_group() {
-        let mut device = Budget::harness();
-        let image = image(&[
-            ("budget.total", &3u32.to_le_bytes()[..]),
-            ("budget.part", &5u32.to_le_bytes()[..]),
-        ]);
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-
-        device.ask("budget.part", &2u32.to_le_bytes());
-        assert_eq!(
-            stored(&merged(image.clone(), &saved(&mut device))),
-            [
-                (&b"budget.total"[..], &10u32.to_le_bytes()[..]),
-                (b"budget.part", &2u32.to_le_bytes()),
-            ]
-        );
     }
 
     /// A move is published to the tasks that read it, and a read or a report a task moved is not.
@@ -3409,77 +3283,6 @@ pub(crate) mod tests {
         flash
     }
 
-    #[test]
-    fn dev_conf_save_hands_the_flash_the_standard_settings_and_what_moved() {
-        let mut device = harness();
-        device.ask("board.second", &42u32.to_le_bytes());
-        let image = saved(&mut device);
-        let names: Vec<&[u8]> = conf::entries(&image)
-            .map(|entry| entry.unwrap().name)
-            .collect();
-        assert_eq!(
-            names,
-            [
-                &b"dev.autostart"[..],
-                b"dev.loglevel",
-                b"sync.delay",
-                b"dev.metadata.broadcast.period",
-                b"board.second",
-            ]
-        );
-        assert_eq!(
-            stored(&image),
-            [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
-        );
-    }
-
-    /// A save merged into the flash keeps each stored entry it did not move, a name this firmware
-    /// does not know and a value its restore refused among them, and a restore by a firmware
-    /// that knows them takes them all.
-    #[test]
-    fn a_save_moves_only_what_changed_and_keeps_what_another_firmware_stored() {
-        let image = image(&[
-            ("board.first", &1u32.to_le_bytes()[..]),
-            ("board.second", &4096u32.to_le_bytes()[..]),
-            ("board.count", &300u32.to_le_bytes()[..]),
-            ("board.old", &2u32.to_le_bytes()[..]),
-        ]);
-
-        let mut device = harness();
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        assert_eq!(device.ask("board.count", &[]).value(), &5u32.to_le_bytes());
-        assert!(
-            device.tick(BOOT + AUTOSAVE_INTERVAL).is_none(),
-            "no save at boot"
-        );
-        let later = BOOT + 2 * AUTOSAVE_INTERVAL;
-        device.ask_at("board.second", &8192u32.to_le_bytes(), later);
-        let flash = merged(
-            image.clone(),
-            &device.tick(later + AUTOSAVE_INTERVAL).expect("the save"),
-        );
-        assert_eq!(
-            stored(&flash),
-            [
-                (&b"board.first"[..], &1u32.to_le_bytes()[..]),
-                (b"board.count", &300u32.to_le_bytes()),
-                (b"board.old", &2u32.to_le_bytes()),
-                (b"board.second", &8192u32.to_le_bytes()),
-            ]
-        );
-
-        let other =
-            || fat::<32, 16, 4>(["board.first", "board.second", "board.count", "board.old"]);
-        let mut device = harnessed(opened(identity(), table(other()), other(), PASSWORD));
-        device.drive(Input::Loaded(None, Ok(&flash)), BOOT);
-        let read = ["board.first", "board.second", "board.count", "board.old"]
-            .map(|name| device.ask(name, &[]).value().to_vec());
-        assert_eq!(
-            read,
-            [1u32, 8192, 300, 2].map(|value| value.to_le_bytes().to_vec())
-        );
-    }
-
     /// An image in the stored format, each entry its name's and its value's lengths, the name,
     /// then the bytes its RPC replies, restores, and a save writes the same bytes back.
     #[test]
@@ -3512,69 +3315,14 @@ pub(crate) mod tests {
         assert!(flash_after.starts_with(kept) && flash_after.ends_with(moved));
     }
 
-    /// A stored name no setting takes survives every save merged into the flash, verbatim.
+    /// A store unreadable restores the compiled defaults.
     #[test]
-    fn a_stored_name_no_setting_takes_survives_every_save() {
-        let image = image(&[
-            ("board.first", &7u32.to_le_bytes()[..]),
-            ("board.old", &2u32.to_le_bytes()[..]),
-        ]);
-        let mut device = harness();
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-
-        let flash = (1..4u32).fold(image.clone(), |flash, value| {
-            device.ask("board.second", &value.to_le_bytes());
-            let flash = merged(flash, &saved(&mut device));
-            assert_eq!(&flash[..image.len()], &image[..], "save {value}");
-            assert_eq!(
-                stored(&flash).last(),
-                Some(&(&b"board.second"[..], &value.to_le_bytes()[..]))
-            );
-            flash
-        });
-        assert_eq!(stored(&flash).len(), 3);
-    }
-
-    /// `dev.conf.reset` erases the store, so the save after it stores what moved since boot and
-    /// none of what the store held.
-    #[test]
-    fn a_save_after_a_reset_writes_back_nothing_the_store_held() {
-        let image = image(&[
-            ("board.first", &1u32.to_le_bytes()[..]),
-            ("board.old", &2u32.to_le_bytes()[..]),
-        ]);
-        let mut device = harness();
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        device.ask("board.second", &42u32.to_le_bytes());
-
-        device.ask("dev.conf.reset", &[]);
-        let Some((_, Deferred::Flash(FlashOp::ConfReset))) = device.deferred.take() else {
-            panic!("a reset reaches the flash");
-        };
-        assert_eq!(
-            stored(&merged(Entries::new(), &saved(&mut device))),
-            [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
-        );
-    }
-
-    /// A store missing or unreadable restores the compiled defaults, and a save after it holds
-    /// only what moved.
-    #[test]
-    fn a_store_missing_or_unreadable_restores_defaults_and_saves_only_what_moved() {
+    fn a_store_unreadable_restores_defaults() {
         let mut image = image(&[("board.first", &9u32.to_le_bytes()[..])]);
         image.push(3).unwrap();
-        [Err(RpcError::State), Ok(&image[..])]
-            .into_iter()
-            .for_each(|loaded| {
-                let mut device = harness();
-                device.drive(Input::Loaded(None, loaded), BOOT);
-                assert_eq!(device.ask("board.first", &[]).value(), &7u32.to_le_bytes());
-                device.ask("board.second", &42u32.to_le_bytes());
-                assert_eq!(
-                    stored(&saved(&mut device)),
-                    [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
-                );
-            });
+        let mut device = harness();
+        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        assert_eq!(device.ask("board.first", &[]).value(), &7u32.to_le_bytes());
     }
 
     /// The boot restore: every stored value is taken, announced where every
@@ -3645,61 +3393,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A written setting is saved a period after the write, once, and the
-    /// heartbeat is still the sooner deadline.
-    #[test]
-    fn a_written_setting_saves_itself_a_period_later() {
-        let mut device = harness();
-        assert!(device.tick(BOOT).is_none());
-        assert_eq!(device.device.deadline(), BOOT + HEARTBEAT_INTERVAL);
-
-        device.ask_at("board.second", &42u32.to_le_bytes(), BOOT);
-        assert_eq!(
-            device.device.deadline(),
-            BOOT + HEARTBEAT_INTERVAL,
-            "the heartbeat comes first"
-        );
-        assert!(device.tick(BOOT + AUTOSAVE_INTERVAL - 1).is_none());
-        assert_eq!(
-            device.device.deadline(),
-            BOOT + AUTOSAVE_INTERVAL,
-            "and then the save the write owes"
-        );
-
-        let image = device.tick(BOOT + AUTOSAVE_INTERVAL).expect("the save");
-        assert_eq!(
-            stored(&image),
-            [(&b"board.second"[..], &42u32.to_le_bytes()[..])]
-        );
-        assert!(
-            device.tick(BOOT + 3 * AUTOSAVE_INTERVAL).is_none(),
-            "one save, not a save every period"
-        );
-    }
-
-    /// Each further change puts the save off by another period, so a host
-    /// writing a whole configuration stores it once.
-    #[test]
-    fn a_second_change_puts_the_save_off_by_another_period() {
-        let mut device = harness();
-        let half = AUTOSAVE_INTERVAL / 2;
-        device.ask_at("board.first", &1u32.to_le_bytes(), BOOT);
-        device.ask_at("board.second", &2u32.to_le_bytes(), BOOT + half);
-        assert!(device.tick(BOOT + AUTOSAVE_INTERVAL).is_none());
-        assert!(device.tick(BOOT + half + AUTOSAVE_INTERVAL).is_some());
-    }
-
-    /// An action that moves a stored cell owes the save a write does.
-    #[test]
-    fn an_action_that_moves_a_stored_setting_owes_a_save() {
-        let mut device = harness();
-        device.ask_at("board.count", &21u32.to_le_bytes(), BOOT);
-        assert!(device.tick(BOOT + AUTOSAVE_INTERVAL).is_some());
-        let later = BOOT + 2 * AUTOSAVE_INTERVAL;
-        device.ask_at("board.rewind", &[], later);
-        assert!(device.tick(later + AUTOSAVE_INTERVAL).is_some());
-    }
-
     /// A save stores `dev.loglevel` with whatever else it writes, but writing it owes none.
     #[test]
     fn a_write_to_dev_loglevel_owes_no_save() {
@@ -3716,132 +3409,6 @@ pub(crate) mod tests {
 
         device.drive(Input::Loaded(None, Ok(&image)), BOOT);
         assert_eq!(device.loglevel, LogLevel::DEBUG);
-    }
-
-    /// `dev.conf.save` stores what the write left, so the autosave it owed is
-    /// cancelled rather than repeated.
-    #[test]
-    fn an_explicit_save_cancels_the_one_a_change_owed() {
-        let mut device = harness();
-        device.ask_at("board.second", &42u32.to_le_bytes(), BOOT);
-        device.ask_at("dev.conf.save", &[], BOOT + 1);
-        let Some((_, Deferred::Flash(FlashOp::ConfSave(_)))) = device.deferred.take() else {
-            panic!("the save reached the flash");
-        };
-        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
-    }
-
-    /// A restore says what the flash already stores, whether a boot or a host
-    /// asked for it, so it leaves nothing owing.
-    #[test]
-    fn a_restored_configuration_owes_no_save() {
-        let mut device = harness();
-        let image = image(&[("board.second", &42u32.to_le_bytes()[..])]);
-
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
-
-        let later = BOOT + 2 * AUTOSAVE_INTERVAL;
-        let pending = Pending::local(RpcRequestId::new(7));
-        device.drive(Input::Loaded(Some(pending), Ok(&image)), later);
-        assert!(device.tick(later + 2 * AUTOSAVE_INTERVAL).is_none());
-    }
-
-    /// A restore whose group broke its rule repairs it in memory and owes no save.
-    #[test]
-    fn a_repaired_restore_owes_no_save() {
-        let mut device = Budget::harness();
-        let image = image(&[
-            ("budget.total", &3u32.to_le_bytes()[..]),
-            ("budget.part", &5u32.to_le_bytes()[..]),
-        ]);
-
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        assert_eq!(device.ask("budget.part", &[]).value(), &4u32.to_le_bytes());
-        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
-    }
-
-    /// A read leaves `Changed::Unchanged`, so it owes no save.
-    #[test]
-    fn a_read_of_a_stored_setting_owes_no_save() {
-        let mut device = harness();
-        assert_eq!(
-            device.ask_at("board.first", &[], BOOT).value(),
-            &7u32.to_le_bytes()
-        );
-        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
-    }
-
-    /// The save is owed until the flash takes it, so a platform too busy to
-    /// store one is offered it again rather than losing the change.
-    #[test]
-    fn a_save_the_flash_did_not_take_is_offered_again() {
-        let mut device = harness();
-        device.ask_at("board.second", &42u32.to_le_bytes(), BOOT);
-        let mut sent = Sent::default();
-        let due = BOOT + AUTOSAVE_INTERVAL;
-        assert!(
-            device
-                .device
-                .tick(due, &device.streams[..], &mut OneLane(&mut sent))
-                .is_some(),
-            "the save"
-        );
-        assert!(
-            device
-                .device
-                .tick(due + 1, &device.streams[..], &mut OneLane(&mut sent))
-                .is_some(),
-            "still owed"
-        );
-        device.device.saved();
-        assert!(device
-            .device
-            .tick(due + 2, &device.streams[..], &mut OneLane(&mut sent))
-            .is_none());
-    }
-
-    /// A save whose changes do not fit its image is owed for another period, and
-    /// tried again when that period ends.
-    #[test]
-    fn a_save_too_large_for_its_image_is_owed_for_another_period() {
-        const FILLERS: usize = IMAGE_MAX / 16;
-        let board = || {
-            fat::<{ 8 * FILLERS }, { 4 * FILLERS }, FILLERS>(core::array::from_fn(|at| {
-                &*Box::leak(format!("board.filler{at:03}").into_boxed_str())
-            }))
-        };
-        let mut device = opened(identity(), table(board()), board(), PASSWORD);
-
-        let none: [DataStream<4>; 0] = [];
-        (0..IMAGE_MAX / 16).for_each(|at| {
-            let name = format!("board.filler{at:03}");
-            let asked = asking(Method::ByName(name.as_bytes()), &1u32.to_le_bytes(), &[]);
-            let (view, _) = PacketView::parse_prefix(&asked).unwrap();
-            let mut lanes = Both::default();
-            device.handle(&none[..], Input::Packet(view), BOOT, &mut lanes);
-            assert_eq!(lanes.to.value(), &1u32.to_le_bytes(), "the write it owes");
-        });
-
-        let mut sent = Sent::default();
-        assert!(
-            device
-                .tick(BOOT + AUTOSAVE_INTERVAL, &none[..], &mut OneLane(&mut sent))
-                .is_none(),
-            "the image has no room for them"
-        );
-        assert!(device
-            .tick(
-                BOOT + 2 * AUTOSAVE_INTERVAL - 1,
-                &none[..],
-                &mut OneLane(&mut sent)
-            )
-            .is_none());
-        assert_eq!(
-            device.deadline(),
-            BOOT + 2 * AUTOSAVE_INTERVAL,
-            "owed for another period"
-        );
     }
 
     /// A device and its streams on a [`Sim`](crate::sim::Sim), alone or as the hub of children,
