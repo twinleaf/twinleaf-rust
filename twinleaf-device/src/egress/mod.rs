@@ -5,8 +5,8 @@
 //! has a queue of its own for the replies to what it asked. A ring overwrites its oldest packet to
 //! take a new one, and a port it overtakes skips to the oldest kept. A request takes one of its
 //! port's credits before the device reads it and the reply gives it back once sent, so a reply
-//! always finds room and a request waits instead. A port sends its control, then its replies,
-//! then its logs, then its data.
+//! always finds room and a request waits instead. A port sends its control and replies in the
+//! order they were written, then its logs, then its data.
 
 #[cfg(test)]
 mod tests;
@@ -191,14 +191,14 @@ impl Place {
     }
 }
 
-/// One port's replies in the order it sends them, and its credits: the slots not owed to a
-/// request it took.
-pub struct Replies<Q: ?Sized = DequeView<Packet>> {
+/// One port's replies in the order it sends them, each after the control written before it, and
+/// its credits: the slots not owed to a request it took.
+pub struct Replies<Q: ?Sized = DequeView<(Cursor, Packet)>> {
     credits: usize,
     queue: Q,
 }
 
-impl<const DEPTH: usize> Replies<Deque<Packet, DEPTH>> {
+impl<const DEPTH: usize> Replies<Deque<(Cursor, Packet), DEPTH>> {
     /// A queue of `DEPTH` replies holding none, with no credits until [`Replies::open`].
     pub const fn new() -> Self {
         Self {
@@ -208,7 +208,7 @@ impl<const DEPTH: usize> Replies<Deque<Packet, DEPTH>> {
     }
 }
 
-impl<const DEPTH: usize> Default for Replies<Deque<Packet, DEPTH>> {
+impl<const DEPTH: usize> Default for Replies<Deque<(Cursor, Packet), DEPTH>> {
     fn default() -> Self {
         Self::new()
     }
@@ -236,19 +236,22 @@ impl Replies {
         self.credits += 1;
     }
 
-    /// Queues a reply; whether a slot held no reply.
-    pub fn push(&mut self, reply: Packet) -> bool {
-        self.queue.push_back(reply).is_ok()
+    /// Queues a reply to go after the control before `control`, the control ring's head; whether
+    /// a slot held no reply.
+    pub fn push(&mut self, control: Cursor, reply: Packet) -> bool {
+        self.queue.push_back((control, reply)).is_ok()
     }
 
     /// Takes the oldest reply, giving back the credit its request held.
     pub fn pop(&mut self) -> Option<Packet> {
-        self.queue.pop_front().inspect(|_| self.refund())
+        let (_, reply) = self.queue.pop_front()?;
+        self.refund();
+        Some(reply)
     }
 
-    /// Whether a reply is queued.
-    pub fn queued(&self) -> bool {
-        !self.queue.is_empty()
+    /// The control ring's head as the oldest reply was queued, if one is.
+    pub fn queued(&self) -> Option<Cursor> {
+        self.queue.front().map(|&(control, _)| control)
     }
 
     /// Credits free.
@@ -286,8 +289,8 @@ pub fn route(packet: &[u8]) -> Option<Route> {
 /// One port's lanes as its platform reaches them, each read registering to be woken by a write
 /// if it finds nothing.
 pub trait Outbound {
-    /// Whether a reply is queued, as [`Replies::queued`] says.
-    fn replied(&mut self) -> bool;
+    /// The control ring's head as the oldest reply was queued, as [`Replies::queued`] says.
+    fn replied(&mut self) -> Option<Cursor>;
     /// Takes the oldest reply into `out`, returning its length.
     fn reply(&mut self, out: &mut [u8; Packet::MAX_SIZE]) -> Option<usize>;
     /// Reads `lane`'s ring at `place`, as [`Ring::read`] does.
@@ -346,12 +349,11 @@ impl Egress {
         }
     }
 
-    /// Copies what the port sends next into `out`: its control, then its replies, then, if `open`
-    /// and the host collected the last packet, its logs, then its data.
+    /// Copies what the port sends next into `out`: its control and replies in write order, then,
+    /// if `open` and the host collected the last packet, its logs, then its data.
     ///
-    /// Control written before a reply leaves ahead of it on any executor. A fenced port flushes
-    /// once its control and replies are sent and, if `open`, its logs before the fence; a closed
-    /// one discards all it reads.
+    /// A fenced port flushes once its control and replies are sent and, if `open`, its logs
+    /// before the fence; a closed one discards all it reads.
     pub fn next(
         &mut self,
         lanes: &mut impl Outbound,
@@ -361,10 +363,12 @@ impl Egress {
         self.replaying = false;
         self.stalled &= open;
         let replied = lanes.replied();
-        if let (_, Some(len)) = lanes.read(Lane::Control, &mut self.control, out) {
-            return Next::Packet(len);
+        if replied.is_none_or(|control| !self.control.reached(control)) {
+            if let (_, Some(len)) = lanes.read(Lane::Control, &mut self.control, out) {
+                return Next::Packet(len);
+            }
         }
-        if let Some(len) = replied.then(|| lanes.reply(out)).flatten() {
+        if let Some(len) = replied.and_then(|_| lanes.reply(out)) {
             return Next::Packet(len);
         }
         if let Some(at) = lanes.fenced() {

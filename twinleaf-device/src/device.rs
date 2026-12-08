@@ -4364,7 +4364,6 @@ pub(crate) mod tests {
         /// Two writes sent at once reach a child whose UART is busy with the first's announcement,
         /// so the second's announcement leaves ahead of the first's reply.
         #[test]
-        #[ignore = "A3 breaks while a port's link is busy: the user decides"]
         fn a_child_announces_a_second_write_ahead_of_the_first_s_reply() {
             let mut world = World::new(1, 1);
             world.settle();
@@ -4382,7 +4381,6 @@ pub(crate) mod tests {
         /// Two writes to a port whose host stalled long enough to queue more control than its link
         /// frees at once are both announced, behind that backlog, before the first one's reply.
         #[test]
-        #[ignore = "A3 breaks while a port's link is full: the user decides"]
         fn writes_to_a_full_link_are_announced_ahead_of_their_replies() {
             let mut world = World::new(0, 1);
             [
@@ -4399,7 +4397,6 @@ pub(crate) mod tests {
         /// A stalled host's read waits behind its full link while another host writes, and the
         /// write's announcement reaches the stalled host ahead of the read's reply.
         #[test]
-        #[ignore = "A3 breaks while a port's link is full: the user decides"]
         fn a_stalled_host_hears_another_host_s_write_before_its_read() {
             let mut world = World::new(0, 2);
             world.settle();

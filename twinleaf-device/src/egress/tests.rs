@@ -240,7 +240,7 @@ mod replies {
         fn every_answer_finds_a_slot_and_leaves_in_order(steps in vec(prop_oneof![
             Just(Step::Ask), Just(Step::Answer), Just(Step::Abandon), Just(Step::Send)
         ], 0..64)) {
-            let mut queue = Replies::<Deque<Packet, DEPTH>>::new();
+            let mut queue = Replies::<Deque<(Cursor, Packet), DEPTH>>::new();
             let replies: &mut Replies = &mut queue;
             replies.open();
             let (mut held, mut written, mut sent) = (0, 0u32, 0u32);
@@ -254,7 +254,7 @@ mod replies {
                     (Step::Answer, true) => {
                         held -= 1;
                         let reply = Packet::from_slice(&packet(PacketType::RPC_REP, written)).unwrap();
-                        prop_assert!(replies.push(reply), "an answer finds its slot");
+                        prop_assert!(replies.push(Cursor::default(), reply), "an answer finds its slot");
                         written += 1;
                     }
                     (Step::Abandon, true) => {
@@ -339,9 +339,15 @@ mod ports {
         fn take(&mut self, collected: bool) -> Sent {
             let open = !self.closed;
             self.stalled &= open;
-            if let Some(sent) = (self.control.pop_front().map(Sent::Control))
-                .or_else(|| self.replies.pop_front().map(Sent::Reply))
-            {
+            let reply_first = self
+                .replies
+                .front()
+                .is_some_and(|reply| self.control.front().is_none_or(|control| reply < control));
+            let written = match reply_first {
+                true => self.replies.pop_front().map(Sent::Reply),
+                false => self.control.pop_front().map(Sent::Control),
+            };
+            if let Some(sent) = written {
                 self.stalled = open && !collected;
                 return sent;
             }
@@ -432,7 +438,7 @@ mod ports {
         control: Ring<Box<[u8]>>,
         logs: Ring<Box<[u8]>>,
         data: Ring<Box<[u8]>>,
-        replies: Replies<Deque<Packet, DEPTH>>,
+        replies: Replies<Deque<(Cursor, Packet), DEPTH>>,
         fence: Option<Cursor>,
         egress: Egress,
         open: bool,
@@ -448,7 +454,7 @@ mod ports {
     }
 
     impl Outbound for Reading<'_> {
-        fn replied(&mut self) -> bool {
+        fn replied(&mut self) -> Option<Cursor> {
             self.replies.queued()
         }
 
@@ -507,7 +513,8 @@ mod ports {
                     .unwrap(),
                 Step::Reply => {
                     let reply = Packet::from_slice(&packet(PacketType::RPC_REP, port.ids)).unwrap();
-                    assert!((&mut live.replies as &mut Replies).push(reply));
+                    let control = live.control.head();
+                    assert!((&mut live.replies as &mut Replies).push(control, reply));
                 }
                 Step::Log => live
                     .logs
@@ -574,7 +581,7 @@ mod ports {
     prop_state_machine! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
-        /// A port sends control, then replies, then logs while open and its host
+        /// A port sends control and replies in write order, then logs while open and its host
         /// collects, then samples; a log the host left goes again first, a fence flushes once control, replies and
         /// the logs before it are sent, and an overtaken port warns at each power of two it missed.
         #[test]

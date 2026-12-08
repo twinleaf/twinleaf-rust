@@ -77,7 +77,7 @@ impl Link {
 /// it open.
 struct Port {
     egress: Egress,
-    replies: Replies<Deque<Packet, DEPTH>>,
+    replies: Replies<Deque<(Cursor, Packet), DEPTH>>,
     fence: Option<Cursor>,
     lost: u64,
     open: bool,
@@ -160,7 +160,7 @@ impl Ports {
             Some(Route::Reply) => asking.is_none_or(|port| {
                 let replies: &mut Replies = &mut self.ports[port].replies;
                 let reply = Packet::from_slice(packet).expect("a reply fits a packet");
-                replies.push(reply)
+                replies.push(self.control.head(), reply)
             }),
             Some(Route::Control) => self.control.push(packet).is_ok(),
             Some(Route::Data) => self.data.push(packet).is_ok(),
@@ -255,7 +255,7 @@ struct Reading<'a> {
 }
 
 impl Outbound for Reading<'_> {
-    fn replied(&mut self) -> bool {
+    fn replied(&mut self) -> Option<Cursor> {
         self.replies.queued()
     }
 
