@@ -20,7 +20,7 @@ use twinleaf::proto::rpc::{RpcError, RpcMetaFlags};
 use twinleaf::proto::update::IMAGE_CHUNK_ENVELOPE;
 use twinleaf::proto::{BoardId, DeviceRoute, FirmwareMagic, HwRev, SessionId, StreamId};
 use twinleaf_device::data::{filter, ColumnDef, DataStream, Params, StreamDef};
-use twinleaf_device::device::{Group, Identity, SyncRequest};
+use twinleaf_device::device::{Identity, SyncRequest};
 use twinleaf_device::rpc::{Access, Capture, Reply, RpcSpec, STANDARD};
 use twinleaf_device::sim::{self, Port, Sim, Slot};
 use twinleaf_device::storage::update::{Package, Upload};
@@ -162,7 +162,7 @@ impl sim::Board<SEGMENTS> for Board {
 /// entry answers and so come back to the board as calls.
 fn table(cli: &SimulateCli) -> &'static [RpcSpec] {
     let mut specs = STANDARD.to_vec();
-    Board::new(cli).entries(&mut |entry| specs.push(entry.spec()));
+    twinleaf_device::declare::Board::specs(&mut Board::new(cli), &mut |spec| specs.push(spec));
     for shape in &SHAPES {
         specs.push(
             RpcSpec::std(shape.rpc, Access::READ)
@@ -344,7 +344,10 @@ impl SimDevice {
             identity,
             next_session(&mut rng),
             table(cli),
-            Board::new(cli),
+            {
+                let cli = cli.clone();
+                move || Board::new(&cli)
+            },
             PASSWORD,
             now_ns,
             vec![Port::new(PORT_CAPACITY)],

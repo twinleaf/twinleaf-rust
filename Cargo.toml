@@ -4,6 +4,7 @@ members = [
     "twinleaf",
     "twinleaf-data",
     "twinleaf-device",
+    "twinleaf-device-macros",
     "twinleaf-proto",
     "twinleaf-tools",
     "twinleaf-web",

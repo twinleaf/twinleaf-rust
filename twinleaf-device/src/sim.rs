@@ -18,10 +18,9 @@ use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::{DataStream, Params, Timeref};
 use crate::device::{
-    self, Actions, Deferred, Entries, Entry, FlashOp, Group, Identity, Input, Lanes, Pending,
-    SyncRequest,
+    self, Actions, Deferred, Entries, FlashOp, Identity, Input, Lanes, Pending, SyncRequest,
 };
-use crate::rpc::{Reply, RpcSpec};
+use crate::rpc::RpcSpec;
 use crate::storage::conf;
 use crate::storage::update::{Package, Take, Upload};
 use crate::sync::{
@@ -34,7 +33,7 @@ use crate::{Device, Sink};
 const SECOND: u64 = 1_000_000_000;
 
 /// A board's entries and the streams each of its boots builds.
-pub trait Board<const N: usize>: Group {
+pub trait Board<const N: usize>: crate::declare::Board {
     /// Its streams, stopped, as a boot builds them.
     fn streams(&self) -> Vec<DataStream<N>>;
 }
@@ -228,6 +227,7 @@ pub struct Sim<B: Board<N>, const N: usize> {
     /// The time reference of a parent whose pulses and SYNC packets the device follows, naming
     /// the clock's second zero by its `start_time`, or `None` for a device that free-runs.
     pub reference: Option<Timeref>,
+    fresh: Box<dyn Fn() -> B>,
     sync: Synchronizer,
     plan: Option<u16>,
     started: Option<u64>,
@@ -236,16 +236,18 @@ pub struct Sim<B: Board<N>, const N: usize> {
 }
 
 impl<B: Board<N>, const N: usize> Sim<B, N> {
-    /// A device come up at `now_ns` in `session` on `ports`, its own clock its time reference.
+    /// A device come up at `now_ns` in `session` on `ports`, its own clock its time reference,
+    /// `fresh` building its board as each boot does.
     pub fn new(
         identity: Identity,
         session: SessionId,
         table: &'static [RpcSpec],
-        board: B,
+        fresh: impl Fn() -> B + 'static,
         password: &str,
         now_ns: u64,
         mut ports: Vec<Port>,
     ) -> Self {
+        let board = fresh();
         let streams = board.streams();
         let mut written = 0;
         let device = Device::new(
@@ -259,6 +261,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             &mut Wires::new(&mut ports, &mut written, None),
         );
         let mut sim = Self {
+            fresh: Box::new(fresh),
             sync: synchronizer(&device),
             device,
             streams,
@@ -388,15 +391,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             self.device.identity = identity;
         }
         self.device.refresh(now_ns, &mut Lost);
-        self.device
-            .settings_mut()
-            .entries(&mut |entry| match entry {
-                Entry::Setting(cell) => {
-                    let _ = cell.reset(&mut Reply::new());
-                }
-                Entry::View(_) | Entry::Diagnostic(_) | Entry::Action(_) => {}
-            });
-        self.device.settings().publish();
+        *self.device.settings_mut() = (self.fresh)();
         self.streams = self.device.settings().streams();
         self.device.reboot(
             session,
@@ -404,15 +399,14 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             &self.streams[..],
             &mut Wires::new(&mut self.ports, &mut self.written, None),
         );
-        if let Some(stored) = self.stored.clone() {
-            let actions = self.device.handle(
-                &self.streams[..],
-                Input::Loaded(None, Ok(&stored)),
-                now_ns,
-                &mut Wires::new(&mut self.ports, &mut self.written, None),
-            );
-            self.carry_out(0, actions, now_ns);
-        }
+        let stored = self.stored.clone();
+        let actions = self.device.handle(
+            &self.streams[..],
+            Input::Loaded(None, stored.as_deref().ok_or(RpcError::State)),
+            now_ns,
+            &mut Wires::new(&mut self.ports, &mut self.written, None),
+        );
+        self.carry_out(0, actions, now_ns);
         if let Some(slot) = &mut self.slot {
             slot.emptied();
         }
@@ -636,7 +630,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 }
 
 /// The synchronizer of `device`'s board, free-running on its own clock until it follows a parent.
-fn synchronizer<B: Group>(device: &Device<B>) -> Synchronizer {
+fn synchronizer<B: crate::declare::Board>(device: &Device<B>) -> Synchronizer {
     let identity = &device.identity.serial;
     let local = Reference {
         identity: ReferenceIdentity::new(Epoch::SYSTIME, device.session, identity.as_bytes()),

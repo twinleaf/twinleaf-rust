@@ -10,7 +10,7 @@
 //!   settings, and the [`Actions`](device::Actions) a platform is to perform.
 //! - [`declare`] — the macros a board declares its groups of entries with.
 //! - [`rpc`] — what a request finds: the standard table and its `rpc.hash`,
-//!   the [`Setting`](rpc::Setting) cells behind properties, and capture.
+//!   the [`Scalar`](rpc::Scalar) values behind properties, and capture.
 //! - [`data`] — what a stream carries: its definition, its segment ring, the
 //!   sample packets it sends, and the `dev.metadata` records describing it.
 //! - [`sync`] — the reference timeline: pulse tracking, the oscillator servo,
@@ -31,15 +31,15 @@
 //!
 //! | Channel | Audience | What it is |
 //! |---|---|---|
-//! | [`Setting`](rpc::Setting) | users, apps | host-configured, read-write, announced on every change, may persist |
-//! | Report, a [read-only](rpc::Setting::read_only) setting | users, apps | state with a latest value, announced on change as [`refresh`](device::Group::refresh) moves it, never periodic |
+//! | Setting, a [`plan!`] request | users, apps | host-configured, read-write, announced on every change, may persist |
+//! | Report, a [`report!`] | users, apps | state with a latest value, announced on change as [`refresh`](declare::Readout::refresh) moves it, never periodic |
 //! | [Stream](data) | users, apps | anything sampled on the device clock |
 //! | Log | users, developers | one packet per occurrence, rate-limited |
-//! | [`Diagnostic`](device::Diagnostic) | developers | read when asked, always privileged, never announced, not a stable interface |
+//! | Diagnostic, a [`diagnostics!`] probe | developers | read when asked, always privileged, never announced, not a stable interface |
 //!
 //! Would an app user want to see it? If not, it is a diagnostic. If so, what
 //! is configured is a setting, state a report, what is sampled over time a
-//! stream, and an occurrence a log. A [view](device::View) is a report a host
+//! stream, and an occurrence a log. A plan's view is a report a host
 //! writes through the setting it is computed from. The standard table also
 //! holds protocol and actions; [`rpc::Channel`] classifies every entry of it.
 
@@ -62,12 +62,20 @@ pub mod storage;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 
+pub use declare::{plan, settings};
 pub use device::Device;
+
+extern crate self as twinleaf_device;
 
 /// Where a device's packets go.
 pub trait Sink {
     /// Send one complete packet.
     fn send(&mut self, packet: &[u8]);
+}
+
+/// Drops every packet.
+impl Sink for () {
+    fn send(&mut self, _: &[u8]) {}
 }
 
 impl<S: Sink + ?Sized> Sink for &mut S {

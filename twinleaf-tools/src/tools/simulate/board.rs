@@ -5,9 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use twinleaf::proto::rpc::RpcError;
-use twinleaf_device::declare::{Counted, Take};
-use twinleaf_device::device::{Action, Announcer, Entry, Group};
-use twinleaf_device::rpc::{Publish, RpcSpec, Setting};
+use twinleaf_device::declare::Take;
+use twinleaf_device::rpc::Publish;
 use twinleaf_device::timeline::clock::{self, Clocks, Period};
 use twinleaf_device::{diagnostics, plan, report, settings, timeline};
 
@@ -41,51 +40,41 @@ fn positive(value: f64) -> Result<f64, RpcError> {
     }
 }
 
-settings! {
+plan! {
     /// The waves the streams carry.
-    pub(super) struct Test(cli: &SimulateCli) {
-        amplitude: Setting<f64> = Setting::new("test.amplitude", cli.amplitude).checked(nonnegative),
-        frequency: Setting<f64> = Setting::new("test.frequency", cli.frequency).checked(nonnegative),
-        noise: Setting<f64> = Setting::new("test.noise", cli.noise).checked(nonnegative),
-        status: Setting<u8> = Setting::new("test.status", 0),
-        enable: Setting<bool> = Setting::new("test.enable", true),
-    }
-    keeps {
-        samplerate: u32 = cli.samplerate,
-    }
-}
-
-/// `test.go`, which only says it ran.
-pub(super) struct Go;
-
-impl Action for Go {
-    fn spec(&self) -> RpcSpec {
-        RpcSpec::action("test.go")
-    }
-
-    fn run(&mut self, _to: &mut Announcer<'_>) -> Result<(), RpcError> {
-        terminal_println!("test.go action invoked");
-        Ok(())
+    pub(super) struct Test(samplerate: u32, amplitude: f64, frequency: f64, noise: f64) {
+        /// Volts at the crest.
+        request amplitude as "test.amplitude": f64 = *amplitude, checked(nonnegative);
+        /// Its frequency, in Hz.
+        request frequency as "test.frequency": f64 = *frequency, checked(nonnegative);
+        /// Volts of noise.
+        request noise as "test.noise": f64 = *noise, checked(nonnegative);
+        /// The status the status stream carries.
+        request status as "test.status": u8 = 0;
+        /// Whether the waves run.
+        request enable as "test.enable": bool = true;
     }
 }
 
-impl Group for Go {
-    fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
-        visit(Entry::Action(self));
+plan! {
+    /// `test.go`, which moves nothing.
+    pub(super) struct Go {
+        /// Runs.
+        action go as "test.go" resets;
     }
 }
 
-impl Counted for Go {
-    const ENTRIES: usize = 1;
-}
-
-settings! {
+plan! {
     /// The decay each captured shot follows.
-    pub(super) struct Fid(cli: &SimulateCli) {
-        frequency: Setting<f64> = Setting::new("fid.frequency", cli.fid_frequency).checked(nonnegative),
-        t2: Setting<f64> = Setting::new("fid.t2", cli.fid_t2).checked(positive),
-        amplitude: Setting<f64> = Setting::new("fid.amplitude", cli.fid_amplitude).checked(nonnegative),
-        noise: Setting<f64> = Setting::new("fid.noise", cli.fid_noise).checked(nonnegative),
+    pub(super) struct Fid(frequency: f64, t2: f64, amplitude: f64, noise: f64) {
+        /// The precession frequency, in Hz.
+        request frequency as "fid.frequency": f64 = *frequency, checked(nonnegative);
+        /// Seconds the envelope takes to fall to 1/e.
+        request t2 as "fid.t2": f64 = *t2, checked(positive);
+        /// Volts at the start of the shot.
+        request amplitude as "fid.amplitude": f64 = *amplitude, checked(nonnegative);
+        /// Volts of noise in each sample.
+        request noise as "fid.noise": f64 = *noise, checked(nonnegative);
     }
 }
 
@@ -115,8 +104,8 @@ plan! {
         /// Its resistance.
         request resistance: f32 ["ohm"] = 20.0, 1.0..=1000.0;
         /// The power it takes. A write moves the current.
-        view power: f32 ["mW"] (current, resistance) = current * current * resistance / 1000.0,
-            put current (resistance) = |power| (power * 1000.0 / resistance).sqrt();
+        view power: f32 ["mW"] = current * current * resistance / 1000.0,
+            put current = |power| (power * 1000.0 / resistance).sqrt();
     }
 }
 
@@ -143,7 +132,7 @@ plan! {
         /// How fast the task steps it.
         request pace: u8 [choice("still", "slow", "fast")] = 1, 0..=2;
         /// The sweep the task runs.
-        output sweep: Sweep (enable, most, least, pace) => swept;
+        output sweep: Sweep { enable, most, least, pace } => swept;
         input stepped => level;
     }
 }
@@ -176,12 +165,12 @@ plan! {
         request second: Clocks = Clocks(20);
         /// The clocks between the pulses, for developers.
         request gap: Clocks = Clocks(2), privileged;
-        period (rate) = clock::exact(Period::root(CLOCK), rate).map_err(|_| "shot.rate does not divide the clock")?;
-        schedule (period, first, gap, second) = Shot::solve(period, first, gap, second)?;
+        period = clock::exact(Period::root(CLOCK), rate).map_err(|_| "shot.rate does not divide the clock")?;
+        schedule = Shot::solve(period, first, gap, second)?;
         /// When the second pulse starts, in clocks.
-        view second_start as "second.start": i32 (schedule) = schedule.second.start().0;
+        view second_start as "second.start": i32 = schedule.second.start().0;
         /// The clocks the pulses leave of the shot.
-        view rest: i32 (schedule) = schedule.rest.length().0;
+        view rest: i32 = schedule.rest.length().0;
     }
 }
 
@@ -204,9 +193,9 @@ diagnostics! {
 settings! {
     /// Every entry the board adds, in table order.
     pub(super) struct Board(cli: &SimulateCli) {
-        test: Test = Test::new(cli),
-        go: Go = Go,
-        fid: Fid = Fid::new(cli),
+        test: Test = Test::new(cli.samplerate, cli.amplitude, cli.frequency, cli.noise),
+        go: Go = Go::new(),
+        fid: Fid = Fid::new(cli.fid_frequency, cli.fid_t2, cli.fid_amplitude, cli.fid_noise),
         load: Load = Load::new(),
         ramp: Ramp = Ramp::new(Mutex::new(None), Mutex::new(None)),
         swept: Swept = Swept::new(AtomicU32::new(0)),
@@ -223,31 +212,31 @@ impl Board {
     }
 
     pub(super) fn amplitude(&self) -> f64 {
-        self.test.amplitude.get()
+        self.test.amplitude()
     }
 
     pub(super) fn frequency(&self) -> f64 {
-        self.test.frequency.get()
+        self.test.frequency()
     }
 
     pub(super) fn noise(&self) -> f64 {
-        self.test.noise.get()
+        self.test.noise()
     }
 
     pub(super) fn status(&self) -> u8 {
-        self.test.status.get()
+        self.test.status()
     }
 
     /// The precession frequency the shots wander about, in Hz.
     pub(super) fn fid_frequency(&self) -> f64 {
-        self.fid.frequency.get()
+        self.fid.frequency()
     }
 
     pub(super) fn decay(&self) -> Decay {
         Decay {
-            amplitude: self.fid.amplitude.get(),
-            t2: self.fid.t2.get(),
-            noise: self.fid.noise.get(),
+            amplitude: self.fid.amplitude(),
+            t2: self.fid.t2(),
+            noise: self.fid.noise(),
         }
     }
 }

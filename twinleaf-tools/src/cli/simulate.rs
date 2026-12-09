@@ -5,7 +5,7 @@ use twinleaf::DeviceRoute;
 
 use super::{nonneg_f64, parse_device_route, positive_f64, ListenOn};
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Clone, Debug)]
 pub struct SimulateCli {
     /// Sample rate in Hz
     #[arg(

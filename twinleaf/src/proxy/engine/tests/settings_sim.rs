@@ -246,11 +246,11 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::task::Poll;
-use twinleaf_device::device::{
-    self, Action, Actions, Announcer, Deferred, Entries, Entry, FlashOp, Group, Identity, Input,
-    Lanes, Probe, Refusal,
+use twinleaf_device::declare::{Board as _, Counted, Probe, Readout, Value};
+use twinleaf_device::device::{self, Actions, Deferred, Entries, FlashOp, Identity, Input, Lanes};
+use twinleaf_device::rpc::{
+    self as table, finite, Access, Channel, RpcSpec, Scalar, Std, STANDARD,
 };
-use twinleaf_device::rpc::{finite, Channel, Computed, RpcSpec, Setting, Std, STANDARD};
 use twinleaf_device::storage::conf;
 use twinleaf_device::{Device, Sink};
 
@@ -280,81 +280,77 @@ const CLASSES: &str = "TWINLEAF_SETTINGS_CLASSES";
 /// infinity among them.
 const FLOATS: [f32; 7] = [0.0, -0.0, 1.5, -2.25, f32::NAN, f32::INFINITY, 1e-40];
 
-/// The board's own entries. Its settings have a clamp, a group rule, a check
-/// and a privilege, two reports track what it measures, and an action moves
-/// two settings.
-struct Board {
-    gain: Setting<u8>,
-    lo: Setting<u16>,
-    hi: Setting<u16>,
-    offset: Setting<f32>,
-    mode: Setting<bool>,
-    secret: Setting<u8>,
-    level: Setting<u8, Computed>,
-    temp: Setting<i16, Computed>,
-    probe: Probe<u8>,
+twinleaf_device::plan! {
+    /// The board's own settings, with a clamp, a check and a privilege, and an action that moves them.
+    struct Board {
+        /// The gain, held at a hundred or less.
+        request gain as "test.gain": u8 = 10, checked(|gain| Ok(gain.min(100))), persistent;
+        /// The offset, a number.
+        request offset as "test.offset": f32 = 0.0, checked(finite), persistent;
+        /// The mode.
+        request mode as "test.mode": bool = false;
+        /// A developer's value.
+        request secret as "test.secret": u8 = 0, privileged;
+        /// Puts every setting back.
+        action zero as "test.zero" resets;
+    }
+}
+
+/// What the board measures, and what its two reports last showed of it.
+#[derive(Default)]
+struct Measured {
     measured: (u8, i16),
+    shown: (u8, i16),
 }
 
-impl Board {
-    fn new(measured: (u8, i16)) -> Board {
-        Board {
-            gain: Setting::new("test.gain", 10)
-                .checked(|gain| Ok(gain.min(100)))
-                .persistent(),
-            lo: Setting::new("test.lo", 0),
-            hi: Setting::new("test.hi", 100),
-            offset: Setting::new("test.offset", 0.0)
-                .checked(finite)
-                .persistent(),
-            mode: Setting::new("test.mode", false),
-            secret: Setting::new("test.secret", 0).privileged(),
-            level: Setting::new("test.level", 0).read_only(),
-            temp: Setting::new("test.temp", 0).read_only(),
-            probe: Probe::new("test.probe", || 7),
-            measured,
-        }
-    }
+/// A report of `T` called `name`.
+fn report<T: Scalar>(name: &'static str) -> RpcSpec {
+    RpcSpec::prop(name, T::KIND, Access::READ).announced()
 }
 
-/// `test.zero`, which puts the gain and the offset back to zero.
-struct Zero<'a>(&'a mut Setting<u8>, &'a mut Setting<f32>);
-
-impl Action for Zero<'_> {
-    fn spec(&self) -> RpcSpec {
-        RpcSpec::action("test.zero")
+impl Readout for Measured {
+    fn read(&self, visit: &mut dyn FnMut(RpcSpec, &dyn Value)) {
+        visit(report::<u8>("test.level"), &self.shown.0);
+        visit(report::<i16>("test.temp"), &self.shown.1);
     }
 
-    fn run(&mut self, to: &mut Announcer<'_>) -> Result<(), RpcError> {
-        to.set(self.0, 0)?;
-        to.set(self.1, 0.0)
+    fn refresh(&mut self, moved: &mut dyn FnMut(&'static str)) {
+        let (shown, measured) = (
+            core::mem::replace(&mut self.shown, self.measured),
+            self.measured,
+        );
+        [
+            (shown.0 != measured.0, "test.level"),
+            (shown.1 != measured.1, "test.temp"),
+        ]
+        .into_iter()
+        .filter(|(changed, _)| *changed)
+        .for_each(|(_, name)| moved(name));
     }
 }
 
-impl Group for Board {
-    fn entries(&mut self, visit: &mut dyn FnMut(Entry<'_>)) {
-        visit(Entry::Setting(&mut self.gain));
-        visit(Entry::Setting(&mut self.lo));
-        visit(Entry::Setting(&mut self.hi));
-        visit(Entry::Setting(&mut self.offset));
-        visit(Entry::Setting(&mut self.mode));
-        visit(Entry::Setting(&mut self.secret));
-        visit(Entry::Setting(&mut self.level));
-        visit(Entry::Setting(&mut self.temp));
-        visit(Entry::Diagnostic(&self.probe));
-        visit(Entry::Action(&mut Zero(&mut self.gain, &mut self.offset)));
-    }
+impl Counted for Measured {
+    const ENTRIES: usize = 2;
+}
 
-    fn refresh(&mut self, to: &mut Announcer<'_>) {
-        let _ = to.set(&mut self.level, self.measured.0);
-        let _ = to.set(&mut self.temp, self.measured.1);
+twinleaf_device::plan! {
+    /// A range whose rule refuses a write that crosses its ends.
+    struct Range {
+        /// The low end.
+        request lo as "test.lo": u16 = 0;
+        /// The high end.
+        request hi as "test.hi": u16 = 100;
+        ordered = (lo <= hi).then_some(()).ok_or("test.lo is above test.hi")?;
     }
+}
 
-    fn check(&self) -> Result<(), Refusal> {
-        match self.lo.get() <= self.hi.get() {
-            true => Ok(()),
-            false => Err("test.lo is above test.hi".into()),
-        }
+twinleaf_device::settings! {
+    /// The board, what it measures and a diagnostic, then its range.
+    struct Sim {
+        board: Board = Board::new(),
+        measured: Measured = Measured::default(),
+        probe: Probe<u8> = Probe::new("test.probe", || 7),
+        range: Range = Range::new(),
     }
 }
 
@@ -363,7 +359,7 @@ fn table() -> &'static [RpcSpec] {
     static TABLE: OnceLock<Vec<RpcSpec>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut specs = STANDARD.to_vec();
-        Board::new((0, 0)).entries(&mut |entry| specs.push(entry.spec()));
+        Sim::new().specs(&mut |spec| specs.push(spec));
         specs
     })
 }
@@ -383,12 +379,11 @@ fn cacheable() -> &'static BTreeSet<&'static str> {
             })
             .map(|(_, spec)| spec.name)
             .collect();
-        Board::new((0, 0)).entries(&mut |entry| {
-            let setting = matches!(entry, Entry::Setting(_));
-            let spec = entry.spec();
-            if setting && !spec.access.is_privileged() {
+        Sim::new().specs(&mut |spec| match spec.method {
+            table::Method::Prop if !spec.access.is_privileged() => {
                 names.insert(spec.name);
             }
+            table::Method::Prop | table::Method::Action | table::Method::Std => {}
         });
         names
     })
@@ -953,7 +948,7 @@ struct World<'c> {
     rng: Rng,
     queue: BTreeMap<(u64, u64), Wake>,
     order: u64,
-    device: Device<Board>,
+    device: Device<Sim>,
     boots: u32,
     offset: u32,
     stored: Option<Entries>,
@@ -991,7 +986,7 @@ impl<'c> World<'c> {
             identity,
             SessionId::new(0),
             table(),
-            Board::new((0, 0)),
+            Sim::new(),
             PASSWORD,
             0,
             &(),
@@ -1321,11 +1316,11 @@ impl<'c> World<'c> {
         let session = SessionId::new(self.boots.wrapping_mul(0x9E37_79B9) ^ self.case.seed as u32);
         let mut early = Out::default();
         self.device.reboot(session, self.now, &(), &mut early);
-        self.device.settings_mut().entries(&mut |entry| {
-            if let Entry::Setting(cell) = entry {
-                let _ = cell.reset(&mut twinleaf_device::rpc::Reply::new());
-            }
-        });
+        let settings = self.device.settings_mut();
+        *settings = Sim {
+            measured: core::mem::take(&mut settings.measured),
+            ..Sim::new()
+        };
         let (booted, values) = self.read_all(&mut early);
         let known = early.announced().count();
         let mut out = Out::default();
@@ -2315,7 +2310,9 @@ impl<'c> World<'c> {
                 self.serve(first);
                 self.serve(second);
             }
-            Op::Measure { level, temp } => self.device.settings_mut().measured = (level, temp),
+            Op::Measure { level, temp } => {
+                self.device.settings_mut().measured.measured = (level, temp)
+            }
             Op::PowerCycle => {
                 if !self.off {
                     self.power_off();
