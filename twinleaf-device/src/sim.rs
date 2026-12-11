@@ -19,10 +19,9 @@ use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
 
+use crate::control::{self, Asker, Control, Effects, Event, Seen};
 use crate::data::{DataStream, Params, Timeref};
-use crate::device::{
-    self, Actions, Deferred, Entries, FlashOp, Identity, Input, Lanes, Pending, SyncRequest,
-};
+use crate::device::{self, Entries, FlashOp, Identity, Lanes, Pending, SyncRequest};
 use crate::egress::{self, Cursor, Egress, Next, Outbound, Place, Replies, Ring, Route};
 use crate::rpc::RpcSpec;
 use crate::storage::conf;
@@ -376,8 +375,8 @@ enum Turn {
 
 /// A device, its streams and its ports, with the storage and acquisition a board would own.
 pub struct Sim<B: Board<N>, const N: usize> {
-    /// The device.
-    pub device: Device<B>,
+    /// The control actor and the device it answers for.
+    pub control: Control<B, usize>,
     /// Its streams, in id order.
     pub streams: Vec<DataStream<N>>,
     /// The configuration `dev.conf.save` or an autosave stored.
@@ -393,6 +392,7 @@ pub struct Sim<B: Board<N>, const N: usize> {
     ports: Ports,
     shutdown: Option<Shutdown>,
     sync: Synchronizer,
+    time_status: u8,
     started: Option<u64>,
     synced: u64,
 }
@@ -426,7 +426,8 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         let mut sim = Self {
             fresh: Box::new(fresh),
             sync: synchronizer(&device),
-            device,
+            control: Control::new(device),
+            time_status: 0,
             streams,
             ports,
             shutdown: None,
@@ -465,13 +466,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         while let Some((port, request)) = self.ports.inbox.pop_front() {
             handled = true;
             let (view, _) = PacketView::parse_prefix(request.as_slice()).expect("a read packet");
-            let actions = self.device.handle(
-                &self.streams[..],
-                Input::Packet(view),
-                now_ns,
-                &mut Wires::new(&mut self.ports, Some(port)),
-            );
-            if let Some(call) = self.carry_out(port, actions, now_ns) {
+            if let Some(call) = self.step(Event::Packet(port, view), now_ns) {
                 return Turn::Call(call);
             }
         }
@@ -583,17 +578,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             self.reset(now_ns);
         }
         self.synchronize(now_ns);
-        let stored = self
-            .device
-            .tick(
-                now_ns,
-                &self.streams[..],
-                &mut Wires::new(&mut self.ports, None),
-            )
-            .map(|image| self.store(&image));
-        if stored == Some(Ok(())) {
-            self.device.saved();
-        }
+        self.step(Event::Tick, now_ns);
     }
 
     /// Stream `stream` takes one sample.
@@ -686,7 +671,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 
     /// Resets into the next session, as a board does once its ports drained.
     fn reset(&mut self, now_ns: u64) {
-        let session = SessionId::new(self.device.session.value().wrapping_add(1));
+        let session = SessionId::new(self.control.device.session.value().wrapping_add(1));
         self.reboot(session, now_ns);
     }
 
@@ -712,32 +697,29 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         impl Sink for Lost {
             fn send(&mut self, _: &[u8]) {}
         }
+        let device = &mut self.control.device;
         if let Some(identity) = self.upgraded.take() {
-            self.device.identity = identity;
+            device.identity = identity;
         }
-        self.device.refresh(now_ns, &mut Lost);
-        *self.device.settings_mut() = (self.fresh)();
-        self.streams = self.device.settings().streams();
-        self.device.reboot(
+        device.refresh(now_ns, &mut Lost);
+        *device.settings_mut() = (self.fresh)();
+        self.streams = device.settings().streams();
+        device.reboot(
             session,
             now_ns,
             &self.streams[..],
             &mut Wires::new(&mut self.ports, None),
         );
         let stored = self.stored.clone();
-        let actions = self.device.handle(
-            &self.streams[..],
-            Input::Loaded(None, stored.as_deref().ok_or(RpcError::State)),
-            now_ns,
-            &mut Wires::new(&mut self.ports, None),
-        );
-        self.carry_out(0, actions, now_ns);
+        let restored = stored.as_deref().ok_or(RpcError::State);
+        self.step(Event::Loaded(None, restored), now_ns);
         if let Some(slot) = &mut self.slot {
             slot.emptied();
         }
-        self.sync = synchronizer(&self.device);
+        self.sync = synchronizer(&self.control.device);
         (self.started, self.synced) = (None, now_ns);
         self.synchronize(now_ns);
+        self.step(Event::Tick, now_ns);
     }
 
     /// A host opens `port`, which discarded what came while it was closed, and every port hears
@@ -747,7 +729,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         let opened = &mut self.ports.ports[port];
         (opened.open, opened.collected) = (true, opened.lost);
         let mut wires = Wires::new(&mut self.ports, Some(port));
-        self.device.connected(&self.streams[..], now_ns, &mut wires);
+        (self.control.device).connected(&self.streams[..], now_ns, &mut wires);
     }
 
     /// The host lets `port` go, its link losing what either end had not read, and the port drops
@@ -786,8 +768,10 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                 return;
             }
             self.synced = at;
-            self.sync.set_autostart_seconds(self.device.autostart());
-            self.sync.set_input_delay_ns(self.device.sync_delay_ns());
+            self.sync
+                .set_autostart_seconds(self.control.device.autostart());
+            self.sync
+                .set_input_delay_ns(self.control.device.sync_delay_ns());
             let counter = (at % SECOND) as u32;
             match pulsed {
                 true => self.sync.capture(counter, at),
@@ -832,7 +816,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                     .streams
                     .iter_mut()
                     .for_each(|stream| stream.relabel(from, to.clone(), &mut data)),
-                Effect::Status(status) => self.device.set_time_status(status.announced.code()),
+                Effect::Status(status) => self.time_status = status.announced.code(),
                 Effect::Holdover(held) => self
                     .streams
                     .iter_mut()
@@ -842,31 +826,38 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         }
     }
 
-    /// Does what the device left to its platform for a request from `port`.
-    fn carry_out(&mut self, port: usize, actions: Actions<'_>, now_ns: u64) -> Option<Call> {
-        let Actions {
+    /// Hands the control actor `event`, then does what it leaves to a board, the flash and the
+    /// synchronizer finishing in the same turn; a call no entry answers comes back.
+    fn step(&mut self, event: Event<'_, usize>, now_ns: u64) -> Option<Call> {
+        let seen = Seen {
+            time_status: self.time_status,
+            flash_room: true,
+            acquire_room: true,
+        };
+        let Effects {
             call,
-            deferred,
+            flash,
+            acquire,
+            confirm: _,
             reboot,
+            loglevel: _,
             log,
-            ..
-        } = actions;
+        } = (self.control).step(event, now_ns, seen, &self.streams[..], &mut self.ports);
         if let Some((level, message)) = log {
             self.log(level, 0, message);
         }
-        let call = call.map(|(pending, name, args)| Call {
-            port,
-            id: pending.id,
+        let call = call.map(|(asker, name, args)| Call {
+            port: asker.port,
+            id: asker.id,
             name,
             args: args.to_vec(),
         });
-        match deferred {
-            Some((pending, Deferred::Flash(op))) => self.flash(port, pending.id, op, now_ns),
-            Some((pending, Deferred::Acquire(request))) => {
-                let reply = self.acquire(request, now_ns).map(|()| &[][..]);
-                device::answer(pending, reply, &mut self.wires(Some(port)));
-            }
-            None => {}
+        if let Some((asker, op)) = flash {
+            self.flash(asker, op, now_ns);
+        }
+        if let Some((asker, request)) = acquire {
+            let acquired = self.acquire(request, now_ns);
+            self.step(Event::Acquired(asker, acquired), now_ns);
         }
         if reboot {
             self.shut_down(now_ns);
@@ -882,9 +873,9 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         Ok(())
     }
 
-    /// What the flash answers, in memory.
-    fn flash(&mut self, port: usize, id: RpcRequestId, op: FlashOp, now_ns: u64) {
-        let answered: Result<Vec<u8>, RpcError> = match op {
+    /// What the flash does, in memory, its outcome handed back to the control actor.
+    fn flash(&mut self, asker: Option<Asker<usize>>, op: FlashOp, now_ns: u64) {
+        let flashed: Result<Vec<u8>, RpcError> = match op {
             FlashOp::ConfSave(image) => self.store(&image).map(|()| Vec::new()),
             FlashOp::ConfReset => {
                 self.stored = None;
@@ -892,16 +883,8 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             }
             FlashOp::ConfLoad => {
                 let stored = self.stored.clone();
-                let actions = self.device.handle(
-                    &self.streams[..],
-                    Input::Loaded(
-                        Some(Pending::local(id)),
-                        stored.as_deref().ok_or(RpcError::State),
-                    ),
-                    now_ns,
-                    &mut Wires::new(&mut self.ports, Some(port)),
-                );
-                self.carry_out(port, actions, now_ns);
+                let loaded = stored.as_deref().ok_or(RpcError::State);
+                self.step(Event::Loaded(asker, loaded), now_ns);
                 return;
             }
             FlashOp::Upload(chunk) => self
@@ -909,32 +892,23 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                 .as_mut()
                 .map_or(Err(RpcError::State), |slot| slot.upload(&chunk, now_ns)),
             FlashOp::Upgrade => {
-                let upgraded = self
-                    .slot
-                    .as_mut()
-                    .map_or(Err(RpcError::State), |slot| slot.upgrade(now_ns));
-                let reply = upgraded.map(|()| &[][..]);
-                device::answer(Pending::local(id), reply, &mut self.wires(Some(port)));
-                if upgraded.is_ok() {
-                    self.shut_down(now_ns);
-                }
+                let upgraded =
+                    (self.slot.as_mut()).map_or(Err(RpcError::State), |slot| slot.upgrade(now_ns));
+                self.step(Event::Upgraded(asker, upgraded), now_ns);
                 return;
             }
             FlashOp::Abort => self.slot.as_mut().map_or(Err(RpcError::State), |slot| {
                 slot.abort().map(|()| Vec::new())
             }),
         };
-        device::answer(
-            Pending::local(id),
-            answered.as_deref().map_err(|&error| error),
-            &mut self.wires(Some(port)),
-        );
+        let flashed = flashed.as_deref().map_err(|&error| error);
+        self.step(Event::Flashed(asker, flashed), now_ns);
     }
 
     /// Logs `message` with `data` on every port's event lane, as the device's threshold lets it.
     pub fn log(&mut self, level: LogLevel, data: u32, message: &str) {
         let mut wires = Wires::new(&mut self.ports, None);
-        self.device.log(level, data, message, &mut wires);
+        self.control.device.log(level, data, message, &mut wires);
     }
 }
 
@@ -993,6 +967,12 @@ impl Lanes for Wires<'_> {
 
     fn event(&mut self, packet: &[u8]) {
         self.ports.write(packet, self.asking);
+    }
+}
+
+impl control::Wires<usize> for Ports {
+    fn send(&mut self, packet: &[u8], asking: Option<usize>) {
+        self.write(packet, asking);
     }
 }
 

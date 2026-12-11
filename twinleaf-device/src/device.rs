@@ -3663,7 +3663,7 @@ pub(crate) mod tests {
             /// and their credits given back.
             fn reboot(&mut self, at: usize) {
                 let device = &mut self.devices[at];
-                let session = SessionId::new(device.device.session.value().wrapping_add(1));
+                let session = SessionId::new(device.control.device.session.value().wrapping_add(1));
                 device.reboot(session, self.now);
                 match at {
                     0 => {
