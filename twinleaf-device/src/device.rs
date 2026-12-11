@@ -4565,6 +4565,32 @@ pub(crate) mod tests {
             world.keeps();
         }
 
+        /// A burst of saves finds the flash over the first and holding the second, and the rest
+        /// are refused as busy ahead of those two answers.
+        #[test]
+        fn a_burst_of_saves_is_busy_past_the_one_flashing_and_the_one_queued() {
+            for burst in [2usize, 8, 32] {
+                let mut world = World::alone();
+                (1..burst).for_each(|_| world.take(&Step::Send(0, 0, "dev.conf.save", Vec::new())));
+                world.take(&Step::Ask(0, 0, "dev.conf.save", Vec::new()));
+                (0..2).for_each(|_| {
+                    world.take(&Step::Wait(1));
+                    world.run();
+                });
+                world.answers_each_request_once();
+                let answers: Vec<_> = (world.views().iter())
+                    .filter_map(|view| rpc::Answer::parse(view.header.ptype, view.payload))
+                    .map(|answer| match answer {
+                        rpc::Answer::Reply(_) => Ok(()),
+                        rpc::Answer::Error(refused) => Err(refused.error()),
+                    })
+                    .collect();
+                let busy = burst.saturating_sub(2);
+                assert_eq!(answers[..busy], vec![Err(RpcError::Busy); busy][..]);
+                assert_eq!(answers[busy..], vec![Ok(()); burst - busy][..]);
+            }
+        }
+
         /// A device's `sync.status` is the time status its synchronizer last stated.
         #[test]
         fn sync_status_reads_what_the_synchronizer_stated() {

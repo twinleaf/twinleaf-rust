@@ -611,7 +611,12 @@ mod tests {
         at: &str,
     ) -> Result<Vec<u8>, u16> {
         let request = packet::Packet::rpc_request(name, args, 9, route(at)).unwrap();
-        let (from, answered) = answer(&exchange(simulator, host, &request), 9).unwrap();
+        let mut heard = exchange(simulator, host, &request);
+        while answer(&heard, 9).is_none() {
+            simulator.step().unwrap();
+            heard.extend(received(host));
+        }
+        let (from, answered) = answer(&heard, 9).unwrap();
         assert_eq!(from, route(at));
         answered
     }

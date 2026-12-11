@@ -363,6 +363,9 @@ pub struct Call {
     pub args: Vec<u8>,
 }
 
+/// An operation for the flash and who asked for it, none for an autosave.
+type Flashing = (Option<Asker<usize>>, FlashOp);
+
 /// What one turn of a board's task did.
 enum Turn {
     /// Nothing, every port waiting on its link, its host or the inbox.
@@ -391,6 +394,8 @@ pub struct Sim<B: Board<N>, const N: usize> {
     fresh: Box<dyn Fn() -> B>,
     ports: Ports,
     shutdown: Option<Shutdown>,
+    flashing: Option<(Flashing, u64)>,
+    queued: Option<Flashing>,
     sync: Synchronizer,
     time_status: u8,
     started: Option<u64>,
@@ -427,6 +432,8 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             fresh: Box::new(fresh),
             sync: synchronizer(&device),
             control: Control::new(device),
+            flashing: None,
+            queued: None,
             time_status: 0,
             streams,
             ports,
@@ -462,7 +469,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// One turn in a board's order: the device handles what the inbox holds, then each port in
     /// turn sends into its link while it has room and reads what the inbox takes.
     fn turn(&mut self, now_ns: u64) -> Turn {
-        let mut handled = false;
+        let mut handled = self.flashed(now_ns);
         while let Some((port, request)) = self.ports.inbox.pop_front() {
             handled = true;
             let (view, _) = PacketView::parse_prefix(request.as_slice()).expect("a read packet");
@@ -578,6 +585,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             self.reset(now_ns);
         }
         self.synchronize(now_ns);
+        self.flashed(now_ns);
         self.step(Event::Tick, now_ns);
     }
 
@@ -697,6 +705,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         impl Sink for Lost {
             fn send(&mut self, _: &[u8]) {}
         }
+        (self.flashing, self.queued) = (None, None);
         let device = &mut self.control.device;
         if let Some(identity) = self.upgraded.take() {
             device.identity = identity;
@@ -826,12 +835,13 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         }
     }
 
-    /// Hands the control actor `event`, then does what it leaves to a board, the flash and the
-    /// synchronizer finishing in the same turn; a call no entry answers comes back.
+    /// Hands the control actor `event`, then does what it leaves to a board, the synchronizer
+    /// finishing in the same turn and the flash once the clock moves on; a call no entry answers
+    /// comes back.
     fn step(&mut self, event: Event<'_, usize>, now_ns: u64) -> Option<Call> {
         let seen = Seen {
             time_status: self.time_status,
-            flash_room: true,
+            flash_room: self.queued.is_none(),
             acquire_room: true,
         };
         let Effects {
@@ -852,8 +862,9 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             name,
             args: args.to_vec(),
         });
-        if let Some((asker, op)) = flash {
-            self.flash(asker, op, now_ns);
+        if flash.is_some() {
+            self.queued = flash;
+            self.flashed(now_ns);
         }
         if let Some((asker, request)) = acquire {
             let acquired = self.acquire(request, now_ns);
@@ -871,6 +882,20 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         conf::merge(&mut stored, image)?;
         self.stored = Some(stored);
         Ok(())
+    }
+
+    /// Finishes the operation the flash took at an earlier time, the device having served on
+    /// meanwhile, and takes the one queued behind it; whether one finished.
+    fn flashed(&mut self, now_ns: u64) -> bool {
+        let finished = self.flashing.take_if(|(_, taken)| *taken < now_ns);
+        let done = finished.is_some();
+        if let Some(((asker, op), _)) = finished {
+            self.flash(asker, op, now_ns);
+        }
+        if self.flashing.is_none() {
+            self.flashing = self.queued.take().map(|work| (work, now_ns));
+        }
+        done
     }
 
     /// What the flash does, in memory, its outcome handed back to the control actor.
