@@ -999,6 +999,11 @@ impl<S: Board> Device<S> {
         self.dirty_since = None;
     }
 
+    /// A save the flash took failed at `now_ns`, so the configuration is owed from then.
+    pub fn unsaved(&mut self, now_ns: u64) {
+        self.dirty_since = Some(now_ns);
+    }
+
     /// When [`Device::tick`] next has something to send or save.
     pub fn deadline(&self) -> u64 {
         let save = self

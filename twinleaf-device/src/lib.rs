@@ -8,6 +8,8 @@
 //!
 //! - [`device`] — the one machine that answers a request: the device, its
 //!   settings, and the [`Actions`](device::Actions) a platform is to perform.
+//! - [`control`] — the actor around it: what each request, worker outcome and tick leaves to
+//!   the platform, and the replies only it writes.
 //! - [`declare`] — the macros a board declares its groups of entries with.
 //! - [`rpc`] — what a request finds: the standard table and its `rpc.hash`,
 //!   the [`Scalar`](rpc::Scalar) values behind properties, and capture.
@@ -50,6 +52,7 @@
 #![deny(missing_docs)]
 #![warn(rustdoc::all)]
 
+pub mod control;
 pub mod declare;
 pub mod device;
 pub mod rpc;
