@@ -3810,6 +3810,10 @@ pub(crate) mod tests {
             /// Every host writes each request it kept, and all settles.
             fn finish(&mut self) {
                 (0..self.hosts.len()).for_each(|port| while self.deliver(port) {});
+                (0..2).for_each(|_| {
+                    self.settle();
+                    self.take(&Step::Wait(1));
+                });
                 self.settle();
             }
 
@@ -4588,6 +4592,43 @@ pub(crate) mod tests {
                 let busy = burst.saturating_sub(2);
                 assert_eq!(answers[..busy], vec![Err(RpcError::Busy); busy][..]);
                 assert_eq!(answers[busy..], vec![Ok(()); burst - busy][..]);
+            }
+        }
+
+        /// A burst of stops finds the synchronizer over the first and holding the second, the rest
+        /// refused as busy ahead of those two answers, and the first after its segment's close.
+        #[test]
+        fn a_burst_of_stops_is_busy_past_the_one_in_flight_and_the_one_queued() {
+            for burst in [2usize, 8, 32] {
+                let mut world = World::alone();
+                world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
+                world.started();
+                (1..burst).for_each(|_| world.take(&Step::Send(0, 0, "dev.stop", Vec::new())));
+                world.take(&Step::Ask(0, 0, "dev.stop", Vec::new()));
+                (0..2).for_each(|_| world.take(&Step::Wait(1)));
+                world.answers_each_request_once();
+                let views = world.views();
+                let closes = (views.iter())
+                    .rposition(|view| view.header.ptype == PacketType::METADATA)
+                    .unwrap();
+                let (at, answers): (Vec<_>, Vec<_>) = (views.iter().enumerate())
+                    .filter_map(|(at, view)| {
+                        rpc::Answer::parse(view.header.ptype, view.payload)
+                            .map(|answer| (at, answer))
+                    })
+                    .skip(1)
+                    .map(|(at, answer)| match answer {
+                        rpc::Answer::Reply(_) => (at, Ok(())),
+                        rpc::Answer::Error(refused) => (at, Err(refused.error())),
+                    })
+                    .unzip();
+                let busy = burst - 2;
+                assert_eq!(answers[..busy], vec![Err(RpcError::Busy); busy][..]);
+                assert_eq!(answers[busy..], [Ok(()), Ok(())]);
+                assert!(
+                    closes < at[busy],
+                    "the stop answered after its segment closed"
+                );
             }
         }
 

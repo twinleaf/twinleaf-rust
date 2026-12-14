@@ -396,6 +396,8 @@ pub struct Sim<B: Board<N>, const N: usize> {
     shutdown: Option<Shutdown>,
     flashing: Option<(Flashing, u64)>,
     queued: Option<Flashing>,
+    acquiring: Option<(Asker<usize>, Result<(), RpcError>, u64)>,
+    requested: Option<(Asker<usize>, SyncRequest)>,
     sync: Synchronizer,
     time_status: u8,
     started: Option<u64>,
@@ -434,6 +436,8 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             control: Control::new(device),
             flashing: None,
             queued: None,
+            acquiring: None,
+            requested: None,
             time_status: 0,
             streams,
             ports,
@@ -469,7 +473,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// One turn in a board's order: the device handles what the inbox holds, then each port in
     /// turn sends into its link while it has room and reads what the inbox takes.
     fn turn(&mut self, now_ns: u64) -> Turn {
-        let mut handled = self.flashed(now_ns);
+        let mut handled = self.flashed(now_ns) | self.acquired(now_ns);
         while let Some((port, request)) = self.ports.inbox.pop_front() {
             handled = true;
             let (view, _) = PacketView::parse_prefix(request.as_slice()).expect("a read packet");
@@ -586,6 +590,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         }
         self.synchronize(now_ns);
         self.flashed(now_ns);
+        self.acquired(now_ns);
         self.step(Event::Tick, now_ns);
     }
 
@@ -706,6 +711,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             fn send(&mut self, _: &[u8]) {}
         }
         (self.flashing, self.queued) = (None, None);
+        (self.acquiring, self.requested) = (None, None);
         let device = &mut self.control.device;
         if let Some(identity) = self.upgraded.take() {
             device.identity = identity;
@@ -835,14 +841,13 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         }
     }
 
-    /// Hands the control actor `event`, then does what it leaves to a board, the synchronizer
-    /// finishing in the same turn and the flash once the clock moves on; a call no entry answers
-    /// comes back.
+    /// Hands the control actor `event`, then does what it leaves to a board, the synchronizer and
+    /// the flash finishing once the clock moves on; a call no entry answers comes back.
     fn step(&mut self, event: Event<'_, usize>, now_ns: u64) -> Option<Call> {
         let seen = Seen {
             time_status: self.time_status,
             flash_room: self.queued.is_none(),
-            acquire_room: true,
+            acquire_room: self.requested.is_none(),
         };
         let Effects {
             call,
@@ -866,9 +871,9 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             self.queued = flash;
             self.flashed(now_ns);
         }
-        if let Some((asker, request)) = acquire {
-            let acquired = self.acquire(request, now_ns);
-            self.step(Event::Acquired(asker, acquired), now_ns);
+        if acquire.is_some() {
+            self.requested = acquire;
+            self.acquired(now_ns);
         }
         if reboot {
             self.shut_down(now_ns);
@@ -894,6 +899,25 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         }
         if self.flashing.is_none() {
             self.flashing = self.queued.take().map(|work| (work, now_ns));
+        }
+        done
+    }
+
+    /// Hands the control actor the outcome of a request the synchronizer took at an earlier time,
+    /// takes the one in the mailbox, then expires one past its deadline; whether one finished.
+    fn acquired(&mut self, now_ns: u64) -> bool {
+        let finished = self.acquiring.take_if(|(_, _, taken)| *taken < now_ns);
+        let done = finished.is_some();
+        if let Some((asker, outcome, _)) = finished {
+            self.step(Event::Acquired(asker, outcome), now_ns);
+        }
+        if self.acquiring.is_none() {
+            self.acquiring = (self.requested.take())
+                .map(|(asker, request)| (asker, self.acquire(request, now_ns), now_ns));
+        }
+        if self.control.deadline().is_some_and(|due| due <= now_ns) {
+            let unserved = self.requested.take().is_some();
+            self.step(Event::Expired { unserved }, now_ns);
         }
         done
     }
