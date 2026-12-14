@@ -330,10 +330,11 @@ trait Booted {
 impl<F: Firmware> Booted for Harness<F> {
     fn request(&mut self, name: &str, args: &[u8], now: u64) -> Option<(RpcRequestId, FlashOp)> {
         self.send(&asking(Method::ByName(name.as_bytes()), args, &[]), now);
-        self.deferred.take().map(|(id, work)| match work {
-            Deferred::Flash(op) => (id, op),
+        let (id, work) = self.deferred.take()?;
+        match work {
+            Deferred::Flash(work) => self.device.op(work, Reply::new()).ok().map(|op| (id, op)),
             Deferred::Acquire(_) => panic!("{name} reaches the flash"),
-        })
+        }
     }
 
     fn loaded(&mut self, pending: Option<Pending<'static>>, image: Option<&[u8]>, now: u64) {

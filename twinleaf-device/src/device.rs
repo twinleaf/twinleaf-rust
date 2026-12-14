@@ -181,11 +181,28 @@ pub enum SyncRequest {
     Restart,
 }
 
-/// An RPC whose answer comes from something the device does not own.
-#[allow(clippy::large_enum_variant)]
+/// What a flash request asks, kept as its tag until the flash serves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashWork {
+    /// `dev.firmware.upload`.
+    Upload,
+    /// `dev.firmware.upgrade`.
+    Upgrade,
+    /// `dev.firmware.abort`.
+    Abort,
+    /// `dev.conf.save`.
+    ConfSave,
+    /// `dev.conf.load`.
+    ConfLoad,
+    /// `dev.conf.reset`.
+    ConfReset,
+}
+
+/// An RPC whose answer comes from something the device does not own, as the tag it waits under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deferred {
     /// The flash: `dev.firmware.*` and `dev.conf.*`.
-    Flash(FlashOp),
+    Flash(FlashWork),
     /// The acquisition: `dev.start`, `dev.stop`, and `dev.restart`.
     Acquire(SyncRequest),
 }
@@ -198,8 +215,8 @@ pub struct Actions<'p> {
     /// An RPC no table entry answers, for the platform to answer itself: who
     /// to answer, the name the table declares, and the argument bytes.
     pub call: Option<(Pending<'p>, &'static str, &'p [u8])>,
-    /// An RPC handed to whoever answers it, with who to answer.
-    pub deferred: Option<(Pending<'p>, Deferred)>,
+    /// An RPC handed to whoever answers it, with who to answer and its argument bytes.
+    pub deferred: Option<(Pending<'p>, Deferred, &'p [u8])>,
     /// The reply is written: flush the port that asked, then reset.
     pub reboot: bool,
     /// What the platform's own logging is gated on from here on.
@@ -209,8 +226,8 @@ pub struct Actions<'p> {
 }
 
 impl<'p> Actions<'p> {
-    fn defer<T>(&mut self, pending: Pending<'p>, work: Deferred) -> Option<T> {
-        self.deferred = Some((pending, work));
+    fn defer<T>(&mut self, pending: Pending<'p>, work: Deferred, args: &'p [u8]) -> Option<T> {
+        self.deferred = Some((pending, work, args));
         None
     }
 }
@@ -667,17 +684,13 @@ impl<S: Board> Device<S> {
             Some(Std::Mcu) => declared(&mut reply, args, self.identity.mcu.map(str::as_bytes)),
             Some(Std::FirmwareSerial) => read(&mut reply, args, self.identity.firmware.as_bytes()),
             Some(Std::ConfLoad) => {
-                return actions.defer(pending, Deferred::Flash(FlashOp::ConfLoad))
+                return actions.defer(pending, Deferred::Flash(FlashWork::ConfLoad), args)
             }
-            Some(Std::ConfSave) => match self.save() {
-                Ok(image) => {
-                    self.dirty_since = None;
-                    return actions.defer(pending, Deferred::Flash(FlashOp::ConfSave(image)));
-                }
-                Err(error) => Err(error),
-            },
+            Some(Std::ConfSave) => {
+                return actions.defer(pending, Deferred::Flash(FlashWork::ConfSave), args)
+            }
             Some(Std::ConfReset) => {
-                return actions.defer(pending, Deferred::Flash(FlashOp::ConfReset));
+                return actions.defer(pending, Deferred::Flash(FlashWork::ConfReset), args);
             }
             Some(Std::Uptime) => read(
                 &mut reply,
@@ -688,12 +701,12 @@ impl<S: Board> Device<S> {
             ),
             Some(Std::Lifetime) => read(&mut reply, args, &self.lifetime.to_le_bytes()),
             Some(Std::Upload) => match Reply::from_slice(args) {
-                Ok(chunk) => {
-                    return actions.defer(pending, Deferred::Flash(FlashOp::Upload(chunk)));
-                }
+                Ok(_) => return actions.defer(pending, Deferred::Flash(FlashWork::Upload), args),
                 Err(_) => Err(RpcError::ArgsSize),
             },
-            Some(Std::Upgrade) => return actions.defer(pending, Deferred::Flash(FlashOp::Upgrade)),
+            Some(Std::Upgrade) => {
+                return actions.defer(pending, Deferred::Flash(FlashWork::Upgrade), args)
+            }
             Some(Std::RpcName) => table::name(table, self.privileged, args, &mut reply),
             Some(Std::RpcId) => table::id(table, self.privileged, args, &mut reply),
             Some(Std::RpcInfo) => table::info(table, self.privileged, args, &mut reply),
@@ -703,13 +716,17 @@ impl<S: Board> Device<S> {
             Some(Std::RpcHash) => read(&mut reply, args, &self.hash().to_le_bytes()),
             Some(Std::Description) => self.description(args, &mut reply),
             Some(Std::Start) => {
-                return actions.defer(pending, Deferred::Acquire(SyncRequest::Start))
+                return actions.defer(pending, Deferred::Acquire(SyncRequest::Start), args)
             }
-            Some(Std::Stop) => return actions.defer(pending, Deferred::Acquire(SyncRequest::Stop)),
+            Some(Std::Stop) => {
+                return actions.defer(pending, Deferred::Acquire(SyncRequest::Stop), args)
+            }
             Some(Std::Restart) => {
-                return actions.defer(pending, Deferred::Acquire(SyncRequest::Restart));
+                return actions.defer(pending, Deferred::Acquire(SyncRequest::Restart), args);
             }
-            Some(Std::Abort) => return actions.defer(pending, Deferred::Flash(FlashOp::Abort)),
+            Some(Std::Abort) => {
+                return actions.defer(pending, Deferred::Flash(FlashWork::Abort), args)
+            }
             Some(Std::SettingsVersion) => {
                 self.end(commit, now_ns);
                 read(&mut reply, args, &self.settings_version.to_le_bytes())
@@ -872,6 +889,23 @@ impl<S: Board> Device<S> {
                 .save(every, stored, &mut image)
         });
         outcome.and(plans).map(|()| image)
+    }
+
+    /// What the flash is to do for a request of `work` with `args`, as it serves it: a save's
+    /// image is taken now, and leaves nothing owed.
+    pub fn op(&mut self, work: FlashWork, args: Reply) -> Result<FlashOp, RpcError> {
+        Ok(match work {
+            FlashWork::Upload => FlashOp::Upload(args),
+            FlashWork::Upgrade => FlashOp::Upgrade,
+            FlashWork::Abort => FlashOp::Abort,
+            FlashWork::ConfSave => {
+                let image = self.save()?;
+                self.dirty_since = None;
+                FlashOp::ConfSave(image)
+            }
+            FlashWork::ConfLoad => FlashOp::ConfLoad,
+            FlashWork::ConfReset => FlashOp::ConfReset,
+        })
     }
 
     /// Give every setting the value `image` stores under its name in `commit`, a group whose plan
@@ -2063,7 +2097,7 @@ pub(crate) mod tests {
             if let Some((pending, _, _)) = call {
                 answer(pending, Err(RpcError::NotFound), &mut lanes.to);
             }
-            *deferred = handed.map(|(pending, work)| (pending.id, work));
+            *deferred = handed.map(|(pending, work, _)| (pending.id, work));
             *reboot = restart;
             *loglevel = threshold;
             logged.extend(log);
@@ -3276,7 +3310,10 @@ pub(crate) mod tests {
     /// `device`'s `dev.conf.save`, as it reaches the flash.
     fn saved<S: declare::Board>(device: &mut Harness<S>) -> Entries {
         device.ask("dev.conf.save", &[]);
-        let Some((_, Deferred::Flash(FlashOp::ConfSave(image)))) = device.deferred.take() else {
+        let Some((_, Deferred::Flash(work))) = device.deferred.take() else {
+            panic!("a save reaches the flash");
+        };
+        let Ok(FlashOp::ConfSave(image)) = device.device.op(work, Reply::new()) else {
             panic!("a save carries the image");
         };
         image
@@ -3514,7 +3551,7 @@ pub(crate) mod tests {
 
         /// One host on a port of the hub: what it heard and asked in the order it did, cut where
         /// it lost its link or fell behind, the requests it kept and those it wrote since the last
-        /// cut, and the packets lost before what it heard last.
+        /// cut, the first it asked since, and the packets lost before what it heard last.
         #[derive(Default)]
         struct Host {
             heard: Vec<(Sender, Vec<u8>)>,
@@ -3523,6 +3560,7 @@ pub(crate) mod tests {
             delivered: Vec<RpcRequestId>,
             first_id: u16,
             next_id: u16,
+            since: u16,
             lost: u64,
         }
 
@@ -3532,6 +3570,7 @@ pub(crate) mod tests {
                 self.cut.push(core::mem::take(&mut self.heard));
                 self.in_flight.clear();
                 self.delivered.clear();
+                self.since = self.next_id;
             }
         }
 
@@ -3561,6 +3600,7 @@ pub(crate) mod tests {
                     .map(|port| Host {
                         first_id: (port as u16) << 12,
                         next_id: (port as u16) << 12,
+                        since: (port as u16) << 12,
                         ..Host::default()
                     })
                     .collect();
@@ -3810,11 +3850,20 @@ pub(crate) mod tests {
             /// Every host writes each request it kept, and all settles.
             fn finish(&mut self) {
                 (0..self.hosts.len()).for_each(|port| while self.deliver(port) {});
-                (0..2).for_each(|_| {
-                    self.settle();
-                    self.take(&Step::Wait(1));
-                });
+                let heard = |world: &Self| world.hosts.iter().map(|host| host.heard.len()).sum();
                 self.settle();
+                while {
+                    let before: usize = heard(self);
+                    (0..2).for_each(|_| {
+                        self.take(&Step::Wait(1));
+                        self.settle();
+                    });
+                    heard(self) != before
+                        || self
+                            .devices
+                            .iter()
+                            .any(|device| device.control.deadline().is_some())
+                } {}
             }
 
             /// Every packet the first host heard, as views.
@@ -3853,8 +3902,9 @@ pub(crate) mod tests {
                     .collect()
             }
 
-            /// Each host hears at most one answer to a request, only to requests it sent, and one
-            /// to each request it wrote in its last trace that no reboot excused.
+            /// Each host hears at most one answer to a request, only to requests it sent, from the
+            /// hub in its last trace only to those it asked there, and one to each it wrote there
+            /// that no reboot excused.
             fn answers_each_request_once(&mut self) {
                 self.finish();
                 self.hosts.iter().for_each(|host| {
@@ -3881,6 +3931,22 @@ pub(crate) mod tests {
                     unique.dedup();
                     assert_eq!(unique.len(), all.len(), "a request answered twice: {all:?}");
                     let last = ids(&host.heard);
+                    let earlier: Vec<_> = (host.heard.iter())
+                        .filter(|(_, packet)| {
+                            PacketView::parse_prefix(packet)
+                                .unwrap()
+                                .0
+                                .routing
+                                .is_empty()
+                        })
+                        .filter_map(|(_, packet)| answered(packet))
+                        .filter(|id| id.value() < host.since)
+                        .collect();
+                    assert_eq!(
+                        earlier,
+                        [],
+                        "the hub answered a request asked before the trace"
+                    );
                     assert!(
                         host.delivered.iter().all(|id| last.contains(id)),
                         "a request written but not answered: {:?} of {last:?}",
@@ -4569,66 +4635,84 @@ pub(crate) mod tests {
             world.keeps();
         }
 
-        /// A burst of saves finds the flash over the first and holding the second, and the rest
-        /// are refused as busy ahead of those two answers.
+        /// The answers the first host heard after its `skip` first, each with the request it
+        /// answers.
+        fn answers(world: &World, skip: usize) -> Vec<(usize, RpcRequestId, Result<(), RpcError>)> {
+            (world.hosts[0].heard.iter().enumerate())
+                .filter_map(|(at, (_, packet))| {
+                    let (view, _) = PacketView::parse_prefix(packet).ok()?;
+                    let answer = match rpc::Answer::parse(view.header.ptype, view.payload)? {
+                        rpc::Answer::Reply(_) => Ok(()),
+                        rpc::Answer::Error(refused) => Err(refused.error()),
+                    };
+                    Some((at, answered(packet)?, answer))
+                })
+                .skip(skip)
+                .collect()
+        }
+
+        /// Every save of a burst is answered, in the order asked, the saves a port holds waiting
+        /// behind a write riding the next one.
         #[test]
-        fn a_burst_of_saves_is_busy_past_the_one_flashing_and_the_one_queued() {
+        fn every_save_in_a_burst_is_answered_in_order_the_waiting_ones_riding_one_write() {
             for burst in [2usize, 8, 32] {
                 let mut world = World::alone();
                 (1..burst).for_each(|_| world.take(&Step::Send(0, 0, "dev.conf.save", Vec::new())));
                 world.take(&Step::Ask(0, 0, "dev.conf.save", Vec::new()));
-                (0..2).for_each(|_| {
-                    world.take(&Step::Wait(1));
-                    world.run();
-                });
                 world.answers_each_request_once();
-                let answers: Vec<_> = (world.views().iter())
-                    .filter_map(|view| rpc::Answer::parse(view.header.ptype, view.payload))
-                    .map(|answer| match answer {
-                        rpc::Answer::Reply(_) => Ok(()),
-                        rpc::Answer::Error(refused) => Err(refused.error()),
-                    })
-                    .collect();
-                let busy = burst.saturating_sub(2);
-                assert_eq!(answers[..busy], vec![Err(RpcError::Busy); busy][..]);
-                assert_eq!(answers[busy..], vec![Ok(()); burst - busy][..]);
+                let answers = answers(&world, 0);
+                let ids: Vec<_> = answers.iter().map(|&(_, id, _)| id).collect();
+                assert!(ids.is_sorted(), "saves answered out of order: {ids:?}");
+                assert!(answers.iter().all(|&(.., answer)| answer == Ok(())));
+                assert_eq!(answers.len(), burst);
+                let writes = world.devices[0].writes;
+                assert!(
+                    writes <= 2 * burst.div_ceil(sim::DEPTH),
+                    "{writes} writes for {burst} saves"
+                );
             }
         }
 
-        /// A burst of stops finds the synchronizer over the first and holding the second, the rest
-        /// refused as busy ahead of those two answers, and the first after its segment's close.
+        /// Every stop of a burst is answered, one at a time in the order asked, the first after
+        /// its segment's close.
         #[test]
-        fn a_burst_of_stops_is_busy_past_the_one_in_flight_and_the_one_queued() {
+        fn every_stop_in_a_burst_is_answered_in_order_the_first_after_its_segments_close() {
             for burst in [2usize, 8, 32] {
                 let mut world = World::alone();
                 world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
                 world.started();
                 (1..burst).for_each(|_| world.take(&Step::Send(0, 0, "dev.stop", Vec::new())));
                 world.take(&Step::Ask(0, 0, "dev.stop", Vec::new()));
-                (0..2).for_each(|_| world.take(&Step::Wait(1)));
                 world.answers_each_request_once();
-                let views = world.views();
-                let closes = (views.iter())
+                let answers = answers(&world, 1);
+                let closes = (world.views().iter())
                     .rposition(|view| view.header.ptype == PacketType::METADATA)
                     .unwrap();
-                let (at, answers): (Vec<_>, Vec<_>) = (views.iter().enumerate())
-                    .filter_map(|(at, view)| {
-                        rpc::Answer::parse(view.header.ptype, view.payload)
-                            .map(|answer| (at, answer))
-                    })
-                    .skip(1)
-                    .map(|(at, answer)| match answer {
-                        rpc::Answer::Reply(_) => (at, Ok(())),
-                        rpc::Answer::Error(refused) => (at, Err(refused.error())),
-                    })
-                    .unzip();
-                let busy = burst - 2;
-                assert_eq!(answers[..busy], vec![Err(RpcError::Busy); busy][..]);
-                assert_eq!(answers[busy..], [Ok(()), Ok(())]);
+                let ids: Vec<_> = answers.iter().map(|&(_, id, _)| id).collect();
+                assert!(ids.is_sorted(), "stops answered out of order: {ids:?}");
+                assert!(answers.iter().all(|&(.., answer)| answer == Ok(())));
+                assert_eq!(answers.len(), burst);
                 assert!(
-                    closes < at[busy],
-                    "the stop answered after its segment closed"
+                    closes < answers[0].0,
+                    "the stop answered before its segment closed"
                 );
+            }
+        }
+
+        /// Requests waiting when their port closes or the device reboots go unanswered, and the
+        /// trace after hears only what it asked.
+        #[test]
+        fn requests_waiting_when_the_port_closes_or_the_device_reboots_go_unanswered() {
+            for closing in [Step::Reconnect(0), Step::Reboot(0)] {
+                let mut world = World::alone();
+                (0..4).for_each(|_| world.take(&Step::Ask(0, 0, "dev.conf.save", Vec::new())));
+                world.take(&closing);
+                let first = world.hosts[0].next_id;
+                world.take(&Step::Ask(0, 0, "dev.conf.save", Vec::new()));
+                world.answers_each_request_once();
+                let ids: Vec<_> = answers(&world, 0).iter().map(|&(_, id, _)| id).collect();
+                assert_eq!(ids, [RpcRequestId::new(first)]);
+                world.keeps();
             }
         }
 

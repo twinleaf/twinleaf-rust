@@ -257,9 +257,11 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::task::Poll;
 use twinleaf_device::declare::{Board as _, Counted, Probe, Readout, Value};
-use twinleaf_device::device::{self, Actions, Deferred, Entries, FlashOp, Identity, Input, Lanes};
+use twinleaf_device::device::{
+    self, Actions, Deferred, Entries, FlashOp, FlashWork, Identity, Input, Lanes,
+};
 use twinleaf_device::rpc::{
-    self as table, finite, Access, Channel, RpcSpec, Scalar, Std, STANDARD,
+    self as table, finite, Access, Channel, Reply, RpcSpec, Scalar, Std, STANDARD,
 };
 use twinleaf_device::storage::conf;
 use twinleaf_device::{Device, Sink};
@@ -1486,26 +1488,35 @@ impl<'c> World<'c> {
         }
         match deferred {
             None => {}
-            Some((pending, Deferred::Flash(FlashOp::ConfSave(image)))) => {
-                self.store(&image);
-                device::answer(pending, done, out);
+            Some((pending, Deferred::Flash(FlashWork::ConfSave), _)) => {
+                let saved = self.device.op(FlashWork::ConfSave, Reply::new());
+                let stored = saved.map(|op| match op {
+                    FlashOp::ConfSave(image) => self.store(&image),
+                    FlashOp::Upload(_)
+                    | FlashOp::Upgrade
+                    | FlashOp::Abort
+                    | FlashOp::ConfLoad
+                    | FlashOp::ConfReset => unreachable!("a save is served as a save"),
+                });
+                device::answer(pending, stored.map(|()| &[][..]), out);
             }
-            Some((pending, Deferred::Flash(FlashOp::ConfLoad))) => {
+            Some((pending, Deferred::Flash(FlashWork::ConfLoad), _)) => {
                 let stored = self.stored.clone();
                 let image = stored.as_deref().ok_or(RpcError::State);
                 let _ = self
                     .device
                     .handle(&(), Input::Loaded(Some(pending), image), self.now, out);
             }
-            Some((pending, Deferred::Flash(FlashOp::ConfReset))) => {
+            Some((pending, Deferred::Flash(FlashWork::ConfReset), _)) => {
                 self.stored = None;
                 device::answer(pending, done, out);
             }
             Some((
                 pending,
-                Deferred::Flash(FlashOp::Upload(_) | FlashOp::Upgrade | FlashOp::Abort),
+                Deferred::Flash(FlashWork::Upload | FlashWork::Upgrade | FlashWork::Abort),
+                _,
             )) => device::answer(pending, Err::<&[u8], _>(RpcError::State), out),
-            Some((pending, Deferred::Acquire(_))) => device::answer(pending, done, out),
+            Some((pending, Deferred::Acquire(_), _)) => device::answer(pending, done, out),
         }
         reboot
     }

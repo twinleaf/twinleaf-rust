@@ -19,7 +19,7 @@ use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
 
-use crate::control::{self, Asker, Control, Effects, Event, Seen};
+use crate::control::{self, Control, Effects, Event, Seen};
 use crate::data::{DataStream, Params, Timeref};
 use crate::device::{self, Entries, FlashOp, Identity, Lanes, Pending, SyncRequest};
 use crate::egress::{self, Cursor, Egress, Next, Outbound, Place, Replies, Ring, Route};
@@ -76,7 +76,7 @@ impl Link {
 /// it open.
 struct Port {
     egress: Egress,
-    replies: Replies<Deque<(Cursor, Packet), DEPTH>>,
+    replies: Replies<[egress::Slot; DEPTH]>,
     fence: Option<Cursor>,
     lost: u64,
     open: bool,
@@ -363,9 +363,6 @@ pub struct Call {
     pub args: Vec<u8>,
 }
 
-/// An operation for the flash and who asked for it, none for an autosave.
-type Flashing = (Option<Asker<usize>>, FlashOp);
-
 /// What one turn of a board's task did.
 enum Turn {
     /// Nothing, every port waiting on its link, its host or the inbox.
@@ -379,11 +376,13 @@ enum Turn {
 /// A device, its streams and its ports, with the storage and acquisition a board would own.
 pub struct Sim<B: Board<N>, const N: usize> {
     /// The control actor and the device it answers for.
-    pub control: Control<B, usize>,
+    pub control: Control<B>,
     /// Its streams, in id order.
     pub streams: Vec<DataStream<N>>,
     /// The configuration `dev.conf.save` or an autosave stored.
     pub stored: Option<Entries>,
+    /// How many images the flash has stored.
+    pub writes: usize,
     /// The firmware slot, or `None` for a device that refuses an upload.
     pub slot: Option<Slot>,
     /// The identity a firmware upgrade boots into, or `None` to keep this one.
@@ -394,10 +393,8 @@ pub struct Sim<B: Board<N>, const N: usize> {
     fresh: Box<dyn Fn() -> B>,
     ports: Ports,
     shutdown: Option<Shutdown>,
-    flashing: Option<(Flashing, u64)>,
-    queued: Option<Flashing>,
-    acquiring: Option<(Asker<usize>, Result<(), RpcError>, u64)>,
-    requested: Option<(Asker<usize>, SyncRequest)>,
+    flashing: Option<(FlashOp, u64)>,
+    acquiring: Option<(Result<(), RpcError>, u64)>,
     sync: Synchronizer,
     time_status: u8,
     started: Option<u64>,
@@ -435,14 +432,13 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             sync: synchronizer(&device),
             control: Control::new(device),
             flashing: None,
-            queued: None,
             acquiring: None,
-            requested: None,
             time_status: 0,
             streams,
             ports,
             shutdown: None,
             stored: None,
+            writes: 0,
             slot: None,
             upgraded: None,
             reference: None,
@@ -710,8 +706,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         impl Sink for Lost {
             fn send(&mut self, _: &[u8]) {}
         }
-        (self.flashing, self.queued) = (None, None);
-        (self.acquiring, self.requested) = (None, None);
+        (self.flashing, self.acquiring) = (None, None);
         let device = &mut self.control.device;
         if let Some(identity) = self.upgraded.take() {
             device.identity = identity;
@@ -719,7 +714,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         device.refresh(now_ns, &mut Lost);
         *device.settings_mut() = (self.fresh)();
         self.streams = device.settings().streams();
-        device.reboot(
+        self.control.reboot(
             session,
             now_ns,
             &self.streams[..],
@@ -727,7 +722,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         );
         let stored = self.stored.clone();
         let restored = stored.as_deref().ok_or(RpcError::State);
-        self.step(Event::Loaded(None, restored), now_ns);
+        self.step(Event::Loaded(restored), now_ns);
         if let Some(slot) = &mut self.slot {
             slot.emptied();
         }
@@ -748,9 +743,11 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     }
 
     /// The host lets `port` go, its link losing what either end had not read, and the port drops
-    /// what it queued, reports a flush under way drained, and discards what comes.
+    /// what it queued and the requests waiting or served, reports a flush under way drained, and
+    /// discards what comes.
     pub fn disconnect(&mut self, port: usize, now_ns: u64) {
         let closed = &mut self.ports.ports[port];
+        (&mut closed.replies as &mut Replies).close();
         closed.open = false;
         closed.inbound.clear();
         closed.outbound.clear();
@@ -846,8 +843,6 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     fn step(&mut self, event: Event<'_, usize>, now_ns: u64) -> Option<Call> {
         let seen = Seen {
             time_status: self.time_status,
-            flash_room: self.queued.is_none(),
-            acquire_room: self.requested.is_none(),
         };
         let Effects {
             call,
@@ -867,13 +862,11 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             name,
             args: args.to_vec(),
         });
-        if flash.is_some() {
-            self.queued = flash;
-            self.flashed(now_ns);
+        if let Some(op) = flash {
+            self.flashing = Some((op, now_ns));
         }
-        if acquire.is_some() {
-            self.requested = acquire;
-            self.acquired(now_ns);
+        if let Some(request) = acquire {
+            self.acquiring = Some((self.acquire(request, now_ns), now_ns));
         }
         if reboot {
             self.shut_down(now_ns);
@@ -886,44 +879,38 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         let mut stored = self.stored.clone().unwrap_or_default();
         conf::merge(&mut stored, image)?;
         self.stored = Some(stored);
+        self.writes += 1;
         Ok(())
     }
 
     /// Finishes the operation the flash took at an earlier time, the device having served on
-    /// meanwhile, and takes the one queued behind it; whether one finished.
+    /// meanwhile; whether one finished.
     fn flashed(&mut self, now_ns: u64) -> bool {
         let finished = self.flashing.take_if(|(_, taken)| *taken < now_ns);
         let done = finished.is_some();
-        if let Some(((asker, op), _)) = finished {
-            self.flash(asker, op, now_ns);
-        }
-        if self.flashing.is_none() {
-            self.flashing = self.queued.take().map(|work| (work, now_ns));
+        if let Some((op, _)) = finished {
+            self.flash(op, now_ns);
         }
         done
     }
 
-    /// Hands the control actor the outcome of a request the synchronizer took at an earlier time,
-    /// takes the one in the mailbox, then expires one past its deadline; whether one finished.
+    /// Hands the control actor the outcome of the request the synchronizer took at an earlier
+    /// time, then the deadline if it passed, every request handed over having been taken; whether
+    /// one finished.
     fn acquired(&mut self, now_ns: u64) -> bool {
-        let finished = self.acquiring.take_if(|(_, _, taken)| *taken < now_ns);
+        let finished = self.acquiring.take_if(|(_, taken)| *taken < now_ns);
         let done = finished.is_some();
-        if let Some((asker, outcome, _)) = finished {
-            self.step(Event::Acquired(asker, outcome), now_ns);
-        }
-        if self.acquiring.is_none() {
-            self.acquiring = (self.requested.take())
-                .map(|(asker, request)| (asker, self.acquire(request, now_ns), now_ns));
+        if let Some((outcome, _)) = finished {
+            self.step(Event::Acquired(outcome), now_ns);
         }
         if self.control.deadline().is_some_and(|due| due <= now_ns) {
-            let unserved = self.requested.take().is_some();
-            self.step(Event::Expired { unserved }, now_ns);
+            self.step(Event::Expired { unserved: false }, now_ns);
         }
         done
     }
 
     /// What the flash does, in memory, its outcome handed back to the control actor.
-    fn flash(&mut self, asker: Option<Asker<usize>>, op: FlashOp, now_ns: u64) {
+    fn flash(&mut self, op: FlashOp, now_ns: u64) {
         let flashed: Result<Vec<u8>, RpcError> = match op {
             FlashOp::ConfSave(image) => self.store(&image).map(|()| Vec::new()),
             FlashOp::ConfReset => {
@@ -933,7 +920,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             FlashOp::ConfLoad => {
                 let stored = self.stored.clone();
                 let loaded = stored.as_deref().ok_or(RpcError::State);
-                self.step(Event::Loaded(asker, loaded), now_ns);
+                self.step(Event::Loaded(loaded), now_ns);
                 return;
             }
             FlashOp::Upload(chunk) => self
@@ -943,7 +930,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             FlashOp::Upgrade => {
                 let upgraded =
                     (self.slot.as_mut()).map_or(Err(RpcError::State), |slot| slot.upgrade(now_ns));
-                self.step(Event::Upgraded(asker, upgraded), now_ns);
+                self.step(Event::Upgraded(upgraded), now_ns);
                 return;
             }
             FlashOp::Abort => self.slot.as_mut().map_or(Err(RpcError::State), |slot| {
@@ -951,7 +938,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             }),
         };
         let flashed = flashed.as_deref().map_err(|&error| error);
-        self.step(Event::Flashed(asker, flashed), now_ns);
+        self.step(Event::Flashed(flashed), now_ns);
     }
 
     /// Logs `message` with `data` on every port's event lane, as the device's threshold lets it.
@@ -1022,6 +1009,14 @@ impl Lanes for Wires<'_> {
 impl control::Wires<usize> for Ports {
     fn send(&mut self, packet: &[u8], asking: Option<usize>) {
         self.write(packet, asking);
+    }
+}
+
+impl control::Slots<usize> for Ports {
+    fn visit(&mut self, visit: &mut dyn FnMut(usize, Cursor, &mut Replies)) {
+        let control = self.control.head();
+        (self.ports.iter_mut().enumerate())
+            .for_each(|(port, opened)| visit(port, control, &mut opened.replies));
     }
 }
 

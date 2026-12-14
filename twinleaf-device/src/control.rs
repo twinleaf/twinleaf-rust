@@ -2,13 +2,16 @@
 //! stepped by a platform that owns the ports, the flash and the acquisition and performs nothing it decides.
 
 use twinleaf_proto::log::LogLevel;
-use twinleaf_proto::packet::{PacketType, PacketView};
+use twinleaf_proto::packet::{Packet, PacketType, PacketView};
 use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::RpcRequestId;
 
 use crate::data::Streams;
 use crate::declare::Board;
-use crate::device::{self, Actions, Deferred, FlashOp, Input, Lanes, Pending, SyncRequest};
+use crate::device::{
+    self, Actions, Deferred, FlashOp, FlashWork, Input, Lanes, Pending, SyncRequest,
+};
+use crate::egress::{Cursor, Kept, Replies};
 use crate::{Device, Sink};
 
 /// How long an acquisition request waits in its mailbox before it is refused with a timeout.
@@ -27,19 +30,20 @@ pub struct Asker<P> {
 pub enum Event<'p, P> {
     /// A packet a port framed, addressed to this device.
     Packet(P, PacketView<'p>),
-    /// The stored configuration, read for a `dev.conf.load`, or with no asker for the boot's restore.
-    Loaded(Option<Asker<P>>, Result<&'p [u8], RpcError>),
-    /// A flash operation's outcome and reply, or with no asker an autosave's.
-    Flashed(Option<Asker<P>>, Result<&'p [u8], RpcError>),
+    /// The stored configuration, read for the `dev.conf.load` the flash serves, or for the boot's
+    /// restore while it serves none.
+    Loaded(Result<&'p [u8], RpcError>),
+    /// The outcome and reply of the operation the flash serves.
+    Flashed(Result<&'p [u8], RpcError>),
     /// A firmware commit's outcome; a committed one reboots once it is answered.
-    Upgraded(Option<Asker<P>>, Result<(), RpcError>),
-    /// The acquisition's outcome for a request it took.
-    Acquired(Asker<P>, Result<(), RpcError>),
+    Upgraded(Result<(), RpcError>),
+    /// The acquisition's outcome for the request it took.
+    Acquired(Result<(), RpcError>),
     /// The announcement interval came round.
     Tick,
-    /// The staged acquisition request's [`Control::deadline`] passed.
+    /// [`Control::deadline`] passed.
     Expired {
-        /// Whether the platform took it back out of its mailbox, unserved.
+        /// Whether the platform took the request it was handed back out of its mailbox, unserved.
         unserved: bool,
     },
 }
@@ -49,10 +53,6 @@ pub enum Event<'p, P> {
 pub struct Seen {
     /// The time status its synchronization last stored, for `sync.status`.
     pub time_status: u8,
-    /// Whether the flash's mailbox takes an operation.
-    pub flash_room: bool,
-    /// Whether the acquisition's mailbox takes a request.
-    pub acquire_room: bool,
 }
 
 /// What a step decided and the platform carries out, every field consumed once as
@@ -61,10 +61,10 @@ pub struct Effects<'p, P> {
     /// An RPC no table entry answers, for the platform to answer: who asked, the name the table
     /// declares, and the argument bytes.
     pub call: Option<(Asker<P>, &'static str, &'p [u8])>,
-    /// An operation for the flash, with who to answer, none for an autosave.
-    pub flash: Option<(Option<Asker<P>>, FlashOp)>,
-    /// A request for the acquisition, with who to answer.
-    pub acquire: Option<(Asker<P>, SyncRequest)>,
+    /// An operation for the flash, idle until now.
+    pub flash: Option<FlashOp>,
+    /// A request for the acquisition, idle until now.
+    pub acquire: Option<SyncRequest>,
     /// A valid request came, so the running image is good.
     pub confirm: bool,
     /// The reply is written: flush every port, then reset.
@@ -79,6 +79,13 @@ pub struct Effects<'p, P> {
 pub trait Wires<P> {
     /// Send `packet` where its kind routes it, a reply to `asking`.
     fn send(&mut self, packet: &[u8], asking: Option<P>);
+}
+
+/// Every port's replies, whose slots hold the deferred requests waiting and served.
+pub trait Slots<P> {
+    /// Hands `visit` each port, the control ring's head and the port's replies, waking what waits
+    /// on them after.
+    fn visit(&mut self, visit: &mut dyn FnMut(P, Cursor, &mut Replies));
 }
 
 /// [`Wires`] as the device writes into them, a reply going to `port`.
@@ -109,39 +116,140 @@ impl<W: Wires<P>, P: Copy> Sink for Asking<'_, W, P> {
     }
 }
 
-/// The device, the acquisition request staged in its mailbox and when it expires, and the
-/// restore's log line, held for the first tick.
-pub struct Control<S: Board, P> {
+/// Where a step writes a reply: to the port that asked, if any, or into the slot of the `seq`th
+/// deferred request.
+#[derive(Clone, Copy)]
+enum To<P> {
+    Port(Option<P>),
+    Slot(u64),
+}
+
+/// [`Wires`] as a step writes into them, a reply going [`To`] where it says.
+struct Writing<'w, W, P> {
+    wires: &'w mut W,
+    to: To<P>,
+}
+
+impl<'w, W, P> Writing<'w, W, P> {
+    fn new(wires: &'w mut W, to: To<P>) -> Self {
+        Self { wires, to }
+    }
+}
+
+impl<W: Wires<P> + Slots<P>, P: Copy> Lanes for Writing<'_, W, P> {
+    fn reply(&mut self, packet: &[u8]) {
+        match self.to {
+            To::Port(port) => self.wires.send(packet, port),
+            To::Slot(seq) => {
+                let reply = Packet::from_slice(packet).expect("a device packet fits a packet");
+                (self.wires)
+                    .visit(&mut |_, control, replies| replies.fill(seq, control, reply.clone()));
+            }
+        }
+    }
+
+    fn announce(&mut self, packet: &[u8]) {
+        self.wires.send(packet, None);
+    }
+
+    fn event(&mut self, packet: &[u8]) {
+        self.wires.send(packet, None);
+    }
+}
+
+impl<W: Wires<P> + Slots<P>, P: Copy> Sink for Writing<'_, W, P> {
+    fn send(&mut self, packet: &[u8]) {
+        self.reply(packet);
+    }
+}
+
+/// What the flash serves.
+#[derive(Clone, Copy)]
+enum Flashing {
+    Idle,
+    Asked(FlashWork),
+    Autosave,
+}
+
+/// What the acquisition serves, a request handed over with when it times out untaken.
+#[derive(Clone, Copy)]
+enum Acquiring {
+    Idle,
+    Handed(u64),
+    Taken,
+}
+
+/// Which worker a deferred request waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Worker {
+    Flash,
+    Acquisition,
+}
+
+impl Worker {
+    fn of(work: Deferred) -> Self {
+        match work {
+            Deferred::Flash(_) => Self::Flash,
+            Deferred::Acquire(_) => Self::Acquisition,
+        }
+    }
+}
+
+/// The device, what its flash and acquisition serve, the deferred requests counted so far, and
+/// the restore's log line, held for the first tick.
+pub struct Control<S: Board> {
     /// The device whose requests it answers.
     pub device: Device<S>,
-    staged: Option<(Asker<P>, u64)>,
+    arrived: u64,
+    flash: Flashing,
+    acquisition: Acquiring,
     unsaid: Option<(LogLevel, &'static str)>,
 }
 
-impl<S: Board, P: Copy + PartialEq> Control<S, P> {
-    /// The actor of `device`, with nothing staged and nothing to say.
+impl<S: Board> Control<S> {
+    /// The actor of `device`, its workers idle and nothing to say.
     pub fn new(device: Device<S>) -> Self {
         Self {
             device,
-            staged: None,
+            arrived: 0,
+            flash: Flashing::Idle,
+            acquisition: Acquiring::Idle,
             unsaid: None,
         }
     }
 
-    /// When [`Event::Expired`] is due, while an acquisition request is staged.
+    /// When [`Event::Expired`] is due: the timeout of the acquisition request handed over and
+    /// not known taken.
     pub fn deadline(&self) -> Option<u64> {
-        self.staged.map(|(_, at)| at)
+        match self.acquisition {
+            Acquiring::Handed(due) => Some(due),
+            Acquiring::Idle | Acquiring::Taken => None,
+        }
     }
 
-    /// Act on `event` at `now_ns`, writing every reply and announcement into `wires`, and hand
-    /// back what is left to the platform.
-    pub fn step<'p>(
+    /// Power-cycles the device as [`Device::reboot`] does, its workers idle and every request
+    /// they held forgotten.
+    pub fn reboot(
+        &mut self,
+        session: twinleaf_proto::SessionId,
+        now_ns: u64,
+        streams: &(impl Streams + ?Sized),
+        lanes: &mut (impl Lanes + ?Sized),
+    ) {
+        (self.flash, self.acquisition) = (Flashing::Idle, Acquiring::Idle);
+        self.device.reboot(session, now_ns, streams, lanes);
+    }
+
+    /// Act on `event` at `now_ns`, writing every reply and announcement into `wires` and keeping
+    /// a deferred request in its slot until its worker is idle, and hand back what is left to the
+    /// platform.
+    pub fn step<'p, P: Copy + PartialEq>(
         &mut self,
         event: Event<'p, P>,
         now_ns: u64,
         seen: Seen,
         streams: &(impl Streams + ?Sized),
-        wires: &mut impl Wires<P>,
+        wires: &mut (impl Wires<P> + Slots<P>),
     ) -> Effects<'p, P> {
         let mut effects = Effects {
             call: None,
@@ -152,14 +260,12 @@ impl<S: Board, P: Copy + PartialEq> Control<S, P> {
             loglevel: self.device.loglevel(),
             log: None,
         };
+        let mut owed = None;
         match event {
             Event::Packet(_, packet) if packet.header.ptype != PacketType::RPC_REQ => {}
             Event::Packet(port, packet) => {
                 self.device.set_time_status(seen.time_status);
-                let mut lanes = Asking {
-                    wires: &mut *wires,
-                    port: Some(port),
-                };
+                let mut lanes = Writing::new(&mut *wires, To::Port(Some(port)));
                 let Actions {
                     call,
                     deferred,
@@ -169,90 +275,176 @@ impl<S: Board, P: Copy + PartialEq> Control<S, P> {
                 } = self
                     .device
                     .handle(streams, Input::Packet(packet), now_ns, &mut lanes);
-                let asker = |pending: Pending<'_>| Asker {
-                    id: pending.id,
-                    port,
-                };
-                effects.call = call.map(|(pending, name, args)| (asker(pending), name, args));
-                match deferred {
-                    Some((pending, Deferred::Flash(op))) if seen.flash_room => {
-                        effects.flash = Some((Some(asker(pending)), op));
+                effects.call = call.map(|(pending, name, args)| {
+                    let asker = Asker {
+                        id: pending.id,
+                        port,
+                    };
+                    (asker, name, args)
+                });
+                if let Some((pending, work, args)) = deferred {
+                    self.arrived += 1;
+                    let (seq, mut parked) = (self.arrived, false);
+                    wires.visit(&mut |at, _, replies| {
+                        parked |= at == port && replies.park(seq, pending.id, work, args);
+                    });
+                    if !parked {
+                        let mut lanes = Writing::new(&mut *wires, To::Port(Some(port)));
+                        device::answer(pending, Err(RpcError::Internal), &mut lanes);
                     }
-                    Some((pending, Deferred::Acquire(request))) if seen.acquire_room => {
-                        self.staged = Some((asker(pending), now_ns + ANSWER_TIMEOUT_NS));
-                        effects.acquire = Some((asker(pending), request));
-                    }
-                    Some((pending, Deferred::Flash(_) | Deferred::Acquire(_))) => {
-                        answer(wires, asker(pending), Err(RpcError::Busy));
-                    }
-                    None => {}
                 }
                 (effects.confirm, effects.reboot, effects.log) = (true, reboot, log);
             }
-            Event::Loaded(asker, image) => {
-                let mut lanes = Asking {
-                    wires,
-                    port: asker.map(|asker| asker.port),
-                };
-                let pending = asker.map(|asker| Pending::local(asker.id));
-                let Actions { log, .. } =
-                    self.device
-                        .handle(streams, Input::Loaded(pending, image), now_ns, &mut lanes);
-                match asker {
-                    Some(_) => effects.log = log,
-                    None => self.unsaid = log,
+            Event::Loaded(image) => {
+                let rider = oldest(wires, true, Worker::Flash);
+                let to = rider.map_or(To::Port(None), |kept| To::Slot(kept.seq));
+                let loaded = Input::Loaded(rider.map(|kept| Pending::local(kept.id)), image);
+                let mut lanes = Writing::new(wires, to);
+                let Actions { log, .. } = self.device.handle(streams, loaded, now_ns, &mut lanes);
+                match self.flash {
+                    Flashing::Asked(_) => (self.flash, effects.log) = (Flashing::Idle, log),
+                    Flashing::Idle | Flashing::Autosave => self.unsaid = log,
                 }
             }
-            Event::Flashed(Some(asker), result) => answer(wires, asker, result),
-            Event::Flashed(None, Ok(_)) => {}
-            Event::Flashed(None, Err(_)) => {
-                self.device.unsaved(now_ns);
-                effects.log = Some((LogLevel::WARNING, "the configuration did not autosave"));
-            }
-            Event::Upgraded(asker, result) => {
-                if let Some(asker) = asker {
-                    answer(wires, asker, result.map(|()| &[][..]));
+            Event::Flashed(result) => {
+                if result.is_err() {
+                    match self.flash {
+                        Flashing::Autosave => {
+                            self.device.unsaved(now_ns);
+                            effects.log =
+                                Some((LogLevel::WARNING, "the configuration did not autosave"));
+                        }
+                        Flashing::Asked(FlashWork::ConfSave) => self.device.unsaved(now_ns),
+                        Flashing::Asked(
+                            FlashWork::Upload
+                            | FlashWork::Upgrade
+                            | FlashWork::Abort
+                            | FlashWork::ConfLoad
+                            | FlashWork::ConfReset,
+                        )
+                        | Flashing::Idle => {}
+                    }
                 }
+                self.flash = Flashing::Idle;
+                answer(wires, Worker::Flash, result);
+            }
+            Event::Upgraded(result) => {
+                self.flash = Flashing::Idle;
+                answer(wires, Worker::Flash, result.map(|()| &[][..]));
                 effects.reboot = result.is_ok();
             }
-            Event::Acquired(asker, result) => {
-                self.staged.take_if(|(staged, _)| *staged == asker);
-                answer(wires, asker, result.map(|()| &[][..]));
+            Event::Acquired(result) => {
+                self.acquisition = Acquiring::Idle;
+                answer(wires, Worker::Acquisition, result.map(|()| &[][..]));
             }
             Event::Tick => {
                 self.device.set_time_status(seen.time_status);
-                let mut lanes = Asking { wires, port: None };
-                let owed = self.device.tick(now_ns, streams, &mut lanes);
-                if let (Some(image), true) = (owed, seen.flash_room) {
-                    self.device.saved();
-                    effects.flash = Some((None, FlashOp::ConfSave(image)));
-                }
+                let mut lanes = Writing::new(&mut *wires, To::Port(None));
+                owed = self.device.tick(now_ns, streams, &mut lanes);
                 effects.log = self.unsaid.take();
             }
-            Event::Expired { unserved } => {
-                if let (Some((asker, _)), true) = (self.staged.take(), unserved) {
-                    answer(wires, asker, Err(RpcError::Timeout));
+            Event::Expired { unserved } => match (self.acquisition, unserved) {
+                (Acquiring::Handed(_), true) => {
+                    self.acquisition = Acquiring::Idle;
+                    answer(wires, Worker::Acquisition, Err(RpcError::Timeout));
                 }
-            }
+                (Acquiring::Handed(_), false) => self.acquisition = Acquiring::Taken,
+                (Acquiring::Idle | Acquiring::Taken, true | false) => {}
+            },
+        }
+        effects.flash = self.serve_flash(wires);
+        if let (Some(image), Flashing::Idle) = (owed, self.flash) {
+            self.device.saved();
+            self.flash = Flashing::Autosave;
+            effects.flash = Some(FlashOp::ConfSave(image));
+        }
+        if let (
+            Acquiring::Idle,
+            Some(Kept {
+                seq,
+                work: Deferred::Acquire(request),
+                ..
+            }),
+        ) = (self.acquisition, oldest(wires, false, Worker::Acquisition))
+        {
+            take(wires, seq);
+            self.acquisition = Acquiring::Handed(now_ns + ANSWER_TIMEOUT_NS);
+            effects.acquire = Some(request);
         }
         effects.loglevel = self.device.loglevel();
         effects
     }
+
+    /// Hands the flash, if idle, the oldest request waiting for it, a save with every save
+    /// waiting directly behind it, answering one it refuses at once and trying the next.
+    fn serve_flash<P: Copy>(&mut self, wires: &mut (impl Wires<P> + Slots<P>)) -> Option<FlashOp> {
+        while let Flashing::Idle = self.flash {
+            let Kept {
+                seq,
+                work: Deferred::Flash(work),
+                ..
+            } = oldest(wires, false, Worker::Flash)?
+            else {
+                return None;
+            };
+            let args = take(wires, seq)?;
+            if work == FlashWork::ConfSave {
+                while let Some(Kept {
+                    seq,
+                    work: Deferred::Flash(FlashWork::ConfSave),
+                    ..
+                }) = oldest(wires, false, Worker::Flash)
+                {
+                    take(wires, seq);
+                }
+            }
+            match self.device.op(work, args) {
+                Ok(op) => {
+                    self.flash = Flashing::Asked(work);
+                    return Some(op);
+                }
+                Err(error) => answer(wires, Worker::Flash, Err(error)),
+            }
+        }
+        None
+    }
 }
 
-/// Answer `asker` on its port's lane.
-fn answer<P: Copy>(wires: &mut impl Wires<P>, asker: Asker<P>, result: Result<&[u8], RpcError>) {
-    let mut lanes = Asking {
-        wires,
-        port: Some(asker.port),
-    };
-    device::answer(Pending::local(asker.id), result, &mut lanes);
+/// The oldest request of any port's that `worker` serves, if `served`, or that waits for it.
+fn oldest<P>(slots: &mut impl Slots<P>, served: bool, worker: Worker) -> Option<Kept> {
+    let mut oldest = None;
+    slots.visit(&mut |_, _, replies| {
+        oldest = (oldest.take().into_iter())
+            .chain(replies.kept())
+            .filter(|kept: &Kept| kept.served == served && Worker::of(kept.work) == worker)
+            .min_by_key(|kept| kept.seq);
+    });
+    oldest
+}
+
+/// Hands the `seq`th request to its worker, with its arguments.
+fn take<P>(slots: &mut impl Slots<P>, seq: u64) -> Option<crate::rpc::Reply> {
+    let mut args = None;
+    slots.visit(&mut |_, _, replies| args = args.take().or_else(|| replies.serve(seq)));
+    args
+}
+
+/// Answers every request `worker` serves with `result`, in the order they arrived.
+fn answer<P: Copy>(
+    wires: &mut (impl Wires<P> + Slots<P>),
+    worker: Worker,
+    result: Result<&[u8], RpcError>,
+) {
+    while let Some(Kept { seq, id, .. }) = oldest(wires, true, worker) {
+        let mut lanes = Writing::new(&mut *wires, To::Slot(seq));
+        device::answer(Pending::local(id), result, &mut lanes);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use twinleaf_proto::heartbeat::Heartbeat;
-    use twinleaf_proto::packet::{Header, Packet};
+    use twinleaf_proto::packet::Header;
     use twinleaf_proto::rpc::{Answer, Method};
     use twinleaf_proto::SessionId;
 
@@ -260,41 +452,64 @@ mod tests {
     use crate::data::DataStream;
     use crate::device::tests::{asking, identity, image, opened, table, Board, BOOT, PASSWORD};
     use crate::device::AUTOSAVE_INTERVAL;
+    use crate::egress::{self, Route, Slot};
 
-    /// Every packet the step wrote, with the port whose request it handled.
-    #[derive(Default)]
-    struct Written(Vec<(Option<u8>, Vec<u8>)>);
+    /// Slots each port's replies hold.
+    const DEPTH: usize = 4;
+
+    /// Every packet the step wrote but replies, with the port whose request it handled, and each
+    /// port's replies.
+    struct Written {
+        lanes: Vec<(Option<u8>, Vec<u8>)>,
+        replies: [Replies<[Slot; DEPTH]>; 2],
+    }
 
     impl Wires<u8> for Written {
         fn send(&mut self, packet: &[u8], asking: Option<u8>) {
-            self.0.push((asking, packet.to_vec()));
+            match asking.filter(|_| egress::route(packet) == Some(Route::Reply)) {
+                Some(port) => {
+                    let replies: &mut Replies = &mut self.replies[usize::from(port)];
+                    assert!(replies.push(Cursor::default(), Packet::from_slice(packet).unwrap()));
+                }
+                None => self.lanes.push((asking, packet.to_vec())),
+            }
+        }
+    }
+
+    impl Slots<u8> for Written {
+        fn visit(&mut self, visit: &mut dyn FnMut(u8, Cursor, &mut Replies)) {
+            (0..)
+                .zip(&mut self.replies)
+                .for_each(|(port, replies)| visit(port, Cursor::default(), replies));
         }
     }
 
     impl Written {
-        /// The replies and errors `port` was sent since this was last asked, as its host reads them.
+        /// The replies and errors `port` sends since this was last asked, as its host reads them.
         fn answers(&mut self, port: u8) -> Vec<Result<Vec<u8>, RpcError>> {
-            (core::mem::take(&mut self.0).into_iter())
-                .filter(|(asking, _)| *asking == Some(port))
-                .filter_map(|(_, packet)| {
-                    let header = Header::parse_prefix(&packet).unwrap();
-                    match Answer::parse(header.ptype, &packet[header.payload_range()])? {
-                        Answer::Reply(reply) => Some(Ok(reply.value.to_vec())),
-                        Answer::Error(error) => Some(Err(error.error())),
+            let replies: &mut Replies = &mut self.replies[usize::from(port)];
+            core::iter::from_fn(|| replies.pop())
+                .map(|packet| {
+                    let header = Header::parse_prefix(packet.as_slice()).unwrap();
+                    let payload = &packet.as_slice()[header.payload_range()];
+                    match Answer::parse(header.ptype, payload).unwrap() {
+                        Answer::Reply(reply) => Ok(reply.value.to_vec()),
+                        Answer::Error(error) => Err(error.error()),
                     }
                 })
                 .collect()
         }
     }
 
-    /// A control actor over the tests' board, what it wrote, and what its platform sees.
+    /// A control actor over the tests' board and what it wrote.
     struct Bench {
-        control: Control<Board, u8>,
+        control: Control<Board>,
         written: Written,
-        seen: Seen,
     }
 
     fn bench() -> Bench {
+        let mut replies = [Replies::new(), Replies::new()];
+        (replies.iter_mut()).for_each(|replies| (replies as &mut Replies).open());
         Bench {
             control: Control::new(opened(
                 identity(),
@@ -302,25 +517,24 @@ mod tests {
                 Board::new(),
                 PASSWORD,
             )),
-            written: Written::default(),
-            seen: Seen {
-                time_status: 0,
-                flash_room: true,
-                acquire_room: true,
+            written: Written {
+                lanes: Vec::new(),
+                replies,
             },
         }
     }
 
-    /// The request id every [`asking`] packet carries.
-    const ID: RpcRequestId = RpcRequestId::new(7);
-
     impl Bench {
         fn step(&mut self, event: Event<'static, u8>, now_ns: u64) -> Effects<'static, u8> {
             let none: [DataStream<4>; 0] = [];
-            (self.control).step(event, now_ns, self.seen, &none[..], &mut self.written)
+            let seen = Seen { time_status: 0 };
+            (self.control).step(event, now_ns, seen, &none[..], &mut self.written)
         }
 
+        /// `port`'s host asks `name`, the request taking one of the port's credits.
         fn ask(&mut self, port: u8, name: &str, args: &[u8], now_ns: u64) -> Effects<'static, u8> {
+            let replies: &mut Replies = &mut self.written.replies[usize::from(port)];
+            assert!(replies.credit(), "{name} finds a credit");
             let packet = asking(Method::ByName(name.as_bytes()), args, &[]).leak();
             let (view, _) = PacketView::parse_prefix(packet).unwrap();
             self.step(Event::Packet(port, view), now_ns)
@@ -340,57 +554,94 @@ mod tests {
         let (view, _) = PacketView::parse_prefix(Vec::from(&buf[..len]).leak()).unwrap();
         assert!(!bench.step(Event::Packet(0, view), BOOT).confirm);
         assert!(
-            bench.written.0.is_empty(),
+            bench.written.lanes.is_empty(),
             "traffic that is no request is ignored"
         );
         assert!(bench.ask(0, "dev.name", &[], BOOT).confirm);
     }
 
-    /// A deferred request goes to its worker with who asked while its mailbox has room, and is
-    /// refused as busy on the asking port when it has none.
+    /// A deferred request goes to its idle worker at once, and while the worker is busy waits in
+    /// its slot, unanswered, to be handed over as the outcome answers the one before it.
     #[test]
-    fn a_deferred_request_is_handed_over_while_its_mailbox_has_room_and_busy_otherwise() {
-        let asker = Asker { id: ID, port: 1 };
-        for (name, flashed) in [
-            ("dev.firmware.upload", true),
-            ("dev.firmware.upgrade", true),
-            ("dev.firmware.abort", true),
-            ("dev.conf.save", true),
-            ("dev.conf.load", true),
-            ("dev.conf.reset", true),
-            ("dev.start", false),
-            ("dev.stop", false),
-            ("dev.restart", false),
+    fn a_deferred_request_waits_for_its_busy_worker_and_follows_the_outcome() {
+        for name in [
+            "dev.firmware.upload",
+            "dev.firmware.upgrade",
+            "dev.firmware.abort",
+            "dev.conf.save",
+            "dev.conf.load",
+            "dev.conf.reset",
+            "dev.start",
+            "dev.stop",
+            "dev.restart",
         ] {
             let mut bench = bench();
-            let effects = bench.ask(1, name, &[], BOOT);
-            let handed = match flashed {
-                true => effects.flash.is_some_and(|(to, _)| to == Some(asker)),
-                false => effects.acquire.is_some_and(|(to, _)| to == asker),
+            let flashed = !name.starts_with("dev.st") && name != "dev.restart";
+            let handed = |effects: &Effects<'_, u8>| match flashed {
+                true => effects.flash.is_some(),
+                false => effects.acquire.is_some(),
             };
-            assert!(handed, "{name} reaches its worker");
-            assert_eq!(
-                bench.written.answers(1),
-                [],
-                "{name} is the worker's to answer"
-            );
-
-            (bench.seen.flash_room, bench.seen.acquire_room) = (false, false);
-            let effects = bench.ask(1, name, &[], BOOT);
             assert!(
-                effects.flash.is_none() && effects.acquire.is_none(),
-                "{name}"
+                handed(&bench.ask(1, name, &[], BOOT)),
+                "{name} reaches its worker"
             );
-            assert_eq!(bench.written.answers(1), [Err(RpcError::Busy)], "{name}");
+            assert!(!handed(&bench.ask(0, name, &[], BOOT)), "{name} waits");
+            assert_eq!(
+                (bench.written.answers(0), bench.written.answers(1)),
+                (vec![], vec![]),
+                "{name} is answered by its outcome"
+            );
+            let outcome = match (flashed, name) {
+                (true, "dev.firmware.upgrade") => Event::Upgraded(Err(RpcError::State)),
+                (true, "dev.conf.load") => Event::Loaded(Err(RpcError::State)),
+                (true, _) => Event::Flashed(Ok(&[])),
+                (false, _) => Event::Acquired(Ok(())),
+            };
+            assert!(
+                handed(&bench.step(outcome, BOOT)),
+                "{name} follows the outcome"
+            );
+            assert_eq!(bench.written.answers(1).len(), 1, "{name}");
+            assert_eq!(bench.written.answers(0), [], "{name}");
         }
     }
 
-    /// A staged acquisition request is refused at its deadline only if its mailbox still held it,
-    /// and an outcome answers it and ends the wait.
+    /// The saves waiting directly behind the one a write starts for ride the next write together,
+    /// each answered its outcome in the order they asked, and anything else waiting between them
+    /// splits the ride.
     #[test]
-    fn a_staged_acquisition_times_out_only_unserved() {
+    fn saves_waiting_together_ride_one_write_and_each_hears_its_outcome() {
+        for outcome in [Ok(&[][..]), Err(RpcError::Internal)] {
+            let mut bench = bench();
+            assert!(bench.ask(0, "dev.conf.reset", &[], BOOT).flash.is_some());
+            (0..3).for_each(|_| assert!(bench.ask(0, "dev.conf.save", &[], BOOT).flash.is_none()));
+            let flash = bench.step(Event::Flashed(Ok(&[])), BOOT).flash;
+            assert!(
+                matches!(flash, Some(FlashOp::ConfSave(_))),
+                "one write for three saves"
+            );
+            assert_eq!(bench.written.answers(0), [Ok(vec![])]);
+            assert!(bench.step(Event::Flashed(outcome), BOOT).flash.is_none());
+            let answered = outcome.map(<[u8]>::to_vec);
+            assert_eq!(bench.written.answers(0), vec![answered; 3]);
+        }
         let mut bench = bench();
-        let asker = Asker { id: ID, port: 0 };
+        bench.ask(0, "dev.conf.reset", &[], BOOT);
+        bench.ask(0, "dev.conf.save", &[], BOOT);
+        bench.ask(1, "dev.conf.reset", &[], BOOT);
+        bench.ask(0, "dev.conf.save", &[], BOOT);
+        let ops: Vec<_> = (0..3)
+            .map(|_| bench.step(Event::Flashed(Ok(&[])), BOOT).flash)
+            .map(|op| op.map(|op| matches!(op, FlashOp::ConfSave(_))))
+            .collect();
+        assert_eq!(ops, [Some(true), Some(false), Some(true)]);
+    }
+
+    /// The acquisition request handed over is refused at its deadline only if the platform still
+    /// held it, and an outcome answers it.
+    #[test]
+    fn a_handed_acquisition_times_out_only_unserved() {
+        let mut bench = bench();
         bench.ask(0, "dev.start", &[], BOOT);
         assert_eq!(bench.control.deadline(), Some(BOOT + ANSWER_TIMEOUT_NS));
         bench.step(Event::Expired { unserved: false }, BOOT + ANSWER_TIMEOUT_NS);
@@ -398,69 +649,69 @@ mod tests {
             (bench.control.deadline(), bench.written.answers(0)),
             (None, vec![])
         );
+        bench.step(Event::Acquired(Ok(())), BOOT + ANSWER_TIMEOUT_NS);
+        assert_eq!(bench.written.answers(0), [Ok(vec![])]);
 
         bench.ask(0, "dev.start", &[], BOOT);
         bench.step(Event::Expired { unserved: true }, BOOT + ANSWER_TIMEOUT_NS);
         assert_eq!(bench.written.answers(0), [Err(RpcError::Timeout)]);
-
-        bench.ask(0, "dev.stop", &[], BOOT);
-        bench.step(Event::Acquired(asker, Ok(())), BOOT);
-        assert_eq!(
-            (bench.control.deadline(), bench.written.answers(0)),
-            (None, vec![Ok(vec![])])
-        );
+        assert_eq!(bench.control.deadline(), None);
     }
 
-    /// An unsaved change is handed to the flash once an autosave interval on, as soon as the flash
-    /// has room, and once.
+    /// An unsaved change goes to the flash an autosave interval on, once the flash is idle and no
+    /// save waits, and once.
     #[test]
-    fn an_unsaved_change_is_handed_to_the_flash_once_it_has_room() {
+    fn an_unsaved_change_autosaves_once_the_flash_is_idle() {
         let mut bench = bench();
         bench.ask(0, "board.second", &42u32.to_le_bytes(), BOOT);
         let due = BOOT + AUTOSAVE_INTERVAL;
-        bench.seen.flash_room = false;
+        bench.ask(0, "dev.conf.reset", &[], BOOT);
         assert!(bench.step(Event::Tick, due).flash.is_none());
-        bench.seen.flash_room = true;
+        let flash = bench.step(Event::Flashed(Ok(&[])), due).flash;
+        assert!(flash.is_none(), "an autosave waits for a tick");
         let flash = bench.step(Event::Tick, due + 1).flash;
-        assert!(matches!(flash, Some((None, FlashOp::ConfSave(_)))));
+        assert!(matches!(flash, Some(FlashOp::ConfSave(_))));
+        bench.step(Event::Flashed(Ok(&[])), due + 1);
         assert!(
             bench.step(Event::Tick, due + 2).flash.is_none(),
             "one save, not a save a tick"
         );
     }
 
-    /// A failed autosave is said as a warning and retried one autosave interval after it failed.
+    /// A failed save, asked or automatic, leaves the change owed from the failure, retried one
+    /// autosave interval later; only the automatic one warns.
     #[test]
-    fn a_failed_autosave_warns_and_is_retried_one_interval_later() {
-        let mut bench = bench();
-        bench.ask(0, "board.second", &42u32.to_le_bytes(), BOOT);
-        assert!(bench
-            .step(Event::Tick, BOOT + AUTOSAVE_INTERVAL)
-            .flash
-            .is_some());
-        let failed = BOOT + AUTOSAVE_INTERVAL + 1_000_000;
-        let effects = bench.step(Event::Flashed(None, Err(RpcError::Internal)), failed);
-        assert_eq!(
-            effects.log,
-            Some((LogLevel::WARNING, "the configuration did not autosave"))
-        );
-        assert!(
-            bench.step(Event::Tick, failed + 1).flash.is_none(),
-            "not at once"
-        );
-        let early = bench
-            .step(Event::Tick, failed + AUTOSAVE_INTERVAL - 1)
-            .flash;
-        assert!(early.is_none(), "not before the interval");
-        let retried = bench.step(Event::Tick, failed + AUTOSAVE_INTERVAL).flash;
-        assert!(matches!(retried, Some((None, FlashOp::ConfSave(_)))));
+    fn a_failed_save_is_retried_one_interval_later() {
+        for asked in [false, true] {
+            let mut bench = bench();
+            bench.ask(0, "board.second", &42u32.to_le_bytes(), BOOT);
+            let started = match asked {
+                true => bench.ask(0, "dev.conf.save", &[], BOOT),
+                false => bench.step(Event::Tick, BOOT + AUTOSAVE_INTERVAL),
+            };
+            assert!(started.flash.is_some());
+            let failed = BOOT + AUTOSAVE_INTERVAL + 1_000_000;
+            let effects = bench.step(Event::Flashed(Err(RpcError::Internal)), failed);
+            let warned = Some((LogLevel::WARNING, "the configuration did not autosave"));
+            assert_eq!(effects.log, warned.filter(|_| !asked));
+            assert!(
+                bench.step(Event::Tick, failed + 1).flash.is_none(),
+                "not at once"
+            );
+            let early = bench
+                .step(Event::Tick, failed + AUTOSAVE_INTERVAL - 1)
+                .flash;
+            assert!(early.is_none(), "not before the interval");
+            let retried = bench.step(Event::Tick, failed + AUTOSAVE_INTERVAL).flash;
+            assert!(matches!(retried, Some(FlashOp::ConfSave(_))));
+        }
     }
 
     /// The boot's restore is said at the first tick, once.
     #[test]
     fn a_restores_line_is_said_at_the_first_tick() {
         let mut bench = bench();
-        let corrupt = Event::Loaded(None, Ok(&[0xFF; 16][..]));
+        let corrupt = Event::Loaded(Ok(&[0xFF; 16][..]));
         assert_eq!(bench.step(corrupt, BOOT).log, None);
         assert_eq!(
             bench.step(Event::Tick, BOOT).log,
@@ -472,25 +723,36 @@ mod tests {
         assert_eq!(bench.step(Event::Tick, BOOT).log, None);
     }
 
-    /// A configuration read for `dev.conf.load` is applied, announced, and then answered.
+    /// A configuration read for `dev.conf.load` is applied, announced, and answered.
     #[test]
-    fn a_loaded_configuration_is_announced_and_then_answered() {
+    fn a_loaded_configuration_is_announced_and_answered() {
         let mut bench = bench();
+        assert!(bench.ask(1, "dev.conf.load", &[], BOOT).flash.is_some());
         let loaded = image(&[("board.first", &99u32.to_le_bytes())])
             .as_slice()
             .to_vec()
             .leak();
-        bench.step(
-            Event::Loaded(Some(Asker { id: ID, port: 1 }), Ok(loaded)),
-            BOOT,
-        );
-        let kinds: Vec<PacketType> = (bench.written.0.iter())
-            .filter(|(asking, _)| *asking == Some(1))
+        bench.step(Event::Loaded(Ok(loaded)), BOOT);
+        let kinds: Vec<PacketType> = (bench.written.lanes.iter())
             .map(|(_, packet)| Header::parse_prefix(packet).unwrap().ptype)
             .collect();
-        assert_eq!(kinds, [PacketType::SETTING, PacketType::RPC_REP]);
+        assert!(kinds.contains(&PacketType::SETTING));
+        assert_eq!(bench.written.answers(1), [Ok(vec![])]);
         bench.ask(0, "board.first", &[], BOOT);
         assert_eq!(bench.written.answers(0), [Ok(99u32.to_le_bytes().to_vec())]);
+    }
+
+    /// A request whose host let the port go is never answered there, and frees its slot.
+    #[test]
+    fn a_closed_ports_requests_go_unanswered() {
+        let mut bench = bench();
+        bench.ask(0, "dev.conf.reset", &[], BOOT);
+        bench.ask(0, "dev.conf.save", &[], BOOT);
+        let replies: &mut Replies = &mut bench.written.replies[0];
+        replies.close();
+        assert_eq!(replies.credits(), DEPTH);
+        assert!(bench.step(Event::Flashed(Ok(&[])), BOOT).flash.is_none());
+        assert_eq!(bench.written.answers(0), []);
     }
 
     /// `dev.reboot` asks for the reset with its reply written, and a malformed one does not.

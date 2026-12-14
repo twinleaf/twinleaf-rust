@@ -11,8 +11,11 @@
 #[cfg(test)]
 mod tests;
 
-use heapless::deque::{Deque, DequeView};
 use twinleaf_proto::packet::{lane_of, Header, Lane, Packet, PacketType, PacketView};
+use twinleaf_proto::RpcRequestId;
+
+use crate::device::Deferred;
+use crate::rpc::Reply;
 
 /// Bytes of control a ring keeps: setting announcements, heartbeats and device records, about
 /// ninety announcements, room for a configuration load to announce at once with its children's.
@@ -191,33 +194,70 @@ impl Place {
     }
 }
 
-/// One port's replies in the order it sends them, each after the control written before it, and
-/// its credits: the slots not owed to a request it took.
-pub struct Replies<Q: ?Sized = DequeView<(Cursor, Packet)>> {
+/// One port's replies in the order it sends them, each after the control written before it, the
+/// deferred requests waiting in the slots their credits hold, and its credits: the free slots not
+/// owed to a request it took.
+pub struct Replies<S: ?Sized = [Slot]> {
     credits: usize,
-    queue: Q,
+    written: u64,
+    sent: u64,
+    slots: S,
 }
 
-impl<const DEPTH: usize> Replies<Deque<(Cursor, Packet), DEPTH>> {
-    /// A queue of `DEPTH` replies holding none, with no credits until [`Replies::open`].
+/// A deferred request a slot keeps: the `seq`th to arrive, waiting for its worker or `served` by
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// Its place among every deferred request's arrivals.
+    pub seq: u64,
+    /// The id its answer carries.
+    pub id: RpcRequestId,
+    /// What it asks of its worker.
+    pub work: Deferred,
+    /// Whether its worker serves it.
+    pub served: bool,
+}
+
+/// One slot of a port's replies.
+#[derive(Clone)]
+pub struct Slot(Held);
+
+/// What a slot holds.
+#[derive(Clone)]
+enum Held {
+    Free,
+    Kept(Kept, Reply),
+    Ready {
+        write: u64,
+        control: Cursor,
+        reply: Packet,
+    },
+}
+
+impl<const DEPTH: usize> Replies<[Slot; DEPTH]> {
+    /// `DEPTH` free slots, with no credits until [`Replies::open`].
     pub const fn new() -> Self {
         Self {
             credits: 0,
-            queue: Deque::new(),
+            written: 0,
+            sent: 0,
+            slots: [const { Slot(Held::Free) }; DEPTH],
         }
     }
 }
 
-impl<const DEPTH: usize> Default for Replies<Deque<(Cursor, Packet), DEPTH>> {
+impl<const DEPTH: usize> Default for Replies<[Slot; DEPTH]> {
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl Replies {
-    /// Gives a credit for every slot holding no reply, as the device opens.
+    /// Gives a credit for every free slot, as the device opens.
     pub fn open(&mut self) {
-        self.credits = self.queue.storage_capacity() - self.queue.storage_len();
+        self.credits = (self.slots.iter())
+            .filter(|slot| matches!(slot.0, Held::Free))
+            .count();
     }
 
     /// Takes a credit for a request, if one is free.
@@ -237,26 +277,124 @@ impl Replies {
     }
 
     /// Queues a reply to go after the control before `control`, the control ring's head; whether
-    /// a slot held no reply.
+    /// a slot was free.
     pub fn push(&mut self, control: Cursor, reply: Packet) -> bool {
-        self.queue.push_back((control, reply)).is_ok()
+        let Some(slot) = (self.slots.iter_mut()).find(|slot| matches!(slot.0, Held::Free)) else {
+            return false;
+        };
+        self.written += 1;
+        slot.0 = Held::Ready {
+            write: self.written,
+            control,
+            reply,
+        };
+        true
     }
 
-    /// Takes the oldest reply, giving back the credit its request held.
+    /// Takes the reply written first, giving back the credit its request held.
     pub fn pop(&mut self) -> Option<Packet> {
-        let (_, reply) = self.queue.pop_front()?;
-        self.refund();
-        Some(reply)
+        let next = self.sent + 1;
+        let first = (self.slots.iter_mut()).find(|slot| slot.written() == Some(next))?;
+        match core::mem::replace(&mut first.0, Held::Free) {
+            Held::Ready { reply, .. } => {
+                self.sent = next;
+                self.refund();
+                Some(reply)
+            }
+            held @ (Held::Free | Held::Kept(..)) => {
+                first.0 = held;
+                None
+            }
+        }
     }
 
-    /// The control ring's head as the oldest reply was queued, if one is.
+    /// The control ring's head as the reply written first was queued, if one is.
     pub fn queued(&self) -> Option<Cursor> {
-        self.queue.front().map(|&(control, _)| control)
+        let next = self.sent + 1;
+        self.slots.iter().find_map(|slot| match slot.0 {
+            Held::Ready { write, control, .. } if write == next => Some(control),
+            Held::Free | Held::Kept(..) | Held::Ready { .. } => None,
+        })
     }
 
     /// Credits free.
     pub fn credits(&self) -> usize {
         self.credits
+    }
+
+    /// Keeps request `id`, the `seq`th deferred request to arrive, in a free slot to wait for
+    /// `work` with `args`; whether a slot was free and the arguments fit.
+    pub fn park(&mut self, seq: u64, id: RpcRequestId, work: Deferred, args: &[u8]) -> bool {
+        let (Some(slot), Ok(args)) = (
+            (self.slots.iter_mut()).find(|slot| matches!(slot.0, Held::Free)),
+            Reply::from_slice(args),
+        ) else {
+            return false;
+        };
+        let served = false;
+        slot.0 = Held::Kept(
+            Kept {
+                seq,
+                id,
+                work,
+                served,
+            },
+            args,
+        );
+        true
+    }
+
+    /// Every deferred request kept here.
+    pub fn kept(&self) -> impl Iterator<Item = Kept> + '_ {
+        self.slots.iter().filter_map(|slot| match slot.0 {
+            Held::Kept(kept, _) => Some(kept),
+            Held::Free | Held::Ready { .. } => None,
+        })
+    }
+
+    /// Hands the `seq`th request to its worker, with its arguments, if it waits here.
+    pub fn serve(&mut self, seq: u64) -> Option<Reply> {
+        self.slots.iter_mut().find_map(|slot| match &mut slot.0 {
+            Held::Kept(kept, args) if kept.seq == seq && !kept.served => {
+                kept.served = true;
+                Some(core::mem::take(args))
+            }
+            Held::Free | Held::Kept(..) | Held::Ready { .. } => None,
+        })
+    }
+
+    /// Answers the `seq`th request, waiting or served here, with `reply` to go after the control
+    /// before `control`.
+    pub fn fill(&mut self, seq: u64, control: Cursor, reply: Packet) {
+        let asked = (self.slots.iter_mut())
+            .find(|slot| matches!(&slot.0, Held::Kept(kept, _) if kept.seq == seq));
+        if let Some(slot) = asked {
+            self.written += 1;
+            slot.0 = Held::Ready {
+                write: self.written,
+                control,
+                reply,
+            };
+        }
+    }
+
+    /// Frees every slot a request waits or is served in, as its host let the port go.
+    pub fn close(&mut self) {
+        let asked = (self.slots.iter_mut())
+            .filter(|slot| matches!(slot.0, Held::Kept(..)))
+            .map(|slot| slot.0 = Held::Free)
+            .count();
+        self.credits += asked;
+    }
+}
+
+impl Slot {
+    /// When the reply it holds was written, if it holds one.
+    fn written(&self) -> Option<u64> {
+        match self.0 {
+            Held::Ready { write, .. } => Some(write),
+            Held::Free | Held::Kept(..) => None,
+        }
     }
 }
 

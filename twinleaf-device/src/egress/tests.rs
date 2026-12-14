@@ -10,6 +10,8 @@ use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use twinleaf_proto::DeviceRoute;
 
+use crate::device::FlashWork;
+
 use super::*;
 
 /// A ring of `capacity` zeroed bytes.
@@ -230,39 +232,69 @@ mod replies {
         Ask,
         Answer,
         Abandon,
+        Park,
+        Serve,
+        Fill,
+        Close,
         Send,
     }
 
     proptest! {
         /// A request is taken only with a credit, so every answer finds a slot and leaves in the
-        /// order written, and a slot is a credit, a request's, or a reply's.
+        /// order written, a request waiting or served holds no reply and none behind it waits on
+        /// it, and a slot is a credit, a request's, or a reply's.
         #[test]
         fn every_answer_finds_a_slot_and_leaves_in_order(steps in vec(prop_oneof![
-            Just(Step::Ask), Just(Step::Answer), Just(Step::Abandon), Just(Step::Send)
+            Just(Step::Ask), Just(Step::Answer), Just(Step::Abandon), Just(Step::Park),
+            Just(Step::Serve), Just(Step::Fill), Just(Step::Close), Just(Step::Send)
         ], 0..64)) {
-            let mut queue = Replies::<Deque<(Cursor, Packet), DEPTH>>::new();
+            let mut queue = Replies::<[Slot; DEPTH]>::new();
             let replies: &mut Replies = &mut queue;
             replies.open();
             let (mut held, mut written, mut sent) = (0, 0u32, 0u32);
-            for step in steps {
-                match (step, held > 0) {
-                    (Step::Ask, _) => {
+            let mut parked = VecDeque::new();
+            let work = Deferred::Flash(FlashWork::ConfSave);
+            for (seq, step) in (0u64..).zip(steps) {
+                let reply = Packet::from_slice(&packet(PacketType::RPC_REP, written)).unwrap();
+                match (step, held > 0, parked.back().copied()) {
+                    (Step::Ask, _, _) => {
                         let free = replies.credits() > 0;
                         prop_assert_eq!(replies.credit(), free);
                         held += usize::from(free);
                     }
-                    (Step::Answer, true) => {
+                    (Step::Answer, true, _) => {
                         held -= 1;
-                        let reply = Packet::from_slice(&packet(PacketType::RPC_REP, written)).unwrap();
                         prop_assert!(replies.push(Cursor::default(), reply), "an answer finds its slot");
                         written += 1;
                     }
-                    (Step::Abandon, true) => {
+                    (Step::Abandon, true, _) => {
                         held -= 1;
                         replies.refund();
                     }
-                    (Step::Answer | Step::Abandon, false) => {}
-                    (Step::Send, _) => match replies.pop() {
+                    (Step::Park, true, _) => {
+                        held -= 1;
+                        let id = RpcRequestId::new(seq as u16);
+                        prop_assert!(replies.park(seq, id, work, &[1, 2]), "a request finds its slot");
+                        parked.push_back(seq);
+                    }
+                    (Step::Serve, _, _) => match parked.front() {
+                        Some(&first) => {
+                            let args = replies.serve(first);
+                            prop_assert!(args.is_none_or(|args| args == [1, 2]), "served once, with its arguments");
+                        }
+                        None => prop_assert!(replies.kept().all(|kept| !kept.served)),
+                    },
+                    (Step::Fill, _, Some(last)) => {
+                        parked.pop_back();
+                        replies.fill(last, Cursor::default(), reply);
+                        written += 1;
+                    }
+                    (Step::Close, _, _) => {
+                        replies.close();
+                        parked.clear();
+                    }
+                    (Step::Answer | Step::Abandon | Step::Park, false, _) | (Step::Fill, _, None) => {}
+                    (Step::Send, _, _) => match replies.pop() {
                         Some(reply) => {
                             prop_assert_eq!(reply.as_slice(), &packet(PacketType::RPC_REP, sent)[..]);
                             sent += 1;
@@ -271,7 +303,12 @@ mod replies {
                     },
                 }
                 prop_assert_eq!(
-                    replies.credits() + held + (written - sent) as usize,
+                    replies.kept().count(),
+                    parked.len(),
+                    "a request waits or is served until answered"
+                );
+                prop_assert_eq!(
+                    replies.credits() + held + parked.len() + (written - sent) as usize,
                     DEPTH,
                     "a slot is a credit, a request's, or a reply's"
                 );
@@ -438,7 +475,7 @@ mod ports {
         control: Ring<Box<[u8]>>,
         logs: Ring<Box<[u8]>>,
         data: Ring<Box<[u8]>>,
-        replies: Replies<Deque<(Cursor, Packet), DEPTH>>,
+        replies: Replies<[Slot; DEPTH]>,
         fence: Option<Cursor>,
         egress: Egress,
         open: bool,
