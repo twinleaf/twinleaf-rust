@@ -66,7 +66,9 @@
 //! A client's outbox holds that stream and an urgent queue, for the answers
 //! to the client's requests and the other updates of its watches. It drops
 //! only samples, the oldest first, past 1 MiB of them, `SAMPLE_BUDGET`, and
-//! lets the client go past 8 MiB of anything else. The client's task takes
+//! a watch's announced settings, the oldest first, past 4096 of them, which
+//! the watch hears counted. It lets the client go past 8 MiB of anything
+//! else. The client's task takes
 //! the whole urgent queue and then the oldest 64 KiB of the stream,
 //! `TAKE_LIMIT`, at a time, and writes them into the socket's queue of 64
 //! packets, `SOCKET_QUEUE`, from which the transport writes them to the
@@ -150,13 +152,14 @@
 //!   An update is the device's presence, which is connecting, alive in a
 //!   session, or lost some milliseconds before the update went out and why
 //!   if the proxy says, the URL of the link that serves it, one
-//!   setting it announced, its complete metadata as its own metadata
-//!   packets, that it has no `dev.metadata`, its RPC table as the hash, the
-//!   session and each entry's name and metadata word, why the table did not
-//!   load, or the values of its announced settings with the table's hash,
-//!   their session and their version. The proxy asks each device for this
-//!   state once, for every client that watches it. A client asks the device
-//!   nothing of it, and takes none of it from the packets it receives.
+//!   setting it announced, how many of those the watch missed, its complete
+//!   metadata as its own metadata packets, that it has no `dev.metadata`,
+//!   its RPC table as the hash, the session and each entry's name and
+//!   metadata word, why the table did not load, or the values of its
+//!   announced settings with the table's hash, their session and their
+//!   version. The proxy asks each device for this state once, for every
+//!   client that watches it. A client asks the device nothing of it, and
+//!   takes none of it from the packets it receives.
 //!
 //! A target is one of these.
 //!

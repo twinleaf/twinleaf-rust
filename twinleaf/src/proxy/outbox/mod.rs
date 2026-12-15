@@ -46,16 +46,27 @@
 //! falls behind holds one settings update of each watch, the latest, and
 //! hears it no later than the one it replaces.
 //!
-//! Only samples are ever dropped. Once the samples on the stream take more
-//! than [`SAMPLE_BUDGET`] bytes, the oldest sample goes. The writer learns
+//! The urgent queue holds at most [`CHANGE_QUEUE_LEN`] announced settings
+//! of a watch. Past them the oldest goes, and one [`Update::Lagged`] counts
+//! all that went since the last take, in the place of the first that went,
+//! or ahead of the first settings update of any watch queued before that. So
+//! a client that follows a device's changes, and so its settings too, hears
+//! the count ahead of their latest update. That update holds every
+//! announcement, except while a table load or a snapshot holds the settings
+//! back. A watch of the announcements alone hears the count with nothing to
+//! catch up from.
+//!
+//! Only samples and those announced settings are ever dropped. Once the
+//! samples on the stream take more than [`SAMPLE_BUDGET`] bytes, the oldest
+//! sample goes. The writer learns
 //! how many went, and logs it at debug level. The client is told too. Each
 //! take puts a count of the packets dropped of each stream since the last
 //! take, a [`ProxyRx::Dropped`], behind the urgent queue and ahead of the
 //! stream. Every sample dropped was queued after every sample taken before
 //! and before every sample the stream still holds, so the count reaches the
-//! client where the samples are missing. The
-//! packets that are not samples are never dropped, so a client whose other
-//! packets take more than [`HARD_LIMIT`] bytes is let go as
+//! client where the samples are missing. Every other packet stays, so a
+//! client whose packets other than samples take more than [`HARD_LIMIT`]
+//! bytes is let go as
 //! [`ClientError::TooSlow`]. The client counts as too slow while the packets
 //! other than samples its outbox holds take more than [`HARD_LIMIT`] bytes.
 //! Meanwhile the outbox refuses whatever is queued, and once takes bring
@@ -76,10 +87,9 @@
 use crate::chan::lock;
 use crate::chan::Notify;
 use crate::proto::DeviceRoute;
-use crate::session::{decode, parts, Part, Update};
+use crate::session::{decode, parts, Part, Update, CHANGE_QUEUE_LEN};
 use crate::tio::packet::{LinkStatus, Packet, Payload, ProxyRx};
 use std::collections::{BTreeMap, VecDeque};
-use std::ops::Range;
 use std::sync::Mutex;
 
 /// Why a client's connection ended. The task serving the client logs it
@@ -158,7 +168,7 @@ pub(super) struct Taken {
 /// What an [`Outbox`] holds behind its lock.
 #[derive(Default)]
 struct Queues {
-    urgent: VecDeque<Packet>,
+    urgent: VecDeque<Held>,
     stream: VecDeque<Packet>,
     sample_bytes: usize,
     /// The bytes of the packets held that are not samples.
@@ -169,9 +179,39 @@ struct Queues {
     /// Why the client must be let go.
     end: Option<ClientError>,
     stop: Stop,
-    /// Where on the urgent queue the settings update of each watch is that
-    /// a newer one of the watch replaces.
-    settings: BTreeMap<u16, Range<usize>>,
+}
+
+/// What one call queues, the watch whose update it is and its sort if it is
+/// one, and the packets that carry it.
+struct Held {
+    update: Option<(u16, Sort)>,
+    packets: Vec<Packet>,
+}
+
+/// The sorts of update the urgent queue tells apart.
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Settings,
+    Setting,
+    Lagged(u64),
+    Other,
+}
+
+impl Held {
+    /// Returns the sort of update of watch `id` this is, if it is one.
+    fn of(&self, id: u16) -> Option<Sort> {
+        let update = self.update.filter(|(watch, _)| *watch == id);
+        update.map(|(_, sort)| sort)
+    }
+}
+
+/// The bytes of the samples among `packets`, and of the rest.
+fn sizes(packets: &[Packet]) -> (usize, usize) {
+    let bytes = |data: bool| {
+        let held = packets.iter().filter(|packet| packet.is_data() == data);
+        held.map(|packet| packet.as_bytes().len()).sum()
+    };
+    (bytes(true), bytes(false))
 }
 
 /// Where an outbox is in the proxy's stop.
@@ -186,55 +226,86 @@ enum Stop {
     Sent,
 }
 
-/// The queue a packet goes on, with the watch whose update it is, or in
-/// place of the settings update of the watch.
+/// The queue a call goes on, on the urgent queue in place of the settings
+/// update of a watch, or there as an announced setting of a watch.
 #[derive(Clone, Copy)]
 enum Queue {
-    Urgent(Option<u16>),
+    Urgent,
     Stream,
     InPlace(u16),
+    Announced(u16),
 }
 
 impl Queues {
-    /// Adds `packet` to the byte counts, as it is queued.
-    fn count(&mut self, packet: &Packet) {
-        let size = packet.as_bytes().len();
-        if packet.is_data() {
-            self.sample_bytes += size;
-        } else {
-            self.other_bytes += size;
+    /// Adds `packets` to the byte counts, as they are queued.
+    fn count(&mut self, packets: &[Packet]) {
+        let (samples, others) = sizes(packets);
+        self.sample_bytes += samples;
+        self.other_bytes += others;
+    }
+
+    /// Takes `packets` out of the byte counts, as they leave the outbox.
+    fn uncount(&mut self, packets: &[Packet]) {
+        let (samples, others) = sizes(packets);
+        self.sample_bytes -= samples;
+        self.other_bytes -= others;
+    }
+
+    /// Puts `held` at `at` on the urgent queue in place of what is there.
+    fn replace(&mut self, at: usize, held: Held) {
+        let replaced = std::mem::replace(&mut self.urgent[at], held);
+        self.uncount(&replaced.packets);
+    }
+
+    /// Queues `held`, a settings update of watch `id`, on the urgent queue,
+    /// in place of the watch's last update there if that is a settings
+    /// update.
+    fn put_settings(&mut self, id: u16, held: Held) {
+        let last = self
+            .urgent
+            .iter()
+            .rposition(|queued| queued.of(id).is_some());
+        match last {
+            Some(at) if self.urgent[at].of(id) == Some(Sort::Settings) => self.replace(at, held),
+            Some(_) | None => self.urgent.push_back(held),
         }
     }
 
-    /// Takes `packet` out of the byte counts, as it leaves the outbox.
-    fn uncount(&mut self, packet: &Packet) {
-        let size = packet.as_bytes().len();
-        if packet.is_data() {
-            self.sample_bytes -= size;
-        } else {
-            self.other_bytes -= size;
+    /// Queues `held`, an announced setting of watch `id`, on the urgent
+    /// queue. Past [`CHANGE_QUEUE_LEN`] of the watch's there, the oldest
+    /// goes, and the watch's one [`Update::Lagged`] counts it, where the first
+    /// went or ahead of the first settings update queued before that.
+    fn announce(&mut self, id: u16, held: Held) {
+        self.urgent.push_back(held);
+        let setting = |queued: &Held| queued.of(id) == Some(Sort::Setting);
+        if self.urgent.iter().filter(|queued| setting(queued)).count() <= CHANGE_QUEUE_LEN {
+            return;
         }
-    }
-
-    /// Queues `packets`, a settings update of watch `id`, on the urgent
-    /// queue, in place of the watch's settings update queued there with
-    /// nothing of the watch after it.
-    fn put_settings(&mut self, id: u16, packets: Vec<Packet>) {
-        let (at, gone) = match self.settings.remove(&id) {
-            Some(held) => (held.start, held.len()),
-            None => (self.urgent.len(), 0),
+        let oldest = self.urgent.iter().position(setting);
+        let oldest = oldest.expect("an announced setting past the limit");
+        let gone = self
+            .urgent
+            .remove(oldest)
+            .expect("the oldest announced setting");
+        self.uncount(&gone.packets);
+        let before = self.urgent.range(..oldest).enumerate();
+        let lagged = before.rev().find_map(|(at, queued)| match queued.of(id) {
+            Some(Sort::Lagged(missed)) => Some((at, missed)),
+            Some(Sort::Settings | Sort::Setting | Sort::Other) | None => None,
+        });
+        let settings = |queued: &Held| matches!(queued.update, Some((_, Sort::Settings)));
+        let first = self.urgent.range(..oldest).position(settings);
+        let missed = lagged.map_or(1, |(_, missed)| missed + 1);
+        let packets = parts(id, &Update::Lagged(missed));
+        self.count(&packets);
+        let counted = Held {
+            update: Some((id, Sort::Lagged(missed))),
+            packets,
         };
-        let mut after = self.urgent.split_off(at);
-        for packet in after.drain(..gone) {
-            self.uncount(&packet);
+        match lagged {
+            Some((at, _)) => self.replace(at, counted),
+            None => self.urgent.insert(first.unwrap_or(oldest), counted),
         }
-        let added = packets.len();
-        self.urgent.extend(packets);
-        self.urgent.extend(after);
-        for range in self.settings.values_mut().filter(|range| range.start > at) {
-            *range = range.start - gone + added..range.end - gone + added;
-        }
-        self.settings.insert(id, at..at + added);
     }
 
     /// Drops the oldest sample on the stream, and counts it.
@@ -265,55 +336,51 @@ impl Outbox {
     /// packet queued there before. A sample past the budget drops the oldest
     /// sample.
     pub(super) fn stream(&self, packet: Packet) {
-        self.queue([packet], Queue::Stream);
+        self.queue(None, vec![packet], Queue::Stream);
     }
 
     /// Queues `packet`, an answer or a status, on the urgent queue, ahead of
     /// the stream.
     pub(super) fn urgent(&self, packet: Packet) {
         debug_assert!(!packet.is_data(), "a sample is never urgent");
-        self.queue([packet], Queue::Urgent(None));
+        self.queue(None, vec![packet], Queue::Urgent);
     }
 
     /// Queues `update` of watch `id` whole, as the packets the client joins
     /// it from, in one step. A metadata update says how to decode the samples
     /// after it, so it goes on the stream, a settings update goes on the
-    /// urgent queue in place of the watch's settings update there, and any
-    /// other update goes on the urgent queue behind it.
+    /// urgent queue in place of the watch's settings update there, an
+    /// announced setting goes there as one of at most [`CHANGE_QUEUE_LEN`]
+    /// of the watch's, and any other update goes on the urgent queue behind
+    /// them.
     pub(super) fn update(&self, id: u16, update: &Update) {
-        let queue = match update {
-            Update::Metadata(_) => Queue::Stream,
-            Update::Settings(..) => Queue::InPlace(id),
-            Update::Presence(..)
-            | Update::Table(..)
-            | Update::Setting(..)
-            | Update::Routes(_)
-            | Update::Lagged(_)
-            | Update::Recorded(..) => Queue::Urgent(Some(id)),
+        let (sort, queue) = match update {
+            Update::Metadata(_) => (Sort::Other, Queue::Stream),
+            Update::Settings(..) => (Sort::Settings, Queue::InPlace(id)),
+            Update::Setting(..) => (Sort::Setting, Queue::Announced(id)),
+            Update::Lagged(missed) => (Sort::Lagged(*missed), Queue::Urgent),
+            Update::Presence(..) | Update::Table(..) | Update::Routes(_) | Update::Recorded(..) => {
+                (Sort::Other, Queue::Urgent)
+            }
         };
-        self.queue(parts(id, update), queue);
+        self.queue(Some((id, sort)), parts(id, update), queue);
     }
 
-    /// Queues `packets` on `queue` in one step, unless the client is let go
-    /// as too slow or the proxy has stopped.
-    fn queue(&self, packets: impl IntoIterator<Item = Packet>, queue: Queue) {
+    /// Queues `packets`, which carry an update of the watch and sort `update`
+    /// names if it names one, on `queue` in one step, unless the client is
+    /// let go as too slow or the proxy has stopped.
+    fn queue(&self, update: Option<(u16, Sort)>, packets: Vec<Packet>, queue: Queue) {
         let mut queues = lock(&self.queues);
         if queues.other_bytes > HARD_LIMIT || queues.stop != Stop::Running {
             return;
         }
-        let packets: Vec<Packet> = packets.into_iter().collect();
-        for packet in &packets {
-            queues.count(packet);
-        }
+        queues.count(&packets);
+        let held = Held { update, packets };
         match queue {
-            Queue::Urgent(watch) => {
-                if let Some(id) = watch {
-                    queues.settings.remove(&id);
-                }
-                queues.urgent.extend(packets);
-            }
-            Queue::Stream => queues.stream.extend(packets),
-            Queue::InPlace(id) => queues.put_settings(id, packets),
+            Queue::Urgent => queues.urgent.push_back(held),
+            Queue::Stream => queues.stream.extend(held.packets),
+            Queue::InPlace(id) => queues.put_settings(id, held),
+            Queue::Announced(id) => queues.announce(id, held),
         }
         while queues.sample_bytes > SAMPLE_BUDGET {
             queues.drop_oldest_sample();
@@ -354,11 +421,9 @@ impl Outbox {
     /// asked for since the last take that handed one.
     pub(super) fn take(&self) -> Taken {
         let mut queues = lock(&self.queues);
-        let mut packets = std::mem::take(&mut queues.urgent);
-        queues.settings.clear();
-        for packet in &packets {
-            queues.uncount(packet);
-        }
+        let urgent = std::mem::take(&mut queues.urgent).into_iter();
+        let mut packets: VecDeque<Packet> = urgent.flat_map(|held| held.packets).collect();
+        queues.uncount(packets.make_contiguous());
         let dropped = std::mem::take(&mut queues.dropped);
         for (&(route, stream), &count) in &dropped {
             packets.push_back(Packet::dropped(stream, count).with_route(route));
@@ -372,7 +437,7 @@ impl Outbox {
                 break;
             }
             let packet = queues.stream.pop_front().expect("the packet in front");
-            queues.uncount(&packet);
+            queues.uncount(std::slice::from_ref(&packet));
             taken += size;
             packets.push_back(packet);
         }
@@ -388,16 +453,21 @@ impl Outbox {
     }
 
     /// Checks what the outbox holds. Its byte counts match what it holds,
-    /// the parts of each update follow each other on their queue, and each
-    /// settings update to be replaced is a whole update of its watch.
+    /// and the parts of each update follow each other on their queue.
     /// Returns how many packets other than samples it holds, which a test
     /// counts against what it queued, as none is ever dropped. Tests call it
     /// after each step.
     #[cfg(test)]
     pub(super) fn check(&self) -> usize {
         let queues = lock(&self.queues);
+        let urgent: Vec<&Packet> = queues
+            .urgent
+            .iter()
+            .flat_map(|held| &held.packets)
+            .collect();
+        let stream: Vec<&Packet> = queues.stream.iter().collect();
         let (mut sample_bytes, mut other_bytes, mut others) = (0, 0, 0);
-        for packet in queues.urgent.iter().chain(&queues.stream) {
+        for packet in urgent.iter().chain(&stream) {
             let size = packet.as_bytes().len();
             if packet.is_data() {
                 sample_bytes += size;
@@ -411,7 +481,7 @@ impl Outbox {
             "the sample bytes are off"
         );
         assert_eq!(queues.other_bytes, other_bytes, "the other bytes are off");
-        for queue in [&queues.urgent, &queues.stream] {
+        for queue in [&urgent, &stream] {
             let mut due = None;
             for packet in queue {
                 let part = part_of(packet);
@@ -424,15 +494,6 @@ impl Outbox {
                 }
             }
             assert_eq!(due, None, "an update ends without its last part");
-        }
-        for (id, range) in &queues.settings {
-            let held = queues.urgent.range(range.clone()).map(part_of);
-            let held: Vec<_> = held
-                .map(|part| part.map(|(id, part)| (id, part.index, part.count)))
-                .collect();
-            let count = u16::try_from(range.len()).expect("an update's parts fit their count");
-            let whole: Vec<_> = (0..count).map(|index| Some((*id, index, count))).collect();
-            assert_eq!(held, whole, "a settings update to replace is not whole");
         }
         others
     }

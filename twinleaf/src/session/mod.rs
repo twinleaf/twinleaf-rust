@@ -56,8 +56,8 @@ pub use state::{
     Settings,
 };
 pub(crate) use store::{
-    end_sinks, prune, pruned, rpc_hash, Field, Store, CHANGES, LINK, METADATA, PRESENCE, REGISTRY,
-    SETTINGS,
+    end_sinks, prune, pruned, rpc_hash, Field, Store, CHANGES, CHANGE_QUEUE_LEN, LINK, METADATA,
+    PRESENCE, REGISTRY, SETTINGS,
 };
 pub(crate) use subscription::{BatchLane, End, Lane, Queued, Scope, Sink};
 pub use subscription::{Receiver, RecvError};

@@ -1018,8 +1018,10 @@ impl Device {
     /// table too, so the proxy loads the table and reads every setting once,
     /// as for [`settings_updates`](Self::settings_updates). The receiver
     /// queues up to 4096 of them, and one
-    /// that falls behind gets [`RecvError::Lagged`]. Read
-    /// [`settings`](Self::settings) then to catch up.
+    /// that falls behind gets [`RecvError::Lagged`]. Once it yields the change
+    /// after that, the newest value of `settings_updates` holds every change
+    /// it missed, unless the proxy is loading the table or reading the
+    /// settings again.
     pub fn setting_changes(&self) -> Receiver<SettingChange> {
         self.state(CHANGES)
     }

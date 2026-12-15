@@ -243,6 +243,73 @@ fn a_hub_child_heard_again_after_going_quiet_loads_its_table_again() {
     });
 }
 
+/// An app that stops reading while its device announces more settings than
+/// the proxy queues for it hears each change in order or how many it missed
+/// in their place, then the settings as of the last, on the same connection.
+#[test]
+fn an_app_behind_on_announcements_hears_how_many_it_missed() {
+    const BURST: u16 = 24_000;
+    each_seed(|seed| {
+        let world = Arc::new(World::default());
+        world.commits.store(true, Ordering::SeqCst);
+        let mut sim = simulation(&world, seed);
+        sim.set_max_message_latency(Duration::from_millis(1));
+        let opening = world.clone();
+        sim.client("app", async move {
+            let connection = open(&opening).await?;
+            let device = connection.device(DeviceRoute::root());
+            let (changes, settings) = (device.setting_changes(), device.settings_updates());
+            let first = loop {
+                let read = timeout(Duration::from_secs(20), settings.recv_async()).await;
+                if let Some(version) = read.expect("the settings are read in time")?.version() {
+                    break version;
+                }
+            };
+            let last = first + u32::from(BURST);
+            let stall = async {
+                let burst = |(_, name): &(DeviceRoute, Vec<u8>)| name == b"test.burst";
+                while !crate::chan::lock(&opening.calls).iter().any(burst) {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                ::turmoil::hold("app", "proxy");
+                sleep(Duration::from_millis(1500)).await;
+                ::turmoil::release("app", "proxy");
+            };
+            let heard = async {
+                let (mut next, mut missed) = (first + 1, 0);
+                while next <= last {
+                    match changes.recv_async().await {
+                        Ok(change) if change.seq == Some(next) => next += 1,
+                        Ok(change) => panic!("{:?} heard where {next} was due", change.seq),
+                        Err(RecvError::Lagged(skipped)) => {
+                            next += skipped as u32;
+                            missed += skipped;
+                        }
+                        Err(ended) => return Err(ended),
+                    }
+                }
+                Ok(missed)
+            };
+            let (burst, (), missed) = tokio::join!(
+                device.submit("test.burst", &BURST.to_le_bytes()),
+                stall,
+                heard
+            );
+            burst?;
+            assert!(missed? > 0, "the app never fell behind");
+            let caught_up = async {
+                while settings.recv_async().await?.version() != Some(last) {}
+                Ok::<_, RecvError>(())
+            };
+            timeout(Duration::from_secs(5), caught_up)
+                .await
+                .expect("the settings catch up")?;
+            Ok(())
+        });
+        sim.run().expect("the scenario");
+    });
+}
+
 /// Once the proxy follows a device's settings and a write of a setting
 /// returns, a receiver of the settings opened before it holds the commit the
 /// device announced ahead of the reply, without waiting for it. Each write

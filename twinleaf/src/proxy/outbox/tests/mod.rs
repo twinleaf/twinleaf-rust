@@ -111,10 +111,9 @@
 //!     the place of the watch's settings update that no take brought yet,
 //!     unless another update of the watch went on the urgent queue after
 //!     that one, and goes behind the urgent queue otherwise. Source, the
-//!     module doc and [`Outbox::update`]. [`Outbox::check`] checks after
-//!     every step that what it would replace is whole. Rules out a settings
-//!     update behind the one it replaces, ahead of an update of its watch
-//!     queued after the one it replaces, or in place of one a take brought.
+//!     module doc and [`Outbox::update`]. Rules out a settings update behind
+//!     the one it replaces, ahead of an update of its watch queued after the
+//!     one it replaces, or in place of one a take brought.
 //!
 //! # Generator obligations
 //!
@@ -148,10 +147,12 @@
 //!   packet. The sequential property queues updates across the limit.
 //! - More than one writer, as each client has one task.
 //! - What the parts carry, which the tests of `control` join.
+//! - Announced settings, which no step queues, and so their cap.
 //!
 //! # Examples that stay
 //!
-//! None. Every law is a property.
+//! The cap on announced settings, at [`CHANGE_QUEUE_LEN`] and one past it,
+//! as reaching it takes thousands of updates.
 
 use super::{ClientError, Outbox, Taken, HARD_LIMIT, SAMPLE_BUDGET, TAKE_LIMIT};
 use crate::chan::lock;
@@ -159,7 +160,7 @@ use crate::data::fixtures::segment_record;
 use crate::proto::data::Metadata;
 use crate::proto::DeviceRoute;
 use crate::session::tests::packets::broadcast;
-use crate::session::{decode, parts, Part, Update};
+use crate::session::{decode, parts, Joined, Part, Update, CHANGE_QUEUE_LEN};
 use crate::tio::packet::{LinkStatus, Packet, Payload, ProxyRx};
 use futures_util::FutureExt;
 use proptest::prelude::*;
@@ -1016,4 +1017,48 @@ prop_state_machine! {
     /// callers queue and however the takes fall.
     #[test]
     fn the_writer_takes_what_was_queued_as_the_spec_says(sequential 1..40 => Suite);
+}
+
+/// A watch keeps [`CHANGE_QUEUE_LEN`] announced settings queued, and one more
+/// leaves a count of one ahead of the latest settings, queued first or not.
+#[test]
+fn a_watch_keeps_its_announcements_up_to_the_cap_and_counts_the_rest() {
+    let setting = |seq: usize| Update::Setting(String::new(), Some(seq as u32), vec![1].into());
+    let settings = |seq: usize| Update::Settings(None, Some(seq as u32), BTreeMap::new());
+    let cases = [CHANGE_QUEUE_LEN, CHANGE_QUEUE_LEN + 1].map(|sent| [(sent, false), (sent, true)]);
+    for (sent, settings_first) in cases.into_iter().flatten() {
+        let outbox = Outbox::default();
+        if settings_first {
+            outbox.update(2, &settings(0));
+        }
+        for seq in 1..=sent {
+            outbox.update(1, &setting(seq));
+            outbox.update(2, &settings(seq));
+        }
+        outbox.check();
+        let mut joined = BTreeMap::<u16, Joined>::new();
+        let takes = drain(&outbox);
+        let replies = takes.iter().flat_map(|taken| &taken.packets);
+        let updates: Vec<(u16, Update)> = replies
+            .filter_map(|packet| match packet.payload() {
+                Payload::ProxyRx(ProxyRx::Reply(reply)) => {
+                    let id = reply.req_id.value();
+                    Some((id, joined.entry(id).or_default().join(reply.value)?))
+                }
+                _ => None,
+            })
+            .collect();
+        let head = match (sent - CHANGE_QUEUE_LEN, settings_first) {
+            (0, false) => [(1, setting(1)), (2, settings(sent))],
+            (0, true) => [(2, settings(sent)), (1, setting(1))],
+            (missed, false | true) => [(1, Update::Lagged(missed as u64)), (2, settings(sent))],
+        };
+        let rest = (2..=sent).map(|seq| (1, setting(seq)));
+        let expected: Vec<_> = head.into_iter().chain(rest).collect();
+        assert!(
+            updates == expected,
+            "{sent} announced, settings first {settings_first}, the first took {:?}",
+            &updates[..2]
+        );
+    }
 }

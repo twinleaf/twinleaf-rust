@@ -196,7 +196,9 @@ const COMMITTING: [(&str, u16); 3] = [
 /// Answers `name` with `args` at a root that [`World::commits`] in `boot`,
 /// or `None` for an RPC the fake answers alike either way. A write of
 /// `test.amplitude` moves `test.level` to twice it, and announces both as
-/// one commit through `replies`, ahead of its own reply.
+/// one commit through `replies`, ahead of its own reply. A call of
+/// `test.burst` with a little endian `u16` count announces that many commits
+/// of a setting the table does not list, ahead of its reply.
 fn committed(
     name: &[u8],
     args: &[u8],
@@ -225,6 +227,13 @@ fn committed(
                 let _ = replies.send(commit_part(name, seq, value, ends));
             }
             vec![amplitude]
+        }
+        (b"test.burst", count) => {
+            for _ in 0..u16::from_le_bytes(count.try_into().ok()?) {
+                let seq = boot.version.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                let _ = replies.send(commit_part("test.burst", seq, 0, true));
+            }
+            Vec::new()
         }
         _ => return None,
     })
