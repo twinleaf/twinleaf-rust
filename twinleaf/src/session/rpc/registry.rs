@@ -3,7 +3,7 @@
 
 use super::cache;
 use super::error::CallError;
-use super::reply::{until_settled, PendingReply, ReadPipeline, READ_WINDOW};
+use super::reply::{PendingReply, ReadPipeline, READ_WINDOW};
 use crate::proto::description::{self as wire, Description, Kind, Marks, Range};
 use crate::proto::rpc::{RpcAccess, RpcError, RpcMeta, RpcMetaFlags, RpcValueType};
 use crate::proto::SessionId;
@@ -243,55 +243,56 @@ impl RpcRegistry {
         let hash_reply = submit("rpc.hash", &[]);
         let session_reply = submit(SESSION, &[]);
         let dev_name: String = decode(name_reply.await?)?;
-        let (dev_name, submit) = (&dev_name, &submit);
         let hash: u32 = decode(hash_reply.await?)?;
         let session = optional(session_reply.await)?.map(SessionId::new);
-        let (hash, (entries, description), held) =
-            until_settled(hash, WALK_ATTEMPTS, |before| async move {
-                let path = cache::path(dev_name, before);
-                if let Some(cached) = path.as_deref().and_then(cache::load) {
-                    return Ok((cached, before));
-                }
-                let total: u16 = decode(submit("rpc.listinfo", &[]).await?)?;
-                let mut entries = cache::Entries::with_capacity(total.into());
-                let mut replies = ReadPipeline::new(
-                    0..total,
-                    |index: &u16| submit("rpc.listinfo", &index.to_le_bytes()),
-                    READ_WINDOW,
-                );
-                while let Some(reply) = replies.next().await {
-                    let (meta, name) = decode::<(u16, String)>(reply?)?;
-                    entries.push((name, meta));
-                }
-                let length: u32 = match entries.iter().any(|(name, _)| name == DESCRIPTION) {
-                    true => decode(submit(DESCRIPTION, &[]).await?)?,
-                    false => 0,
+        let (mut before, mut walks) = (hash, 1);
+        let ((entries, description), held) = loop {
+            let path = cache::path(&dev_name, before);
+            if let Some(cached) = path.as_deref().and_then(cache::load) {
+                break (cached, true);
+            }
+            let total: u16 = decode(submit("rpc.listinfo", &[]).await?)?;
+            let mut entries = cache::Entries::with_capacity(total.into());
+            let mut replies = ReadPipeline::new(
+                0..total,
+                |index: &u16| submit("rpc.listinfo", &index.to_le_bytes()),
+                READ_WINDOW,
+            );
+            while let Some(reply) = replies.next().await {
+                let (meta, name) = decode::<(u16, String)>(reply?)?;
+                entries.push((name, meta));
+            }
+            let length: u32 = match entries.iter().any(|(name, _)| name == DESCRIPTION) {
+                true => decode(submit(DESCRIPTION, &[]).await?)?,
+                false => 0,
+            };
+            let mut left = (length as usize).min(DESCRIPTION_MAX);
+            let mut description = Vec::with_capacity(left);
+            while left > 0 {
+                let offset = [(description.len() as u32).to_le_bytes()];
+                let read = |offset: &&[u8; 4]| submit(DESCRIPTION, *offset);
+                let block = ReadPipeline::new(offset.iter(), read, 1).next().await;
+                let block = block.transpose()?.unwrap_or_default();
+                left = match block.len() {
+                    0 => 0,
+                    read => left.saturating_sub(read),
                 };
-                let mut left = (length as usize).min(DESCRIPTION_MAX);
-                let mut description = Vec::with_capacity(left);
-                while left > 0 {
-                    let offset = [(description.len() as u32).to_le_bytes()];
-                    let read = |offset: &&[u8; 4]| submit(DESCRIPTION, *offset);
-                    let block = ReadPipeline::new(offset.iter(), read, 1).next().await;
-                    let block = block.transpose()?.unwrap_or_default();
-                    left = match block.len() {
-                        0 => 0,
-                        read => left.saturating_sub(read),
-                    };
-                    description.extend(block);
-                }
-                let after: u32 = decode(submit("rpc.hash", &[]).await?)?;
-                if let Some(path) = path.as_deref().filter(|_| after == before) {
-                    cache::store(path, &entries, &description);
-                }
-                Ok::<_, RpcRegistryError>(((entries, description), after))
-            })
-            .await?;
+                description.extend(block);
+            }
+            let after: u32 = decode(submit("rpc.hash", &[]).await?)?;
+            if let Some(path) = path.as_deref().filter(|_| after == before) {
+                cache::store(path, &entries, &description);
+            }
+            if after == before || walks == WALK_ATTEMPTS {
+                break ((entries, description), after == before);
+            }
+            (before, walks) = (after, walks + 1);
+        };
         match held {
             true => Ok(Self::from_entries(
                 entries,
                 description,
-                Some(hash),
+                Some(before),
                 session,
             )),
             false => Err(RpcRegistryError::TableChanged),

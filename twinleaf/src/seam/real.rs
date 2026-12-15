@@ -22,7 +22,6 @@ pub(crate) mod chan {
     pub(crate) type RecvStream<'a, T> = flume::r#async::RecvStream<'a, T>;
     pub(crate) type Notify = tokio::sync::Notify;
     pub(crate) type JoinHandle<T> = tokio::task::JoinHandle<T>;
-    pub(crate) type AbortOnDropHandle<T> = tokio_util::task::AbortOnDropHandle<T>;
     pub(crate) type StreamMap<K, V> = tokio_stream::StreamMap<K, V>;
 
     /// The receiver of an mDNS search's answers, a flume channel that the

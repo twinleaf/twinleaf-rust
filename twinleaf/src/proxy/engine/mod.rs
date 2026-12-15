@@ -1,10 +1,12 @@
 //! The engine of one link, the one place its devices' state is computed, and
 //! the one reader of its device's packets.
 //!
-//! The engine reads every packet of its link through a [`Session`] over a
-//! port of its own, whose queues have no limit, so it loses nothing. It
-//! reads through a session, as an app does, so its [`Handle`] can call
-//! `dev.metadata`, load the RPC table and read the settings of each device.
+//! The engine reads what the link's worker hears over a [`Port`] whose
+//! queue has no limit, so it loses nothing. That is every packet of the
+//! device, the answers to the engine's own calls, and the answer to each
+//! request of a client of the link with the mount it is for, all in the
+//! order the device sent them. The engine calls `dev.metadata`, loads the
+//! RPC table and reads the settings of each device over the port itself.
 //! It follows each device's presence from the packets it hears and the
 //! link's statuses, and loses a device silent for [`QUIET`], or one a
 //! reconnect left connecting that stays silent as long. A device heard again
@@ -12,30 +14,36 @@
 //! has, and its table is loaded again. It collects the metadata of each
 //! device a watch follows, and publishes it once it is complete. It loads
 //! the RPC table and keeps the settings of each device it has heard whose
-//! table a watch follows, on a worker task per device. The engine holds each
-//! worker's task, which ends once no watch has followed the table for
-//! [`LINGER`], and with the engine. It keeps all of this in the link's
-//! [`Store`], which the clients' watches follow, for as long as the link
+//! table a watch follows, until no watch has followed the table for
+//! [`LINGER`]. It keeps all of this in the link's [`Store`], whose receivers
+//! and the watches of whose clients start from it, for as long as the link
 //! runs.
 //!
-//! The engine also feeds the link's [`Mounts`]. For each packet, in the
-//! order the link delivered it, it takes the packet into the store, and
-//! then puts the packet on the stream of each client's [`Outbox`] whose
-//! mount covers its route. Each time it sets a device's metadata it puts the
-//! metadata update on the stream of each client whose watch follows that
-//! device, in the same step. So a client hears a metadata update ahead of
-//! every sample the device sent after the metadata changed.
+//! The engine also feeds the link's [`Mounts`], in one step for each thing
+//! it hears, in the order the worker heard them. It takes a device's packet
+//! into the store, and then puts the packet on the stream of each client's
+//! [`Outbox`] whose mount covers its route. Each time it sets a device's
+//! metadata it puts the metadata update on the stream of each client whose
+//! watch follows that device, in the same step. So a client hears a
+//! metadata update ahead of every sample the device sent after the metadata
+//! changed. Each time it sets a device's RPC table, at the end of each
+//! commit of its settings and at each setting it announces, it puts the
+//! update on the urgent queue of each client whose watch follows it, in the
+//! same step, and it puts each answer to a client's request on the client's
+//! urgent queue in its own step. So a client hears each setting the device
+//! announced ahead of each answer the device sent after it, and so too the
+//! settings of each commit, once the engine follows them. A commit announced
+//! while the table loads or the settings are read reaches the client when
+//! that ends, and the answers sent meanwhile go ahead of it.
 //!
-//! The engine takes each finished `dev.metadata` call ahead of the packets
-//! waiting in its inlet. A reply fills in only metadata the parser still
-//! lacks for a device, so it replaces no record that a waiting sample was
-//! sent under, and the client's parser decodes each sample with the record
-//! of the sample's own segment.
-//! Until a device's metadata is complete the client has none for it, and
-//! its parser drops the device's samples.
+//! A `dev.metadata` reply fills in only metadata the parser still lacks for
+//! a device, so it replaces no record that a sample was sent under, and the
+//! client's parser decodes each sample with the record of the sample's own
+//! segment. Until a device's metadata is complete the client has none for
+//! it, and its parser drops the device's samples.
 //!
 //! Locks nest in one order. The list of mounts comes first, then a mount's
-//! metadata watches, and then the store or an outbox. The engine holds no
+//! watches, and then the store or an outbox. The engine holds no
 //! other lock while it holds the store.
 
 mod metadata;
@@ -43,52 +51,65 @@ mod settings;
 
 use super::outbox::{ClientError, Outbox};
 use crate::chan::lock;
-use crate::chan::AbortOnDropHandle;
 use crate::data::{MetadataQuery, PacketParser};
-use crate::proto::{DeviceRoute, RouteError};
-use crate::rt::{sleep_until_some, Supervisor};
-use crate::session::rpc::{PendingReply, RpcRegistry};
-use crate::session::Queued;
-use crate::session::{pruned, rpc_hash, Store, METADATA, PRESENCE};
-use crate::session::{Handle, Inlet, RawCallResult, Received, Session, Update, Watch};
-use crate::session::{LostCause, MetadataState, Presence, Settings};
+use crate::proto::data::METADATA_RPC_METHOD;
+use crate::proto::{DeviceRoute, RouteError, SessionId};
+use crate::rt::{sleep_until_some, BoxFuture};
+use crate::session::rpc::{CallError, PendingReply, RpcRegistry, RpcRegistryError};
+use crate::session::{call_outcome, pruned, rpc_hash, Calls, Store, DEFAULT_RPC_TIMEOUT};
+use crate::session::{LostCause, MetadataState, Presence, RawCallResult, SettingChange, Settings};
+use crate::session::{Update, Watch, METADATA, PRESENCE, REGISTRY, SETTINGS};
 use crate::tio::packet::{self, LinkStatus, Packet};
 use metadata::{Completed, MetadataSchedule};
-use settings::{CacheAction, DeviceEvent, SettingsCache};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::ControlFlow;
+use settings::{CacheAction, DeviceEvent, SettingsCache, Snapshot, Step, Ticket};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::{poll_fn, Future};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::time::{timeout_at, Instant};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// How long a device may be silent before the engine loses it. The link
 /// loses the device at its root sooner, as it goes quiet.
 const QUIET: Duration = Duration::from_secs(3);
 
-/// How long a worker waits after its RPC table failed to load before it
+/// How long a tracker waits after its RPC table failed to load before it
 /// loads it again, unless the device announces a new table first. It loads
 /// it again only once the device is heard after the wait.
 const RELOAD_DELAY: Duration = Duration::from_secs(5);
 
-/// How long a worker keeps a device's table and settings once no watch
+/// How long a tracker keeps a device's table and settings once no watch
 /// follows them, so a client that watches again soon finds them current.
 #[cfg(not(test))]
 const LINGER: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const LINGER: Duration = Duration::from_millis(500);
 
-/// Keeps `store` from what arrives over `session`, and feeds `mounts`, until
-/// the session ends. Then ends every receiver of the store and lets every
-/// client of `mounts` go. It attaches to the session at once, so it takes
-/// every packet that arrives from then on. The workers of its devices run
-/// on `tasks`.
+/// What the link's worker hands its engine, in the order the worker heard it.
+pub(super) enum Heard {
+    /// A packet of the device, or the answer to one of the engine's calls.
+    Packet(Packet),
+    /// The answer to a request of the client of the mount.
+    Answer(Arc<Mount>, Packet),
+}
+
+/// The engine's port on its link, what the link's worker hands it and where
+/// it sends its calls.
+pub(super) struct Port {
+    pub(super) heard: mpsc::UnboundedReceiver<Heard>,
+    pub(super) sent: mpsc::Sender<Packet>,
+}
+
+/// Keeps `store` from what arrives over `port`, and feeds `mounts`, until
+/// the worker lets the port go. Then ends every receiver of the store and
+/// lets every client of `mounts` go.
 pub(super) fn serve(
     store: Arc<Mutex<Store>>,
     mounts: Arc<Mounts>,
-    session: Session,
-    tasks: &Supervisor,
-) -> impl std::future::Future<Output = ()> {
-    let engine = Engine::new(&store, &mounts, session, tasks);
+    port: Port,
+) -> impl Future<Output = ()> {
+    let engine = Engine::new(&store, &mounts, port);
     async move {
         engine.run().await;
         lock(&store).end_all(None);
@@ -114,32 +135,44 @@ struct MountList {
 
 /// One client's mount of a subtree of a link, which the client sees at a
 /// prefix of its own. It maps routes between the two, and holds the
-/// client's [`Outbox`] and the devices whose metadata the client's watches
-/// follow through it.
+/// client's [`Outbox`] and what the client's watches follow through it.
 pub(super) struct Mount {
     /// The subtree of the link's device the mount shows.
     source: DeviceRoute,
     /// Where the client sees the subtree.
     prefix: DeviceRoute,
     outbox: Arc<Outbox>,
-    /// The device each watch follows the metadata of here, by the id of its
-    /// `proxy.watch`, as its route on the link.
-    metadata: Mutex<BTreeMap<u16, DeviceRoute>>,
+    /// The link's store, which a watch starts from.
+    store: Arc<Mutex<Store>>,
+    /// What each watch follows here, by the id of its `proxy.watch`.
+    watches: Mutex<BTreeMap<u16, Fed>>,
 }
+
+/// What one watch follows through a mount, at its route on the link, and
+/// the identity of the table its last announced setting was recorded under.
+struct Fed {
+    watch: Watch,
+    named: Option<Identity>,
+}
+
+/// The hash and session of a table, or `None` for no table.
+type Identity = Option<(Option<u32>, Option<SessionId>)>;
 
 impl Mount {
     /// Returns the mount of the subtree at `source` that the client of
-    /// `outbox` sees at `prefix`.
+    /// `outbox` sees at `prefix`, on the link whose store is `store`.
     pub(super) fn new(
         source: DeviceRoute,
         prefix: DeviceRoute,
         outbox: &Arc<Outbox>,
+        store: &Arc<Mutex<Store>>,
     ) -> Arc<Mount> {
         Arc::new(Mount {
             source,
             prefix,
             outbox: Arc::clone(outbox),
-            metadata: Mutex::default(),
+            store: Arc::clone(store),
+            watches: Mutex::default(),
         })
     }
 
@@ -200,28 +233,55 @@ impl Mount {
         }
     }
 
-    /// Has the link's engine queue the metadata of the device at `route` on
-    /// the link for watch `id`, starting with what `store` holds now, in
-    /// place of what the watch followed here before. The metadata of a
-    /// device the engine has not described is pending. The engine sets the
-    /// store before it takes this mount's lock to queue a change, so a
+    /// Has the link's engine queue what `watch` follows, at its route on the
+    /// link, for watch `id`, starting with what the store holds now, in
+    /// place of what the watch followed here before. A table watch starts
+    /// with the table and the settings read with it, and a device watch with
+    /// the device's metadata, pending for a device the engine has not
+    /// described, and its announced settings from now on. The engine sets
+    /// the store before it takes this mount's lock to queue a change, so a
     /// change made while the watch starts comes once or twice, and never not
     /// at all. The client takes a repeat as the same latest value. Samples
-    /// queued for the client before the watch starts reach it ahead of this
-    /// first update, and its parser drops them for want of metadata, unless
-    /// an earlier watch gave it the metadata they were sent under.
-    pub(super) fn watch_metadata(&self, id: u16, route: DeviceRoute, store: &Mutex<Store>) {
-        let mut metadata = lock(&self.metadata);
-        let state = lock(store).value(route, METADATA);
-        if let Some(update) = Update::metadata(&state.unwrap_or(MetadataState::Pending)) {
-            self.outbox.update(id, &update);
+    /// queued for the client before the watch starts reach it ahead of its
+    /// first metadata update, and its parser drops them for want of
+    /// metadata, unless an earlier watch gave it the metadata they were sent
+    /// under.
+    pub(super) fn watch(&self, id: u16, watch: Watch) {
+        let mut watches = lock(&self.watches);
+        let mut store = lock(&self.store);
+        let route = watch.route;
+        let updates: Vec<Update> = match watch.table {
+            true => {
+                let table = store
+                    .value(route, REGISTRY)
+                    .map(|table| Update::table(&table));
+                let settings = store.value(route, SETTINGS);
+                table
+                    .into_iter()
+                    .chain(settings.map(|settings| Update::settings(&settings)))
+                    .collect()
+            }
+            false => Update::metadata(
+                &store
+                    .value(route, METADATA)
+                    .unwrap_or(MetadataState::Pending),
+            )
+            .into_iter()
+            .collect(),
+        };
+        store.followed.notify_one();
+        drop(store);
+        for update in &updates {
+            self.outbox.update(id, update);
         }
-        metadata.insert(id, route);
+        watches.insert(id, Fed { watch, named: None });
     }
 
-    /// Stops queuing metadata for watch `id`.
+    /// Stops following what watch `id` follows here.
     pub(super) fn unwatch(&self, id: u16) {
-        lock(&self.metadata).remove(&id);
+        if lock(&self.watches).remove(&id).is_some() {
+            lock(&self.store).followed.notify_one();
+        }
     }
 }
 
@@ -250,6 +310,16 @@ impl Mounts {
     pub(super) fn remove(&self, mount: &Arc<Mount>) {
         let mut list = lock(&self.list);
         list.mounts.retain(|held| !Arc::ptr_eq(held, mount));
+        lock(&mount.store).followed.notify_one();
+    }
+
+    /// Returns what the watches of every mount follow.
+    fn demand(&self) -> BTreeSet<Watch> {
+        let list = lock(&self.list);
+        let watches = list.mounts.iter().map(|mount| lock(&mount.watches));
+        watches
+            .flat_map(|watches| watches.values().map(|fed| fed.watch).collect::<Vec<_>>())
+            .collect()
     }
 
     /// Puts `packet` on the stream of each client whose mount it falls in,
@@ -267,18 +337,38 @@ impl Mounts {
         }
     }
 
-    /// Puts the update of `state`, the metadata of the device at `route`, on
-    /// the stream of each client whose watch follows it.
-    fn metadata(&self, route: DeviceRoute, state: &MetadataState) {
-        let Some(update) = Update::metadata(state) else {
-            return;
+    /// Queues `update` for each watch that follows `watch`.
+    fn update(&self, watch: Watch, update: &Update) {
+        let list = lock(&self.list);
+        for mount in &list.mounts {
+            let watches = lock(&mount.watches);
+            let following = watches.iter().filter(|(_, fed)| fed.watch == watch);
+            for (id, _) in following {
+                mount.outbox.update(*id, update);
+            }
+        }
+    }
+
+    /// Queues `change`, a setting the device at `route` announced, for each
+    /// watch that follows the device, after the table it was recorded under
+    /// unless that table is the one of the watch's setting before.
+    fn change(&self, route: DeviceRoute, change: &SettingChange) {
+        let table = change.rpc_registry();
+        let identity = table.map(|table| (table.hash, table.session));
+        let watch = Watch {
+            route,
+            table: false,
         };
         let list = lock(&self.list);
         for mount in &list.mounts {
-            let watches = lock(&mount.metadata);
-            let following = watches.iter().filter(|(_, followed)| **followed == route);
-            for (id, _) in following {
-                mount.outbox.update(*id, &update);
+            let mut watches = lock(&mount.watches);
+            let following = watches.iter_mut().filter(|(_, fed)| fed.watch == watch);
+            for (id, fed) in following {
+                if fed.named != Some(identity) {
+                    mount.outbox.update(*id, &Update::recorded(table));
+                    fed.named = Some(identity);
+                }
+                mount.outbox.update(*id, &Update::setting(change.clone()));
             }
         }
     }
@@ -303,60 +393,138 @@ struct Engine {
     store: Arc<Mutex<Store>>,
     /// The clients the engine feeds.
     mounts: Arc<Mounts>,
-    handle: Handle,
-    inlet: Inlet,
+    inlet: mpsc::UnboundedReceiver<Heard>,
+    /// Where the engine sends its calls, and the calls in flight there.
+    port: mpsc::Sender<Packet>,
+    calls: Calls<Asker>,
+    /// The calls of the table loads, which the engine sends for them.
+    table_calls: (
+        crate::chan::Sender<TableCall>,
+        crate::chan::Receiver<TableCall>,
+    ),
     parser: PacketParser,
     schedule: MetadataSchedule,
     /// When each device alive or connecting was last heard, or set
     /// connecting.
     heard: BTreeMap<DeviceRoute, Instant>,
-    /// What the store's receivers follow, as it last said.
+    /// What the store's receivers and the mounts' watches follow, as they
+    /// last said.
     demand: BTreeSet<Watch>,
-    /// The spawner of the workers.
-    tasks: Supervisor,
-    /// The worker of each device whose RPC table a receiver follows.
-    workers: BTreeMap<DeviceRoute, WorkerHold>,
+    /// The tracker of each device whose RPC table a watch follows.
+    trackers: BTreeMap<DeviceRoute, Tracker>,
 }
 
-/// The engine's hold on the worker of one device. The worker ends once the
-/// hold drops.
-struct WorkerHold {
-    /// The device's events, which the worker takes.
-    events: crate::chan::Sender<DeviceEvent>,
-    /// Since when no receiver has followed the device's table.
+/// Who asked one of the engine's calls, and takes its outcome.
+enum Asker {
+    Metadata(MetadataQuery),
+    /// A table load, which awaits the outcome.
+    Table(crate::chan::Sender<RawCallResult>),
+    /// The snapshot of the settings of the device at the route.
+    Snapshot(DeviceRoute, Ticket),
+}
+
+/// A call a table load asks the engine to send.
+struct TableCall {
+    route: DeviceRoute,
+    name: String,
+    args: Vec<u8>,
+    resolve: crate::chan::Sender<RawCallResult>,
+}
+
+/// The engine's hold on the RPC table and settings of one device, with the
+/// events that came while it held them back, which it takes in order after.
+struct Tracker {
+    /// Since when no watch has followed the device's table.
     unwatched: Option<Instant>,
-    /// The worker's task, aborted once the hold drops.
-    _task: AbortOnDropHandle<Option<()>>,
+    state: Tracking,
+    held: VecDeque<DeviceEvent>,
+}
+
+/// Where a [`Tracker`] is.
+enum Tracking {
+    /// The table loads, in a load that started in the epoch `started`.
+    Loading {
+        load: BoxFuture<'static, Result<RpcRegistry, RpcRegistryError>>,
+        started: u64,
+    },
+    /// The table is loaded and the settings kept, by a snapshot while one
+    /// is taken.
+    Loaded {
+        registry: Arc<RpcRegistry>,
+        cache: SettingsCache,
+        snapshot: Option<Box<Snapshot>>,
+    },
+    /// The table failed to load, and loads again once a new table is
+    /// announced, or once the device is heard after `until`.
+    Failed { until: Instant },
+}
+
+impl Tracker {
+    /// Whether it holds back the device's events, as its table loads or a
+    /// snapshot is taken.
+    fn holds(&self) -> bool {
+        match self.state {
+            Tracking::Loading { .. }
+            | Tracking::Loaded {
+                snapshot: Some(_), ..
+            } => true,
+            Tracking::Loaded { snapshot: None, .. } | Tracking::Failed { .. } => false,
+        }
+    }
+}
+
+impl Calls<Asker> {
+    /// Sends the call of `name` with `args` at `route` that `asker` asks on
+    /// `port`, and keeps it until its answer or [`DEFAULT_RPC_TIMEOUT`]
+    /// later. Returns `asker` and why if the call was not sent.
+    fn ask(
+        &mut self,
+        port: &mpsc::Sender<Packet>,
+        route: DeviceRoute,
+        name: &str,
+        args: &[u8],
+        asker: Asker,
+    ) -> Result<(), (Asker, CallError)> {
+        let Ok(request) = Packet::rpc_request(name, args, 0, route) else {
+            return Err((asker, CallError::RequestNotSubmitted));
+        };
+        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        self.send(&request, deadline, asker, |request| {
+            port.try_send(request).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => CallError::RequestNotSubmitted,
+                mpsc::error::TrySendError::Closed(_) => CallError::ResponseLost,
+            })
+        })
+    }
+
+    /// Drops each read of the snapshot of `route` in flight, so its answer
+    /// reaches no later snapshot.
+    fn forget_snapshot(&mut self, route: DeviceRoute) {
+        self.retain(|asker| !matches!(asker, Asker::Snapshot(of, _) if *of == route));
+    }
 }
 
 impl Engine {
-    /// Returns the engine of the link that `session` reaches, which keeps
-    /// `store` and feeds `mounts`, with its workers on `tasks`. It attaches
-    /// to the session at once.
-    fn new(
-        store: &Arc<Mutex<Store>>,
-        mounts: &Arc<Mounts>,
-        session: Session,
-        tasks: &Supervisor,
-    ) -> Engine {
-        // An inlet with room for every packet a `usize` can count has no limit.
-        let inlet = session.attach(usize::MAX);
+    /// Returns the engine of the link that `port` reaches, which keeps
+    /// `store` and feeds `mounts`.
+    fn new(store: &Arc<Mutex<Store>>, mounts: &Arc<Mounts>, port: Port) -> Engine {
         lock(store).list(DeviceRoute::root(), []);
         Engine {
             store: Arc::clone(store),
             mounts: Arc::clone(mounts),
-            schedule: MetadataSchedule::new(Handle::root(session.clone())),
-            handle: Handle::root(session),
-            inlet,
+            inlet: port.heard,
+            port: port.sent,
+            calls: Calls::new(),
+            table_calls: crate::chan::unbounded(),
             parser: PacketParser::new(false),
+            schedule: MetadataSchedule::default(),
             heard: BTreeMap::new(),
             demand: BTreeSet::new(),
-            tasks: tasks.clone(),
-            workers: BTreeMap::new(),
+            trackers: BTreeMap::new(),
         }
     }
 
-    /// Runs until the session over the link's port ends.
+    /// Runs until the worker lets the port go.
     async fn run(mut self) {
         let store = Arc::clone(&self.store);
         let followed = Arc::clone(&lock(&self.store).followed);
@@ -366,14 +534,21 @@ impl Engine {
                 biased;
                 () = followed.notified() => self.follow_demand(),
                 () = pruned(|cx| lock(&store).prune_gone(cx)) => self.follow_demand(),
-                Ok(reply) = self.schedule.replies().recv_async() => self.take_metadata_replies(reply),
-                received = self.inlet.recv_async() => {
-                    let Ok(first) = received else { return };
-                    if self.take_inlet(first).is_break() {
-                        return;
-                    }
+                Ok(call) = self.table_calls.1.recv_async() => {
+                    let TableCall { route, name, args, resolve } = call;
+                    self.ask(route, &name, &args, Asker::Table(resolve));
+                }
+                (route, loaded) = poll_fn(|cx| poll_loads(&mut self.trackers, cx)) => {
+                    self.loaded(route, loaded);
+                }
+                heard = self.inlet.recv() => {
+                    let Some(first) = heard else { return };
+                    self.take_inlet(first);
                 }
                 () = sleep_until_some(wake) => {
+                    for asker in self.calls.expire(Instant::now()) {
+                        self.complete(asker, Err(CallError::Timeout));
+                    }
                     self.lose_quiet();
                     self.stop_unwatched();
                 }
@@ -383,93 +558,364 @@ impl Engine {
     }
 
     /// Returns the earliest moment the engine has work that no packet
-    /// brings, which is a metadata retry of a route it asks, a device going
-    /// quiet, or the end of a worker's linger. A retry of a route the engine
-    /// does not ask is never due, so it sets no wake.
+    /// brings, which is the deadline of a call, a metadata retry of a route
+    /// it asks, a device going quiet, or the end of a tracker's linger. A
+    /// retry of a route the engine does not ask is never due, so it sets no
+    /// wake.
     fn next_wake(&self) -> Option<Instant> {
+        let deadline = self.calls.next_deadline();
         let retry = self.schedule.next_retry(asked(&self.heard, &self.demand));
         let quiet = self.heard.values().map(|at| *at + QUIET).min();
-        let unwatched = self.workers.values().filter_map(|hold| hold.unwatched);
+        let unwatched = self
+            .trackers
+            .values()
+            .filter_map(|tracker| tracker.unwatched);
         let linger = unwatched.min().map(|since| since + LINGER);
-        [retry, quiet, linger].into_iter().flatten().min()
+        [deadline, retry, quiet, linger].into_iter().flatten().min()
     }
 
-    /// Takes `first` and what else the inlet holds now, in order. Takes each
-    /// packet into the store, and then feeds it to the mounts. Breaks once
-    /// the session has ended.
-    fn take_inlet(&mut self, first: Queued<Received>) -> ControlFlow<()> {
-        let inlet = self.inlet.clone();
-        let held = inlet.try_iter().take(inlet.len());
-        for queued in std::iter::once(first).chain(held) {
-            match queued {
-                Queued::Item(Received::Packet(packet)) => {
-                    self.take(&packet);
-                    self.mounts.feed(&packet);
+    /// Takes `first` and what else the inlet holds now, in order.
+    fn take_inlet(&mut self, first: Heard) {
+        let held = self.inlet.len();
+        let held: Vec<Heard> = std::iter::from_fn(|| self.inlet.try_recv().ok())
+            .take(held)
+            .collect();
+        for heard in std::iter::once(first).chain(held) {
+            self.take_heard(heard);
+        }
+    }
+
+    /// Takes one thing the worker heard. Puts an answer to a client's
+    /// request on the client's urgent queue, hands an answer to one of the
+    /// engine's calls to who asked it, and takes any other packet into the
+    /// store and then feeds it to the mounts.
+    fn take_heard(&mut self, heard: Heard) {
+        let packet = match heard {
+            Heard::Answer(mount, answer) => return mount.urgent(&answer),
+            Heard::Packet(packet) => packet,
+        };
+        let Some((id, outcome)) = call_outcome(&packet) else {
+            self.take(&packet);
+            return self.mounts.feed(&packet);
+        };
+        match self.calls.answer(id) {
+            Some(asker) => self.complete(asker, outcome),
+            None => log::debug!("dropping a reply to {id}, which no call of the engine waits for"),
+        }
+    }
+
+    /// Sends the call of `name` with `args` at `route` that `asker` asks, or
+    /// hands it why the call was not sent.
+    fn ask(&mut self, route: DeviceRoute, name: &str, args: &[u8], asker: Asker) {
+        if let Err((asker, error)) = self.calls.ask(&self.port, route, name, args, asker) {
+            self.complete(asker, Err(error));
+        }
+    }
+
+    /// Hands `outcome`, the outcome of one of the engine's calls, to
+    /// `asker`, who asked it.
+    fn complete(&mut self, asker: Asker, outcome: RawCallResult) {
+        match asker {
+            Asker::Metadata(query) => {
+                let route = query.route;
+                match self.schedule.complete(&mut self.parser, query, outcome) {
+                    Completed::Applied => self.publish_metadata(route),
+                    Completed::Unsupported => self.set_metadata(route, MetadataState::Unsupported),
+                    Completed::BackedOff => {}
                 }
-                // The session over the engine's port has no socket to lose.
-                Queued::Item(Received::SocketLost) => {}
-                Queued::Gap(_) => unreachable!("the engine's inlet has no limit"),
-                Queued::Ended(_) => return ControlFlow::Break(()),
+            }
+            Asker::Table(resolve) => {
+                let _ = resolve.send(outcome);
+            }
+            Asker::Snapshot(route, ticket) => {
+                let Some(snapshot) = self.snapshot_of(route) else {
+                    return;
+                };
+                snapshot.answer(ticket, outcome);
+                self.take_snapshot(route);
             }
         }
-        ControlFlow::Continue(())
     }
 
-    /// Starts a worker for each table a receiver now follows of a device
-    /// heard, and notes since when no receiver follows the table of each
-    /// other worker.
+    /// Returns the snapshot taken of the settings of the device at `route`,
+    /// if one is.
+    fn snapshot_of(&mut self, route: DeviceRoute) -> Option<&mut Snapshot> {
+        match &mut self.trackers.get_mut(&route)?.state {
+            Tracking::Loaded { snapshot, .. } => snapshot.as_deref_mut(),
+            Tracking::Loading { .. } | Tracking::Failed { .. } => None,
+        }
+    }
+
+    /// Starts tracking each table a watch now follows of a device heard, and
+    /// notes since when no watch follows the table of each other tracker.
     fn follow_demand(&mut self) {
+        let watched = self.mounts.demand();
         let mut store = lock(&self.store);
-        self.demand = store.demand();
+        self.demand = store.demand().into_iter().chain(watched).collect();
         let now = Instant::now();
-        for (route, hold) in &mut self.workers {
+        for (route, tracker) in &mut self.trackers {
             match self.demand.contains(&Watch {
                 route: *route,
                 table: true,
             }) {
-                true => hold.unwatched = None,
-                false => hold.unwatched = hold.unwatched.or(Some(now)),
+                true => tracker.unwatched = None,
+                false => tracker.unwatched = tracker.unwatched.or(Some(now)),
             }
         }
         let wanted: Vec<_> = self
             .demand
             .iter()
             .filter(|watch| watch.table && store.routes().contains(&watch.route))
-            .filter(|watch| !self.workers.contains_key(&watch.route))
+            .filter(|watch| !self.trackers.contains_key(&watch.route))
             .map(|watch| watch.route)
             .collect();
         drop(store);
         for route in wanted {
-            let hold = start_worker(&self.tasks, self.handle.clone(), route, &self.store);
-            self.workers.insert(route, hold);
+            let state = self.loading(route);
+            let held = VecDeque::new();
+            self.trackers.insert(
+                route,
+                Tracker {
+                    unwatched: None,
+                    state,
+                    held,
+                },
+            );
         }
     }
 
-    /// Stops each worker whose table no receiver has followed for
-    /// [`LINGER`], and drops the table and settings it kept, which no one
-    /// keeps current after.
+    /// Stops each tracker whose table no watch has followed for [`LINGER`],
+    /// and drops the table and settings it kept, which no one keeps current
+    /// after.
     fn stop_unwatched(&mut self) {
         let now = Instant::now();
-        // The store stays locked until each stopped worker is let go, and a
-        // worker sets nothing in it once it is.
+        let lingered =
+            |tracker: &Tracker| tracker.unwatched.is_some_and(|since| since + LINGER <= now);
+        let (stopped, kept): (BTreeMap<_, _>, _) = std::mem::take(&mut self.trackers)
+            .into_iter()
+            .partition(|(_, tracker)| lingered(tracker));
+        self.trackers = kept;
         let mut store = lock(&self.store);
-        self.workers.retain(|route, hold| {
-            let lingers = hold.unwatched.is_none_or(|since| since + LINGER > now);
-            if !lingers {
-                store.clear(Watch {
-                    route: *route,
-                    table: true,
-                });
-            }
-            lingers
-        });
+        for route in stopped.into_keys() {
+            self.calls.forget_snapshot(route);
+            store.clear(Watch { route, table: true });
+        }
     }
 
-    /// Hands a fact about the device at `route` to its worker, if it has one.
-    fn tell(&self, route: DeviceRoute, event: DeviceEvent) {
-        if let Some(hold) = self.workers.get(&route) {
-            let _ = hold.events.send(event);
+    /// Returns the tracking of a new load of the table of the device at
+    /// `route`, whose calls the engine sends.
+    fn loading(&self, route: DeviceRoute) -> Tracking {
+        let started = lock(&self.store).epoch(route);
+        let calls = self.table_calls.0.clone();
+        let load = RpcRegistry::load_with(move |name, args| {
+            let (resolve, reply) = crate::chan::bounded(1);
+            let (name, args) = (name.to_string(), args.to_vec());
+            let _ = calls.send(TableCall {
+                route,
+                name,
+                args,
+                resolve,
+            });
+            PendingReply { reply }
+        });
+        Tracking::Loading {
+            load: Box::pin(load),
+            started,
         }
+    }
+
+    /// Loads the table of the device at `route` again, as its tracker's is
+    /// out of date. A snapshot under way is dropped.
+    fn load(&mut self, route: DeviceRoute) {
+        self.calls.forget_snapshot(route);
+        let state = self.loading(route);
+        if let Some(tracker) = self.trackers.get_mut(&route) {
+            tracker.state = state;
+        }
+    }
+
+    /// Takes the table that the load of the device at `route` read, or why
+    /// it failed. Sets it in the store and queues it for each watch that
+    /// follows it. A load that started before the device last reconnected
+    /// puts no table in force, and the table loads again. A table in force
+    /// starts a snapshot of the settings, and one that failed waits to load
+    /// again.
+    fn loaded(&mut self, route: DeviceRoute, loaded: Result<RpcRegistry, RpcRegistryError>) {
+        let Some(Tracker {
+            state: Tracking::Loading { started, .. },
+            ..
+        }) = self.trackers.get(&route)
+        else {
+            return;
+        };
+        let registry = loaded.map(Arc::new);
+        let mut store = lock(&self.store);
+        store.set_loaded(route, registry.clone(), *started);
+        let restarted = store.restarted(route);
+        if restarted {
+            store.reconnect(route);
+        }
+        drop(store);
+        self.mounts
+            .update(Watch { route, table: true }, &Update::table(&registry));
+        if restarted {
+            return self.load(route);
+        }
+        let Some(tracker) = self.trackers.get_mut(&route) else {
+            return;
+        };
+        match registry {
+            Ok(registry) => {
+                let (cache, snapshot) = (SettingsCache::new(&registry), None);
+                tracker.state = Tracking::Loaded {
+                    registry,
+                    cache,
+                    snapshot,
+                };
+                self.start_snapshot(route);
+            }
+            Err(error) => {
+                log::warn!("could not load the RPC table of {route}: {error}");
+                let until = Instant::now() + RELOAD_DELAY;
+                tracker.state = Tracking::Failed { until };
+                self.release(route);
+            }
+        }
+    }
+
+    /// Hands a fact about the device at `route` to its tracker, if it has
+    /// one. A tracker that holds back events takes it later.
+    fn tell(&mut self, route: DeviceRoute, event: DeviceEvent) {
+        let Some(tracker) = self.trackers.get_mut(&route) else {
+            return;
+        };
+        let (registry, cache) = match &mut tracker.state {
+            Tracking::Loading { .. }
+            | Tracking::Loaded {
+                snapshot: Some(_), ..
+            } => {
+                return tracker.held.push_back(event);
+            }
+            Tracking::Failed { until } => {
+                let due = matches!(event, DeviceEvent::NewHash(_)) || *until <= Instant::now();
+                return if due {
+                    self.load(route)
+                };
+            }
+            Tracking::Loaded {
+                registry,
+                cache,
+                snapshot: None,
+            } => (registry, cache),
+        };
+        let stale = match &event {
+            DeviceEvent::NewHash(None) => true,
+            DeviceEvent::NewHash(Some(hash)) => Some(*hash) != registry.hash,
+            DeviceEvent::Heartbeat { .. } | DeviceEvent::Setting { .. } => false,
+        };
+        if stale {
+            return self.load(route);
+        }
+        let before = cache.version();
+        match cache.observe(&event) {
+            CacheAction::Keep if cache.version() == before => {}
+            CacheAction::Keep => self.publish(route),
+            CacheAction::Snapshot => self.start_snapshot(route),
+        }
+    }
+
+    /// Takes the events held back for the device at `route`, in order, until
+    /// its tracker holds them back again.
+    fn release(&mut self, route: DeviceRoute) {
+        while let Some(event) = (self.trackers.get_mut(&route))
+            .filter(|tracker| !tracker.holds())
+            .and_then(|tracker| tracker.held.pop_front())
+        {
+            self.tell(route, event);
+        }
+    }
+
+    /// Starts a snapshot of the settings of the device at `route`, or
+    /// publishes them at once for a device whose cache holds nothing.
+    fn start_snapshot(&mut self, route: DeviceRoute) {
+        let Some(Tracker {
+            state: Tracking::Loaded {
+                cache, snapshot, ..
+            },
+            ..
+        }) = self.trackers.get_mut(&route)
+        else {
+            return;
+        };
+        *snapshot = cache.snapshot().map(Box::new);
+        match snapshot {
+            Some(_) => self.take_snapshot(route),
+            None => {
+                self.publish(route);
+                self.release(route);
+            }
+        }
+    }
+
+    /// Sends each read the snapshot of the device at `route` asks for, until
+    /// it waits or ends. Once it ends, settles the cache with what it read,
+    /// or logs why it failed and leaves the cache to ask for another at the
+    /// next heartbeat, then publishes the settings and takes the events held
+    /// back meanwhile.
+    fn take_snapshot(&mut self, route: DeviceRoute) {
+        let Some(Tracker {
+            state:
+                Tracking::Loaded {
+                    cache,
+                    snapshot: taking @ Some(_),
+                    ..
+                },
+            ..
+        }) = self.trackers.get_mut(&route)
+        else {
+            return;
+        };
+        let taken = loop {
+            let snapshot = taking.as_mut().expect("the snapshot is taken");
+            match snapshot.poll() {
+                Step::Read(ticket, name) => {
+                    let asker = Asker::Snapshot(route, ticket);
+                    if let Err((_, error)) = self.calls.ask(&self.port, route, &name, &[], asker) {
+                        snapshot.answer(ticket, Err(error));
+                    }
+                }
+                Step::Wait => return,
+                Step::Done(taken) => break taken,
+            }
+        };
+        *taking = None;
+        match taken {
+            Ok(settled) => cache.settle(settled),
+            Err(error) => log::warn!("could not read the settings of {route}: {error}"),
+        }
+        self.calls.forget_snapshot(route);
+        self.publish(route);
+        self.release(route);
+    }
+
+    /// Puts the settings the tracker of the device at `route` holds in the
+    /// store, and queues them for each watch that follows its table, in
+    /// place of settings queued for the watch that it has not taken.
+    fn publish(&mut self, route: DeviceRoute) {
+        let Some(Tracker {
+            state: Tracking::Loaded {
+                registry, cache, ..
+            },
+            ..
+        }) = self.trackers.get(&route)
+        else {
+            return;
+        };
+        let values = cache.values().clone();
+        let settings = Arc::new(Settings::new(Arc::clone(registry), cache.version(), values));
+        lock(&self.store).set_settings(route, Arc::clone(&settings));
+        self.mounts
+            .update(Watch { route, table: true }, &Update::settings(&settings));
     }
 
     /// Takes one packet the link delivered into the store.
@@ -485,6 +931,7 @@ impl Engine {
         if new {
             store.list(DeviceRoute::root(), [route]);
         }
+        let epoch = store.epoch(route);
         let held = match store.value(route, PRESENCE) {
             Some(Presence::Alive { session }) => Some(session),
             Some(Presence::Lost { .. }) => {
@@ -504,9 +951,13 @@ impl Engine {
         if restarted || store.restarted(route) {
             self.reconnect(&mut store, route);
         }
+        let reconnected = store.epoch(route) != epoch;
         drop(store);
         if new {
             self.follow_demand();
+        }
+        if reconnected {
+            self.tell(route, DeviceEvent::NewHash(None));
         }
         match packet.payload() {
             packet::Payload::Heartbeat(beat) => self.tell(
@@ -532,6 +983,7 @@ impl Engine {
                         Some(MetadataState::Pending) | None => false,
                     };
                     drop(store);
+                    self.mounts.change(route, &change);
                     let ends = setting.ends || alone;
                     self.tell(route, DeviceEvent::Setting { change, ends });
                 }
@@ -563,7 +1015,6 @@ impl Engine {
         }
         // A device a receiver follows that was not heard yet goes with its
         // link too.
-        let mut forgotten = Vec::new();
         let shared = Arc::clone(&self.store);
         let mut store = lock(&shared);
         let followed = self.demand.iter().map(|watch| &watch.route);
@@ -574,21 +1025,23 @@ impl Engine {
             .filter(|route| route.starts_with(&subtree))
             .copied()
             .collect();
-        for route in served {
+        for &route in &served {
             match cause {
                 Some(_) => store.lose(route, since, cause),
                 None => store.set(route, PRESENCE, Presence::Connecting),
-            }
-            if forget {
-                forgotten.push(route);
             }
             if cause.is_none() {
                 self.reconnect(&mut store, route);
             }
         }
         drop(store);
-        for route in forgotten {
-            self.set_metadata(route, MetadataState::Pending);
+        for &route in &served {
+            if forget {
+                self.set_metadata(route, MetadataState::Pending);
+            }
+            if cause.is_none() {
+                self.tell(route, DeviceEvent::NewHash(None));
+            }
         }
     }
 
@@ -596,12 +1049,11 @@ impl Engine {
     /// it was heard again after it was lost or it restarted. A reconnected
     /// device may run
     /// another table, so `store` holds its table out of force until the
-    /// worker loads it again, and the engine loses the device unless it
+    /// tracker loads it again, and the engine loses the device unless it
     /// speaks within [`QUIET`].
     fn reconnect(&mut self, store: &mut Store, route: DeviceRoute) {
         self.heard.insert(route, Instant::now());
         store.reconnect(route);
-        self.tell(route, DeviceEvent::NewHash(None));
     }
 
     /// Loses each device silent for [`QUIET`], with that as the cause in its
@@ -641,22 +1093,14 @@ impl Engine {
     /// packet the engine takes after.
     fn set_metadata(&mut self, route: DeviceRoute, state: MetadataState) {
         lock(&self.store).set(route, METADATA, state.clone());
-        self.mounts.metadata(route, &state);
-    }
-
-    /// Takes `first` and every other finished `dev.metadata` call.
-    fn take_metadata_replies(&mut self, first: (MetadataQuery, RawCallResult)) {
-        let mut reply = Some(first);
-        while let Some((query, result)) = reply
-            .take()
-            .or_else(|| self.schedule.replies().try_recv().ok())
-        {
-            let route = query.route;
-            match self.schedule.complete(&mut self.parser, query, result) {
-                Completed::Applied => self.publish_metadata(route),
-                Completed::Unsupported => self.set_metadata(route, MetadataState::Unsupported),
-                Completed::BackedOff => {}
-            }
+        if let Some(update) = Update::metadata(&state) {
+            self.mounts.update(
+                Watch {
+                    route,
+                    table: false,
+                },
+                &update,
+            );
         }
     }
 
@@ -666,18 +1110,21 @@ impl Engine {
         let asked = asked(&self.heard, &self.demand);
         let due = self.schedule.due(asked, Instant::now());
         for route in due {
-            self.schedule.submit(&mut self.parser, route);
+            for query in self.schedule.queries(&mut self.parser, route) {
+                let args = query.args();
+                self.ask(route, METADATA_RPC_METHOD, &args, Asker::Metadata(query));
+            }
         }
     }
 }
 
 /// Returns each route the engine asks for metadata, given when each device
-/// was `heard` and the `demand` of the store's receivers. That is each
-/// device heard that a receiver follows, whose settings wait on its device
-/// record to tell where a commit ends. [`Engine::discover`]
-/// asks these routes and [`Engine::next_wake`] wakes for their retries
-/// alone. A route that is not asked, as its device was lost or no receiver
-/// follows it, keeps its backoff, and sets no wake until it is asked again.
+/// was `heard` and the `demand` of the store's receivers and the mounts'
+/// watches. That is each device heard that one of them follows, whose
+/// settings wait on its device record to tell where a commit ends.
+/// [`Engine::discover`] asks these routes and [`Engine::next_wake`] wakes
+/// for their retries alone. A route that is not asked, as its device was
+/// lost or nothing follows it, keeps its backoff, and sets no wake until it is asked again.
 fn asked<'a>(
     heard: &'a BTreeMap<DeviceRoute, Instant>,
     demand: &'a BTreeSet<Watch>,
@@ -686,148 +1133,22 @@ fn asked<'a>(
     heard.keys().copied().filter(followed)
 }
 
-/// Starts the worker that loads the RPC table of the device at `route`
-/// through `handle` and keeps its settings in `store`, as a task on `tasks`.
-/// Returns the hold on it, which hands it the device's events.
-fn start_worker(
-    tasks: &Supervisor,
-    handle: Handle,
-    route: DeviceRoute,
-    store: &Arc<Mutex<Store>>,
-) -> WorkerHold {
-    let (events, received) = crate::chan::unbounded();
-    let worker = Worker {
-        handle,
-        route,
-        events: received,
-        store: Arc::clone(store),
-    };
-    let task = tasks.spawn(format_args!("proxy settings {route}"), worker.run());
-    WorkerHold {
-        events,
-        unwatched: None,
-        _task: AbortOnDropHandle::new(task),
-    }
-}
-
-/// The worker of one device. Once the engine lets it go it sets nothing in
-/// the store, which it checks under the store's lock, since a step of its
-/// task can still be running on another thread then.
-struct Worker {
-    handle: Handle,
-    route: DeviceRoute,
-    events: crate::chan::Receiver<DeviceEvent>,
-    store: Arc<Mutex<Store>>,
-}
-
-impl Worker {
-    /// Loads the table and tracks the device until a new table or a new
-    /// session calls for loading it again, until the engine lets go.
-    async fn run(self) {
-        while !self.events.is_disconnected() {
-            // A load that started before the device last reconnected may have
-            // read the device as it was before, so it puts no table in force.
-            let started = lock(&self.store).epoch(self.route);
-            let loaded = RpcRegistry::load_with(|name, arg| self.submit(name, arg)).await;
-            let registry = loaded.map(Arc::new);
-            {
-                let mut store = lock(&self.store);
-                if self.events.is_disconnected() {
-                    return;
-                }
-                store.set_loaded(self.route, registry.clone(), started);
-                if store.restarted(self.route) {
-                    store.reconnect(self.route);
-                    continue;
-                }
-            }
-            let tracked = match registry {
-                Ok(registry) => self.track(&registry).await,
-                Err(error) => {
-                    log::warn!("could not load the RPC table of {}: {error}", self.route);
-                    self.await_new_table().await
-                }
-            };
-            if !tracked {
-                return;
-            }
-        }
-    }
-
-    /// Keeps the settings of `registry` until it is out of date. Returns
-    /// `false` once the engine lets go.
-    async fn track(&self, registry: &Arc<RpcRegistry>) -> bool {
-        let mut cache = SettingsCache::new(registry);
-        self.snapshot(registry, &mut cache).await;
-        loop {
-            let Ok(event) = self.events.recv_async().await else {
-                return false;
-            };
-            match &event {
-                DeviceEvent::NewHash(None) => return true,
-                DeviceEvent::NewHash(Some(hash)) if Some(*hash) != registry.hash => return true,
-                _ => {}
-            }
-            let before = cache.version();
-            match cache.observe(&event) {
-                CacheAction::Keep if cache.version() == before => {}
-                CacheAction::Keep => self.publish(registry, &cache),
-                CacheAction::Snapshot => self.snapshot(registry, &mut cache).await,
-            }
-        }
-    }
-
-    /// Fills `cache` with a snapshot and publishes the settings it holds
-    /// then. A failed snapshot is logged, and the cache asks for another at
-    /// the next heartbeat.
-    async fn snapshot(&self, registry: &Arc<RpcRegistry>, cache: &mut SettingsCache) {
-        if self.events.is_disconnected() {
-            return;
-        }
-        let taken = cache
-            .snapshot_with(|name, arg| self.submit(name, arg))
-            .await;
-        if let Err(error) = taken {
-            log::warn!("could not read the settings of {}: {error}", self.route);
-        }
-        self.publish(registry, cache);
-    }
-
-    /// Puts the settings `cache` holds, read with `registry`, in the store,
-    /// unless the engine has let go.
-    fn publish(&self, registry: &Arc<RpcRegistry>, cache: &SettingsCache) {
-        let settings = Settings::new(
-            Arc::clone(registry),
-            cache.version(),
-            cache.values().clone(),
-        );
-        let mut store = lock(&self.store);
-        if !self.events.is_disconnected() {
-            store.set_settings(self.route, Arc::new(settings));
-        }
-    }
-
-    /// Waits for the device to announce a new table, or for the delay
-    /// before loading again and then for the device to be heard, so a
-    /// device that is not there is not asked again. Returns `false` once the
-    /// engine lets go.
-    async fn await_new_table(&self) -> bool {
-        let deadline = Instant::now() + RELOAD_DELAY;
-        loop {
-            match timeout_at(deadline, self.events.recv_async()).await {
-                Ok(Ok(DeviceEvent::NewHash(_))) => return true,
-                Ok(Ok(_)) => {}
-                Ok(Err(crate::chan::RecvError::Disconnected)) => return false,
-                Err(_elapsed) => return self.events.recv_async().await.is_ok(),
-            }
-        }
-    }
-
-    fn submit(&self, name: &str, arg: &[u8]) -> PendingReply {
-        PendingReply {
-            reply: self.handle.submit(self.route, name, arg),
-        }
-    }
+/// Polls the table load of each tracker that loads, and returns the route
+/// and outcome of one that finished.
+fn poll_loads(
+    trackers: &mut BTreeMap<DeviceRoute, Tracker>,
+    cx: &mut Context<'_>,
+) -> Poll<(DeviceRoute, Result<RpcRegistry, RpcRegistryError>)> {
+    let finished = trackers
+        .iter_mut()
+        .find_map(|(route, tracker)| match &mut tracker.state {
+            Tracking::Loading { load, .. } => match load.as_mut().poll(cx) {
+                Poll::Ready(loaded) => Some((*route, loaded)),
+                Poll::Pending => None,
+            },
+            Tracking::Loaded { .. } | Tracking::Failed { .. } => None,
+        });
+    finished.map_or(Poll::Pending, Poll::Ready)
 }
 
 #[cfg(test)]

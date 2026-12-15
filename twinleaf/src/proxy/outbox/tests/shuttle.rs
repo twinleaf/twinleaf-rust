@@ -6,7 +6,7 @@
 //! `crate::seam::shuttle` says.
 
 use super::super::{Taken, TAKE_LIMIT};
-use super::{drain, Classes, Client, Item, Kind, Model, Queue, CLASSES};
+use super::{drain, Classes, Client, Item, Kind, Model, Of, Queue, CLASSES};
 use crate::proto::DeviceRoute;
 use crate::seam::shuttle::{check, replaying};
 use crate::tio::packet::Packet;
@@ -113,16 +113,12 @@ fn race<const PLACES: usize>(
     }
 }
 
-/// Races an update of `count` parts, metadata if `metadata`, with two takes,
+/// Races an update of `count` parts of the kind `of` names with two takes,
 /// once `fill` queued what the outbox holds first. `fill` is given the
 /// model's items for the parts.
-fn update_race(
-    metadata: bool,
-    count: usize,
-    fill: fn(&mut Client, &[Item]),
-) -> Result<usize, String> {
+fn update_race(of: Of, count: usize, fill: fn(&mut Client, &[Item])) -> Result<usize, String> {
     let mut client = Client::default();
-    let (update, items, queue) = client.prepare(ID, metadata, count);
+    let (update, items, queue) = client.prepare(ID, of, count);
     fill(&mut client, &items);
     let racer = thread::spawn({
         let outbox = Arc::clone(&client.outbox);
@@ -164,7 +160,7 @@ fn room_for_one_part(client: &mut Client, parts: &[Item]) {
 /// behind what the urgent queue held, at one of the takes or at the drain.
 #[test]
 fn an_urgent_update_racing_the_takes_goes_whole_before_between_or_after_them() {
-    race::<3>("urgent update", || update_race(false, 3, a_little));
+    race::<3>("urgent update", || update_race(Of::Other, 3, a_little));
 }
 
 /// A metadata update queued while the writer takes twice reaches it whole,
@@ -173,7 +169,7 @@ fn an_urgent_update_racing_the_takes_goes_whole_before_between_or_after_them() {
 #[test]
 fn a_metadata_update_racing_the_takes_goes_whole_before_between_or_after_them() {
     race::<3>("metadata update", || {
-        update_race(true, 3, room_for_one_part)
+        update_race(Of::Metadata, 3, room_for_one_part)
     });
 }
 

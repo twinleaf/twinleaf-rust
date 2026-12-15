@@ -12,24 +12,27 @@
 //! Three parties fill an outbox. The engine of each link the client mounts
 //! puts the link's packets on the stream in device order, and each metadata
 //! update the client's watches follow at the point in that order where the
-//! metadata changed. The worker of each such link puts the answers to the
-//! client's requests on the urgent queue, and the link's list of mounts puts
-//! the status that the link has lost its device there for a mount added
-//! meanwhile. The client's task puts the answers to its control requests and
-//! every other update of its watches on the urgent queue, and the status
-//! that the proxy stopped behind both queues.
+//! metadata changed. It puts the answers to the client's requests, the
+//! RPC tables, settings and announced settings the client's watches follow,
+//! and the tables those settings were recorded under, on the urgent queue in
+//! device order too, and the link's list of mounts puts the status that the
+//! link has lost its device there for a mount added meanwhile. The client's
+//! task puts the answers to its control requests and every other update of
+//! its watches on the urgent queue, and the status that the proxy stopped
+//! behind both queues.
 //!
 //! The stream keeps the order it was queued in, so a metadata update
 //! reaches the client ahead of every sample the device sent after the
 //! metadata changed, and the client decodes each sample with the metadata
 //! it was sent under. Nothing that says how to decode samples goes on the
 //! urgent queue. What goes there may overtake the stream, and keeps its own
-//! order. It is an answer, which the client matches by its id, the latest
-//! value of a device's presence, RPC table, settings or routes, which the
-//! client keeps in its store whatever it overtook, a setting the device
-//! announced, or the RPC table the settings after it were recorded under.
-//! The client's store takes the settings and those tables in the order the
-//! urgent queue keeps.
+//! order. So a client hears the settings of each commit ahead of each
+//! answer the engine queued after them. What goes there is an answer, which
+//! the client matches by its id, the latest value of a device's presence,
+//! RPC table, settings or routes, which the client keeps in its store
+//! whatever it overtook, a setting the device announced, or the RPC table
+//! the settings after it were recorded under. The client's store takes the
+//! settings and those tables in the order the urgent queue keeps.
 //!
 //! The outbox takes a watch's update whole, and splits it into the packets
 //! the client joins by the id of its watch, all on one queue in one step, so
@@ -37,7 +40,11 @@
 //! stream and any other update on the urgent queue. A take never ends inside
 //! an update. The metadata updates of a watch keep their order, as do its
 //! other updates, and an update of one kind may overtake one of the other,
-//! as each sets its own field of the client's store.
+//! as each sets its own field of the client's store. A settings update takes
+//! the place of the watch's settings update the writer has not taken, unless
+//! another update of the watch was queued after that one, so a client that
+//! falls behind holds one settings update of each watch, the latest, and
+//! hears it no later than the one it replaces.
 //!
 //! Only samples are ever dropped. Once the samples on the stream take more
 //! than [`SAMPLE_BUDGET`] bytes, the oldest sample goes. The writer learns
@@ -72,6 +79,7 @@ use crate::proto::DeviceRoute;
 use crate::session::{decode, parts, Part, Update};
 use crate::tio::packet::{LinkStatus, Packet, Payload, ProxyRx};
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::sync::Mutex;
 
 /// Why a client's connection ended. The task serving the client logs it
@@ -161,6 +169,9 @@ struct Queues {
     /// Why the client must be let go.
     end: Option<ClientError>,
     stop: Stop,
+    /// Where on the urgent queue the settings update of each watch is that
+    /// a newer one of the watch replaces.
+    settings: BTreeMap<u16, Range<usize>>,
 }
 
 /// Where an outbox is in the proxy's stop.
@@ -175,14 +186,26 @@ enum Stop {
     Sent,
 }
 
-/// The queue a packet goes on.
+/// The queue a packet goes on, with the watch whose update it is, or in
+/// place of the settings update of the watch.
 #[derive(Clone, Copy)]
 enum Queue {
-    Urgent,
+    Urgent(Option<u16>),
     Stream,
+    InPlace(u16),
 }
 
 impl Queues {
+    /// Adds `packet` to the byte counts, as it is queued.
+    fn count(&mut self, packet: &Packet) {
+        let size = packet.as_bytes().len();
+        if packet.is_data() {
+            self.sample_bytes += size;
+        } else {
+            self.other_bytes += size;
+        }
+    }
+
     /// Takes `packet` out of the byte counts, as it leaves the outbox.
     fn uncount(&mut self, packet: &Packet) {
         let size = packet.as_bytes().len();
@@ -191,6 +214,27 @@ impl Queues {
         } else {
             self.other_bytes -= size;
         }
+    }
+
+    /// Queues `packets`, a settings update of watch `id`, on the urgent
+    /// queue, in place of the watch's settings update queued there with
+    /// nothing of the watch after it.
+    fn put_settings(&mut self, id: u16, packets: Vec<Packet>) {
+        let (at, gone) = match self.settings.remove(&id) {
+            Some(held) => (held.start, held.len()),
+            None => (self.urgent.len(), 0),
+        };
+        let mut after = self.urgent.split_off(at);
+        for packet in after.drain(..gone) {
+            self.uncount(&packet);
+        }
+        let added = packets.len();
+        self.urgent.extend(packets);
+        self.urgent.extend(after);
+        for range in self.settings.values_mut().filter(|range| range.start > at) {
+            *range = range.start - gone + added..range.end - gone + added;
+        }
+        self.settings.insert(id, at..at + added);
     }
 
     /// Drops the oldest sample on the stream, and counts it.
@@ -228,17 +272,24 @@ impl Outbox {
     /// the stream.
     pub(super) fn urgent(&self, packet: Packet) {
         debug_assert!(!packet.is_data(), "a sample is never urgent");
-        self.queue([packet], Queue::Urgent);
+        self.queue([packet], Queue::Urgent(None));
     }
 
     /// Queues `update` of watch `id` whole, as the packets the client joins
     /// it from, in one step. A metadata update says how to decode the samples
-    /// after it, so it goes on the stream, and any other update goes on the
-    /// urgent queue.
+    /// after it, so it goes on the stream, a settings update goes on the
+    /// urgent queue in place of the watch's settings update there, and any
+    /// other update goes on the urgent queue behind it.
     pub(super) fn update(&self, id: u16, update: &Update) {
         let queue = match update {
             Update::Metadata(_) => Queue::Stream,
-            _ => Queue::Urgent,
+            Update::Settings(..) => Queue::InPlace(id),
+            Update::Presence(..)
+            | Update::Table(..)
+            | Update::Setting(..)
+            | Update::Routes(_)
+            | Update::Lagged(_)
+            | Update::Recorded(..) => Queue::Urgent(Some(id)),
         };
         self.queue(parts(id, update), queue);
     }
@@ -250,17 +301,19 @@ impl Outbox {
         if queues.other_bytes > HARD_LIMIT || queues.stop != Stop::Running {
             return;
         }
-        for packet in packets {
-            let size = packet.as_bytes().len();
-            if packet.is_data() {
-                queues.sample_bytes += size;
-            } else {
-                queues.other_bytes += size;
+        let packets: Vec<Packet> = packets.into_iter().collect();
+        for packet in &packets {
+            queues.count(packet);
+        }
+        match queue {
+            Queue::Urgent(watch) => {
+                if let Some(id) = watch {
+                    queues.settings.remove(&id);
+                }
+                queues.urgent.extend(packets);
             }
-            match queue {
-                Queue::Urgent => queues.urgent.push_back(packet),
-                Queue::Stream => queues.stream.push_back(packet),
-            }
+            Queue::Stream => queues.stream.extend(packets),
+            Queue::InPlace(id) => queues.put_settings(id, packets),
         }
         while queues.sample_bytes > SAMPLE_BUDGET {
             queues.drop_oldest_sample();
@@ -302,6 +355,7 @@ impl Outbox {
     pub(super) fn take(&self) -> Taken {
         let mut queues = lock(&self.queues);
         let mut packets = std::mem::take(&mut queues.urgent);
+        queues.settings.clear();
         for packet in &packets {
             queues.uncount(packet);
         }
@@ -334,7 +388,8 @@ impl Outbox {
     }
 
     /// Checks what the outbox holds. Its byte counts match what it holds,
-    /// and the parts of each update follow each other on their queue.
+    /// the parts of each update follow each other on their queue, and each
+    /// settings update to be replaced is a whole update of its watch.
     /// Returns how many packets other than samples it holds, which a test
     /// counts against what it queued, as none is ever dropped. Tests call it
     /// after each step.
@@ -369,6 +424,15 @@ impl Outbox {
                 }
             }
             assert_eq!(due, None, "an update ends without its last part");
+        }
+        for (id, range) in &queues.settings {
+            let held = queues.urgent.range(range.clone()).map(part_of);
+            let held: Vec<_> = held
+                .map(|part| part.map(|(id, part)| (id, part.index, part.count)))
+                .collect();
+            let count = u16::try_from(range.len()).expect("an update's parts fit their count");
+            let whole: Vec<_> = (0..count).map(|index| Some((*id, index, count))).collect();
+            assert_eq!(held, whole, "a settings update to replace is not whole");
         }
         others
     }

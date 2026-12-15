@@ -351,3 +351,36 @@ fn a_late_subscriber_decodes_each_sample_with_the_record_in_force_for_it() {
         );
     }
 }
+
+/// A call the device answered after it announced a setting returns once the
+/// store holds the setting, so a receiver of the device's setting changes
+/// made before the call holds the change once the call returns.
+#[test]
+fn a_call_answered_after_a_setting_returns_once_the_store_holds_it() {
+    check(|| {
+        let (stream, session, proxy, tasks) = stream();
+        let root = DeviceRoute::root();
+        let changes = stream.state(root, CHANGES);
+        let watch = watch_id(&proxy);
+        let reply = Handle::root(session.clone()).submit(root, "test.gain", &[1]);
+        let call = loop {
+            let packet = proxy.sent.recv().expect("the session sends the call");
+            if let Payload::RpcRequest(request) = packet.payload() {
+                break request.id.value();
+            }
+        };
+        let setting = Update::Setting("test.gain".to_string(), Some(1), vec![1].into());
+        for part in parts(watch, &setting) {
+            proxy.send(part);
+        }
+        proxy.send(Packet::rpc_reply(call, &[1], root).expect("a reply"));
+
+        let value = reply.recv().expect("the call returns");
+        assert_eq!(value.expect("the device answers"), vec![1]);
+        assert!(
+            matches!(changes.try_recv(), Ok(Some(change)) if change.seq == Some(1)),
+            "the call returned before the store held the setting"
+        );
+        finish(tasks, (changes, stream, session, proxy));
+    });
+}

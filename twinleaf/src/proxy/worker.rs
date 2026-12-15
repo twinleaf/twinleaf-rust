@@ -30,8 +30,9 @@
 //!
 //! The worker negotiates the serial rate and hands what arrives to the link's
 //! engine, the one port that hears every packet. Each other port takes what
-//! one client's mount sends, and the answers to that client's requests go
-//! straight to its mount, which queues them on the client's urgent queue.
+//! one client's mount sends, and the answers to that client's requests go to
+//! the engine with the mount, in order with every packet of the device, and
+//! the engine queues them on the client's urgent queue.
 //! The worker renumbers the RPCs the ports make and gives each reply back its
 //! original id. A request the device does not
 //! answer in time, or that a lost or restarted device leaves, is answered
@@ -44,7 +45,7 @@
 //! logs the device's own log packets under `device::<route>` at their own
 //! level, and the traffic [`DumpFlags`] asks for.
 
-use super::engine::Mount;
+use super::engine::{self, Heard, Mount};
 use super::DumpFlags;
 use crate::chan::StreamMap;
 use crate::proto::heartbeat::{self, Heartbeat};
@@ -53,7 +54,7 @@ use crate::proto::rpc::RpcError;
 use crate::proto::{DeviceRoute, PacketType};
 use crate::rt::{finish, sleep_until_some, BoxFuture, Supervisor};
 use crate::session::{
-    decode, free_id, older_build, Introduction, Layout, Request, Session, AUTO, CLIENT_KEEPALIVE,
+    decode, free_id, older_build, Introduction, Layout, Request, AUTO, CLIENT_KEEPALIVE,
     HELLO_TIMEOUT, MAX_RPC_TIMEOUT,
 };
 use crate::tio::packet::{self, Packet};
@@ -74,7 +75,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamNotifyClose;
 
 /// How long a new link may take to deliver its first packet.
@@ -112,14 +113,14 @@ pub(super) struct OpenPort {
     pub(super) from_client: mpsc::Receiver<Packet>,
 }
 
-/// The port of the link's engine. It hears every packet of the device, and
-/// the answers to the engine's own requests.
+/// The port of the link's engine. It hears every packet of the device, the
+/// answers to the engine's own requests, and those to each client's.
 const ENGINE: u64 = 0;
 
 /// The two ends of the engine's port that the worker holds.
 struct EnginePort {
-    /// Hears every packet of the device, without limit.
-    to_engine: mpsc::UnboundedSender<Packet>,
+    /// Hears every packet of the device, and every answer, without limit.
+    to_engine: mpsc::UnboundedSender<Heard>,
     /// What the engine sends.
     from_engine: mpsc::Receiver<Packet>,
 }
@@ -131,8 +132,8 @@ pub(super) struct Started {
     pub(super) commands: mpsc::Sender<OpenPort>,
     /// The worker's readiness.
     pub(super) readiness: watch::Receiver<Readiness>,
-    /// The session over the port of the link's engine.
-    pub(super) engine: Session,
+    /// The engine's end of its port.
+    pub(super) engine: engine::Port,
     /// Runs the worker, as its link's task.
     pub(super) run: BoxFuture<'static, ()>,
 }
@@ -403,23 +404,20 @@ const COMMAND_LANE: usize = 64;
 /// Creates the worker of the device at `url`, which `open` opens. A lost
 /// device is retried for `reconnect_timeout`, or forever with `None`. The
 /// worker logs the traffic `dump` asks for, and names the device's routes as
-/// the proxy's `default` layout shows them. The session over the engine's
-/// port runs its task on `tasks`, and the queue of what the engine hears has
-/// no limit.
+/// the proxy's `default` layout shows them. The queue of what the engine
+/// hears has no limit.
 pub(super) fn new(
     url: &str,
     reconnect_timeout: Option<Duration>,
     dump: DumpFlags,
     default: watch::Receiver<Option<Layout>>,
     open: Opener,
-    tasks: &Supervisor,
 ) -> Started {
     let (commands, command_queue) = mpsc::channel(COMMAND_LANE);
     let (readiness, watched) = watch::channel(Readiness::Pending);
     let (to_engine, heard) = mpsc::unbounded_channel();
     let (sent, from_engine) = mpsc::channel(client_tx_channel_size());
-    let heard = UnboundedReceiverStream::new(heard);
-    let engine = Session::over_port(sent, heard, format!("the state of {url}"), tasks);
+    let engine = engine::Port { heard, sent };
     let worker = Worker {
         default: Some(default),
         ..Worker::new(
@@ -705,8 +703,8 @@ struct Worker {
 
     /// The number to give the next port.
     next_port: u64,
-    /// Hears every packet of the device.
-    to_engine: mpsc::UnboundedSender<Packet>,
+    /// Hears every packet of the device, and every answer.
+    to_engine: mpsc::UnboundedSender<Heard>,
     /// The mount of each client's port.
     mounts: BTreeMap<u64, Arc<Mount>>,
     /// Packet sources report their port ID and notify when the port closes.
@@ -858,22 +856,22 @@ impl Worker {
         log::trace!(target: &self.log_target, "Port {port} opened");
     }
 
-    /// Hands `pkt`, the answer to a request of `port`, to the port. The
-    /// engine takes it in order with every packet of the device. A client's
-    /// mount queues it ahead of the client's stream, as the client matches an
-    /// answer by its id.
+    /// Hands `pkt`, the answer to a request of `port`, to the engine, which
+    /// takes it in order with every packet of the device. It queues the
+    /// answer to a client's request ahead of the client's stream, as the
+    /// client matches an answer by its id.
     fn answer(&self, port: u64, pkt: Packet) {
         match self.mounts.get(&port) {
-            Some(mount) => mount.urgent(&pkt),
-            None if port == ENGINE => self.to_engine(pkt),
+            Some(mount) => self.to_engine(Heard::Answer(Arc::clone(mount), pkt)),
+            None if port == ENGINE => self.to_engine(Heard::Packet(pkt)),
             None => log::trace!(target: &self.log_target, "Port {port} left before its answer"),
         }
     }
 
     /// Hands `pkt` to the link's engine, which takes every packet of the
     /// device in the order the worker hands them over.
-    fn to_engine(&self, pkt: Packet) {
-        let _ = self.to_engine.send(pkt);
+    fn to_engine(&self, heard: Heard) {
+        let _ = self.to_engine.send(heard);
     }
 
     fn rpc_restore(&mut self, wire_id: u16, route: &DeviceRoute) -> Option<RpcMapEntry> {
@@ -993,7 +991,7 @@ impl Worker {
     }
 
     fn status_to_engine(&self, status: packet::LinkStatus) {
-        self.to_engine(Packet::link(status));
+        self.to_engine(Heard::Packet(Packet::link(status)));
     }
 
     /// Handles everything the device's port has received so far, without
@@ -1063,7 +1061,7 @@ impl Worker {
             packet::Payload::RpcError(error) => Some(error.req_id.value()),
             _ => None,
         }) else {
-            return self.to_engine(pkt);
+            return self.to_engine(Heard::Packet(pkt));
         };
 
         let Some(remap) = self.rpc_restore(wire_id, &route) else {
@@ -1673,13 +1671,26 @@ mod tests {
     /// its outbox.
     fn mount(source: &str) -> (Arc<Mount>, Arc<Outbox>) {
         let outbox = Arc::default();
-        let mount = Mount::new(source.parse().unwrap(), DeviceRoute::root(), &outbox);
+        let root = DeviceRoute::root();
+        let mount = Mount::new(source.parse().unwrap(), root, &outbox, &Arc::default());
         (mount, outbox)
     }
 
     /// What `outbox` holds.
     fn answers(outbox: &Outbox) -> Vec<Packet> {
         outbox.take().packets.into()
+    }
+
+    /// Delivers each answer `heard` holds to its mount, as the engine does,
+    /// up to the next packet for the engine itself, which it returns.
+    fn relay(heard: &mut mpsc::UnboundedReceiver<Heard>) -> Option<Packet> {
+        loop {
+            match heard.try_recv() {
+                Ok(Heard::Answer(mount, pkt)) => mount.urgent(&pkt),
+                Ok(Heard::Packet(pkt)) => return Some(pkt),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+            }
+        }
     }
 
     fn insert_rpc(
@@ -1746,7 +1757,7 @@ mod tests {
         let tasks = Supervisor::new();
         let open = opener(&tasks, &url);
         let default = crate::proxy::link::no_default();
-        let started = new(&url, None, dump, default, open, &tasks);
+        let started = new(&url, None, dump, default, open);
         let (commands, engine) = (started.commands, started.engine);
         let worker = tasks.spawn("a test worker", started.run);
         let (mut device, _) = listener.accept().unwrap();
@@ -1758,7 +1769,7 @@ mod tests {
             Packet::link(packet::LinkStatus::SensorReconnected),
             user.clone(),
         ] {
-            engine.send(pkt);
+            engine.sent.try_send(pkt).unwrap();
         }
 
         // The link's own hello comes first, as it asks whether a proxy is at
@@ -1876,7 +1887,11 @@ mod tests {
 
     #[test]
     fn rpc_timeout_is_delivered_with_the_ports_request_id() {
-        let mut worker = idle_worker();
+        let (to_engine, mut heard) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            to_engine,
+            ..idle_worker()
+        };
 
         let (mount, outbox) = mount("/");
         let port = 1;
@@ -1899,6 +1914,7 @@ mod tests {
 
         worker.process_rpc_timeouts();
 
+        assert!(relay(&mut heard).is_none());
         let packet = answers(&outbox).remove(0);
         assert_eq!(rpc_error(&packet), (original_id, RpcError::Timeout));
         assert!(worker.rpc_map.is_empty());
@@ -1910,7 +1926,11 @@ mod tests {
     /// is replayed.
     #[test]
     fn a_disconnect_fails_every_ports_request_without_replaying_it() {
-        let mut worker = idle_worker();
+        let (to_engine, mut heard) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            to_engine,
+            ..idle_worker()
+        };
         let (first, first_delivered) = mount("/");
         let (second, second_delivered) = mount("/");
         worker.mounts.insert(1, first);
@@ -1921,6 +1941,7 @@ mod tests {
 
         worker.cancel_active_rpcs();
 
+        assert!(relay(&mut heard).is_none());
         for (delivered, id) in [(first_delivered, 100), (second_delivered, 200)] {
             let failed = answers(&delivered);
             assert_eq!(failed.len(), 1, "a request was failed twice");
@@ -1935,7 +1956,11 @@ mod tests {
     /// request's route.
     #[tokio::test]
     async fn a_shutdown_fails_every_ports_request_as_sent() {
-        let mut worker = idle_worker();
+        let (to_engine, mut heard) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            to_engine,
+            ..idle_worker()
+        };
         let (port, delivered) = mount("/");
         worker.mounts.insert(1, port);
         let at: DeviceRoute = "/3".parse().unwrap();
@@ -1950,6 +1975,7 @@ mod tests {
 
         worker.shutdown().await;
 
+        assert!(relay(&mut heard).is_none());
         let failed = answers(&delivered);
         assert_eq!(failed.len(), 1);
         assert_eq!(rpc_error(&failed[0]), (100, RpcError::Timeout));
@@ -1962,9 +1988,11 @@ mod tests {
     async fn a_restart_fails_the_calls_in_flight_on_a_link_with_a_fixed_rate() {
         let (open, mut ends) = fakes(TransportKind::Tcp);
         let (_commands, command_queue) = mpsc::channel(1);
+        let (to_engine, mut heard) = mpsc::unbounded_channel();
         let mut worker = Worker {
             open,
             command_queue,
+            to_engine,
             ..idle_worker()
         };
         worker.device = Some(worker.open_device().await.unwrap());
@@ -1978,7 +2006,8 @@ mod tests {
         device.send(&session(1)).await;
         device.send(&session(2)).await;
         let turns = async { while worker.turn().await.is_continue() {} };
-        let failed = tokio::select! { pkt = answered(&delivered) => pkt, _ = turns => panic!() };
+        let failed =
+            tokio::select! { pkt = answered(&mut heard, &delivered) => pkt, _ = turns => panic!() };
         assert_eq!(rpc_error(&failed), (100, RpcError::Timeout));
         assert_eq!(began.elapsed(), Duration::ZERO, "the call waited");
     }
@@ -2034,7 +2063,7 @@ mod tests {
         /// Sends what the engine sends to the device.
         to_device: mpsc::Sender<Packet>,
         /// What the engine hears.
-        port: mpsc::UnboundedReceiver<Packet>,
+        port: mpsc::UnboundedReceiver<Heard>,
         task: JoinHandle<Option<()>>,
     }
 
@@ -2092,10 +2121,10 @@ mod tests {
 
     /// Waits for the next packet delivered to `port`. Lets the other tasks
     /// run before it lets time pass, a millisecond at a time.
-    async fn next(port: &mut mpsc::UnboundedReceiver<Packet>) -> Packet {
+    async fn next(port: &mut mpsc::UnboundedReceiver<Heard>) -> Packet {
         let deadline = Instant::now() + WAIT;
         for polls in 0.. {
-            if let Ok(pkt) = port.try_recv() {
+            if let Some(pkt) = relay(port) {
                 return pkt;
             }
             assert!(Instant::now() < deadline, "nothing was delivered");
@@ -2108,10 +2137,12 @@ mod tests {
         unreachable!()
     }
 
-    /// Waits for the first packet queued in `outbox`, as [`next`] does.
-    async fn answered(outbox: &Outbox) -> Packet {
+    /// Waits for the first packet queued in `outbox`, as [`next`] does, with
+    /// the answers `port` hears delivered to their mounts.
+    async fn answered(port: &mut mpsc::UnboundedReceiver<Heard>, outbox: &Outbox) -> Packet {
         let deadline = Instant::now() + WAIT;
         for polls in 0.. {
+            while relay(port).is_some() {}
             if let Some(pkt) = answers(outbox).into_iter().next() {
                 return pkt;
             }
@@ -2127,7 +2158,7 @@ mod tests {
 
     /// Waits for the next `count` packets delivered to `port`, and returns
     /// each one's link status or packet type.
-    async fn delivered(port: &mut mpsc::UnboundedReceiver<Packet>, count: usize) -> Vec<String> {
+    async fn delivered(port: &mut mpsc::UnboundedReceiver<Heard>, count: usize) -> Vec<String> {
         let mut seen = Vec::new();
         for _ in 0..count {
             let pkt = next(port).await;
@@ -2204,7 +2235,7 @@ mod tests {
         };
         let reply = Packet::rpc_reply(request.id.value(), b"d", sent.route()).unwrap();
         device.send(&reply).await;
-        let answer = answered(&second_outbox).await;
+        let answer = answered(&mut worker.port, &second_outbox).await;
         assert_eq!(answer.route(), "/5".parse().unwrap());
         let packet::Payload::RpcReply(reply) = answer.payload() else {
             panic!("expected the reply, got {:?}", answer.payload());
@@ -2547,7 +2578,7 @@ mod tests {
             .unwrap();
         to_device.try_send(request(8)).unwrap();
         assert_eq!(
-            rpc_error(&answered(&joined).await),
+            rpc_error(&answered(&mut worker.port, &joined).await),
             (8, RpcError::Undefined)
         );
         assert_eq!(

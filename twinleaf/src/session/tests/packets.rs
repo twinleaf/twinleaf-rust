@@ -51,6 +51,21 @@ pub(crate) fn announcement(
         .with_route(route)
 }
 
+/// An announcement numbered `seq` that sets `name` to `value`, the last of its commit if it `ends`.
+pub(crate) fn commit_part(name: &str, seq: u32, value: u8, ends: bool) -> Packet {
+    let mut raw = [0u8; 64];
+    let setting = crate::proto::settings::Setting {
+        name: name.as_bytes(),
+        seq: Some(seq),
+        reply: &[value],
+        ends,
+    };
+    let len = setting.write(&mut raw).expect("the announcement fits");
+    Packet::from_slice_prefix(&raw[..len])
+        .expect("a valid packet")
+        .0
+}
+
 /// One `dev.metadata` reply frame describing a one-stream device.
 pub(crate) fn device_reply() -> Vec<u8> {
     let mut record = [0u8; 64];

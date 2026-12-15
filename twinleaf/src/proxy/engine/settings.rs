@@ -1,10 +1,9 @@
-//! The [`SettingsCache`] of setting values a device announces.
+//! The [`SettingsCache`] of setting values a device announces, and the
+//! [`Snapshot`] that fills it.
 
-use crate::proto::rpc::{RpcMetaFlags, RpcValueType};
+use crate::proto::rpc::{RpcError, RpcMetaFlags};
 use crate::proto::SessionId;
-use crate::session::rpc::{
-    until_settled, CallError, Outcome, PendingReply, ReadPipeline, RpcRegistry, READ_WINDOW,
-};
+use crate::session::rpc::{CallError, Next, ReadWindow, RpcRegistry, READ_WINDOW};
 use crate::session::SettingChange;
 use crate::tio::rpc::RpcReply;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +46,7 @@ const SNAPSHOT_ATTEMPTS: usize = 3;
 pub(crate) enum CacheAction {
     /// Nothing, as the cache is as exact as the events so far show.
     Keep,
-    /// Take a snapshot with [`SettingsCache::snapshot_with`], since an
+    /// Take a snapshot with [`SettingsCache::snapshot`], since an
     /// announcement was missed.
     Snapshot,
 }
@@ -177,47 +176,20 @@ impl SettingsCache {
         &self.values
     }
 
-    /// Reads `settings.version`, then every cached value and `settings.version`
-    /// again through `submit`, until both reads agree. If they never do, the
-    /// last read is kept at the first version, and the announcements between
-    /// the two, still to be observed, bring it up to date. A value the device
-    /// refuses to read, which [`Outcome`] classes as an error, is not held. A
-    /// read that times out is asked again as [`ReadPipeline`] does. The third
-    /// timeout of one read, or any other error, ends the snapshot.
-    pub(crate) async fn snapshot_with(
-        &mut self,
-        submit: impl Fn(&str, &[u8]) -> PendingReply,
-    ) -> Result<(), CallError> {
-        if self.cached.is_empty() {
-            return Ok(());
-        }
-        let (submit, cached) = (&submit, &self.cached);
-        let first = version(submit(SETTINGS_VERSION, &[]).await)?;
-        let (at, values, _) = until_settled(first, SNAPSHOT_ATTEMPTS, |_| async move {
-            let mut values = BTreeMap::new();
-            let mut replies =
-                ReadPipeline::new(cached, |name: &&String| submit(name, &[]), READ_WINDOW);
-            for name in cached {
-                let Some(reply) = replies.next().await else {
-                    break;
-                };
-                match reply {
-                    Ok(value) => {
-                        values.insert(name.clone(), value);
-                    }
-                    Err(error) => match Outcome::of_reply(RpcValueType::Unit, Err(error)) {
-                        Outcome::Error(CallError::DeviceError(_)) => {}
-                        Outcome::Error(error) | Outcome::Unknown(error) => return Err(error),
-                        _ => unreachable!("a call that failed is an error or unknown"),
-                    },
-                }
-            }
-            Ok((values, version(submit(SETTINGS_VERSION, &[]).await)?))
+    /// Returns a snapshot of every cached value to take, or `None` for a
+    /// cache that caches nothing, which takes none.
+    pub(crate) fn snapshot(&self) -> Option<Snapshot> {
+        (!self.cached.is_empty()).then(|| Snapshot {
+            cached: self.cached.iter().cloned().collect(),
+            phase: Phase::Count(None),
         })
-        .await?;
+    }
+
+    /// Holds `values`, which a snapshot read at count `at`, in place of every
+    /// value held.
+    pub(crate) fn settle(&mut self, (at, values): Settled) {
         self.values = values;
         self.applied = Some(at);
-        Ok(())
     }
 
     /// Drops every value until the next snapshot.
@@ -235,6 +207,140 @@ impl SettingsCache {
     }
 }
 
+/// The count a snapshot holds its values at, and the values by name.
+pub(crate) type Settled = (u32, BTreeMap<String, Vec<u8>>);
+
+/// A snapshot of every value a [`SettingsCache`] caches, which
+/// [`SettingsCache::snapshot`] starts. It sends nothing itself.
+/// [`poll`](Self::poll) names each read to ask, and [`answer`](Self::answer)
+/// takes each answer.
+///
+/// It reads `settings.version`, then every cached value and
+/// `settings.version` again, until both reads agree. If they never do, the
+/// last read is kept at the first version, and the announcements between
+/// the two, still to be observed, bring it up to date. A value the device
+/// refuses to read, for any reason but a timeout, is not held. A
+/// read that times out is asked again as [`ReadWindow`] does. The third
+/// timeout of one read, or any other error, ends the snapshot.
+pub(crate) struct Snapshot {
+    cached: Vec<String>,
+    phase: Phase,
+}
+
+/// Names a read a [`Snapshot`] asked for, to hand its answer back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ticket {
+    /// The read of `settings.version`.
+    Count,
+    /// The read of a cached value, by the number of its ask.
+    Value(u32),
+}
+
+/// What a [`Snapshot`] does next.
+#[derive(Debug)]
+pub(crate) enum Step {
+    /// Ask for the read of the entry, whose answer goes back with the ticket.
+    Read(Ticket, String),
+    /// Wait for an answer.
+    Wait,
+    /// The snapshot ended, with what it read or why it failed. It waits on
+    /// nothing after.
+    Done(Result<Settled, CallError>),
+}
+
+/// Where a [`Snapshot`] is, and the last walk over the cached values it
+/// took, if any.
+enum Phase {
+    /// The count is to be read.
+    Count(Option<Walk>),
+    /// The count is asked for, and its reply once it comes.
+    Counting(Option<Walk>, Option<Result<Vec<u8>, CallError>>),
+    /// The cached values are read.
+    Walking(Walk, ReadWindow<std::vec::IntoIter<String>>),
+    /// The snapshot ended.
+    Ended,
+}
+
+/// One walk of a [`Snapshot`] over the cached values, its number, the count
+/// it began at and what it read.
+struct Walk {
+    walks: usize,
+    at: u32,
+    values: BTreeMap<String, Vec<u8>>,
+}
+
+impl Snapshot {
+    /// Returns what the snapshot does next. It names one read at a time, so
+    /// the caller polls again until it waits or is done.
+    pub(crate) fn poll(&mut self) -> Step {
+        loop {
+            self.phase = match std::mem::replace(&mut self.phase, Phase::Ended) {
+                Phase::Count(walked) => {
+                    self.phase = Phase::Counting(walked, None);
+                    return Step::Read(Ticket::Count, SETTINGS_VERSION.to_string());
+                }
+                Phase::Counting(walked, None) => {
+                    self.phase = Phase::Counting(walked, None);
+                    return Step::Wait;
+                }
+                Phase::Counting(walked, Some(reply)) => {
+                    let at = match version(reply) {
+                        Ok(at) => at,
+                        Err(error) => return Step::Done(Err(error)),
+                    };
+                    let walks = match walked {
+                        Some(walk) if at == walk.at || walk.walks == SNAPSHOT_ATTEMPTS => {
+                            return Step::Done(Ok((walk.at, walk.values)));
+                        }
+                        Some(walk) => walk.walks + 1,
+                        None => 1,
+                    };
+                    let values = BTreeMap::new();
+                    let reads = ReadWindow::new(self.cached.clone(), READ_WINDOW);
+                    Phase::Walking(Walk { walks, at, values }, reads)
+                }
+                Phase::Walking(mut walk, mut reads) => match reads.poll() {
+                    Next::Ask(ask, name) => {
+                        let name = name.clone();
+                        self.phase = Phase::Walking(walk, reads);
+                        return Step::Read(Ticket::Value(ask), name);
+                    }
+                    Next::Wait => {
+                        self.phase = Phase::Walking(walk, reads);
+                        return Step::Wait;
+                    }
+                    Next::Reply(name, Ok(value)) => {
+                        walk.values.insert(name, value);
+                        Phase::Walking(walk, reads)
+                    }
+                    Next::Reply(_, Err(CallError::DeviceError(refusal)))
+                        if refusal.error != RpcError::Timeout =>
+                    {
+                        Phase::Walking(walk, reads)
+                    }
+                    Next::Reply(_, Err(error)) => return Step::Done(Err(error)),
+                    Next::Done => Phase::Count(Some(walk)),
+                },
+                Phase::Ended => return Step::Wait,
+            };
+        }
+    }
+
+    /// Takes `reply`, the answer to the read `ticket` names. An answer no
+    /// read awaits changes nothing.
+    pub(crate) fn answer(&mut self, ticket: Ticket, reply: Result<Vec<u8>, CallError>) {
+        match &mut self.phase {
+            Phase::Counting(_, awaited @ None) if ticket == Ticket::Count => *awaited = Some(reply),
+            Phase::Walking(_, reads) => {
+                if let Ticket::Value(ask) = ticket {
+                    reads.answer(ask, reply);
+                }
+            }
+            Phase::Count(_) | Phase::Counting(..) | Phase::Ended => {}
+        }
+    }
+}
+
 /// Decodes the reply to a read of `settings.version`.
 fn version(reply: Result<Vec<u8>, CallError>) -> Result<u32, CallError> {
     u32::decode_reply(&reply?).map_err(|error| CallError::InvalidReply(error.into()))
@@ -248,10 +354,7 @@ fn ahead(seq: u32, applied: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::rpc::RpcError;
-    use crate::session::rpc::{poll_once, resolved, timed_out, RpcDescriptor, RpcErrorPayload};
-    use std::cell::{Cell, RefCell};
-    use std::task::Poll;
+    use crate::session::rpc::{RpcDescriptor, RpcErrorPayload};
 
     /// The metadata words of an announced read-write byte, an announced
     /// read-only one, a clock, a privileged announced byte, an announced
@@ -283,21 +386,36 @@ mod tests {
         registry
     }
 
-    /// Answer `replies` in order, recording what was asked.
+    /// Takes a snapshot of `cache` whose every read `reply` answers as it is
+    /// asked, recording what was asked.
+    fn snapshot_answering(
+        cache: &mut SettingsCache,
+        mut reply: impl FnMut(&str) -> Result<Vec<u8>, CallError>,
+    ) -> (Vec<String>, Result<(), CallError>) {
+        let Some(mut snapshot) = cache.snapshot() else {
+            return (Vec::new(), Ok(()));
+        };
+        let mut asked = Vec::new();
+        loop {
+            match snapshot.poll() {
+                Step::Read(ticket, name) => {
+                    snapshot.answer(ticket, reply(&name));
+                    asked.push(name);
+                }
+                Step::Wait => panic!("the snapshot waits on reads already answered"),
+                Step::Done(taken) => return (asked, taken.map(|settled| cache.settle(settled))),
+            }
+        }
+    }
+
+    /// Answer `replies` in order, recording what was asked. A read past the
+    /// last reply is lost.
     fn snapshot(
         cache: &mut SettingsCache,
         replies: &[&[u8]],
     ) -> (Vec<String>, Result<(), CallError>) {
-        let asked = RefCell::new(Vec::new());
-        let replies = RefCell::new(replies.iter().map(|reply| reply.to_vec()));
-        let taken = poll_once(std::pin::pin!(cache.snapshot_with(|name, _| {
-            asked.borrow_mut().push(name.to_string());
-            resolved(replies.borrow_mut().next())
-        })));
-        let Poll::Ready(taken) = taken else {
-            panic!("the snapshot waits on replies already resolved");
-        };
-        (asked.into_inner(), taken)
+        let mut replies = replies.iter().map(|reply| reply.to_vec());
+        snapshot_answering(cache, |_| replies.next().ok_or(CallError::ResponseLost))
     }
 
     /// A cache snapshotted at `version` with both values at 1.
@@ -351,23 +469,16 @@ mod tests {
             error: RpcError::State,
             extra: Vec::new(),
         });
-        let replies = RefCell::new(
-            [
-                Ok(vec![4, 0, 0, 0]),
-                Ok(vec![7]),
-                Err(refused),
-                Ok(vec![4, 0, 0, 0]),
-            ]
-            .into_iter(),
-        );
-        let taken = poll_once(std::pin::pin!(cache.snapshot_with(|_, _| {
-            let (resolve, reply) = crate::chan::bounded(1);
-            let next = replies.borrow_mut().next();
-            resolve.send(next.expect("four reads")).unwrap();
-            PendingReply { reply }
-        })));
+        let mut replies = [
+            Ok(vec![4, 0, 0, 0]),
+            Ok(vec![7]),
+            Err(refused),
+            Ok(vec![4, 0, 0, 0]),
+        ]
+        .into_iter();
+        let (_, taken) = snapshot_answering(&mut cache, |_| replies.next().expect("four reads"));
 
-        assert!(matches!(taken, Poll::Ready(Ok(()))));
+        assert!(taken.is_ok());
         assert_eq!(cache.get("test.amplitude"), Some(&[7][..]));
         assert_eq!(cache.get("test.status"), None);
         assert_eq!(cache.version(), Some(4));
@@ -378,18 +489,16 @@ mod tests {
     #[test]
     fn a_snapshot_in_which_one_read_times_out_once_holds_every_value() {
         let mut cache = SettingsCache::new(&registry(true));
-        let first_ask = Cell::new(true);
-        let taken = poll_once(std::pin::pin!(cache.snapshot_with(|name, _| {
-            match name {
-                SETTINGS_VERSION => resolved(Some(vec![4, 0, 0, 0])),
-                "test.amplitude" if first_ask.replace(false) => timed_out(),
-                "test.amplitude" => resolved(Some(vec![7])),
-                "test.status" => resolved(Some(vec![2])),
-                _ => resolved(None),
-            }
-        })));
+        let mut first_ask = true;
+        let (_, taken) = snapshot_answering(&mut cache, |name| match name {
+            SETTINGS_VERSION => Ok(vec![4, 0, 0, 0]),
+            "test.amplitude" if std::mem::replace(&mut first_ask, false) => Err(CallError::Timeout),
+            "test.amplitude" => Ok(vec![7]),
+            "test.status" => Ok(vec![2]),
+            _ => Err(CallError::ResponseLost),
+        });
 
-        assert!(matches!(taken, Poll::Ready(Ok(()))), "{taken:?}");
+        assert!(taken.is_ok(), "{taken:?}");
         assert_eq!(cache.get("test.amplitude"), Some(&[7][..]));
         assert_eq!(cache.get("test.status"), Some(&[2][..]));
         assert_eq!(cache.version(), Some(4));

@@ -56,8 +56,7 @@
 //!
 //! Each link to a device has one worker, which owns the device's port. The
 //! worker hands every packet the device sends, in order, to the link's
-//! engine, through a queue with no limit, and the engine reads it through a
-//! session whose inlet has no limit either. The engine keeps the link's state
+//! engine, through a queue with no limit. The engine keeps the link's state
 //! from each packet, and then puts the packet on the stream of the outbox of
 //! each client whose mount covers its route. As it sets a device's metadata,
 //! it puts the metadata update on the stream of each client that follows the
@@ -79,8 +78,9 @@
 //! above that. The client's task forwards each packet to the port of the
 //! mount its route falls in, a queue as deep, and a packet that finds that
 //! port full lets the client go. The worker writes each packet to the
-//! device, and hands the answer to a client's request back to that client's
-//! mount, which queues it on the urgent queue.
+//! device, and hands the answer to a client's request to the engine with
+//! that client's mount, in the order the device sent it, and the engine
+//! queues it on the urgent queue.
 //!
 //! On the client, the session reads the socket into its stream pump's
 //! inlet, which holds 32768 packets. A pump that falls that far behind loses
@@ -141,7 +141,10 @@
 //!   request's id. Each reply is one part of an update, the array of the
 //!   part's index, the count of parts and its bytes, and the bytes of every
 //!   part in order are one CBOR item. A metadata update reaches the client
-//!   ahead of every sample the device sent after the metadata changed. Any
+//!   ahead of every sample the device sent after the metadata changed. The
+//!   RPC table, the settings and each setting announced reach the client
+//!   ahead of every answer the device sent after the proxy learned them, and
+//!   settings the client has not taken yet give way to newer ones. Any
 //!   other update may overtake the device's packets, and keeps its order
 //!   among the watch's updates of its kind.
 //!   An update is the device's presence, which is connecting, alive in a

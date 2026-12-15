@@ -1,13 +1,13 @@
 //! The [`MetadataSchedule`] of `dev.metadata` queries. It decides which
 //! routes may be asked now and when a failed one is asked again, and it
-//! collects the replies.
+//! applies the replies.
 
 use crate::data::{MetadataQuery, PacketParser};
 use crate::proto::data as wire;
 use crate::proto::rpc as wire_rpc;
 use crate::proto::DeviceRoute;
 use crate::session::rpc::{CallError, RpcErrorPayload};
-use crate::session::{Handle, RawCallResult};
+use crate::session::RawCallResult;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -49,32 +49,13 @@ pub(super) enum Completed {
     BackedOff,
 }
 
-/// When each route is asked for metadata, through one view's session handle.
-/// It holds each route's backoff and the channel finished calls arrive on.
+/// When each route is asked for metadata. It holds each route's backoff.
+#[derive(Default)]
 pub(super) struct MetadataSchedule {
-    handle: Handle,
     schedule: HashMap<DeviceRoute, Schedule>,
-    resolve: crate::chan::Sender<(MetadataQuery, RawCallResult)>,
-    replies: crate::chan::Receiver<(MetadataQuery, RawCallResult)>,
 }
 
 impl MetadataSchedule {
-    /// Creates a schedule that asks through `handle`.
-    pub(super) fn new(handle: Handle) -> MetadataSchedule {
-        let (resolve, replies) = crate::chan::unbounded();
-        MetadataSchedule {
-            handle,
-            schedule: HashMap::new(),
-            resolve,
-            replies,
-        }
-    }
-
-    /// Returns the channel of finished calls, to receive from or select on.
-    pub(super) fn replies(&self) -> &crate::chan::Receiver<(MetadataQuery, RawCallResult)> {
-        &self.replies
-    }
-
     /// Returns which of `routes` may be asked now. Marks each backoff that
     /// has passed as due, and [`next_retry`](Self::next_retry) then skips it.
     pub(super) fn due(
@@ -99,10 +80,16 @@ impl MetadataSchedule {
             .collect()
     }
 
-    /// Asks `route` for whatever metadata `parser` still wants. A query that
-    /// names the selectors an OK reply just answered, in the generation that
-    /// reply left, backs the route off in place of being sent.
-    pub(super) fn submit(&mut self, parser: &mut PacketParser, route: DeviceRoute) {
+    /// Returns the queries that ask `route` for whatever metadata `parser`
+    /// still wants. A query that names the selectors an OK reply just
+    /// answered, in the generation that reply left, backs the route off in
+    /// place of being asked.
+    pub(super) fn queries(
+        &mut self,
+        parser: &mut PacketParser,
+        route: DeviceRoute,
+    ) -> Vec<MetadataQuery> {
+        let mut asked = Vec::new();
         for query in parser.take_metadata_queries_for(route) {
             if let Some(Schedule::Answered {
                 selectors,
@@ -117,17 +104,9 @@ impl MetadataSchedule {
                 }
                 self.schedule.remove(&route);
             }
-            let resolve = self.resolve.clone();
-            let args = query.args();
-            self.handle.submit_with(
-                route,
-                wire::METADATA_RPC_METHOD,
-                &args,
-                Box::new(move |result| {
-                    let _ = resolve.send((query, result));
-                }),
-            );
+            asked.push(query);
         }
+        asked
     }
 
     /// Applies a finished call to `parser`, or schedules when to ask again.
@@ -242,17 +221,12 @@ fn same_selectors(a: &[wire::MetadataSelector], b: &[wire::MetadataSelector]) ->
 mod tests {
     use super::*;
 
-    fn schedule() -> MetadataSchedule {
-        let (session, _proxy) = crate::session::Session::test_pair();
-        MetadataSchedule::new(Handle::root(session))
-    }
-
     /// An elapsed deadline that stayed in the schedule would make every wait
     /// return at once, spinning for as long as the route stayed uncovered.
     #[test]
     fn a_route_that_comes_due_stops_asking_the_caller_to_wake() {
         let mut parser = PacketParser::new(false);
-        let mut schedule = schedule();
+        let mut schedule = MetadataSchedule::default();
         let route = DeviceRoute::root();
         schedule.schedule.insert(
             route,

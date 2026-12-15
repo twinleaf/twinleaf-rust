@@ -249,7 +249,7 @@ fn a_lost_socket_loses_every_device_and_watches_again() {
     let (sink, packets) = Sink::new(PACKET_QUEUE_LEN, everything());
     let _ = taps.send(Tap::Packets(sink));
     let presence = lock(&store).follow(route, PRESENCE);
-    let deliver = |packet| inlet.borrow_mut().send(Received::Packet(packet));
+    let deliver = |packet| inlet.borrow_mut().push(Received::Packet(packet));
     let reply = |id: u16, update: &Update| {
         for part in crate::session::parts(id, update) {
             inlet.borrow_mut().send_always(Received::Packet(part));

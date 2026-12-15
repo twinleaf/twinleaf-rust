@@ -9,7 +9,8 @@ use crate::proto::rpc::RpcError;
 use crate::proto::SessionId;
 use crate::rt::Supervisor;
 use crate::session::rpc::{CallError, RpcRegistryError, RpcValue};
-use crate::session::tests::packets::{announcement, broadcast, description, device_reply, samples};
+use crate::session::tests::packets::{announcement, broadcast, commit_part, description};
+use crate::session::tests::packets::{device_reply, samples};
 use crate::session::tests::wait_for;
 use crate::session::Joined;
 use crate::session::RegistryState;
@@ -17,16 +18,23 @@ use crate::session::TestProxy;
 use crate::session::{Field, CHANGES, REGISTRY, SETTINGS};
 use crate::session::{Receiver, RecvError, Scope};
 use crate::tio::packet::{Payload, ProxyRx};
+use crate::tio::transport::TransportEvent;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant as StdInstant;
 
-/// Feeds a client the whole link, with watch 1 following the metadata
-/// of the device at the root, from the engine whose store is `store`.
-fn client_of(store: &Mutex<Store>, mounts: &Mounts) -> Arc<Outbox> {
+/// Feeds a client the whole link, with watch 1 following the device at
+/// the root, from the engine whose store is `store`.
+fn client_of(store: &Arc<Mutex<Store>>, mounts: &Mounts) -> Arc<Outbox> {
     let (outbox, root) = (Arc::<Outbox>::default(), DeviceRoute::root());
-    let mount = Mount::new(root, root, &outbox);
-    mount.watch_metadata(1, root, store);
+    let mount = Mount::new(root, root, &outbox, store);
+    mount.watch(
+        1,
+        Watch {
+            route: root,
+            table: false,
+        },
+    );
     mounts.add(mount);
     outbox
 }
@@ -58,15 +66,26 @@ fn take_until(outbox: &Outbox, seed: u64, done: impl Fn(&Packet) -> bool) -> Vec
 /// each segment it holds, and its device's session.
 type Renewal = (usize, Vec<(u8, u32)>, u32);
 
+/// Each update in `taken`, with its place there, as the client joins them.
+fn joined(taken: &[Packet]) -> Vec<(usize, Update)> {
+    let mut joined = Joined::default();
+    let replies = taken
+        .iter()
+        .enumerate()
+        .filter_map(|(place, packet)| match packet.payload() {
+            Payload::ProxyRx(ProxyRx::Reply(reply)) => Some((place, reply.value)),
+            _ => None,
+        });
+    replies
+        .filter_map(|(place, value)| Some((place, joined.join(value)?)))
+        .collect()
+}
+
 /// Each metadata update in `taken`, as the client joins them.
 fn segment_updates(taken: &[Packet]) -> Vec<Renewal> {
-    let mut joined = Joined::default();
     let mut updates = Vec::new();
-    for (place, packet) in taken.iter().enumerate() {
-        let Payload::ProxyRx(ProxyRx::Reply(reply)) = packet.payload() else {
-            continue;
-        };
-        let Some(Update::Metadata(Some(records))) = joined.join(reply.value) else {
+    for (place, update) in joined(taken) {
+        let Update::Metadata(Some(records)) = update else {
             continue;
         };
         let (mut segments, mut session) = (Vec::new(), 0);
@@ -161,11 +180,12 @@ fn a_mount_added_while_its_device_is_lost_hears_so_first() {
     let root = DeviceRoute::root();
     let mounts = Mounts::new("tcp://device");
     let (early, late) = (Arc::<Outbox>::default(), Arc::<Outbox>::default());
-    mounts.add(Mount::new(root, root, &early));
+    let store = Arc::default();
+    mounts.add(Mount::new(root, root, &early, &store));
     mounts.feed(&Packet::heartbeat(root));
     mounts.feed(&Packet::link(LinkStatus::SensorDisconnected));
 
-    mounts.add(Mount::new(route("/1"), route("/2"), &late));
+    mounts.add(Mount::new(route("/1"), route("/2"), &late, &store));
     mounts.feed(&Packet::link(LinkStatus::SensorReconnected));
 
     let heard = |outbox: &Outbox| -> Vec<_> {
@@ -222,9 +242,8 @@ fn an_old_sessions_heartbeat_goes_out_ahead_of_the_new_sessions_metadata() {
     assert!(beat.is_some());
 }
 
-/// An engine over a session whose socket is a pair of channels, with
-/// its tasks on `tasks`. Returns its store and the session's far end,
-/// which plays the link.
+/// An engine whose port is a pair of channels, with its tasks on `tasks`.
+/// Returns its store and the port's far end, which plays the link.
 fn engine_on(tasks: &Supervisor) -> (Arc<Mutex<Store>>, TestProxy) {
     let (store, _, proxy) = engine_with_mounts(tasks);
     (store, proxy)
@@ -232,12 +251,36 @@ fn engine_on(tasks: &Supervisor) -> (Arc<Mutex<Store>>, TestProxy) {
 
 /// An engine as [`engine_on`] starts it, with the mounts it feeds.
 fn engine_with_mounts(tasks: &Supervisor) -> (Arc<Mutex<Store>>, Arc<Mounts>, TestProxy) {
-    let (session, proxy) = Session::test_pair_on(tasks);
+    let (port, proxy) = test_port(tasks);
     let store = Arc::new(Mutex::new(Store::new(true)));
     let mounts = Mounts::new("tcp://device");
-    let serving = serve(Arc::clone(&store), Arc::clone(&mounts), session, tasks);
+    let serving = serve(Arc::clone(&store), Arc::clone(&mounts), port);
     tasks.spawn("proxy state", serving);
     (store, mounts, proxy)
+}
+
+/// An engine's port, and its far end, which tasks on `tasks` join to it.
+/// It lets the port go once the far end drops, as the link's worker does.
+fn test_port(tasks: &Supervisor) -> (Port, TestProxy) {
+    let (hears, heard) = mpsc::unbounded_channel();
+    let (sent, mut asked) = mpsc::channel(crate::proxy::worker::client_tx_channel_size());
+    let (deliver, delivered) = crate::chan::unbounded();
+    let (writes, written) = crate::chan::unbounded();
+    tasks.spawn("the link's packets", async move {
+        while let Ok(Ok(TransportEvent::Packet(packet))) = delivered.recv_async().await {
+            let _ = hears.send(Heard::Packet(packet));
+        }
+    });
+    tasks.spawn("the engine's calls", async move {
+        while let Some(packet) = asked.recv().await {
+            let _ = writes.send(packet);
+        }
+    });
+    let proxy = TestProxy {
+        sent: written,
+        deliver,
+    };
+    (Port { heard, sent }, proxy)
 }
 
 fn engine() -> (Arc<Mutex<Store>>, TestProxy) {
@@ -1042,13 +1085,13 @@ fn a_table_loaded_across_a_reconnect_is_not_in_force() {
         _ => Vec::new(),
     };
 
-    // The load is in flight once the worker asks the device's name.
+    // The load is in flight once the engine asks the device's name.
     let mut asked = Vec::new();
     while asked
         .last()
         .is_none_or(|packet| name_of(packet) != b"dev.name")
     {
-        asked.push(proxy.sent.recv_timeout(wait).expect("the worker loads"));
+        asked.push(proxy.sent.recv_timeout(wait).expect("the engine loads"));
     }
     proxy.send(Packet::link(LinkStatus::SensorReconnected));
     for packet in &asked {
@@ -1213,6 +1256,131 @@ fn the_table_and_settings_load_once_and_follow_announcements() {
     assert_eq!(answering.join().expect("the device answers"), 2);
 }
 
+/// A table watch hears each table ahead of the settings read with it, and
+/// no settings read with another table than the one it heard last.
+#[test]
+fn a_table_watch_hears_each_table_ahead_of_the_settings_read_with_it() {
+    let (store, mounts, proxy) = engine_with_mounts(&Supervisor::new());
+    let root = DeviceRoute::root();
+    let outbox = Arc::<Outbox>::default();
+    let mount = Mount::new(root, root, &outbox, &store);
+    mount.watch(
+        2,
+        Watch {
+            route: root,
+            table: true,
+        },
+    );
+    mounts.add(mount);
+    let hash = Arc::new(AtomicU32::new(TABLE_HASH));
+    let answering = answer_tables(&proxy, Arc::clone(&hash));
+    proxy.send(Packet::heartbeat(root));
+    let settings = follow(&store, root, SETTINGS);
+    settings
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the settings are read");
+    let next = TABLE_HASH + 2;
+    hash.store(next, Ordering::SeqCst);
+    proxy.send(announcement("rpc.hash", Some(6), &next.to_le_bytes(), root));
+
+    let deadline = StdInstant::now() + Duration::from_secs(10);
+    let mut taken = Vec::new();
+    let mut heard = loop {
+        taken.extend(outbox.take().packets);
+        let heard: Vec<_> = joined(&taken)
+            .into_iter()
+            .filter_map(|(_, update)| match update {
+                Update::Table(Ok((hash, _, _)), _) => Some(("table", hash)),
+                Update::Settings(hash, _, _) => Some(("settings", hash)),
+                _ => None,
+            })
+            .collect();
+        if heard.last() == Some(&("settings", Some(next))) {
+            break heard;
+        }
+        assert!(
+            StdInstant::now() < deadline,
+            "the new settings never came, {heard:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    heard.dedup();
+    let (old, new) = (Some(TABLE_HASH), Some(next));
+    assert_eq!(
+        heard,
+        [
+            ("table", old),
+            ("settings", old),
+            ("table", new),
+            ("settings", new)
+        ]
+    );
+    drop(settings);
+    assert_eq!(answering.join().expect("the device answers"), 2);
+}
+
+/// A device watch names the table each announced setting was recorded
+/// under ahead of the first setting recorded under it, and names no table
+/// ahead of a setting recorded while none was in force. A table loaded
+/// again with the hash and session of the one named is not named again.
+#[test]
+fn a_watch_names_each_table_ahead_of_the_settings_recorded_under_it() {
+    let store = Arc::new(Mutex::new(Store::new(true)));
+    let (mounts, outbox) = (Mounts::new("tcp://device"), Arc::<Outbox>::default());
+    let route = DeviceRoute::root();
+    let mount = Mount::new(route, route, &outbox, &store);
+    mount.watch(
+        1,
+        Watch {
+            route,
+            table: false,
+        },
+    );
+    mounts.add(mount);
+    let table = |hash| {
+        Arc::new(RpcRegistry::from_entries(
+            Vec::new(),
+            Vec::new(),
+            Some(hash),
+            None,
+        ))
+    };
+    let (old, new) = (table(1), table(2));
+    let record = |seq| {
+        let name = "test.amplitude".to_string();
+        let change = lock(&store).record_change(route, name, Some(seq), vec![1]);
+        mounts.change(route, &change);
+        change
+    };
+
+    let before = record(0);
+    lock(&store).set_registry(route, Ok(Arc::clone(&old)));
+    let (first, second) = (record(1), record(2));
+    lock(&store).set_registry(route, Ok(Arc::clone(&new)));
+    let after = record(3);
+    lock(&store).set_registry(route, Ok(table(2)));
+    let reloaded = record(4);
+
+    let taken: Vec<Packet> = outbox.take().packets.into();
+    let announced = joined(&taken).into_iter().map(|(_, update)| update);
+    let announced: Vec<_> = announced
+        .filter(|update| !matches!(update, Update::Metadata(_)))
+        .collect();
+    assert_eq!(
+        announced,
+        [
+            Update::recorded(None),
+            Update::setting(before),
+            Update::recorded(Some(&old)),
+            Update::setting(first),
+            Update::setting(second),
+            Update::recorded(Some(&new)),
+            Update::setting(after),
+            Update::setting(reloaded),
+        ]
+    );
+}
+
 /// The engine of a device whose record declares `protocol`, its settings read once and followed.
 fn described_settings(protocol: u8) -> (TestProxy, Receiver<Arc<Settings>>) {
     let (store, proxy) = engine();
@@ -1240,21 +1408,6 @@ fn described_settings(protocol: u8) -> (TestProxy, Receiver<Arc<Settings>>) {
         .expect("the settings are read");
     assert_eq!(first.version(), Some(5));
     (proxy, settings)
-}
-
-/// An announcement numbered `seq` that sets `name` to `value`, the last of its commit if it `ends`.
-fn commit_part(name: &str, seq: u32, value: u8, ends: bool) -> Packet {
-    let mut raw = [0u8; 64];
-    let setting = crate::proto::settings::Setting {
-        name: name.as_bytes(),
-        seq: Some(seq),
-        reply: &[value],
-        ends,
-    };
-    let len = setting.write(&mut raw).expect("the announcement fits");
-    Packet::from_slice_prefix(&raw[..len])
-        .expect("a valid packet")
-        .0
 }
 
 /// A device that marks where its commits end has its settings move once, at a commit's end, and
@@ -1302,9 +1455,9 @@ fn settings_move_at_each_announcement_of_a_device_that_marks_no_commit() {
     );
 }
 
-/// A worker keeps its device's table while a receiver follows it and
+/// A tracker keeps its device's table while a receiver follows it and
 /// for the linger after, so a receiver that follows again soon finds it
-/// at once. Then the worker stops and the table is dropped, so a device
+/// at once. Then the tracker stops and the table is dropped, so a device
 /// no one asks is never walked again and no one is handed a table no
 /// one keeps current.
 #[tokio::test(start_paused = true)]
@@ -1332,17 +1485,17 @@ async fn a_table_no_receiver_follows_is_dropped_after_its_linger() {
     tokio::time::sleep(LINGER).await;
     assert!(
         lock(&store).value(root, REGISTRY).is_none(),
-        "the table outlived its worker"
+        "the table outlived its tracker"
     );
     proxy.send(Packet::link(LinkStatus::SensorReconnected));
     let asked = tokio::time::timeout(RELOAD_DELAY * 2, proxy.sent.recv_async()).await;
-    assert!(asked.is_err(), "a stopped worker loaded the table again");
+    assert!(asked.is_err(), "a stopped tracker loaded the table again");
 }
 
 /// A table that failed to load is loaded again after [`RELOAD_DELAY`]
-/// only once its device is heard, so a worker never asks a device that
+/// only once its device is heard, so a tracker never asks a device that
 /// is not there again and again. The device stays alive over the wait
-/// on samples, which its worker does not hear.
+/// on samples, which its tracker is not told.
 #[tokio::test(start_paused = true)]
 async fn a_table_that_failed_loads_again_only_once_its_device_is_heard() {
     let tasks = Supervisor::current();
@@ -1458,70 +1611,8 @@ async fn a_snapshot_the_proxy_gave_up_on_fails_and_is_taken_again() {
     assert_eq!(again.get("test.amplitude"), Some(&[1u8][..]));
 }
 
-/// A worker's task ends once the engine lets go of its device, sooner
-/// than the call it waits on, never answered, times out. Every worker's
-/// task ends with the engine. Devices followed and let go again and
-/// again leave no task behind.
-#[tokio::test(start_paused = true)]
-async fn a_workers_task_ends_when_the_engine_lets_go_and_with_the_engine() {
-    let (engine_tasks, workers) = (Supervisor::current(), Supervisor::current());
-    let (session, proxy) = Session::test_pair_on(&engine_tasks);
-    let store = Arc::new(Mutex::new(Store::new(true)));
-    let mounts = Mounts::new("tcp://device");
-    engine_tasks.spawn(
-        "proxy state",
-        serve(Arc::clone(&store), mounts, session, &workers),
-    );
-    let devices = [route("/1"), route("/2"), route("/3")];
-    let follow_all = || -> Vec<_> {
-        let followed = devices.iter();
-        followed
-            .map(|device| follow(&store, *device, REGISTRY))
-            .collect()
-    };
-
-    for _ in 0..3 {
-        let followed = follow_all();
-        for device in devices {
-            proxy.send(Packet::heartbeat(device));
-        }
-        running(&workers, devices.len()).await;
-        drop(followed);
-        let released = Instant::now();
-        running(&workers, 0).await;
-        let took = released.elapsed();
-        assert!(
-            took < LINGER * 2,
-            "the workers ended {took:?} after release"
-        );
-    }
-
-    let _followed = follow_all();
-    running(&workers, devices.len()).await;
-    drop(proxy);
-    let ended = Instant::now();
-    running(&workers, 0).await;
-    let took = ended.elapsed();
-    assert!(took < LINGER, "the workers ended {took:?} after the engine");
-}
-
-/// Waits until `count` of the tasks `tasks` spawned run.
-async fn running(tasks: &Supervisor, count: usize) {
-    let waited = tokio::time::timeout(Duration::from_secs(60), async {
-        while tasks.running() != count {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
-    assert!(
-        waited.await.is_ok(),
-        "{} tasks run, not {count}",
-        tasks.running()
-    );
-}
-
-/// A table followed of a device not heard starts no worker, so a watch
-/// of a route where nothing is starts no task and asks nothing, until
-/// the device is heard.
+/// A table followed of a device not heard starts no tracker, so a watch
+/// of a route where nothing is asks nothing, until the device is heard.
 #[test]
 fn a_table_of_a_device_not_heard_is_not_loaded_until_it_is() {
     let (store, proxy) = engine();
@@ -1529,7 +1620,7 @@ fn a_table_of_a_device_not_heard_is_not_loaded_until_it_is() {
     let _registry = follow(&store, device, REGISTRY);
     assert!(
         !wrote_within(&proxy, Duration::from_millis(500)),
-        "a worker asked"
+        "a tracker asked"
     );
 
     proxy.send(Packet::heartbeat(device));
@@ -1715,10 +1806,10 @@ async fn a_reply_that_fills_nothing_is_asked_again_on_a_backoff() {
 async fn a_retry_the_engine_will_not_make_sets_no_wake() {
     for unfollowed in [false, true] {
         let tasks = Supervisor::current();
-        let (session, proxy) = Session::test_pair_on(&tasks);
+        let (port, proxy) = test_port(&tasks);
         let store = Arc::new(Mutex::new(Store::new(true)));
         let mounts = Mounts::new("tcp://device");
-        let mut engine = Engine::new(&store, &mounts, session, &tasks);
+        let mut engine = Engine::new(&store, &mounts, port);
         let device = route("/1");
         let mut followed = Some(presence(&store, device));
         engine.take(&Packet::heartbeat(device));
@@ -1770,8 +1861,8 @@ async fn refuse_busy(proxy: &TestProxy, engine: &mut Engine, device: DeviceRoute
     };
     assert_eq!(asked.route(), device);
     proxy.refuse(request.id.value(), wire_rpc::RpcError::Busy, device);
-    let reply = engine.schedule.replies().recv_async().await.unwrap();
-    engine.take_metadata_replies(reply);
+    let refusal = engine.inlet.recv().await.expect("the refusal");
+    engine.take_inlet(refusal);
 }
 
 /// A status supersedes the presence of every device in the subtree it

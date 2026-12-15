@@ -49,22 +49,6 @@ pub(crate) mod chan {
     use std::future::Future;
     use std::sync::{Mutex, MutexGuard};
 
-    /// The handle of a shuttle task, which aborts the task when it drops.
-    pub(crate) struct AbortOnDropHandle<T>(JoinHandle<T>);
-
-    impl<T> AbortOnDropHandle<T> {
-        /// Takes `task`, which aborts once this drops.
-        pub(crate) fn new(task: JoinHandle<T>) -> AbortOnDropHandle<T> {
-            AbortOnDropHandle(task)
-        }
-    }
-
-    impl<T> Drop for AbortOnDropHandle<T> {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-
     /// Locks `mutex`, past a panic of another holder. Shuttle runs every
     /// thread and task on one OS thread, where a lock that blocks would stop
     /// them all, so each try is a scheduling point instead, and one that

@@ -61,9 +61,7 @@ pub use registry::{
     RpcTarget,
 };
 pub use reply::{pipelined, PendingReply, ReplyFuture, READ_WINDOW};
-#[cfg(test)]
-pub(crate) use reply::{poll_once, resolved, timed_out};
-pub(crate) use reply::{until_settled, ReadPipeline};
+pub(crate) use reply::{Next, ReadWindow};
 #[doc(no_inline)]
 pub use twinleaf_device::rpc::{Channel, Std, STANDARD};
 pub use value::{RpcMetaExt, RpcValue, RpcValueDecodeError, RpcValueEncodeError, RpcValueTypeExt};

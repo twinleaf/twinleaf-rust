@@ -111,38 +111,136 @@ impl<I: Iterator<Item = PendingReply>> Pipeline<I> {
     }
 }
 
-/// A run of reads whose replies are awaited in order, which asks again for a
-/// read that times out.
+/// A run of reads whose replies are taken in order, which asks again for a
+/// read that times out. It sends nothing itself. [`poll`](Self::poll) names
+/// each read to ask, and [`answer`](Self::answer) takes each answer.
 ///
-/// Each read is a key, and `submit` sends the call for a key. Until a read
-/// times out, up to a window of reads are in flight. From the first
-/// [`CallError::Timeout`] on, the run goes one at a time. It draws no new
-/// read until every read already in flight has resolved, and keeps the
+/// Until a read times out, up to a window of reads are in flight. From the
+/// first [`CallError::Timeout`] on, the run goes one at a time. It draws no
+/// new read until every read already in flight has resolved, and keeps the
 /// reply of each one that answers. Then it asks again for each read that
 /// timed out, in order, one at a time, and after them draws the remaining
 /// reads one at a time. A read is asked at most three times, and its third
 /// timeout is its reply. Any other error is the read's reply at once, is
 /// not asked again, and leaves the window as it is. Replies come back in
 /// the order of the keys.
-pub(crate) struct ReadPipeline<I: Iterator, S> {
+pub(crate) struct ReadWindow<I: Iterator> {
     keys: I,
-    submit: S,
     window: usize,
     one_at_a_time: bool,
     reads: VecDeque<Read<I::Item>>,
+    /// The number the next ask goes out under.
+    next_ask: u32,
 }
 
-/// One read of a [`ReadPipeline`], with the times it was asked.
+/// One read of a [`ReadWindow`], with the times it was asked.
 struct Read<K> {
     key: K,
     asks: u8,
     reply: ReadReply,
 }
 
-/// A read's reply, still in flight or resolved.
+/// A read's reply, awaited under the number of its last ask, or resolved.
 enum ReadReply {
-    InFlight(ReplyFuture),
+    Awaited(u32),
     Resolved(Result<Vec<u8>, CallError>),
+}
+
+/// What a [`ReadWindow`] does next.
+pub(crate) enum Next<'a, K> {
+    /// Ask for the read of the key, whose answer goes back under this number.
+    Ask(u32, &'a K),
+    /// The reply to the earliest read not yet taken, with its key.
+    Reply(K, Result<Vec<u8>, CallError>),
+    /// Wait for an answer.
+    Wait,
+    /// Every read has been taken.
+    Done,
+}
+
+impl<I: Iterator> ReadWindow<I> {
+    /// Returns the run of reads of `keys`, keeping up to `window` reads in
+    /// flight.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `window` is zero.
+    pub(crate) fn new(keys: impl IntoIterator<IntoIter = I>, window: usize) -> ReadWindow<I> {
+        debug_assert!(window > 0, "a zero window would never submit anything");
+        ReadWindow {
+            keys: keys.into_iter(),
+            window,
+            one_at_a_time: false,
+            reads: VecDeque::with_capacity(window),
+            next_ask: 0,
+        }
+    }
+
+    /// Returns what the run does next. It names one ask at a time, so the
+    /// caller polls again until the run waits, replies or is done.
+    pub(crate) fn poll(&mut self) -> Next<'_, I::Item> {
+        let room = match self.one_at_a_time {
+            true => usize::from(self.reads.is_empty()),
+            false => self.window - self.reads.len(),
+        };
+        if let Some(key) = (room > 0).then(|| self.keys.next()).flatten() {
+            let ask = self.ask();
+            let reply = ReadReply::Awaited(ask);
+            self.reads.push_back(Read {
+                key,
+                asks: 1,
+                reply,
+            });
+            return Next::Ask(ask, &self.reads[self.reads.len() - 1].key);
+        }
+        let Some(mut read) = self.reads.pop_front() else {
+            return Next::Done;
+        };
+        match read.reply {
+            ReadReply::Resolved(Err(CallError::Timeout)) if read.asks < READ_ASKS => {
+                self.one_at_a_time = true;
+                let awaited = |read: &Read<_>| matches!(read.reply, ReadReply::Awaited(_));
+                if self.reads.iter().any(awaited) {
+                    self.reads.push_front(read);
+                    return Next::Wait;
+                }
+                let ask = self.ask();
+                read.asks += 1;
+                read.reply = ReadReply::Awaited(ask);
+                self.reads.push_front(read);
+                Next::Ask(ask, &self.reads[0].key)
+            }
+            ReadReply::Resolved(reply) => Next::Reply(read.key, reply),
+            ReadReply::Awaited(_) => {
+                self.reads.push_front(read);
+                Next::Wait
+            }
+        }
+    }
+
+    /// Takes the answer to ask number `ask`. An answer no read awaits
+    /// changes nothing.
+    pub(crate) fn answer(&mut self, ask: u32, reply: Result<Vec<u8>, CallError>) {
+        let awaits =
+            |read: &&mut Read<I::Item>| matches!(read.reply, ReadReply::Awaited(at) if at == ask);
+        if let Some(read) = self.reads.iter_mut().find(awaits) {
+            read.reply = ReadReply::Resolved(reply);
+        }
+    }
+
+    /// Returns the number of a new ask.
+    fn ask(&mut self) -> u32 {
+        let ask = self.next_ask;
+        self.next_ask = ask.wrapping_add(1);
+        ask
+    }
+}
+
+/// A [`ReadWindow`] whose reads `submit` sends, and whose answers it awaits.
+pub(crate) struct ReadPipeline<I: Iterator, S> {
+    window: ReadWindow<I>,
+    submit: S,
+    in_flight: Vec<(u32, ReplyFuture)>,
 }
 
 impl<I: Iterator, S: FnMut(&I::Item) -> PendingReply> ReadPipeline<I, S> {
@@ -157,13 +255,10 @@ impl<I: Iterator, S: FnMut(&I::Item) -> PendingReply> ReadPipeline<I, S> {
         submit: S,
         window: usize,
     ) -> ReadPipeline<I, S> {
-        debug_assert!(window > 0, "a zero window would never submit anything");
         ReadPipeline {
-            keys: keys.into_iter(),
+            window: ReadWindow::new(keys, window),
             submit,
-            window,
-            one_at_a_time: false,
-            reads: VecDeque::with_capacity(window),
+            in_flight: Vec::with_capacity(window),
         }
     }
 
@@ -171,79 +266,44 @@ impl<I: Iterator, S: FnMut(&I::Item) -> PendingReply> ReadPipeline<I, S> {
     /// `None` once every read has been answered.
     pub(crate) async fn next(&mut self) -> Option<Result<Vec<u8>, CallError>> {
         loop {
-            let room = if self.one_at_a_time {
-                usize::from(self.reads.is_empty())
-            } else {
-                self.window - self.reads.len()
-            };
-            for _ in 0..room {
-                let Some(key) = self.keys.next() else { break };
-                let reply = ReadReply::InFlight((self.submit)(&key).into_future());
-                self.reads.push_back(Read {
-                    key,
-                    asks: 1,
-                    reply,
-                });
-            }
-            let mut read = self.reads.pop_front()?;
-            let outcome = match read.reply {
-                ReadReply::InFlight(reply) => reply.await,
-                ReadReply::Resolved(outcome) => outcome,
-            };
-            match outcome {
-                Err(CallError::Timeout) if read.asks < READ_ASKS => {
-                    if !self.one_at_a_time {
-                        self.one_at_a_time = true;
-                        self.resolve_in_flight().await;
-                    }
-                    read.asks += 1;
-                    read.reply = ReadReply::InFlight((self.submit)(&read.key).into_future());
-                    self.reads.push_front(read);
+            match self.window.poll() {
+                Next::Ask(ask, key) => {
+                    let reply = (self.submit)(key).into_future();
+                    self.in_flight.push((ask, reply));
                 }
-                outcome => return Some(outcome),
+                Next::Reply(_, reply) => return Some(reply),
+                Next::Wait => {
+                    let in_flight = &mut self.in_flight;
+                    let (at, reply) = std::future::poll_fn(|cx| {
+                        let ready =
+                            in_flight
+                                .iter_mut()
+                                .enumerate()
+                                .find_map(|(at, (_, reply))| match Pin::new(reply).poll(cx) {
+                                    Poll::Ready(reply) => Some((at, reply)),
+                                    Poll::Pending => None,
+                                });
+                        ready.map_or(Poll::Pending, Poll::Ready)
+                    })
+                    .await;
+                    let (ask, _) = in_flight.swap_remove(at);
+                    self.window.answer(ask, reply);
+                }
+                Next::Done => return None,
             }
         }
-    }
-
-    /// Waits for every read in flight and keeps each outcome.
-    async fn resolve_in_flight(&mut self) {
-        for read in &mut self.reads {
-            if let ReadReply::InFlight(reply) = &mut read.reply {
-                read.reply = ReadReply::Resolved(reply.await);
-            }
-        }
-    }
-}
-
-/// Takes `walk` from `count`, each walk from the count the one before ended at, until a walk ends at
-/// the count it began at or `attempts` walks ran. Returns the last walk's count, what it read and whether it held.
-pub(crate) async fn until_settled<C: PartialEq + Copy, T, E, F>(
-    mut count: C,
-    attempts: usize,
-    mut walk: impl FnMut(C) -> F,
-) -> Result<(C, T, bool), E>
-where
-    F: Future<Output = Result<(T, C), E>>,
-{
-    let mut walks = 1;
-    loop {
-        let (read, after) = walk(count).await?;
-        if after == count || walks == attempts {
-            return Ok((count, read, after == count));
-        }
-        (count, walks) = (after, walks + 1);
     }
 }
 
 /// Polls `future` once with a waker that does nothing.
 /// A future over replies already resolved is ready at once.
 #[cfg(test)]
-pub(crate) fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
+pub(super) fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(std::task::Waker::noop()))
 }
 
 #[cfg(test)]
-pub(crate) fn resolved(reply: Option<Vec<u8>>) -> PendingReply {
+pub(super) fn resolved(reply: Option<Vec<u8>>) -> PendingReply {
     let (resolve, reply_rx) = crate::chan::bounded(1);
     if let Some(reply) = reply {
         resolve.send(Ok(reply)).expect("the receiver is held");
@@ -253,7 +313,7 @@ pub(crate) fn resolved(reply: Option<Vec<u8>>) -> PendingReply {
 
 /// A reply that is ready at once as a [`CallError::Timeout`].
 #[cfg(test)]
-pub(crate) fn timed_out() -> PendingReply {
+pub(super) fn timed_out() -> PendingReply {
     let (resolve, reply_rx) = crate::chan::bounded(1);
     resolve
         .send(Err(CallError::Timeout))

@@ -3,21 +3,21 @@
 //! [`SettingsCache`] against a written spec.
 //!
 //! Time is simulated. Each host waits on its calls as a state machine and
-//! handles its events one at a time, as the engine's worker does. It takes
+//! handles its events one at a time, as the engine's tracker does. It takes
 //! a snapshot only when its cache asks for one. It loads the registry at its
 //! first event, and again when a heartbeat of another session comes, as the
 //! engine takes that for a restart, or its link reconnects to a device that
 //! rebooted, keeping the events queued meanwhile for the cache the load
 //! builds. After a load
 //! that fails it drops its events for `RELOAD_DELAY` and loads again at the
-//! first event after. The cache's own [`SettingsCache::snapshot_with`] is a
-//! future the world polls as each read is answered or times out. The world
-//! sends each read the moment the snapshot submits it, so the snapshot's
-//! window of reads in flight slides as in the engine, and once the snapshot
-//! ends the reads still in flight are let go.
+//! first event after. The cache's own [`Snapshot`] is a state machine the
+//! world polls as each read is answered or times out. The world sends each
+//! read the moment the snapshot asks for it, so the snapshot's window of
+//! reads in flight slides as in the engine, and once the snapshot ends the
+//! reads still in flight are let go.
 //!
 //! The spec comes from the docs of [`SettingsCache`], [`CacheAction`] and
-//! their methods, the docs of the engine's worker, and the device's docs of
+//! their methods, the docs of the engine's trackers, and the device's docs of
 //! its channels, and not from the cache's code. Each law names its kind, its
 //! source and a wrong implementation it rules out, and each failure names
 //! the law it broke. A failure marked as the model's is a fault of the
@@ -74,9 +74,9 @@
 //!    reads of one entry. It reads them all and the counter again while the
 //!    last two counts differ, giving up only after more than one try. It
 //!    claims the first count of its last pair. A cache that caches nothing reads nothing.
-//!    Source, the doc of [`SettingsCache::snapshot_with`], "until both reads
+//!    Source, the doc of [`Snapshot`], "until both reads
 //!    agree. If they never do, the last read is kept at the first version"
-//!    and "A read that times out is asked again", the doc of `ReadPipeline`,
+//!    and "A read that times out is asked again", the doc of `ReadWindow`,
 //!    "A read is asked at most three times", and the doc of
 //!    `SNAPSHOT_ATTEMPTS`. Rules out a snapshot that skips the second read,
 //!    claims the second count, reads a privileged entry, reads again once
@@ -99,8 +99,9 @@
 //!    applied, drops every value until the next snapshot" and "While it
 //!    waits for a snapshot, every numbered announcement and every heartbeat
 //!    that carries the count asks for one", the docs of
-//!    [`CacheAction`], and the doc of the engine worker's `snapshot`, where a
-//!    cache whose snapshot failed "asks for another at the next heartbeat".
+//!    [`CacheAction`], and the doc of the engine's `take_snapshot`, where a
+//!    cache whose snapshot failed is left "to ask for another at the next
+//!    heartbeat".
 //!    Rules out an announcement applied past a gap, a heartbeat ahead
 //!    ignored, a duplicate that drops the values, a drop that says keep, a
 //!    cache that never asks again after a failed snapshot, and counts
@@ -110,7 +111,7 @@
 //!    `p`. After a snapshot whose counts never agreed, it may hold what the
 //!    device held at any position from `p` to the last count the snapshot
 //!    read. Source, the doc of [`SettingsCache`], "exactly as the device
-//!    announced them", and the doc of [`SettingsCache::snapshot_with`], "the
+//!    announced them", and the doc of [`Snapshot`], "the
 //!    last read is kept at the first version, and the announcements between
 //!    the two, still to be observed, bring it up to date". Rules out an
 //!    announcement's value stored under another entry, or a snapshot that
@@ -158,8 +159,8 @@
 //!    or the next snapshot, under laws 3, 4 and 6. Source, the doc of
 //!    [`SettingsCache::version`], "`None` while the cache waits for a
 //!    snapshot", the doc of [`SettingsCache`], "read in one snapshot", and
-//!    the doc of the engine worker's `snapshot`, "A failed snapshot is
-//!    logged, and the cache asks for another at the next heartbeat". Rules
+//!    the doc of the engine's `take_snapshot`, which "logs why it failed and
+//!    leaves the cache to ask for another at the next heartbeat". Rules
 //!    out a snapshot that keeps what it read before the error, or claims the
 //!    count it read first.
 //! 9. Whole commits, invariant. A cache whose claim the model knows claims a
@@ -239,10 +240,9 @@ use crate::proto::packet::{PacketType, PacketView};
 use crate::proto::rpc::{self as wire, Method, Request, RpcError};
 use crate::proto::settings::Setting as Announcement;
 use crate::proto::{DeviceRoute, RpcRequestId, SessionId};
-use crate::proxy::engine::settings::{CacheAction, DeviceEvent, SettingsCache};
-use crate::session::rpc::{
-    poll_once, CallError, PendingReply, RpcDescriptor, RpcErrorPayload, RpcRegistry,
-};
+use crate::proxy::engine::settings::{self, CacheAction, DeviceEvent, SettingsCache};
+use crate::proxy::engine::settings::{Snapshot, Ticket};
+use crate::session::rpc::{CallError, RpcDescriptor, RpcErrorPayload, RpcRegistry};
 use crate::session::SettingChange;
 use crate::tio::packet::Payload;
 use crate::tio::rpc::RpcReply;
@@ -251,11 +251,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestRunner};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::OnceLock;
-use std::task::Poll;
 use twinleaf_device::declare::{Board as _, Counted, Probe, Readout, Value};
 use twinleaf_device::device::{
     self, Actions, Deferred, Entries, FlashOp, FlashWork, Identity, Input, Lanes,
@@ -830,7 +826,7 @@ struct Client {
     cache: Option<SettingsCache>,
     /// The session the registry behind the cache was read in.
     session: Option<SessionId>,
-    /// Whether the host owes a load of the registry, as the engine's worker
+    /// Whether the host owes a load of the registry, as the engine's tracker
     /// does at its first event, at a new session and after a failed load.
     reload: bool,
     /// When the wait after a failed load ends. Until then the host drops its
@@ -863,7 +859,7 @@ enum Calling {
         then: Then,
     },
     /// A snapshot, whose reads each wait on their own timeout.
-    Snapshot(Snapshotting),
+    Snapshot(Box<Snapshotting>),
 }
 
 /// A call's reply, how many events were queued ahead of it, and the stamp
@@ -927,24 +923,23 @@ fn snapshot_tries(reads: &[Read]) -> Option<Vec<(u32, u32)>> {
 }
 
 /// A read a snapshot has in flight, its place in the order submitted, and
-/// what resolves its reply.
+/// the ticket its answer goes back with.
 struct Flight {
     id: u16,
     index: usize,
     name: String,
-    resolve: crate::chan::Sender<Result<Vec<u8>, CallError>>,
+    ticket: Ticket,
 }
 
-/// A snapshot [`SettingsCache::snapshot_with`] takes, which the world polls
-/// whenever one of its reads is answered or times out. The snapshot keeps
-/// its window of reads in flight, as it does in the engine, and the world
-/// sends each read the moment it is submitted. Once the snapshot ends, the
-/// reads still in flight are let go.
+/// A [`Snapshot`] of a host's cache, which the world polls whenever one of
+/// its reads is answered or times out. The snapshot keeps its window of
+/// reads in flight, as it does in the engine, and the world sends each read
+/// the moment it is asked for. Once the snapshot ends, the reads still in
+/// flight are let go.
 struct Snapshotting {
-    /// The snapshot, which hands the cache back with its outcome.
-    snapshot: Pin<Box<dyn Future<Output = Taken>>>,
-    /// The reads submitted and not sent yet.
-    submitted: Rc<RefCell<VecDeque<Submitted>>>,
+    /// The cache, handed back once the snapshot ends.
+    cache: SettingsCache,
+    snapshot: Snapshot,
     /// The reads sent and not answered.
     flights: Vec<Flight>,
     /// How many reads were sent.
@@ -954,12 +949,6 @@ struct Snapshotting {
 }
 
 type Taken = (SettingsCache, Result<(), CallError>);
-
-type Submitted = (
-    String,
-    Vec<u8>,
-    crate::chan::Sender<Result<Vec<u8>, CallError>>,
-);
 
 enum Wake {
     Timeout(usize, u64),
@@ -1683,7 +1672,7 @@ impl<'c> World<'c> {
     }
 
     /// Hands up to `count` queued events to host `c`'s cache one at a time
-    /// and does what each asks before the next, as the engine's worker does.
+    /// and does what each asks before the next, as the engine's tracker does.
     /// It snapshots only when the cache asks. It loads the registry with an
     /// event queued and keeps that event for the cache the load builds, and
     /// drops the cache and loads again at once when a heartbeat of another
@@ -1979,7 +1968,7 @@ impl<'c> World<'c> {
 
     /// Starts the cache's own snapshot, each of its calls one of host `c`'s.
     fn start_snapshot(&mut self, c: usize) {
-        let Some(mut cache) = self.clients[c].cache.take() else {
+        let Some(cache) = self.clients[c].cache.take() else {
             return;
         };
         if cache.version().is_some() || !cache.values().is_empty() {
@@ -1988,28 +1977,17 @@ impl<'c> World<'c> {
                 "law 8, host {c} snapshots a cache that claims {claimed:?} with {held} values"
             ));
         }
-        let submitted = Rc::new(RefCell::new(VecDeque::new()));
-        let submit = {
-            let submitted = Rc::clone(&submitted);
-            move |name: &str, arg: &[u8]| {
-                let (resolve, reply) = crate::chan::bounded(1);
-                let call = (name.to_string(), arg.to_vec(), resolve);
-                submitted.borrow_mut().push_back(call);
-                PendingReply { reply }
-            }
+        let Some(snapshot) = cache.snapshot() else {
+            return self.snapshot_done(c, &[], (cache, Ok(())));
         };
-        let snapshot = Box::pin(async move {
-            let taken = cache.snapshot_with(submit).await;
-            (cache, taken)
-        });
         let snapshotting = Snapshotting {
+            cache,
             snapshot,
-            submitted,
             flights: Vec::new(),
             sent: 0,
             reads: Vec::new(),
         };
-        self.advance_snapshot(c, snapshotting);
+        self.advance_snapshot(c, Box::new(snapshotting));
     }
 
     /// Hands host `c`'s snapshot the answer to its read `id`, if the read is
@@ -2053,28 +2031,23 @@ impl<'c> World<'c> {
             timed_out: matches!(answer.reply, Err(CallError::Timeout)),
         };
         snapshotting.reads.push((flight.index, read));
-        let _ = flight.resolve.send(answer.reply);
+        snapshotting.snapshot.answer(flight.ticket, answer.reply);
         self.advance_snapshot(c, snapshotting);
         if self.clients[c].calling.is_none() {
             self.serve(c);
         }
     }
 
-    /// Polls host `c`'s snapshot and sends each read it submitted, each with
-    /// its own timeout, or takes its outcome once it has ended and lets the
-    /// reads still in flight go.
-    fn advance_snapshot(&mut self, c: usize, mut snapshotting: Snapshotting) {
-        if let Poll::Ready(taken) = poll_once(snapshotting.snapshot.as_mut()) {
-            for flight in snapshotting.flights.drain(..) {
-                self.routes.remove(&flight.id);
-            }
-            let mut reads = std::mem::take(&mut snapshotting.reads);
-            reads.sort_by_key(|(index, _)| *index);
-            let reads: Vec<Read> = reads.into_iter().map(|(_, read)| read).collect();
-            return self.snapshot_done(c, &reads, taken);
-        }
-        let submitted: Vec<Submitted> = snapshotting.submitted.borrow_mut().drain(..).collect();
-        for (name, arg, resolve) in submitted {
+    /// Polls host `c`'s snapshot and sends each read it asks for, each with
+    /// its own timeout, until it waits, or takes its outcome once it has
+    /// ended and lets the reads still in flight go.
+    fn advance_snapshot(&mut self, c: usize, mut snapshotting: Box<Snapshotting>) {
+        let taken = loop {
+            let (ticket, name) = match snapshotting.snapshot.poll() {
+                settings::Step::Read(ticket, name) => (ticket, name),
+                settings::Step::Wait => break None,
+                settings::Step::Done(taken) => break Some(taken),
+            };
             let try_start = snapshotting
                 .reads
                 .iter()
@@ -2088,15 +2061,26 @@ impl<'c> World<'c> {
             if reasked {
                 self.stats.bump(Class::Reasked);
             }
-            let id = self.send_call(c, &name, &arg);
+            let id = self.send_call(c, &name, &[]);
             self.schedule(self.now + TIMEOUT, Wake::ReadTimeout(c, id));
             snapshotting.flights.push(Flight {
                 id,
                 index: snapshotting.sent,
                 name,
-                resolve,
+                ticket,
             });
             snapshotting.sent += 1;
+        };
+        if let Some(taken) = taken {
+            for flight in snapshotting.flights.drain(..) {
+                self.routes.remove(&flight.id);
+            }
+            let mut reads = std::mem::take(&mut snapshotting.reads);
+            reads.sort_by_key(|(index, _)| *index);
+            let reads: Vec<Read> = reads.into_iter().map(|(_, read)| read).collect();
+            let mut cache = snapshotting.cache;
+            let taken = taken.map(|settled| cache.settle(settled));
+            return self.snapshot_done(c, &reads, (cache, taken));
         }
         if snapshotting.flights.is_empty() {
             return self.fail("(model) a snapshot waits on no call".into());

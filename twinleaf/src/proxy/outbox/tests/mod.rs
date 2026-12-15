@@ -107,6 +107,14 @@
 //!     count behind the samples that follow the missing ones, one count for
 //!     all streams, and a take that says samples went and tells the client
 //!     nothing.
+//! 15. Settings in place, model based. A settings update of a watch takes
+//!     the place of the watch's settings update that no take brought yet,
+//!     unless another update of the watch went on the urgent queue after
+//!     that one, and goes behind the urgent queue otherwise. Source, the
+//!     module doc and [`Outbox::update`]. [`Outbox::check`] checks after
+//!     every step that what it would replace is whole. Rules out a settings
+//!     update behind the one it replaces, ahead of an update of its watch
+//!     queued after the one it replaces, or in place of one a take brought.
 //!
 //! # Generator obligations
 //!
@@ -190,13 +198,8 @@ enum Step {
     Other { record: bool, count: usize },
     /// `count` answers, each of `size` bytes of value, on the urgent queue.
     Answers { size: usize, count: usize },
-    /// A watch's update of `parts` packets, a metadata update on the stream
-    /// if `metadata` and another update on the urgent queue otherwise.
-    Update {
-        id: u16,
-        metadata: bool,
-        parts: usize,
-    },
+    /// A watch's update of `parts` packets, of the kind `of` names.
+    Update { id: u16, of: Of, parts: usize },
     /// Something asks that the client be let go, as it hung up if `hung_up`
     /// and as its link ended otherwise.
     End { hung_up: bool },
@@ -206,6 +209,17 @@ enum Step {
     /// With `exact`, the answers instead bring the packets other than
     /// samples held to [`HARD_LIMIT`] bytes exactly, and stop there.
     Flood { exact: bool, extra: usize },
+}
+
+/// The kind of a watch's update, and so where it goes.
+#[derive(Clone, Copy, Debug)]
+enum Of {
+    /// A metadata update, on the stream.
+    Metadata,
+    /// A settings update, on the urgent queue in place of the watch's last.
+    Settings,
+    /// Any other update, on the urgent queue.
+    Other,
 }
 
 /// What a step of samples queues.
@@ -252,12 +266,9 @@ impl ReferenceStateMachine for Writer {
         let answers =
             (0..=400usize, 1..=4usize).prop_map(|(size, count)| Step::Answers { size, count });
         let parts = prop_oneof![4 => 1..=4usize, 1 => 100..=160usize];
+        let of = prop_oneof![Just(Of::Metadata), Just(Of::Settings), Just(Of::Other)];
         let update =
-            (1..=3u16, any::<bool>(), parts).prop_map(|(id, metadata, parts)| Step::Update {
-                id,
-                metadata,
-                parts,
-            });
+            (1..=3u16, of, parts).prop_map(|(id, of, parts)| Step::Update { id, of, parts });
         let end = any::<bool>().prop_map(|hung_up| Step::End { hung_up });
         let flood =
             (any::<bool>(), 1..=4usize).prop_map(|(exact, extra)| Step::Flood { exact, extra });
@@ -299,11 +310,14 @@ enum Kind {
     },
 }
 
-/// The queue a packet goes on.
+/// The queue a packet goes on, the urgent queue for an update of a watch,
+/// or there in place of the watch's settings update.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Queue {
     Urgent,
     Stream,
+    UrgentOf(u16),
+    InPlace(u16),
 }
 
 /// How the harness tells the packets it queued apart.
@@ -361,6 +375,8 @@ struct Item {
     seq: usize,
     /// The stream a sample is of.
     stream: Option<u8>,
+    /// The watch whose next settings update takes this item's place.
+    replaced_by: Option<u16>,
 }
 
 impl Item {
@@ -371,6 +387,7 @@ impl Item {
             bytes: packet.as_bytes().len(),
             seq: 0,
             stream: packet.ptype().stream_id(),
+            replaced_by: None,
         }
     }
 
@@ -467,11 +484,33 @@ impl Model {
     }
 
     /// Takes `items` from one call on `queue`, whole or not at all, by laws 7
-    /// to 9.
+    /// to 9 and 15.
     fn queue(&mut self, items: &[Item], queue: Queue) {
         if !self.accepts() {
             return;
         }
+        let replaced = |of| move |item: &Item| item.replaced_by == Some(of);
+        let at = match queue {
+            Queue::Urgent | Queue::Stream => None,
+            Queue::UrgentOf(id) => {
+                for item in self.urgent.iter_mut().filter(|item| replaced(id)(item)) {
+                    item.replaced_by = None;
+                }
+                None
+            }
+            Queue::InPlace(id) => {
+                let at = self.urgent.iter().position(replaced(id));
+                let (gone, kept) = std::mem::take(&mut self.urgent)
+                    .into_iter()
+                    .partition(replaced(id));
+                self.urgent = kept;
+                for item in gone {
+                    self.release(&item);
+                }
+                Some(at.unwrap_or(self.urgent.len()))
+            }
+        };
+        let mut after = at.map(|at| self.urgent.split_off(at)).unwrap_or_default();
         for item in items {
             let mut item = item.clone();
             item.seq = self.queued;
@@ -483,10 +522,15 @@ impl Model {
                 self.others += 1;
             }
             match queue {
-                Queue::Urgent => self.urgent.push_back(item),
+                Queue::Urgent | Queue::UrgentOf(_) => self.urgent.push_back(item),
                 Queue::Stream => self.stream.push_back(item),
+                Queue::InPlace(id) => {
+                    item.replaced_by = Some(id);
+                    self.urgent.push_back(item);
+                }
             }
         }
+        self.urgent.append(&mut after);
         if self.other_bytes > HARD_LIMIT {
             self.end.get_or_insert(ClientError::TooSlow);
         }
@@ -677,17 +721,19 @@ fn part_bytes() -> usize {
     })
 }
 
-/// Returns an update of `count` packets, metadata if `metadata`, whose
-/// parts each hold bytes no other update's parts hold, as its value is
-/// numbered by `tag`.
-fn tagged_update(tag: u32, metadata: bool, count: usize) -> Update {
+/// Returns an update of `count` packets of the kind `of` names, whose parts
+/// each hold bytes no other update's parts hold, as its value is numbered by
+/// `tag`.
+fn tagged_update(tag: u32, of: Of, count: usize) -> Update {
     let length = count * part_bytes() - 64;
     let words = (0..).flat_map(|word: u32| tag.to_le_bytes().into_iter().chain(word.to_le_bytes()));
     let value: Vec<u8> = words.take(length).collect();
-    if metadata {
-        Update::Metadata(Some(vec![value.into()]))
-    } else {
-        Update::Routes(vec![value.into()])
+    match of {
+        Of::Metadata => Update::Metadata(Some(vec![value.into()])),
+        Of::Settings => {
+            Update::Settings(None, None, BTreeMap::from([(String::new(), value.into())]))
+        }
+        Of::Other => Update::Routes(vec![value.into()]),
     }
 }
 
@@ -753,6 +799,7 @@ impl Client {
         match queue {
             Queue::Urgent => self.outbox.urgent(packet),
             Queue::Stream => self.outbox.stream(packet),
+            Queue::UrgentOf(_) | Queue::InPlace(_) => unreachable!("an update is queued whole"),
         }
     }
 
@@ -790,10 +837,10 @@ impl Client {
         self.queue(packet, Kind::Other, Queue::Urgent);
     }
 
-    /// Returns an update of `count` parts, metadata if `metadata`, the
-    /// model's items for its parts, and the queue they go on.
-    fn prepare(&mut self, id: u16, metadata: bool, count: usize) -> (Update, Vec<Item>, Queue) {
-        let update = tagged_update(self.tag(), metadata, count);
+    /// Returns an update of watch `id` of `count` parts of the kind `of`
+    /// names, the model's items for its parts, and the queue they go on.
+    fn prepare(&mut self, id: u16, of: Of, count: usize) -> (Update, Vec<Item>, Queue) {
+        let update = tagged_update(self.tag(), of, count);
         let packets = parts(id, &update);
         assert_eq!(packets.len(), count, "the harness sized the update");
         let items = packets
@@ -801,10 +848,10 @@ impl Client {
             .enumerate()
             .map(|(index, part)| Item::new(part, Kind::Part { index }))
             .collect();
-        let queue = if metadata {
-            Queue::Stream
-        } else {
-            Queue::Urgent
+        let queue = match of {
+            Of::Metadata => Queue::Stream,
+            Of::Settings => Queue::InPlace(id),
+            Of::Other => Queue::UrgentOf(id),
         };
         (update, items, queue)
     }
@@ -861,12 +908,8 @@ impl Client {
                     self.answer(size);
                 }
             }
-            Step::Update {
-                id,
-                metadata,
-                parts,
-            } => {
-                let (update, items, queue) = self.prepare(id, metadata, parts);
+            Step::Update { id, of, parts } => {
+                let (update, items, queue) = self.prepare(id, of, parts);
                 self.model.queue(&items, queue);
                 self.outbox.update(id, &update);
             }

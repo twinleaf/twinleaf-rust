@@ -295,6 +295,12 @@ impl<T> Lane<T> {
             }
             return true;
         }
+        self.push(item)
+    }
+
+    /// Sends one item as a FIFO lane does, or counts it as missed if the
+    /// queue is full. Returns `false` once the receiver is gone.
+    pub(crate) fn push(&mut self, item: T) -> bool {
         if !self.has_room() {
             self.skipped += 1;
             return true;

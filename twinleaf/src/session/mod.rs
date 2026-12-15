@@ -11,9 +11,11 @@
 //! answer the hello as a proxy of this build does.
 //!
 //! One task then owns the socket, on the runtime the open ran on. It sends
-//! each call, and a reply completes the call it answers. Every other packet
-//! goes to the pump, in the order it arrived. The session ends when the proxy
-//! stops, and every call still waiting fails.
+//! each call, and hands the pump every packet in the order it arrived, with
+//! each reply as the completion of the call it answers. So a call returns
+//! once the store holds what the proxy sent ahead of its reply. Until a pump
+//! attaches, a reply completes its call at once. The session ends when the
+//! proxy stops, and every call still waiting fails.
 //!
 //! A socket that closes without a stop, as when the proxy crashes, does not
 //! end a session a handshake opened, unless the proxy gave a device up
@@ -53,8 +55,6 @@ pub use state::{
     LinkState, LostCause, MetadataState, Presence, RegistryState, SettingChange, SettingValueError,
     Settings,
 };
-#[cfg(test)]
-pub(crate) use store::CHANGE_QUEUE_LEN;
 pub(crate) use store::{
     end_sinks, prune, pruned, rpc_hash, Field, Store, CHANGES, LINK, METADATA, PRESENCE, REGISTRY,
     SETTINGS,
@@ -80,7 +80,7 @@ use tokio::time::Instant;
 const REOPEN_FOR: Duration = Duration::from_secs(30);
 
 /// The RPC timeout a view starts with.
-const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_millis(3000);
+pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_millis(3000);
 /// The shortest RPC timeout a view may set. The longest is
 /// [`MAX_RPC_TIMEOUT`], how long the proxy holds a request.
 const MIN_RPC_TIMEOUT: Duration = Duration::from_millis(100);
@@ -121,14 +121,12 @@ impl ProxyAddress {
 pub(crate) type RawCallResult = Result<Vec<u8>, CallError>;
 
 /// What a call does with its outcome, run exactly once. It may run on the
-/// session's task, and must not block.
+/// session's task or the pump's, and must not block.
 pub(crate) type Completion = Box<dyn FnOnce(RawCallResult) + Send>;
 
-/// Where a session writes, its socket, a port on a link of the proxy that
-/// hosts it, or a channel a test reads.
+/// Where a session writes, its socket, or a channel a test reads.
 enum Socket {
     Transport(transport::Port),
-    Port(mpsc::Sender<Packet>),
     #[cfg(test)]
     Channel(crate::chan::Sender<Packet>),
 }
@@ -140,12 +138,11 @@ impl Socket {
                 transport::SendError::Full => CallError::RequestNotSubmitted,
                 _ => CallError::ResponseLost,
             }),
-            Socket::Port(port) => port.try_send(packet).map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => CallError::RequestNotSubmitted,
-                mpsc::error::TrySendError::Closed(_) => CallError::ResponseLost,
-            }),
             #[cfg(test)]
-            Socket::Channel(sent) => sent.send(packet).map_err(|_| CallError::ResponseLost),
+            Socket::Channel(sent) => sent.try_send(packet).map_err(|error| match error {
+                crate::chan::TrySendError::Full(_) => CallError::RequestNotSubmitted,
+                crate::chan::TrySendError::Disconnected(_) => CallError::ResponseLost,
+            }),
         }
     }
 
@@ -154,12 +151,11 @@ impl Socket {
     fn send_later(&self, packet: Packet) -> BoxFuture<'static, bool> {
         match self {
             Socket::Transport(port) => Box::pin(port.send_async(packet).map(|sent| sent.is_ok())),
-            Socket::Port(port) => {
-                let port = port.clone();
-                Box::pin(async move { port.send(packet).await.is_ok() })
-            }
             #[cfg(test)]
-            Socket::Channel(sent) => Box::pin(std::future::ready(sent.send(packet).is_ok())),
+            Socket::Channel(sent) => {
+                let sent = sent.clone();
+                Box::pin(async move { sent.send_async(packet).await.is_ok() })
+            }
         }
     }
 }
@@ -169,12 +165,6 @@ struct Call {
     request: Packet,
     timeout: Duration,
     complete: Completion,
-}
-
-/// A call waiting for its reply.
-struct Pending {
-    complete: Completion,
-    deadline: Instant,
 }
 
 /// What the session's task is asked to do.
@@ -188,20 +178,42 @@ enum Command {
     Close,
 }
 
-/// The pump's end of a session. It carries every packet from the proxy but
-/// the replies to calls, in the order they arrived, and the loss of each
-/// socket. The replies to the pump's control requests and the losses always
-/// go in. A gap stands where the session had no room for other packets, and
-/// the stop comes last.
+/// The pump's end of a session. It carries every packet from the proxy in
+/// the order they arrived, each reply to a call as the call's completion,
+/// and the loss of each socket. The replies, the proxy's counts of dropped
+/// samples and the losses always go in. A gap stands where the session had
+/// no room for other packets, and the stop comes last.
 pub(crate) type Inlet = crate::chan::Receiver<Queued<Received>>;
 
 /// What the session hands its pump.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum Received {
     /// A packet from the proxy.
     Packet(Packet),
+    /// The reply to a call, which completes the call once the pump has taken
+    /// what came ahead of it.
+    Answered(Answered),
     /// The socket was lost, and the session opens its target again.
     SocketLost,
+}
+
+/// A call's completion with its outcome, which runs when this is dropped, so
+/// a reply that no pump takes still completes its call.
+pub(crate) struct Answered(Option<(Completion, RawCallResult)>);
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        if let Some((complete, outcome)) = self.0.take() {
+            complete(outcome);
+        }
+    }
+}
+
+impl std::fmt::Debug for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let outcome = self.0.as_ref().map(|(_, outcome)| outcome);
+        f.debug_tuple("Answered").field(&outcome).finish()
+    }
 }
 
 /// One session with a proxy. Every clone is the same session, and dropping
@@ -294,21 +306,6 @@ impl Session {
         Ok(Session::start(opened, reopen, &tasks))
     }
 
-    /// Starts a session inside the proxy over a port on one of its links,
-    /// which sends on `sent` and delivers what `received` yields. `peer`
-    /// names the link in the log.
-    pub(crate) fn over_port(
-        sent: mpsc::Sender<Packet>,
-        received: impl futures_util::Stream<Item = Packet> + Send + 'static,
-        peer: String,
-        tasks: &Supervisor,
-    ) -> Session {
-        let received = received
-            .map(|packet| Ok(TransportEvent::Packet(packet)))
-            .boxed();
-        Session::start((Socket::Port(sent), received, peer), None, tasks)
-    }
-
     /// Starts the session's task on `tasks`, which reads `received` and
     /// writes to `socket`. `peer` names the proxy in the log, such as `the
     /// proxy at tcp://127.0.0.1:7855`. With `reopen`, the proxy and the
@@ -324,9 +321,7 @@ impl Session {
             socket,
             received,
             peer,
-            pending: BTreeMap::new(),
-            next_id: 0,
-            next_deadline: None,
+            calls: Calls::new(),
             inlet: None,
             queued: VecDeque::new(),
             sending: None,
@@ -355,7 +350,7 @@ impl Session {
     /// Calls `name` at `route` with encoded `args`, giving up after
     /// `timeout`. `complete` runs exactly once with the outcome. It runs on
     /// the calling thread if the request does not encode or the session has
-    /// ended, and on the session's task for any other outcome.
+    /// ended, and on the session's task or the pump's for any other outcome.
     pub(crate) fn submit_with(
         &self,
         route: DeviceRoute,
@@ -483,6 +478,19 @@ async fn open_again(
     tokio::time::timeout(REOPEN_FOR, tries).await.ok()
 }
 
+/// Returns the id of the call that `packet` answers and its outcome, if it is
+/// an RPC reply or error.
+pub(crate) fn call_outcome(packet: &Packet) -> Option<(u16, RawCallResult)> {
+    match packet.payload() {
+        Payload::RpcReply(reply) => Some((reply.req_id.value(), Ok(reply.value.to_vec()))),
+        Payload::RpcError(error) => Some((
+            error.req_id.value(),
+            Err(CallError::DeviceError(RpcErrorPayload::from_wire(error))),
+        )),
+        _ => None,
+    }
+}
+
 /// Returns the next id from the counter `next` that is not `taken`, or `None`
 /// if every id is taken.
 pub(crate) fn free_id(next: &mut u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
@@ -494,6 +502,73 @@ pub(crate) fn free_id(next: &mut u16, taken: impl Fn(u16) -> bool) -> Option<u16
         }
     }
     None
+}
+
+/// The calls in flight on one socket, each by the id it went out with, with
+/// what takes its outcome and its deadline.
+pub(crate) struct Calls<T> {
+    next_id: u16,
+    pending: BTreeMap<u16, (T, Instant)>,
+}
+
+impl<T> Calls<T> {
+    /// Returns calls with none in flight.
+    pub(crate) fn new() -> Calls<T> {
+        Calls {
+            next_id: 0,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    /// Hands `send` the `request` with an id no call in flight has, and keeps
+    /// `taker` until its answer or `deadline`. Returns `taker` and why if
+    /// the call was not sent.
+    pub(crate) fn send(
+        &mut self,
+        request: &Packet,
+        deadline: Instant,
+        taker: T,
+        send: impl FnOnce(Packet) -> Result<(), CallError>,
+    ) -> Result<(), (T, CallError)> {
+        let Some(id) = free_id(&mut self.next_id, |id| self.pending.contains_key(&id)) else {
+            return Err((taker, CallError::RequestNotSubmitted));
+        };
+        if let Err(error) = send(request.with_rpc_id(id)) {
+            return Err((taker, error));
+        }
+        self.pending.insert(id, (taker, deadline));
+        Ok(())
+    }
+
+    /// Takes the taker of the call that `id` answers.
+    pub(crate) fn answer(&mut self, id: u16) -> Option<T> {
+        self.pending.remove(&id).map(|(taker, _)| taker)
+    }
+
+    /// Returns when the first call in flight runs out of time.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.pending.values().map(|(_, deadline)| *deadline).min()
+    }
+
+    /// Takes the taker of each call whose deadline is past at `now`.
+    pub(crate) fn expire(&mut self, now: Instant) -> Vec<T> {
+        let (expired, pending): (BTreeMap<_, _>, _) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|(_, (_, deadline))| *deadline <= now);
+        self.pending = pending;
+        expired.into_values().map(|(taker, _)| taker).collect()
+    }
+
+    /// Takes the taker of every call in flight.
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> {
+        let pending = std::mem::take(&mut self.pending);
+        pending.into_values().map(|(taker, _)| taker)
+    }
+
+    /// Drops each call in flight whose taker `keep` does not keep.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&T) -> bool) {
+        self.pending.retain(|_, (taker, _)| keep(taker));
+    }
 }
 
 /// Returns `wait` made up to a quarter longer or shorter at random.
@@ -517,18 +592,16 @@ enum Ending {
     Closed,
 }
 
-/// The session's task. It owns the socket, sends calls and completes them,
-/// feeds the pump, and fails the calls that run out of time.
+/// The session's task. It owns the socket, sends calls, feeds the pump,
+/// through which the replies complete their calls, and fails the calls that
+/// run out of time.
 struct Worker {
     socket: Socket,
     received: BoxStream<'static, ReceiveResult>,
     /// The proxy, as the log names it.
     peer: String,
-    /// The calls waiting for a reply, by the id each went out with.
-    pending: BTreeMap<u16, Pending>,
-    next_id: u16,
-    /// When the earliest pending call runs out of time, as last looked up.
-    next_deadline: Option<Instant>,
+    /// The calls waiting for a reply.
+    calls: Calls<Completion>,
     /// The pump's inlet, once it attached. Until then the session drops what
     /// it would queue.
     inlet: Option<Lane<Received>>,
@@ -588,14 +661,14 @@ impl Worker {
                 sent = finish(&mut self.sending) => if !sent {
                     log::debug!("could not send to {}, which closed", self.peer);
                 },
-                () = sleep_until_some(self.next_deadline) => self.expire(),
+                () = sleep_until_some(self.calls.next_deadline()) => {
+                    for complete in self.calls.expire(Instant::now()) {
+                        complete(Err(CallError::Timeout));
+                    }
+                }
             }
         };
         match ending {
-            // A port inside the proxy closes with its link.
-            Ending::SocketClosed if matches!(self.socket, Socket::Port(_)) => {
-                log::debug!("{} closed", self.peer)
-            }
             Ending::SocketClosed => log::warn!("{} closed the connection", self.peer),
             ending => log::debug!("the session with {} ended: {ending:?}", self.peer),
         }
@@ -616,8 +689,8 @@ impl Worker {
                 Command::Attach(..) | Command::Send(_) | Command::Close => {}
             }
         }
-        for pending in std::mem::take(&mut self.pending).into_values() {
-            (pending.complete)(Err(CallError::ResponseLost));
+        for complete in self.calls.drain() {
+            complete(Err(CallError::ResponseLost));
         }
     }
 
@@ -629,8 +702,8 @@ impl Worker {
             return false;
         };
         log::warn!("{} closed the connection, so it is opened again", self.peer);
-        for pending in std::mem::take(&mut self.pending).into_values() {
-            (pending.complete)(Err(CallError::ResponseLost));
+        for complete in self.calls.drain() {
+            complete(Err(CallError::ResponseLost));
         }
         if let Some(inlet) = &mut self.inlet {
             inlet.send_always(Received::SocketLost);
@@ -639,22 +712,18 @@ impl Worker {
         true
     }
 
-    /// Sends `call` with an id no pending call has, and keeps it until its
-    /// reply or its deadline. Fails it if it cannot be sent.
+    /// Sends `call` and keeps it until its reply or its deadline. Fails it if
+    /// it cannot be sent.
     fn call(&mut self, call: Call) {
-        let Some(id) = free_id(&mut self.next_id, |id| self.pending.contains_key(&id)) else {
-            return (call.complete)(Err(CallError::RequestNotSubmitted));
-        };
-        if let Err(error) = self.socket.send(call.request.with_rpc_id(id)) {
-            return (call.complete)(Err(error));
+        let (socket, deadline) = (&self.socket, Instant::now() + call.timeout);
+        let sent = self
+            .calls
+            .send(&call.request, deadline, call.complete, |request| {
+                socket.send(request)
+            });
+        if let Err((complete, error)) = sent {
+            complete(Err(error));
         }
-        let deadline = Instant::now() + call.timeout;
-        let complete = call.complete;
-        self.pending.insert(id, Pending { complete, deadline });
-        self.next_deadline = Some(
-            self.next_deadline
-                .map_or(deadline, |next| next.min(deadline)),
-        );
     }
 
     /// Handles one transport event, leaving queued calls and deadlines a turn.
@@ -677,18 +746,16 @@ impl Worker {
     /// Takes one packet from the proxy. Returns `false` if the proxy
     /// stopped.
     fn packet(&mut self, packet: Packet) -> bool {
-        let answer = match packet.payload() {
-            Payload::RpcReply(reply) => Some((reply.req_id.value(), Ok(reply.value.to_vec()))),
-            Payload::RpcError(error) => Some((
-                error.req_id.value(),
-                Err(CallError::DeviceError(RpcErrorPayload::from_wire(error))),
-            )),
-            _ => None,
-        };
-        if let Some((id, outcome)) = answer {
-            match self.pending.remove(&id) {
-                Some(pending) => (pending.complete)(outcome),
-                None => log::debug!("dropping a reply to {id}, which no call waits for"),
+        if let Some((id, outcome)) = call_outcome(&packet) {
+            let Some(complete) = self.calls.answer(id) else {
+                log::debug!("dropping a reply to {id}, which no call waits for");
+                return true;
+            };
+            match &mut self.inlet {
+                Some(inlet) => {
+                    inlet.send_always(Received::Answered(Answered(Some((complete, outcome)))))
+                }
+                None => complete(outcome),
             }
             return true;
         }
@@ -720,25 +787,8 @@ impl Worker {
     /// for those the inlet had no room for.
     fn forward(&mut self, packet: Packet) {
         if let Some(inlet) = &mut self.inlet {
-            inlet.send(Received::Packet(packet));
+            inlet.push(Received::Packet(packet));
         }
-    }
-
-    /// Fails every call whose deadline has passed.
-    fn expire(&mut self) {
-        let now = Instant::now();
-        let expired: Vec<u16> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.deadline <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in expired {
-            if let Some(pending) = self.pending.remove(&id) {
-                (pending.complete)(Err(CallError::Timeout));
-            }
-        }
-        self.next_deadline = self.pending.values().map(|pending| pending.deadline).min();
     }
 }
 
@@ -802,7 +852,7 @@ impl Handle {
     /// Submits a call. `complete` runs exactly once with the outcome. It runs
     /// on the calling thread if the route lies outside this handle, the
     /// request does not encode or the session has ended, and on the
-    /// session's task for any other outcome.
+    /// session's task or the pump's for any other outcome.
     pub(crate) fn submit_with(
         &self,
         route: DeviceRoute,
@@ -921,7 +971,7 @@ impl Session {
 
     /// [`test_pair`](Self::test_pair) with the session's task on `tasks`.
     pub(crate) fn test_pair_on(tasks: &Supervisor) -> (Session, TestProxy) {
-        Session::test_pair_with(tasks, None)
+        Session::test_pair_with(tasks, None, crate::chan::unbounded())
     }
 
     /// [`test_pair_on`](Self::test_pair_on) for a session that opens again
@@ -933,16 +983,17 @@ impl Session {
             ensure: None,
         };
         let reopen = (nowhere, Purpose::Use.method(), encode(&AUTO));
-        Session::test_pair_with(tasks, Some(reopen))
+        Session::test_pair_with(tasks, Some(reopen), crate::chan::unbounded())
     }
 
-    /// A session whose socket is a pair of channels. With `reopen`, it opens
-    /// again as [`start`](Self::start) says.
+    /// A session that writes to the channel `(sender, sent)`, and reads a
+    /// channel too. With `reopen`, it opens again as [`start`](Self::start)
+    /// says.
     fn test_pair_with(
         tasks: &Supervisor,
         reopen: Option<(ProxyAddress, &'static str, Vec<u8>)>,
+        (sender, sent): (crate::chan::Sender<Packet>, crate::chan::Receiver<Packet>),
     ) -> (Session, TestProxy) {
-        let (sender, sent) = crate::chan::unbounded();
         let (deliver, received) = crate::chan::unbounded();
         let peer = "the test's proxy".to_string();
         let received = received.into_stream().boxed();
@@ -957,7 +1008,6 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::proto::rpc::{Method, RpcError};
-    use crate::proto::PacketType;
     use crate::rt::BoxFuture;
     use crate::tio::tests::device::FakeDevice;
     use crate::tio::tests::{assert_took, ClosedPort, WAIT};
@@ -1181,6 +1231,7 @@ pub(crate) mod tests {
     fn next(inlet: &Inlet) -> Result<Packet, crate::chan::RecvTimeoutError> {
         match inlet.recv_timeout(WAIT)? {
             Queued::Item(Received::Packet(packet)) => Ok(packet),
+            Queued::Item(Received::Answered(answered)) => panic!("a call was {answered:?}"),
             Queued::Item(Received::SocketLost) => panic!("the session lost its socket"),
             Queued::Gap(dropped) => panic!("the session dropped {dropped} packets"),
             Queued::Ended(end) => panic!("the session ended its inlet: {end:?}"),
@@ -1368,26 +1419,19 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_packet_sent_to_a_full_socket_waits_for_room() {
         let tasks = Supervisor::current();
-        let (sent, mut written) = mpsc::channel(1);
-        let (_deliver, received) = mpsc::channel(1);
-        let session = Session::over_port(
-            sent.clone(),
-            tokio_stream::wrappers::ReceiverStream::new(received),
-            "a full port".to_string(),
-            &tasks,
-        );
-        sent.send(Packet::heartbeat(DeviceRoute::root()))
-            .await
-            .unwrap();
+        let (session, proxy) = Session::test_pair_with(&tasks, None, crate::chan::bounded(1));
+        session.send(Packet::heartbeat(DeviceRoute::root()));
 
         session.send(Packet::heartbeat_session(9, DeviceRoute::root()));
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert!(
-            written.recv().await.is_some(),
-            "the packet that filled the port"
+            proxy.sent.recv_async().await.is_ok(),
+            "the packet that filled the socket"
         );
-        let waited = tokio::time::timeout(WAIT, written.recv()).await.unwrap();
+        let waited = tokio::time::timeout(WAIT, proxy.sent.recv_async())
+            .await
+            .unwrap();
         let waited = waited.expect("the packet sent");
         let Payload::Heartbeat(beat) = waited.payload() else {
             panic!("expected the heartbeat, got {:?}", waited.payload());
@@ -1400,17 +1444,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_packet_waiting_for_room_leaves_the_session_responsive() {
         let tasks = Supervisor::current();
-        let (sent, _written) = mpsc::channel(1);
-        let (_deliver, received) = mpsc::channel(1);
-        let session = Session::over_port(
-            sent.clone(),
-            tokio_stream::wrappers::ReceiverStream::new(received),
-            "a full port".to_string(),
-            &tasks,
-        );
-        sent.send(Packet::heartbeat(DeviceRoute::root()))
-            .await
-            .unwrap();
+        let (session, _proxy) = Session::test_pair_with(&tasks, None, crate::chan::bounded(1));
+        session.send(Packet::heartbeat(DeviceRoute::root()));
         let inlet = session.attach(64);
         session.send(Packet::heartbeat(DeviceRoute::root()));
 
@@ -1453,6 +1488,7 @@ pub(crate) mod tests {
             ),
             "the loss"
         );
+        drop(inlet);
         let mut end = proxy.accept();
         end.accept_open(TARGET);
         // A call made before the session is open again fails at once.
@@ -1772,104 +1808,69 @@ pub(crate) mod tests {
     }
 
     /// Nothing reads the inlet before the pump attaches, so the session drops
-    /// what it would queue. Once the pump reads it, a full inlet drops what
-    /// does not fit and says so.
+    /// what it would queue. Once the pump reads it, a full inlet drops the
+    /// packets that do not fit and says so. A reply to the pump's control
+    /// request, the proxy's count of the samples it dropped and a reply to a
+    /// call go in however full it is, in the order they arrived, after the
+    /// count of the packets it missed before them, and the call completes
+    /// once the pump takes its reply.
     #[test]
     fn a_full_inlet_drops_packets_and_says_so() {
         let (session, proxy) = Session::test_pair();
         let root = Handle::root(session.clone());
-        // A reply comes after every packet sent ahead of it, so its arrival
-        // says the session took those.
-        let settled = |label: &[u8]| {
+        let call = |label: &[u8]| {
             let reply = root.submit(DeviceRoute::root(), "dev.name", &[]);
             let (route, _, _, id) = proxy.call();
             proxy.reply(id, label, route);
-            assert_eq!(reply.recv_timeout(WAIT).unwrap().unwrap(), label);
+            reply
         };
         proxy.send(Packet::heartbeat(DeviceRoute::root()));
-        settled(b"before");
-        let inlet = session.attach(2);
-
-        for _ in 0..3 {
-            proxy.send(Packet::heartbeat(DeviceRoute::root()));
-        }
-        settled(b"after");
-        assert_eq!(inlet.drain().count(), 2, "the inlet holds what fits");
-        proxy.send(Packet::heartbeat(DeviceRoute::root()));
-        settled(b"drained");
-
-        assert!(matches!(inlet.try_recv(), Ok(Queued::Gap(1))));
-        assert!(matches!(inlet.try_recv(), Ok(Queued::Item(_))));
+        // A reply comes after every packet sent ahead of it, so its arrival
+        // says the session took those.
         assert_eq!(
-            next(&session.attach(2)).err(),
-            Some(crate::chan::RecvTimeoutError::Disconnected),
-            "a second pump gets an inlet that has ended"
+            call(b"before").recv_timeout(WAIT).unwrap().unwrap(),
+            b"before"
         );
-    }
-
-    /// The proxy's count of the samples it dropped goes into a full inlet,
-    /// behind the count of the packets the inlet had no room for, as it
-    /// says where the samples after it are missing.
-    #[test]
-    fn the_proxys_count_of_dropped_samples_goes_into_a_full_inlet() {
-        let (session, proxy) = Session::test_pair();
-        let root = Handle::root(session.clone());
         let inlet = session.attach(1);
         for _ in 0..2 {
             proxy.send(Packet::heartbeat(DeviceRoute::root()));
         }
-        proxy.send(Packet::dropped(1, 5));
-        // A reply comes after every packet sent ahead of it.
-        let reply = root.submit(DeviceRoute::root(), "dev.name", &[]);
-        let (route, _, _, id) = proxy.call();
-        proxy.reply(id, b"after", route);
-        assert_eq!(reply.recv_timeout(WAIT).unwrap().unwrap(), b"after");
-
-        assert!(matches!(inlet.try_recv(), Ok(Queued::Item(_))));
-        assert!(matches!(inlet.try_recv(), Ok(Queued::Gap(1))));
-        let Ok(Queued::Item(Received::Packet(count))) = inlet.try_recv() else {
-            panic!("the count did not go in");
-        };
-        assert!(matches!(
-            count.payload(),
-            Payload::ProxyRx(ProxyRx::Dropped {
-                stream_id: 1,
-                packets: 5
-            })
-        ));
-    }
-
-    /// A reply to the pump's control request goes into a full inlet, in the
-    /// order it arrived among the packets around it, after the count of the
-    /// packets the inlet missed before it.
-    #[test]
-    fn a_control_reply_always_reaches_the_pump_in_order() {
-        let (session, proxy) = Session::test_pair();
-        let inlet = session.attach(1);
-        let root = Handle::root(session);
-        proxy.send(Packet::heartbeat(DeviceRoute::root()));
-        proxy.send(Packet::heartbeat(DeviceRoute::root()));
         proxy.send(Packet::proxy_reply(7, b"state").unwrap());
-        let reply = root.submit(DeviceRoute::root(), "dev.name", &[]);
-        let (route, _, _, id) = proxy.call();
-        proxy.reply(id, b"taken", route);
-        assert_eq!(reply.recv_timeout(WAIT).unwrap().unwrap(), b"taken");
+        proxy.send(Packet::dropped(1, 5));
+        let after = call(b"after");
 
-        let kinds: Vec<_> = inlet
-            .drain()
+        let taken: Vec<_> = std::iter::from_fn(|| inlet.recv_timeout(WAIT).ok())
+            .take(5)
             .map(|queued| match queued {
-                Queued::Item(Received::Packet(packet)) => Some(packet.ptype()),
-                Queued::Gap(1) => None,
+                Queued::Item(Received::Packet(packet)) => match packet.payload() {
+                    Payload::ProxyRx(ProxyRx::Reply(_)) => "control reply",
+                    Payload::ProxyRx(ProxyRx::Dropped {
+                        stream_id: 1,
+                        packets: 5,
+                    }) => "dropped samples",
+                    Payload::Heartbeat(_) => "heartbeat",
+                    payload => panic!("expected a heartbeat, got {payload:?}"),
+                },
+                Queued::Item(Received::Answered(_)) => "call reply",
+                Queued::Gap(1) => "one missed",
                 other => panic!("expected a packet or one missed, got {other:?}"),
             })
             .collect();
         assert_eq!(
-            kinds,
+            taken,
             [
-                Some(PacketType::HEARTBEAT),
-                None,
-                Some(PacketType::PROXY_RX)
+                "heartbeat",
+                "one missed",
+                "control reply",
+                "dropped samples",
+                "call reply"
             ]
+        );
+        assert_eq!(after.recv_timeout(WAIT).unwrap().unwrap(), b"after");
+        assert_eq!(
+            next(&session.attach(2)).err(),
+            Some(crate::chan::RecvTimeoutError::Disconnected),
+            "a second pump gets an inlet that has ended"
         );
     }
 

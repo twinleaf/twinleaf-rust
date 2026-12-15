@@ -3,12 +3,13 @@
 //! the client's watches, and writes the client's [`Outbox`] to its socket.
 //! [`Client::run`] runs it.
 //!
-//! A device watch follows the device's presence, announced settings and
-//! routes here, and the RPC table each announced setting was recorded
-//! under, and these updates go on the outbox's urgent queue. The
-//! device's metadata update says how to decode its samples, so the engine of
-//! the device's link queues it on the stream instead, as it sets it. A table
-//! watch follows the RPC table and settings here.
+//! A device watch follows the device's presence and routes here, and these
+//! updates go on the outbox's urgent queue. The engine of the device's link
+//! queues the rest of what a watch follows, as it sets it. That is a device
+//! watch's announced settings and the RPC table each was recorded under, on
+//! the urgent queue, and the device's metadata, which says how to decode its
+//! samples, on the stream. A table watch follows the RPC table and settings
+//! there, on the urgent queue.
 
 use super::auto::{self, Choice};
 use super::engine::Mount;
@@ -19,16 +20,15 @@ use super::worker;
 use crate::chan::oneshot::{self, error::TryRecvError};
 use crate::chan::{lock, StreamMap};
 use crate::proto::rpc::{Method, RpcError};
-use crate::proto::{DeviceRoute, PacketType, SessionId};
+use crate::proto::{DeviceRoute, PacketType};
 use crate::rt::{finish, sleep_until_some, BoxFuture};
+use crate::session::Receiver;
 use crate::session::{answer, encode, Introduction, AUTO, HELLO_TIMEOUT, PROXY_KEEPALIVE};
 use crate::session::{Layout, Scope};
 use crate::session::{Purpose, Refusal, Request, Update, Watch};
-use crate::session::{Receiver, RecvError, SettingChange};
-use crate::session::{Store, CHANGES, PRESENCE, REGISTRY, SETTINGS};
+use crate::session::{Store, PRESENCE};
 use crate::tio::packet::{Packet, Payload, ProxyRx};
 use crate::tio::transport::{self, is_local_tcp, ReceiveResult, TransportEvent, CLOSE_TIMEOUT};
-use futures_util::future;
 use futures_util::stream::{self, BoxStream};
 use futures_util::StreamExt;
 use std::collections::VecDeque;
@@ -108,8 +108,8 @@ pub(super) struct Client {
     backlog: VecDeque<Packet>,
     /// What goes to the client.
     outbox: Arc<Outbox>,
-    /// The updates of the client's watches but metadata, by the id of each
-    /// `proxy.watch`. Each ends with `None`.
+    /// The updates of the client's watches that its task follows, by the id
+    /// of each `proxy.watch`. Each ends with `None`.
     watches: StreamMap<u16, StreamNotifyClose<BoxStream<'static, Update>>>,
     /// The write of what was last taken from the outbox, while it lasts.
     writing: Option<BoxFuture<'static, Result<(), ClientError>>>,
@@ -508,8 +508,11 @@ impl Client {
             return self.answer(id, Err(refusal));
         };
         match binding.watch(id, watch) {
-            Ok(updates) => {
+            Ok(Some(updates)) => {
                 self.watches.insert(id, StreamNotifyClose::new(updates));
+            }
+            Ok(None) => {
+                self.watches.remove(&id);
             }
             Err(refusal) => self.answer(id, Err(refusal)),
         }
@@ -519,7 +522,7 @@ impl Client {
     fn unwatch(&mut self, id: u16) {
         self.watches.remove(&id);
         if let Some(binding) = &self.binding {
-            binding.unwatch_metadata(id);
+            binding.unwatch(id);
         }
     }
 
@@ -745,41 +748,48 @@ async fn resolve(
 
 impl Binding {
     /// Starts watch `id`, in place of any watch the client had under that
-    /// id, and returns the updates the client's task follows for it.
+    /// id, and returns the updates the client's task follows for it, if any.
     ///
-    /// With `table`, the updates are the RPC table and settings of the device
-    /// the watch names, and a table goes out ahead of the first settings read
-    /// with it. Without, they are the routes heard at or below it, from every
-    /// mount there, and the presence and announced settings of the device it
-    /// names, if a mount shows it, each setting after the table it was
-    /// recorded under. The engine of that mount's link then queues the
-    /// device's metadata updates for the watch itself. The updates end when
-    /// the link's engine does.
+    /// With `table`, the engine of the link of the mount that shows the
+    /// device the watch names queues its RPC table and settings for the
+    /// watch, and a table goes out ahead of the first settings read with it.
+    /// Without, the client's task follows the routes heard at or below it,
+    /// from every mount there, and the presence of the device it names, if a
+    /// mount shows it. The engine of that mount's link then queues the
+    /// device's metadata and announced settings for the watch, each setting
+    /// after the table it was recorded under. The updates end when the
+    /// link's engine does.
     ///
     /// Returns a [`Refusal`] if no mount shows what the watch follows, and
     /// leaves the watch the client had under that id as it was.
-    fn watch(&self, id: u16, watch: Watch) -> Result<BoxStream<'static, Update>, Refusal> {
+    fn watch(&self, id: u16, watch: Watch) -> Result<Option<BoxStream<'static, Update>>, Refusal> {
         let refused = || Refusal::new(RpcError::Invalid, format!("no mount shows {}", watch.route));
         let device = self.device(watch.route);
         if watch.table {
             let (mounted, route) = device.ok_or_else(refused)?;
-            self.unwatch_metadata(id);
-            return Ok(table_updates(&mounted.lease.link().store(), route));
+            self.unwatch(id);
+            mounted.mount.watch(id, Watch { route, table: true });
+            return Ok(None);
         }
         let routes = self.routes(watch.route).ok_or_else(refused)?;
-        self.unwatch_metadata(id);
+        self.unwatch(id);
         let Some((mounted, route)) = device else {
-            return Ok(routes);
+            return Ok(Some(routes));
         };
         let link = mounted.lease.link();
-        let store = link.store();
-        mounted.mount.watch_metadata(id, route, &store);
-        let device = device_updates(&store, route, link.url());
-        Ok(stream::select(routes, device).boxed())
+        mounted.mount.watch(
+            id,
+            Watch {
+                route,
+                table: false,
+            },
+        );
+        let presence = presence_updates(&link.store(), route, link.url());
+        Ok(Some(stream::select(routes, presence).boxed()))
     }
 
-    /// Stops the metadata updates of watch `id` on every mount.
-    fn unwatch_metadata(&self, id: u16) {
+    /// Stops what watch `id` follows on every mount.
+    fn unwatch(&self, id: u16) {
         for mounted in &self.mounts {
             mounted.mount.unwatch(id);
         }
@@ -826,51 +836,18 @@ impl Binding {
     }
 }
 
-/// Returns the updates of the presence and announced settings of the device
-/// at `route` that `store` holds, each setting after the table it was
-/// recorded under. Each presence carries `url`, the URL of the link that
-/// serves the device, and a lost presence carries its own cause.
-pub(super) fn device_updates(
+/// Returns the updates of the presence of the device at `route` that `store`
+/// holds. Each carries `url`, the URL of the link that serves the device,
+/// and a lost presence carries its own cause.
+pub(super) fn presence_updates(
     store: &Mutex<Store>,
     route: DeviceRoute,
     url: &str,
 ) -> BoxStream<'static, Update> {
-    let mut store = lock(store);
     let url = url.to_string();
-    let presence = values(store.follow(route, PRESENCE))
-        .map(move |presence| Update::presence(presence, Some(&url)));
-    let changes = announced(store.follow(route, CHANGES));
-    stream::select_all([presence.boxed(), changes]).boxed()
-}
-
-/// Returns the updates of the RPC table and settings of the device at
-/// `route` that `store` holds. A table goes out ahead of the first settings
-/// read with it, and settings read with any other table than the one sent
-/// last never go out.
-fn table_updates(store: &Mutex<Store>, route: DeviceRoute) -> BoxStream<'static, Update> {
-    let mut store = lock(store);
-    let followed = (
-        store.follow(route, REGISTRY),
-        store.follow(route, SETTINGS),
-        None,
-    );
-    let updates = stream::unfold(followed, |(registry, settings, mut table)| async move {
-        let update = tokio::select! {
-            biased;
-            loaded = registry.recv_async() => {
-                let loaded = loaded.ok()?;
-                table = loaded.as_ref().ok().cloned();
-                Some(Update::table(&loaded))
-            }
-            read = settings.recv_async() => {
-                let read = read.ok()?;
-                let current = table.as_ref().is_some_and(|sent| Arc::ptr_eq(sent, read.rpc_registry()));
-                current.then(|| Update::settings(&read))
-            }
-        };
-        Some((update, (registry, settings, table)))
-    });
-    updates.filter_map(future::ready).boxed()
+    values(lock(store).follow(route, PRESENCE))
+        .map(move |presence| Update::presence(presence, Some(&url)))
+        .boxed()
 }
 
 /// Returns what the latest-value `receiver` yields until it ends.
@@ -879,33 +856,6 @@ fn values<T: Send + 'static>(receiver: Receiver<T>) -> BoxStream<'static, T> {
         let value = receiver.recv_async().await.ok()?;
         Some((value, receiver))
     })
-    .boxed()
-}
-
-/// Returns the updates of each setting `changes` yields, and of each count
-/// of those it missed, until it ends. The table a setting was recorded under
-/// goes out ahead of it, unless it has the hash and session of the table of
-/// the setting before.
-fn announced(changes: Receiver<SettingChange>) -> BoxStream<'static, Update> {
-    // The hash and session of the table named last, or `None` for no
-    // table, once one is named.
-    type Identity = Option<(Option<u32>, Option<SessionId>)>;
-    let named: Option<Identity> = None;
-    stream::unfold((changes, named), move |(changes, mut named)| async move {
-        let updates = match changes.recv_async().await {
-            Ok(change) => {
-                let table = change.rpc_registry();
-                let identity = table.map(|table| (table.hash, table.session));
-                let name = (named != Some(identity)).then(|| Update::recorded(table));
-                named = Some(identity);
-                name.into_iter().chain([Update::setting(change)]).collect()
-            }
-            Err(RecvError::Lagged(missed)) => vec![Update::Lagged(missed)],
-            Err(_) => return None,
-        };
-        Some((stream::iter(updates), (changes, named)))
-    })
-    .flatten()
     .boxed()
 }
 
@@ -928,7 +878,6 @@ mod tests {
     use crate::proxy::tests::fixtures::{fakes, opened, options, Opened};
     use crate::proxy::DumpFlags;
     use crate::rt::Supervisor;
-    use crate::session::rpc::RpcRegistry;
     use crate::session::{End, Queued};
     use crate::session::{Inlet, Received, Session};
     use crate::session::{MOUNT, WATCH};
@@ -1691,32 +1640,6 @@ mod tests {
         assert!(stopped, "the stop never arrived");
     }
 
-    /// A table watch that falls behind a new table sends the new table, and
-    /// never the settings read with the table before, which the store's
-    /// lanes may still hold.
-    #[test]
-    fn a_table_watch_never_sends_settings_of_an_older_table() {
-        let store = Mutex::new(Store::new(true));
-        let route = DeviceRoute::root();
-        let table = |hash| {
-            Arc::new(crate::session::rpc::RpcRegistry::from_entries(
-                Vec::new(),
-                Vec::new(),
-                Some(hash),
-                None,
-            ))
-        };
-        let (old, new) = (table(1), table(2));
-        let settings = crate::session::Settings::new(Arc::clone(&old), Some(1), Default::default());
-        lock(&store).set_registry(route, Ok(Arc::clone(&old)));
-        lock(&store).set_settings(route, Arc::new(settings));
-        let mut updates = table_updates(&store, route);
-
-        lock(&store).set_registry(route, Ok(Arc::clone(&new)));
-
-        assert_eq!(ready(&mut updates), [Update::table(&Ok(new))]);
-    }
-
     /// A watch whose client reads nothing while a device's presence changes
     /// sends only the newest presence once it is read again, as the store's
     /// latest values coalesce what it missed.
@@ -1724,7 +1647,7 @@ mod tests {
     fn a_slow_watch_converges_to_the_newest_presence() {
         let store = Mutex::new(Store::new(true));
         let route = DeviceRoute::root();
-        let mut updates = device_updates(&store, route, "tcp://device");
+        let mut updates = presence_updates(&store, route, "tcp://device");
         let url = Some("tcp://device".to_string());
         let connecting = [Update::Presence(Err(None), None, url.clone())];
         assert_eq!(ready(&mut updates), connecting);
@@ -1747,7 +1670,7 @@ mod tests {
         use crate::session::{LostCause, Presence};
         let store = Mutex::new(Store::new(true));
         let route = DeviceRoute::root();
-        let mut updates = device_updates(&store, route, "tcp://device");
+        let mut updates = presence_updates(&store, route, "tcp://device");
         let url = Some("tcp://device".to_string());
         let connecting = [Update::Presence(Err(None), None, url.clone())];
         assert_eq!(ready(&mut updates), connecting);
@@ -1765,80 +1688,5 @@ mod tests {
         );
         lock(&store).set(route, PRESENCE, Presence::Connecting);
         assert_eq!(ready(&mut updates), connecting);
-    }
-
-    /// A watch that falls behind the device's announcements says how many
-    /// it missed, and goes on with the next one.
-    #[test]
-    fn a_watch_that_misses_announcements_says_how_many() {
-        let store = Mutex::new(Store::new(true));
-        let route = DeviceRoute::root();
-        let mut updates = device_updates(&store, route, "tcp://device");
-        ready(&mut updates);
-        let change = |seq: usize| {
-            let seq = u32::try_from(seq).ok();
-            SettingChange::new("test.amplitude".to_string(), seq, vec![1], None)
-        };
-        let missed = 10;
-        let sent = crate::session::CHANGE_QUEUE_LEN + missed;
-        for seq in 0..sent {
-            lock(&store).set(route, CHANGES, change(seq));
-        }
-        let first = ready(&mut updates);
-        assert_eq!(first[0], Update::Recorded(None, None));
-        assert_eq!(first.len(), crate::session::CHANGE_QUEUE_LEN + 1);
-
-        lock(&store).set(route, CHANGES, change(sent));
-        assert_eq!(
-            ready(&mut updates),
-            [Update::Lagged(missed as u64), Update::setting(change(sent))]
-        );
-    }
-
-    /// A watch names the table each announced setting was recorded under
-    /// ahead of the first setting recorded under it, and names no table
-    /// ahead of a setting recorded while none was in force. A table loaded
-    /// again with the hash and session of the one named is not named again.
-    #[test]
-    fn a_watch_names_each_table_ahead_of_the_settings_recorded_under_it() {
-        let store = Mutex::new(Store::new(true));
-        let route = DeviceRoute::root();
-        let mut updates = device_updates(&store, route, "tcp://device");
-        ready(&mut updates);
-        let table = |hash| {
-            Arc::new(RpcRegistry::from_entries(
-                Vec::new(),
-                Vec::new(),
-                Some(hash),
-                None,
-            ))
-        };
-        let (old, new) = (table(1), table(2));
-        let record = |seq| {
-            let name = "test.amplitude".to_string();
-            lock(&store).record_change(route, name, Some(seq), vec![1])
-        };
-
-        let before = record(0);
-        lock(&store).set_registry(route, Ok(Arc::clone(&old)));
-        let (first, second) = (record(1), record(2));
-        lock(&store).set_registry(route, Ok(Arc::clone(&new)));
-        let after = record(3);
-        lock(&store).set_registry(route, Ok(table(2)));
-        let reloaded = record(4);
-
-        assert_eq!(
-            ready(&mut updates),
-            [
-                Update::recorded(None),
-                Update::setting(before),
-                Update::recorded(Some(&old)),
-                Update::setting(first),
-                Update::setting(second),
-                Update::recorded(Some(&new)),
-                Update::setting(after),
-                Update::setting(reloaded),
-            ]
-        );
     }
 }

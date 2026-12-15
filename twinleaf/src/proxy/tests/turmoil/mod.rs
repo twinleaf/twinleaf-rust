@@ -61,6 +61,10 @@ struct World {
     /// Set for a device that has a hub child at `/1`, which heartbeats with
     /// its own session.
     has_child: AtomicBool,
+    /// Set for a device whose root counts its setting announcements and
+    /// announces each write's commit ahead of its reply, as a board of the
+    /// protocol does.
+    commits: AtomicBool,
     /// Set while the hub child sends nothing.
     child_silent: AtomicBool,
     /// Every RPC the device was asked, by route and name.

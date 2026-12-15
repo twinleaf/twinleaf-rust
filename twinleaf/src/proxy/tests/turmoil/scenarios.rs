@@ -242,3 +242,54 @@ fn a_hub_child_heard_again_after_going_quiet_loads_its_table_again() {
         sim.run().expect("the scenario");
     });
 }
+
+/// Once the proxy follows a device's settings and a write of a setting
+/// returns, a receiver of the settings opened before it holds the commit the
+/// device announced ahead of the reply, without waiting for it. Each write
+/// moves the setting and a report in one commit.
+#[test]
+fn a_write_returns_once_the_settings_hold_its_commit() {
+    const WRITES: u8 = 200;
+    each_seed(|seed| {
+        let world = Arc::new(World::default());
+        world.commits.store(true, Ordering::SeqCst);
+        let mut sim = simulation(&world, seed);
+        let opening = world.clone();
+        sim.client("app", async move {
+            let connection = open(&opening).await?;
+            let device = connection.device(DeviceRoute::root());
+            let settings = device.settings_updates();
+            let mut held = loop {
+                let read = timeout(Duration::from_secs(20), settings.recv_async()).await;
+                let read = read.expect("the settings are read in time")?;
+                if read.version().is_some() {
+                    break read;
+                }
+            };
+            let mut stale = Vec::new();
+            for amplitude in 2..WRITES + 2 {
+                let written = device.submit("test.amplitude", &[amplitude]).await?;
+                assert_eq!(written, [amplitude]);
+                while let Some(read) = settings.try_recv()? {
+                    held = read;
+                }
+                let shown = (held.get("test.amplitude"), held.get("test.level"));
+                if shown
+                    != (
+                        Some(&[amplitude][..]),
+                        Some(&[amplitude.wrapping_mul(2)][..]),
+                    )
+                {
+                    stale.push(amplitude);
+                }
+            }
+            assert!(
+                stale.is_empty(),
+                "{} of {WRITES} writes returned ahead of their commit: {stale:?}",
+                stale.len()
+            );
+            Ok(())
+        });
+        sim.run().expect("the scenario");
+    });
+}

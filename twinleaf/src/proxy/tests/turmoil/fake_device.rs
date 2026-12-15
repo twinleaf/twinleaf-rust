@@ -5,13 +5,15 @@ use super::{child, faults, World, CHILD_REBOOT_STEP, DEVICE_PORT, TABLE_HASH};
 use crate::chan::sleep_until;
 use crate::data::fixtures::metadata_records;
 use crate::net::{TcpListener, TcpStream};
+use crate::proto::data as wire;
+use crate::proto::heartbeat::Heartbeat;
 use crate::proto::rpc::Method;
-use crate::proto::DeviceRoute;
-use crate::session::tests::packets::description;
+use crate::proto::{DeviceRoute, SessionId};
+use crate::session::tests::packets::{broadcast, commit_part};
 use crate::tio::packet::{Packet, Payload};
 use crate::tio::tests::device::answer;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,6 +30,10 @@ struct Boot {
     /// One more than the highest sample number it has sent on any
     /// connection.
     unsent: AtomicU32,
+    /// The root's `settings.version`, the count of its announcements.
+    version: AtomicU32,
+    /// The root's `test.amplitude`.
+    amplitude: AtomicU8,
 }
 
 impl Boot {
@@ -66,6 +72,8 @@ pub(super) async fn device(world: Arc<World>) -> ::turmoil::Result {
         session: 7 + index,
         born: Instant::now(),
         unsent: AtomicU32::new(0),
+        version: AtomicU32::new(0),
+        amplitude: AtomicU8::new(1),
     });
     world.write(faults::Event::Boot {
         index,
@@ -154,16 +162,89 @@ impl Acknowledged {
     }
 }
 
+/// The records that describe the device in `session`, whose device record
+/// declares the protocol of a device that marks where its commits end.
+fn records(session: u32, world: &World) -> [wire::Metadata<'static>; 4] {
+    let mut records = metadata_records(session);
+    if let wire::Metadata::Device(device) = &mut records[0] {
+        device.protocol = u8::from(world.commits.load(Ordering::SeqCst));
+    }
+    records
+}
+
 /// The device's `dev.metadata` reply in `session`.
-fn metadata_reply(session: u32) -> Vec<u8> {
+fn metadata_reply(session: u32, world: &World) -> Vec<u8> {
     let mut reply = vec![0u8; crate::proto::data::MAX_METADATA_REPLY_SIZE];
-    let records = metadata_records(session);
+    let records = records(session, world);
     let written = records.iter().fold(0, |written, record| {
         let frame = record.write_reply_frame(&mut reply[written..]);
         written + frame.expect("a record that fits")
     });
     reply.truncate(written);
     reply
+}
+
+/// The table of a root that [`World::commits`], each entry's name and
+/// metadata word. It holds an announced setting, an announced report it
+/// moves, and the counter.
+const COMMITTING: [(&str, u16); 3] = [
+    ("test.amplitude", 0xA310),
+    ("test.level", 0xA110),
+    ("settings.version", 0x8140),
+];
+
+/// Answers `name` with `args` at a root that [`World::commits`] in `boot`,
+/// or `None` for an RPC the fake answers alike either way. A write of
+/// `test.amplitude` moves `test.level` to twice it, and announces both as
+/// one commit through `replies`, ahead of its own reply.
+fn committed(
+    name: &[u8],
+    args: &[u8],
+    boot: &Boot,
+    replies: &tokio::sync::mpsc::UnboundedSender<Packet>,
+) -> Option<Vec<u8>> {
+    let level = |amplitude: u8| amplitude.wrapping_mul(2);
+    Some(match (name, args) {
+        (b"rpc.listinfo", []) => (COMMITTING.len() as u16).to_le_bytes().to_vec(),
+        (b"rpc.listinfo", index) => {
+            let (name, meta) =
+                COMMITTING.get(usize::from(u16::from_le_bytes(index.try_into().ok()?)))?;
+            [&meta.to_le_bytes()[..], name.as_bytes()].concat()
+        }
+        (b"settings.version", _) => boot.version.load(Ordering::SeqCst).to_le_bytes().to_vec(),
+        (b"test.level", _) => vec![level(boot.amplitude.load(Ordering::SeqCst))],
+        (b"test.amplitude", []) => vec![boot.amplitude.load(Ordering::SeqCst)],
+        (b"test.amplitude", &[amplitude]) => {
+            boot.amplitude.store(amplitude, Ordering::SeqCst);
+            let parts = [
+                ("test.amplitude", amplitude, false),
+                ("test.level", level(amplitude), true),
+            ];
+            for (name, value, ends) in parts {
+                let seq = boot.version.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                let _ = replies.send(commit_part(name, seq, value, ends));
+            }
+            vec![amplitude]
+        }
+        _ => return None,
+    })
+}
+
+/// The heartbeat of the root in `session`, carrying `counted`, the count of
+/// the announcements it has sent, when it [`World::commits`].
+fn root_beat(session: u32, counted: u32, world: &World) -> Packet {
+    if !world.commits.load(Ordering::SeqCst) {
+        return Packet::heartbeat_session(session, DeviceRoute::root());
+    }
+    let beat = Heartbeat::Session {
+        session: SessionId::new(session),
+        settings: Some(counted),
+    };
+    let mut raw = [0u8; 16];
+    let len = beat.write(&mut raw).expect("a heartbeat fits");
+    Packet::from_slice_prefix(&raw[..len])
+        .expect("a valid packet")
+        .0
 }
 
 /// Answers the RPCs that arrive on `reading`, the device's connection
@@ -196,12 +277,15 @@ async fn answer_calls(
             let route = packet.route();
             crate::chan::lock(&world.calls).push((route, name.to_vec()));
             let withheld = world.withholds_metadata.load(Ordering::SeqCst);
+            let commits = world.commits.load(Ordering::SeqCst) && route == DeviceRoute::root();
             let hash = boot.table_hash(route, world);
             let value = match name {
                 b"dev.session" => Some(boot.session(route, world).to_le_bytes().to_vec()),
                 b"dev.metadata" if withheld => None,
-                b"dev.metadata" => Some(metadata_reply(boot.session)),
+                b"dev.metadata" => Some(metadata_reply(boot.session, world)),
                 b"test.echo" => Some([&boot.session.to_le_bytes()[..], request.args].concat()),
+                _ if commits => committed(name, request.args, boot, &replies)
+                    .or_else(|| answer(name, request.args, hash)),
                 _ => answer(name, request.args, hash),
             };
             world.write(faults::Event::Asked {
@@ -248,11 +332,15 @@ async fn serve(stream: TcpStream, boot: Arc<Boot>, connection: u32, world: Arc<W
     let end = || world.write(faults::Event::Ended { connection });
     let records = match world.withholds_metadata.load(Ordering::SeqCst) {
         true => Vec::new(),
-        false => description(root, session),
+        false => records(session, &world)
+            .into_iter()
+            .map(|record| broadcast(record, root))
+            .collect(),
     };
     let mut beat = tokio::time::interval(Duration::from_millis(300));
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut next = (boot.born.elapsed().as_secs() as u32).max(boot.unsent.load(Ordering::SeqCst));
+    let mut counted = boot.version.load(Ordering::SeqCst);
     let mut outgoing = records;
     loop {
         for packet in outgoing.drain(..) {
@@ -290,9 +378,14 @@ async fn serve(stream: TcpStream, boot: Arc<Boot>, connection: u32, world: Arc<W
                 if child_beats {
                     outgoing.push(Packet::heartbeat_session(boot.session(child(), &world), child()));
                 }
-                outgoing.push(Packet::heartbeat_session(session, root));
+                outgoing.push(root_beat(session, counted, &world));
             }
-            Some(reply) = queued.recv() => outgoing.push(reply),
+            Some(reply) = queued.recv() => {
+                if let Payload::Setting(setting) = reply.payload() {
+                    counted = setting.seq.unwrap_or(counted);
+                }
+                outgoing.push(reply);
+            }
             _ = tick.tick(), if boot.born.elapsed().as_secs() as u32 >= next => {
                 let column = (session as f32).to_le_bytes();
                 let sample = Packet::samples(1, 0, next, &column, root);

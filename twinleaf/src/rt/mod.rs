@@ -421,14 +421,6 @@ mod priority {
 }
 
 #[cfg(test)]
-impl Supervisor {
-    /// Returns how many of the tasks it spawned have not ended.
-    pub(crate) fn running(&self) -> usize {
-        self.tracker.len()
-    }
-}
-
-#[cfg(test)]
 thread_local! {
     /// Whether this thread has forbidden itself the crate's runtime.
     static FORBIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

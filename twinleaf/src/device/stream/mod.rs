@@ -9,8 +9,12 @@
 //! device sent after the metadata changed. The update reaches the parser
 //! too, which decodes the samples after it with it. The proxy's other
 //! updates may overtake the device's packets, as each is the latest value of
-//! one field of the store. A recorder's tap takes the metadata each update
-//! completes in the update's place among the packets.
+//! one field of the store. A call completes in its reply's place in the
+//! inlet, so it returns once the store holds every update the proxy sent
+//! ahead of the reply. The proxy sends the RPC table, the settings and each
+//! setting it learned before the device sent the reply ahead of it. A
+//! recorder's tap takes the metadata each update completes in the update's
+//! place among the packets.
 
 #[cfg(test)]
 mod tests;
@@ -347,8 +351,9 @@ impl Pump {
             .find_map(|queued| self.take(queued))
     }
 
-    /// Takes one entry of the inlet, a packet, a reply to a watch or the
-    /// loss of the socket, or reports the gap the session left. Returns why
+    /// Takes one entry of the inlet, a packet, a reply to a watch, a reply to
+    /// a call, which completes the call, or the loss of the socket, or
+    /// reports the gap the session left. Returns why
     /// the session ended, at its end. The proxy's count of the samples it
     /// dropped for this connection goes to the parser as a packet does, and
     /// a gap is told to it, so the samples after say where the missing ones
@@ -360,6 +365,10 @@ impl Pump {
     fn take(&mut self, queued: Queued<Received>) -> Option<End> {
         let packet = &match queued {
             Queued::Item(Received::Packet(packet)) => packet,
+            Queued::Item(Received::Answered(answered)) => {
+                drop(answered);
+                return None;
+            }
             Queued::Item(Received::SocketLost) => {
                 self.lose();
                 return None;

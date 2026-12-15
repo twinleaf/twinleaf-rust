@@ -588,10 +588,8 @@ impl<'a> Judge<'a> {
     fn leaks(&self, out: &mut Vec<Broken>) {
         let (due, end) = (self.due, self.run.end);
         let apps = usize::from(self.model.case.swarm.apps);
-        let warm_tasks = self
-            .model
-            .stats_at(self.run.warmed)
-            .map(|stats| stats.tasks);
+        let before_chaos = self.run.warmed - 1;
+        let warm_tasks = self.model.stats_at(before_chaos).map(|stats| stats.tasks);
         let mut checked: Vec<(u64, &Stats)> = self
             .model
             .stats

@@ -165,7 +165,7 @@ impl Lease {
         // The engine feeds the mount before the worker adopts its port. An
         // engine that ends lets the client go, and a port asked for after
         // that is refused, as the worker ended first.
-        let mount = Mount::new(source, prefix, outbox);
+        let mount = Mount::new(source, prefix, outbox, &self.link.store);
         self.link.mounts.add(Arc::clone(&mount));
         // From here the guard removes the mount, if the worker refuses its
         // port too.
@@ -593,14 +593,7 @@ impl Registry {
         self.next_id += 1;
         let open = (self.opens)(url);
         let default = self.default.clone();
-        let started = worker::new(
-            url,
-            self.reconnect_timeout,
-            self.dump,
-            default,
-            open,
-            &self.tasks,
-        );
+        let started = worker::new(url, self.reconnect_timeout, self.dump, default, open);
         let name = format_args!("proxy link {url}");
         self.tasks
             .spawn_in_map(&mut self.workers, id, name, started.run);
@@ -612,12 +605,7 @@ impl Registry {
             store: Arc::new(Mutex::new(Store::new(true))),
             mounts: Mounts::new(url),
         };
-        let engine = engine::serve(
-            link.store(),
-            Arc::clone(&link.mounts),
-            started.engine,
-            &self.tasks,
-        );
+        let engine = engine::serve(link.store(), Arc::clone(&link.mounts), started.engine);
         self.tasks.spawn(format_args!("proxy state {url}"), engine);
         let entry = Entry {
             link,
@@ -721,7 +709,8 @@ mod tests {
         /// Queues the port of a mount of the whole device for the worker to
         /// adopt, as a client's mount does.
         fn open_port(&self) -> Result<(), String> {
-            let mount = Mount::new(DeviceRoute::root(), DeviceRoute::root(), &Arc::default());
+            let root = DeviceRoute::root();
+            let mount = Mount::new(root, root, &Arc::default(), &self.store);
             self.adopt(mount, mpsc::channel(1).1)
         }
     }
