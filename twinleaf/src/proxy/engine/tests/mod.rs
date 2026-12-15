@@ -1381,40 +1381,19 @@ fn a_watch_names_each_table_ahead_of_the_settings_recorded_under_it() {
     );
 }
 
-/// The engine of a device whose record declares `protocol`, its settings read once and followed.
-fn described_settings(protocol: u8) -> (TestProxy, Receiver<Arc<Settings>>) {
+/// A device that marks where its commits end has its settings move once, at a commit's end, and
+/// a commit its link cuts short is never shown.
+#[test]
+fn settings_move_by_whole_commits_and_never_by_one_cut_short() {
     let (store, proxy) = engine();
     let root = DeviceRoute::root();
-    let described = metadata(&store, root);
-    for record in crate::data::fixtures::metadata_records(1) {
-        let record = match record {
-            wire::Metadata::Device(device) => {
-                wire::Metadata::Device(wire::Device { protocol, ..device })
-            }
-            wire::Metadata::Stream(_) | wire::Metadata::Segment(_) | wire::Metadata::Column(_) => {
-                record
-            }
-        };
-        proxy.send(broadcast(record, root));
-    }
-    while !matches!(
-        described.recv_timeout(Duration::from_secs(5)),
-        Ok(MetadataState::Ready(_))
-    ) {}
     answer_table(&proxy);
+    proxy.send(Packet::heartbeat(root));
     let settings = follow(&store, root, SETTINGS);
     let first = settings
         .recv_timeout(Duration::from_secs(5))
         .expect("the settings are read");
     assert_eq!(first.version(), Some(5));
-    (proxy, settings)
-}
-
-/// A device that marks where its commits end has its settings move once, at a commit's end, and
-/// a commit its link cuts short is never shown.
-#[test]
-fn settings_move_by_whole_commits_and_never_by_one_cut_short() {
-    let (proxy, settings) = described_settings(1);
     let quiet = Duration::from_millis(300);
     proxy.send(commit_part("test.amplitude", 6, 2, false));
     assert!(
@@ -1438,21 +1417,6 @@ fn settings_move_by_whole_commits_and_never_by_one_cut_short() {
         .inspect(|read| assert_ne!(read.get("test.amplitude"), Some(&[3u8][..]), "a cut commit"))
         .find(|read| read.version() == Some(5));
     assert!(reread.is_some(), "the settings are read again");
-}
-
-/// A device whose record declares no revision, as C firmware's does, has its settings move at each
-/// announcement.
-#[test]
-fn settings_move_at_each_announcement_of_a_device_that_marks_no_commit() {
-    let (proxy, settings) = described_settings(0);
-    proxy.send(commit_part("test.amplitude", 6, 2, false));
-    let moved = settings
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the announcement is shown");
-    assert_eq!(
-        (moved.version(), moved.get("test.amplitude")),
-        (Some(6), Some(&[2u8][..]))
-    );
 }
 
 /// A tracker keeps its device's table while a receiver follows it and

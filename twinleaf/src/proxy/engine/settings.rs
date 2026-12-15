@@ -30,7 +30,7 @@ pub(crate) enum DeviceEvent {
     Setting {
         /// The change it announced.
         change: SettingChange,
-        /// Whether it ends its commit, as each does of a device that does not mark where one ends.
+        /// Whether it ends its commit.
         ends: bool,
     },
 }

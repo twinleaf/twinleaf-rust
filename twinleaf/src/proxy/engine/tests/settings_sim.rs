@@ -55,8 +55,7 @@
 //! the claim, and moves the claim to it if it ends that commit. One at or
 //! behind the last it heard leaves the claim, and one further on drops it to
 //! nothing. A heartbeat ahead of the claim drops it too. A commit ends at an
-//! announcement with `ENDS`, and at every announcement of firmware that
-//! marks none, as the engine reads the device's record. A heartbeat of another session, or an
+//! announcement with `ENDS`. A heartbeat of another session, or an
 //! event that shows legacy firmware, drops it until the host reads the
 //! registry again.
 //!
@@ -175,8 +174,7 @@
 //! their counts and no op has a precondition, so a shrunk case stays valid.
 //! Each case draws how its links lose, duplicate, delay, reorder and hold
 //! back packets past the timeout, whether heartbeats fall freely among the
-//! other packets, and its firmware, legacy or wrapping or neither, marking
-//! where its commits end or not. Each op
+//! other packets, and its firmware, legacy or wrapping or neither. Each op
 //! carries its own seed, which every random choice draws from until the
 //! next op. Shrinking away one op keeps the seeds of the others, though the
 //! ops after it move earlier, as each op's time counts from the one before.
@@ -193,7 +191,7 @@
 //! run of at least [`FLOOR_CASES`] cases fails when a class falls short of
 //! its floor, which covers the reloads, the wraps, the replies that come
 //! after their call timed out, the snapshots that fail at one, the own
-//! writes of law 7, and the commits held whole, cut short and unmarked. It fails too when the checks that skip laws 3 and 4 for
+//! writes of law 7, and the commits held whole and cut short. It fails too when the checks that skip laws 3 and 4 for
 //! an unknown claim number more than one in ten of the checks of law 4.
 //!
 //! # Exclusions
@@ -526,8 +524,6 @@ struct Firmware {
     numbered: bool,
     /// Whether each session's sequence starts a few short of wrapping.
     wrap: bool,
-    /// Whether it marks the last announcement of each commit.
-    ends: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -575,8 +571,6 @@ enum Class {
     Held,
     /// A commit a cache heard in part and dropped, at a gap, a heartbeat ahead or a reconnect.
     Cut,
-    /// An announcement of firmware that marks no commit's end, applied alone.
-    Unmarked,
     /// A cache dropped by a heartbeat ahead of it.
     Behind,
     /// A cache dropped by a heartbeat of another session.
@@ -605,7 +599,7 @@ enum Class {
 }
 
 impl Class {
-    const ALL: [Class; 28] = [
+    const ALL: [Class; 27] = [
         Class::Dropped,
         Class::Late,
         Class::LateReply,
@@ -621,7 +615,6 @@ impl Class {
         Class::Gap,
         Class::Held,
         Class::Cut,
-        Class::Unmarked,
         Class::Behind,
         Class::Foreign,
         Class::Unknown,
@@ -656,7 +649,6 @@ impl Class {
             Class::Gap => 270,
             Class::Held => 160,
             Class::Cut => 9,
-            Class::Unmarked => 720,
             Class::Behind => 80,
             Class::Foreign => 90,
             Class::Unknown => 0,
@@ -1234,7 +1226,6 @@ impl<'c> World<'c> {
             PacketType::SETTING => Announcement::parse(view.payload).and_then(|setting| {
                 Announcement {
                     seq: setting.seq.filter(|_| firmware.numbered).map(offset),
-                    ends: setting.ends && firmware.ends,
                     ..setting
                 }
                 .write(&mut buf)
@@ -1287,7 +1278,7 @@ impl<'c> World<'c> {
                 next.insert(name.clone(), setting.reply.to_vec());
             }
             oracle.states.push(next);
-            oracle.ended.push(setting.ends || !self.case.firmware.ends);
+            oracle.ended.push(setting.ends);
             self.note(format!(
                 "device announces #{expected} {name} = {:?}",
                 setting.reply
@@ -1536,7 +1527,7 @@ impl<'c> World<'c> {
                         setting.reply.to_vec(),
                         None,
                     ),
-                    ends: setting.ends || !self.case.firmware.ends,
+                    ends: setting.ends,
                 },
                 None => return,
             },
@@ -1784,10 +1775,7 @@ impl<'c> World<'c> {
                 Claim::At(p, heard) if client.session == Some(stamp.session) => {
                     match position(*count)? {
                         q if q <= p + heard => expected(Claim::At(p, heard), keep, None),
-                        q if q == p + heard + 1 && *ends => {
-                            let unmarked = !self.case.firmware.ends;
-                            expected(Claim::At(q, 0), keep, unmarked.then_some(Class::Unmarked))
-                        }
+                        q if q == p + heard + 1 && *ends => expected(Claim::At(q, 0), keep, None),
                         q if q == p + heard + 1 => {
                             expected(Claim::At(p, heard + 1), keep, Some(Class::Held))
                         }
@@ -2579,26 +2567,23 @@ fn faults() -> impl Strategy<Value = Faults> {
 
 fn firmware() -> impl Strategy<Value = Firmware> {
     prop_oneof![
-        8 => any::<(bool, bool)>().prop_map(|(wrap, ends)| Firmware {
+        8 => any::<bool>().prop_map(|wrap| Firmware {
             counter: true,
             beat_settings: true,
             numbered: true,
             wrap,
-            ends,
         }),
         1 => Just(Firmware {
             counter: false,
             beat_settings: false,
             numbered: false,
             wrap: false,
-            ends: false,
         }),
         1 => any::<(bool, bool, bool)>().prop_map(|(counter, beat_settings, numbered)| Firmware {
             counter,
             beat_settings,
             numbered,
             wrap: false,
-            ends: true,
         }),
     ]
 }

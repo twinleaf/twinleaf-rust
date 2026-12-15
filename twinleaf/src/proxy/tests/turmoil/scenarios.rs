@@ -251,7 +251,6 @@ fn an_app_behind_on_announcements_hears_how_many_it_missed() {
     const BURST: u16 = 24_000;
     each_seed(|seed| {
         let world = Arc::new(World::default());
-        world.commits.store(true, Ordering::SeqCst);
         let mut sim = simulation(&world, seed);
         sim.set_max_message_latency(Duration::from_millis(1));
         let opening = world.clone();
@@ -319,7 +318,6 @@ fn a_write_returns_once_the_settings_hold_its_commit() {
     const WRITES: u8 = 200;
     each_seed(|seed| {
         let world = Arc::new(World::default());
-        world.commits.store(true, Ordering::SeqCst);
         let mut sim = simulation(&world, seed);
         let opening = world.clone();
         sim.client("app", async move {
