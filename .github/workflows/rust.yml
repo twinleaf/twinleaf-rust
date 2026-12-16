@@ -34,10 +34,14 @@ jobs:
       - name: Build
         run: cargo build --all --release --verbose
       - name: Test
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test-sockets
       - name: Lint
         if: matrix.platform == 'ubuntu-latest'
-        run: cargo clippy --workspace --all-targets
+        run: |
+          cargo clippy --workspace --all-targets
+          cargo clippy-sockets
       - name: Lint and test under shuttle's schedulers
         if: matrix.platform == 'ubuntu-latest'
         run: |

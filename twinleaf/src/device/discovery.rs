@@ -1462,7 +1462,7 @@ mod tests {
     }
 
     /// The tests that run over the system's sockets.
-    #[cfg(not(shuttle))]
+    #[cfg(all(sockets, not(shuttle)))]
     mod sockets {
         use super::*;
         use crate::proxy::tests::fixtures::options;

@@ -1,6 +1,6 @@
 pub(crate) mod fake;
 /// The tests that run over the system's sockets.
-#[cfg(all(not(turmoil), not(shuttle)))]
+#[cfg(all(sockets, not(turmoil), not(shuttle)))]
 mod sockets;
 
 use crate::chan::Receiver;

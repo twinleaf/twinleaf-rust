@@ -11,6 +11,9 @@ readme = "README.md"
 keywords = ["twinleaf", "sensor", "cli", "tio", "quantum"]
 categories = ["command-line-utilities", "hardware-support", "science"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sockets)"] }
+
 [lints.clippy]
 self_named_module_files = "deny"
 

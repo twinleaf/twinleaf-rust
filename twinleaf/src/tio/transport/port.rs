@@ -256,7 +256,7 @@ impl Port {
 
     /// Creates a [`Port`] over the connected TCP `stream`, a socket of no
     /// runtime yet, with Nagle's algorithm off, on the crate's runtime.
-    #[cfg(all(test, not(turmoil)))]
+    #[cfg(all(test, sockets, not(turmoil)))]
     pub(crate) fn from_tcp_stream(
         stream: std::net::TcpStream,
         rx: Delivery,

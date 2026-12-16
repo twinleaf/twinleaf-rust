@@ -429,7 +429,7 @@ thread_local! {
 /// Forbids the calling thread the crate's runtime for as long as the thread
 /// lives, so that reaching the runtime from it panics. A test of code that
 /// runs on its caller's runtime calls it on every thread of that runtime.
-#[cfg(test)]
+#[cfg(all(test, sockets))]
 pub(crate) fn forbid_crate_runtime() {
     FORBIDDEN.set(true);
 }

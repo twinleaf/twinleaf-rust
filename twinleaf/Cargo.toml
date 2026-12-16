@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(shuttle)", "cfg(turmoil)", "cfg(tokio_unstable)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(shuttle)", "cfg(turmoil)", "cfg(tokio_unstable)", "cfg(sockets)"] }
 
 [lints.clippy]
 self_named_module_files = "deny"

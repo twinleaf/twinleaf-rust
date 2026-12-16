@@ -6,3 +6,5 @@ test-shuttle = ["test", "--config", "build.rustflags=['--cfg','shuttle']", "--ta
 clippy-shuttle = ["clippy", "--config", "build.rustflags=['--cfg','shuttle']", "--target-dir", "target/shuttle", "-p", "twinleaf", "--lib", "--tests"]
 test-turmoil = ["test", "--config", "build.rustflags=['--cfg','turmoil','--cfg','tokio_unstable']", "--target-dir", "target/turmoil", "-p", "twinleaf", "--lib", "turmoil"]
 clippy-turmoil = ["clippy", "--config", "build.rustflags=['--cfg','turmoil','--cfg','tokio_unstable']", "--target-dir", "target/turmoil", "-p", "twinleaf", "--lib", "--tests"]
+test-sockets = ["test", "--config", "build.rustflags=['--cfg','sockets']", "--target-dir", "target/sockets", "-p", "twinleaf", "-p", "twinleaf-tools", "sockets"]
+clippy-sockets = ["clippy", "--config", "build.rustflags=['--cfg','sockets']", "--target-dir", "target/sockets", "-p", "twinleaf", "-p", "twinleaf-tools", "--tests"]

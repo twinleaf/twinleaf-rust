@@ -13,7 +13,7 @@ use crate::tio::transport::{self, Endpoint};
 use std::time::Instant;
 
 /// The tests that run over the system's sockets.
-#[cfg(not(shuttle))]
+#[cfg(all(sockets, not(shuttle)))]
 mod sockets;
 
 /// A client speaking raw packets to a proxy.
