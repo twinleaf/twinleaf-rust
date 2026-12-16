@@ -521,16 +521,15 @@ impl Captures {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::hub::{Live, Page};
+    use crate::hub::tests::Fed;
+    use crate::hub::Page;
     use crate::wire::{decode_capture, Captured};
     use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::broadcast;
     use twinleaf::device::rpc::RpcMeta;
     use twinleaf::proto::capture::Selector;
     use twinleaf::proto::data::DataType;
-    use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
-    use twinleaf::Connection;
+    use twinleaf::sim::{Config, Listen};
 
     /// How long a test waits for what must come, on a machine however busy.
     const WAIT: Duration = Duration::from_secs(30);
@@ -565,54 +564,18 @@ pub(crate) mod tests {
     /// The simulated device behind a proxy of the test's own, and a hub
     /// over the proxy's connection to it.
     struct Bench {
-        stop: Arc<AtomicBool>,
-        proxy: Proxy,
-        connection: Connection,
-        live: Arc<Live>,
+        fed: Fed,
         /// Every change the hub sent since it started.
         changes: broadcast::Receiver<Arc<Frame>>,
-    }
-
-    impl Drop for Bench {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            self.live.retire();
-            self.proxy.shutdown();
-        }
     }
 
     impl Bench {
         /// Starts the bench and waits until the hub lists the device's
         /// captures, from when a page may ask for them.
         async fn start() -> Bench {
-            let stop = Arc::new(AtomicBool::new(false));
-            let url = twinleaf_tools::tools::simulate::serve(&["--no-drop"], stop.clone());
-            let root = DeviceRoute::root();
-            let proxy = Proxy::host(HostOptions {
-                port: 0,
-                name: "a test".to_string(),
-                default: Some(Layout {
-                    mounts: vec![Mount {
-                        url,
-                        source: root,
-                        prefix: root,
-                    }],
-                }),
-                ..HostOptions::default()
-            })
-            .unwrap();
-            let connection = Connection::open(&proxy.endpoint()).unwrap();
-            let runtime = tokio::runtime::Handle::current();
-            let live = Live::over(connection.clone(), None, &runtime).unwrap();
-            let live = Arc::new(live);
-            let (snapshot, changes) = live.snapshot(0).await.unwrap();
-            let mut bench = Bench {
-                stop,
-                proxy,
-                connection,
-                live,
-                changes,
-            };
+            let fed = Fed::serving(Config::default(), Listen::Process, None);
+            let (snapshot, changes) = fed.live.snapshot(0).await.unwrap();
+            let mut bench = Bench { fed, changes };
             // The list is in the snapshot when the table loaded before it.
             let listed = snapshot.iter().any(|frame| match frame {
                 Frame::Text(text) => text.starts_with(r#"{"type":"captures""#),
@@ -736,7 +699,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_device_lists_its_captures_with_what_each_is_of() {
         let bench = Bench::start().await;
-        let (snapshot, _) = bench.live.snapshot(0).await.unwrap();
+        let (snapshot, _) = bench.fed.live.snapshot(0).await.unwrap();
         let listed: Vec<Value> = snapshot
             .iter()
             .filter_map(|frame| match frame {
@@ -762,7 +725,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn one_capture_goes_to_the_page_that_asked() {
         let mut bench = Bench::start().await;
-        let (asker, other) = (bench.live.page(), bench.live.page());
+        let (asker, other) = (bench.fed.live.page(), bench.fed.live.page());
 
         asker.capture("/", "fid.capture", Want::Once);
         let states = bench.until(|state| state["state"] == "idle").await;
@@ -806,7 +769,7 @@ pub(crate) mod tests {
         let second = one(&asker).await;
         assert_eq!(second.number, 2);
         assert_ne!(second.data, first.data, "a new shot");
-        let phase = bench.live.page();
+        let phase = bench.fed.live.page();
         phase.capture("/", "phase.capture", Want::Once);
         let phase = one(&phase).await;
         assert_eq!(
@@ -823,7 +786,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_repeating_capture_runs_while_a_page_wants_it() {
         let mut bench = Bench::start().await;
-        let (fast, slow) = (bench.live.page(), bench.live.page());
+        let (fast, slow) = (bench.fed.live.page(), bench.fed.live.page());
 
         slow.capture("/", "fid.capture", Want::Repeat(6.0));
         fast.capture("/", "fid.capture", Want::Repeat(0.05));
@@ -873,7 +836,7 @@ pub(crate) mod tests {
     async fn a_page_that_goes_takes_what_it_asked_with_it() {
         let mut bench = Bench::start().await;
 
-        let page = bench.live.page();
+        let page = bench.fed.live.page();
         page.capture("/", "fid.capture", Want::Repeat(0.05));
         bench.until(|state| state["state"] == "waiting").await;
         drop(page);
@@ -886,7 +849,7 @@ pub(crate) mod tests {
         // test asks again.
         let mut given_up = false;
         for _ in 0..5 {
-            let page = bench.live.page();
+            let page = bench.fed.live.page();
             page.capture("/", "test.capture", Want::Once);
             let asked = bench
                 .until(|state| state["rpc"] == "test.capture" && state["state"] == "capturing")
@@ -907,7 +870,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_slow_page_is_sent_only_the_newest_capture_of_each_rpc() {
         let mut bench = Bench::start().await;
-        let page = bench.live.page();
+        let page = bench.fed.live.page();
         page.capture("/", "fid.capture", Want::Repeat(0.05));
         page.capture("/", "phase.capture", Want::Repeat(0.05));
 
@@ -935,11 +898,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_device_that_goes_while_it_captures_ends_the_capture() {
         let mut bench = Bench::start().await;
-        let page = bench.live.page();
+        let page = bench.fed.live.page();
         page.capture("/", "test.capture", Want::Repeat(0.05));
         bench.until(|state| state["state"] == "capturing").await;
 
-        bench.stop.store(true, Ordering::Relaxed);
+        bench.fed.served = None;
         let states = bench.until(|state| state["repeat"].is_null()).await;
         let gone = &states[states.len() - 1];
         assert_eq!(gone["state"], "error");
@@ -959,8 +922,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_capture_another_host_holds_is_busy() {
         let mut bench = Bench::start().await;
-        let page = bench.live.page();
-        let device = bench.connection.device(DeviceRoute::root());
+        let page = bench.fed.live.page();
+        let device = bench.fed.connection.device(DeviceRoute::root());
         let settled =
             |state: &Value| !["capturing", "reading"].contains(&state["state"].as_str().unwrap());
         let mut found_busy = false;
@@ -1003,7 +966,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_ask_for_what_is_no_capture_is_dropped() {
         let mut bench = Bench::start().await;
-        let page = bench.live.page();
+        let page = bench.fed.live.page();
         page.capture("/", "dev.name", Want::Once);
         page.capture("/", "nothing.capture", Want::Repeat(0.05));
         page.capture("/7", "fid.capture", Want::Once);
@@ -1205,9 +1168,9 @@ pub(crate) mod tests {
         const SPAN: Duration = Duration::from_secs(20);
         for repeating in [false, true] {
             let mut bench = Bench::start().await;
-            let page = bench.live.page();
-            let samples = bench.connection.samples();
-            let device = bench.connection.device(DeviceRoute::root());
+            let page = bench.fed.live.page();
+            let samples = bench.fed.connection.samples();
+            let device = bench.fed.connection.device(DeviceRoute::root());
             let beside = std::thread::spawn(move || {
                 let started = std::time::Instant::now();
                 let (mut rows, mut lost, mut lagged) = (0usize, 0u64, 0u64);

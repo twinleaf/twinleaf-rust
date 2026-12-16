@@ -364,10 +364,7 @@ fn rpc_dump(tio: &TioOpts, rpc_name: &str) -> eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use twinleaf::device::rpc::{RpcMeta, STANDARD};
-    use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
     use twinleaf::DeviceRoute;
 
     fn entry(name: &str, kind: RpcValueType, flags: &[RpcMetaFlags]) -> RpcDescriptor {
@@ -474,21 +471,7 @@ mod tests {
     /// of the test's own.
     #[test]
     fn list_and_get_describe_the_simulated_device_in_json() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let url = crate::tools::simulate::serve(&[], stop.clone());
-        let proxy = Proxy::host(HostOptions {
-            port: 0,
-            name: "a test".to_string(),
-            default: Some(Layout {
-                mounts: vec![Mount {
-                    url,
-                    source: DeviceRoute::root(),
-                    prefix: DeviceRoute::root(),
-                }],
-            }),
-            ..HostOptions::default()
-        })
-        .unwrap();
+        let (_served, proxy) = crate::tools::capture::tests::simulated();
         let connection = Connection::open(&proxy.endpoint()).unwrap();
         let device = connection.device(DeviceRoute::root());
         let registry = device.rpc_registry().unwrap();
@@ -516,7 +499,6 @@ mod tests {
         .iter()
         .map(reading_json)
         .collect();
-        stop.store(true, Ordering::Relaxed);
         proxy.shutdown();
 
         assert_eq!(

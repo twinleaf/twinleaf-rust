@@ -15,22 +15,25 @@ compile_error!(
 );
 
 mod faults;
+mod recorder;
 mod scenarios;
 mod trace;
 
+use recorder::{Did, Recorder, STATUS};
 use trace::{traced, Traced, Tracer};
 
 use crate::data::{Change, SampleBatch};
 use crate::device::{Connection, Device};
 use crate::proto::DeviceRoute;
+use crate::proxy::tests::fixtures::NAME;
 use crate::proxy::{server, HostOptions, Listen};
 use crate::seam::turmoil::{polls, seeded};
 use crate::session::ProxyAddress;
 use crate::session::Purpose;
 use crate::session::{Presence, Receiver, RecvError};
-use crate::tio::tests::sim::{self, NAME, STATUS};
+use crate::sim::{Bench, Config};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{sleep, timeout, Instant};
@@ -46,8 +49,15 @@ const SPIN_LIMIT: Duration = Duration::from_secs(60);
 
 /// What the hosts of one scenario share.
 struct World {
-    /// The device, across its boots.
-    device: Arc<sim::Device>,
+    /// What the device was seen to do across its boots, and what reaches into it.
+    device: Arc<Recorder>,
+    /// Whether a hub child stands at `/1`, read as the device boots.
+    child: AtomicBool,
+    /// Whether each device withholds its metadata, so a host keeps asking for it, read as it boots.
+    withheld: AtomicBool,
+    /// Whether the hub child is silent.
+    silent: AtomicBool,
+    boots: AtomicU32,
     /// What the app has reached, for the test to act on between steps.
     phase: AtomicU8,
     /// Set once the proxy listens, which the app waits for before it opens.
@@ -60,11 +70,15 @@ struct World {
 impl Default for World {
     fn default() -> World {
         let log: Arc<Mutex<Vec<faults::Logged>>> = Arc::default();
-        let device = Arc::new(sim::Device::default());
+        let device = Arc::new(Recorder::default());
         let logging = log.clone();
         device.log(move |boot, did| written(&logging, elapsed(), faults::Event::Device(boot, did)));
         World {
             device,
+            child: AtomicBool::default(),
+            withheld: AtomicBool::default(),
+            silent: AtomicBool::default(),
+            boots: AtomicU32::default(),
             phase: AtomicU8::default(),
             proxy_listens: AtomicBool::default(),
             log,
@@ -99,11 +113,22 @@ impl World {
         written(&self.log, at, event);
     }
 
+    /// Silences the hub child, or reboots it to be heard again once it was silent.
+    fn silence_child(&self, silent: bool) {
+        match (self.silent.swap(silent, Ordering::SeqCst), silent) {
+            (false, true) => self.device.ask(child(), "test.silence", &[1]),
+            (true, false) => self.device.ask(child(), "dev.reboot", &[]),
+            (false, false) | (true, true) => {}
+        }
+    }
+
     /// How many of the RPCs that load a table `route` was asked.
     fn table_calls(&self, route: DeviceRoute) -> usize {
-        let asked = self.device.asked();
-        let loads = |(at, name): &&(DeviceRoute, String)| *at == route && name.starts_with("rpc.");
-        asked.iter().filter(loads).count()
+        let loads = |logged: &&faults::Logged| {
+            matches!(&logged.event, faults::Event::Device(_, Did::Asked { child, name, .. })
+                if *child != route.is_empty() && name.starts_with("rpc."))
+        };
+        crate::chan::lock(&self.log).iter().filter(loads).count()
     }
 }
 
@@ -112,10 +137,31 @@ fn child() -> DeviceRoute {
 }
 
 /// Serves the device on [`DEVICE_PORT`] until its host stops, a boot of its own each time the
-/// host starts.
+/// host starts. What reached into it while it was down is dropped.
 async fn device(world: Arc<World>) -> ::turmoil::Result {
-    let listener = crate::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEVICE_PORT)).await?;
-    sim::serve(world.device.clone(), listener).await;
+    let boot = world.boots.fetch_add(1, Ordering::SeqCst);
+    let layout = match world.child.load(Ordering::SeqCst) {
+        true => vec![DeviceRoute::root(), child()],
+        false => vec![DeviceRoute::root()],
+    };
+    let config = Config {
+        layout: layout.clone(),
+        ..Config::quiet(u64::from(boot) * 2 + 1)
+    };
+    let mut bench = Bench::new(&config, boot, world.device.clone())?;
+    crate::sim::Watch::inject(&*world.device);
+    if world.withheld.load(Ordering::SeqCst) {
+        layout
+            .iter()
+            .for_each(|&route| bench.ask(route, "test.metadata.withhold", &[1]));
+    }
+    if world.silent.load(Ordering::SeqCst) {
+        bench.ask(child(), "test.silence", &[1]);
+    }
+    let listener = crate::sim::Listen::Tcp((Ipv4Addr::UNSPECIFIED, DEVICE_PORT).into())
+        .bind()
+        .await?;
+    crate::sim::serve(bench, listener).await;
     Ok(())
 }
 

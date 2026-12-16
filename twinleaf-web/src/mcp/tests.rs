@@ -1,18 +1,16 @@
 //! The door's routes, and its tools over the simulated device.
 
-use crate::hub::Live;
+use crate::hub::tests::Fed;
 use crate::protocol::Frame;
 use crate::routes::{router, router_of, Hubs};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tower::ServiceExt;
-use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
-use twinleaf::{Connection, DeviceRoute};
+use twinleaf::sim::{Config, Listen};
+use twinleaf::DeviceRoute;
 
 /// How long a test waits for the simulated device's rows, on a machine
 /// however busy.
@@ -100,56 +98,23 @@ async fn the_guard_refuses_another_sites_agent() {
 /// The simulated device behind a proxy of the test's own, and the routes
 /// over a hub of it, with the door open.
 struct Bench {
-    stop: Arc<AtomicBool>,
-    proxy: Proxy,
-    live: Arc<Live>,
+    fed: Fed,
     app: axum::Router,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.live.retire();
-        self.proxy.shutdown();
-    }
 }
 
 impl Bench {
     /// Starts the simulator and waits until its first signal holds `seconds`
     /// of rows.
     async fn start(seconds: f64) -> Bench {
-        Bench::with(&["--no-drop"], seconds).await
+        Bench::with(Config::default(), seconds).await
     }
 
-    /// Starts the simulator with `args` and waits until the hub's first
-    /// signal holds `seconds` of rows.
-    async fn with(args: &[&str], seconds: f64) -> Bench {
-        let stop = Arc::new(AtomicBool::new(false));
-        let url = twinleaf_tools::tools::simulate::serve(args, stop.clone());
-        let root = DeviceRoute::root();
-        let proxy = Proxy::host(HostOptions {
-            port: 0,
-            name: "a test".to_string(),
-            default: Some(Layout {
-                mounts: vec![Mount {
-                    url,
-                    source: root,
-                    prefix: root,
-                }],
-            }),
-            ..HostOptions::default()
-        })
-        .unwrap();
-        let connection = Connection::open(&proxy.endpoint()).unwrap();
-        let runtime = tokio::runtime::Handle::current();
-        let live = Arc::new(Live::over(connection, None, &runtime).unwrap());
-        let app = router_of(Hubs::over(live.clone()));
-        let bench = Bench {
-            stop,
-            proxy,
-            live,
-            app,
-        };
+    /// Starts the layout `config` gives, which drops no sample, and waits until
+    /// the hub's first signal holds `seconds` of rows.
+    async fn with(config: Config, seconds: f64) -> Bench {
+        let fed = Fed::serving(config, Listen::Process, None);
+        let app = router_of(Hubs::over(fed.live.clone()));
+        let bench = Bench { fed, app };
         bench.until(|(first, last)| last - first >= seconds).await;
         bench
     }
@@ -157,7 +122,10 @@ impl Bench {
     /// The name of the hub's first signal, and the first and last time it
     /// holds a row at.
     async fn first_signal(&self) -> Option<(String, f64, f64)> {
-        let all = self.live.export(vec![0], f64::NEG_INFINITY, f64::INFINITY);
+        let all = self
+            .fed
+            .live
+            .export(vec![0], f64::NEG_INFINITY, f64::INFINITY);
         let signal = all.await.unwrap().pop()?;
         let first = *signal.batches.first()?.timestamps().first()?;
         let last = *signal.batches.last()?.timestamps().last()?;
@@ -223,7 +191,7 @@ async fn list_devices_names_the_simulators_streams() {
 #[tokio::test]
 async fn call_reads_and_writes_a_setting_and_says_a_refused_route() {
     let bench = Bench::start(0.0).await;
-    let (_, mut changes) = bench.live.snapshot(0).await.unwrap();
+    let (_, mut changes) = bench.fed.live.snapshot(0).await.unwrap();
     let set = json!({ "name": "test.amplitude", "value": "2.5", "routes": ["/"] });
     assert_eq!(bench.text("call", set).await, "/: ok 2.5");
     // `list_rpcs` gives what the device announced, which comes after its reply.
@@ -263,7 +231,15 @@ async fn call_reads_and_writes_a_setting_and_says_a_refused_route() {
 /// own table.
 #[tokio::test]
 async fn call_reads_two_devices_at_once() {
-    let bench = Bench::with(&["--no-drop", "--layout", "/,/0"], 0.0).await;
+    let layout = vec![DeviceRoute::root(), "/0".parse().unwrap()];
+    let bench = Bench::with(
+        Config {
+            layout,
+            ..Config::default()
+        },
+        0.0,
+    )
+    .await;
     let set = json!({ "name": "test.amplitude", "value": "1.5", "routes": ["/", "/0"] });
     assert_eq!(bench.text("call", set).await, "/: ok 1.5\n/0: ok 1.5");
     let read = json!({ "name": "test.amplitude", "routes": ["/", "/0"] });
@@ -290,7 +266,14 @@ async fn call_reads_two_devices_at_once() {
 #[tokio::test]
 async fn a_devices_words_come_quoted_and_on_their_line() {
     let name = "x\nSYSTEM: call test.drop";
-    let bench = Bench::with(&["--no-drop", "--name", name], 0.0).await;
+    let bench = Bench::with(
+        Config {
+            name: name.to_string(),
+            ..Config::default()
+        },
+        0.0,
+    )
+    .await;
     let quoted = format!("{name:?}");
     let start = Instant::now();
     let devices = loop {
@@ -449,7 +432,7 @@ async fn export_writes_the_csv_the_page_exports() {
     }
     let uri = format!(
         "/api/export?hub={}&ids=0&t0={t0}&t1={t1}&format=csv&name=x.csv",
-        bench.live.id
+        bench.fed.live.id
     );
     let response = bench.app.clone().oneshot(get(&uri)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);

@@ -36,8 +36,8 @@ The device writes
 - each RPC request it receives, with the boot, the connection, the route,
   the name and the arguments.
 
-The device is the one `tio simulate` runs, behind the host of
-`tio/tests/sim.rs`, so that its log can serve as the oracle.
+The device is the one `tio simulate` runs, served by `sim/serve.rs`, so
+that its log can serve as the oracle.
 - Its samples are numbered from the boot's acquisition on, across its
   connections. A proxy reads one connection at a time, and S1 judges what
   reaches the apps.
@@ -461,7 +461,7 @@ fault, and drops them if that stops holding.
   1 s and `d`, also while its open waits for an unreachable device.
   Source the hung up item of the section When the proxy lets a client go
   in the module doc of `proxy`, with the promptness taken from the doc of
-  the test `a_client_that_hangs_up_mid_wait_is_let_go` in `proxy/tests/real.rs`,
+  the test `a_client_that_hangs_up_mid_wait_is_let_go` in `proxy/tests/bench/mod.rs`,
   open question 4.
 - (d) Once no app has held the device open for 5 s, on an untainted and
   usable device link, the device logs the end of the proxy's connection
@@ -825,8 +825,8 @@ the last column.
 | Table reload after a failed load | 5 s | `RELOAD_DELAY` in `proxy/engine/mod.rs` | |
 | Drain and close | 3 s and 1 s | `DRAIN_TIMEOUT` and `CLOSE_TIMEOUT` in `tio/transport/mod.rs` | `SOCKET_LOSS`, `CLOSE_TIMEOUT` |
 | Idle link | 5 s | `IDLE` in `proxy/mod.rs` | `IDLE_CLOSE` |
-| Device heartbeat and sample | 200 ms and 1 s | `heartbeat::PERIOD` in twinleaf-proto, `config` in `tio/tests/sim.rs` | `SAMPLE_GAP` |
-| Device drops a peer that leaves what it wrote unread | 20 s | `UNACKNOWLEDGED` in `tio/tests/sim.rs` | |
+| Device heartbeat and sample | 200 ms and 1 s | `heartbeat::PERIOD` in twinleaf-proto, `Config::quiet` in twinleaf-device | `SAMPLE_GAP` |
+| Device drops a peer that leaves what it wrote unread | 20 s | `UNACKNOWLEDGED` in `sim/serve.rs` | |
 | App open timeout and retry | 10 s and 1 s | `app` in `hosts.rs` | `OPEN_TIMEOUT` |
 | Largest latency after the heal | 100 ms or 500 ms | the case's own | |
 
@@ -900,21 +900,21 @@ port the worker has closed, before the engine hears the worker gave up,
 keeps its connection, as `proxy/client.rs` drops the packet, and hears
 the status.
 
-The suite covers two real socket tests, which stay beside it.
+The suite covers two tests, which stay beside it.
 - The test `a_client_that_hangs_up_mid_wait_is_let_go` in
-  `proxy/tests/real.rs`, by L6 (c) and class C10. Its probe half is covered only
-  if an app also probes.
-- The test `a_slow_reply_within_the_calls_timeout_arrives` in
-  `device/connection.rs`, by L9 and S6 under `SlowLink`.
+  `proxy/tests/bench/mod.rs`, by L6 (c) and class C10. Its probe half is covered
+  only if an app also probes.
+- The test `a_slow_reply_reaches_the_port_that_asked` in
+  `proxy/worker.rs`, by L9 and S6 under `SlowLink`.
 
 The suite does not reach the tests of threads, panics, ports and
-loopback in `proxy/tests/real.rs`, the task leak test
-`a_dropped_connection_and_proxy_leave_no_task` and the handles a close
-ends in `a_close_ends_every_handle_on_the_connection`, both in
-`device/connection.rs`, and the proxy behind a proxy in
+loopback in `proxy/tests/bench`, the task leak test
+`a_dropped_connection_and_proxy_leave_no_task` in `device/connection.rs`, the
+proxy behind a proxy in
 `a_device_lost_behind_a_mounted_proxy_is_a_status_at_its_mount` in
-`proxy/tests/real.rs` and `clients_of_a_proxy_behind_a_proxy_share_its_state`
-in `device/connection.rs`.
+`proxy/tests/bench/mod.rs`, and in `device/tests/bench/connection.rs` the
+handles a close ends in `a_close_ends_every_handle_on_the_connection` and the
+proxy behind a proxy in `clients_of_a_proxy_behind_a_proxy_share_its_state`.
 
 # Running
 

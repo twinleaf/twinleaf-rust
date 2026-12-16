@@ -15,13 +15,17 @@ use syn::{Attribute, ImplItem, Item, ItemMod, ItemUse, Meta, Token, UseTree, Vis
 /// The layers that are modules of this crate, lowest first, as the crate's
 /// doc lists them. The data layer is the crate `twinleaf-data`, which
 /// [`BELOW_DATA`] places.
-const LAYERS: [&str; 7] = [
-    "seam", "rt", "tio", "session", "proxy", "device", "firmware",
+const LAYERS: [&str; 9] = [
+    "seam", "rt", "tio", "sim", "session", "proxy", "device", "firmware", "compat",
 ];
 
 /// The layers below the data layer, which may not name it, as `crate::data`
 /// or as `twinleaf_data`.
 const BELOW_DATA: [&str; 3] = ["seam", "rt", "tio"];
+
+/// The protocol tests' packet builders, which no test of what a device does
+/// may name.
+const PACKETS: [&str; 3] = ["session", "tests", "packets"];
 
 type Module = Vec<String>;
 
@@ -504,6 +508,17 @@ impl Crate {
             if !named.test && module.iter().any(|part| part == "tests") {
                 found.push(format!("{what}, a test module, from production code"));
             }
+            let of_a_device = [
+                &["device", "tests", "bench"][..],
+                &["proxy", "tests", "bench"],
+                &["compat"],
+            ];
+            if of_a_device.iter().any(|tests| under(&named.from, tests)) && under(&module, &PACKETS)
+            {
+                found.push(format!(
+                    "{what}, a packet builder, from a test of what a device does"
+                ));
+            }
             let common = named
                 .from
                 .iter()
@@ -578,9 +593,14 @@ fn the_layers_hold_and_siblings_form_a_dag() {
 /// The breaches of a crate whose root holds `code` in `tio`, beside a
 /// `proxy` above it and a `tests` module inside it.
 fn breaches(code: &str) -> Vec<String> {
-    let source =
-        format!("mod proxy {{ pub struct X; }} mod tio {{ {code} mod tests {{ pub struct X; }} }}");
-    let file = syn::parse_file(&source).unwrap();
+    crate_breaches(&format!(
+        "mod proxy {{ pub struct X; }} mod tio {{ {code} mod tests {{ pub struct X; }} }}"
+    ))
+}
+
+/// The breaches of a crate whose root holds `source`.
+fn crate_breaches(source: &str) -> Vec<String> {
+    let file = syn::parse_file(source).unwrap();
     let mut krate = Crate::default();
     walk(
         &mut krate,
@@ -624,4 +644,9 @@ fn each_way_of_naming_what_a_module_may_not_is_found() {
     for code in lawful {
         assert_eq!(breaches(code), Vec::<String>::new(), "{code}");
     }
+    let packets = "mod session { pub mod tests { pub mod packets { pub fn f() {} } } }";
+    let compat = format!(
+        "{packets} #[cfg(test)] mod compat {{ fn f() {{ crate::session::tests::packets::f(); }} }}"
+    );
+    assert_eq!(crate_breaches(&compat), ["lib.rs:1: compat names session::tests::packets::f, a packet builder, from a test of what a device does"]);
 }

@@ -48,31 +48,21 @@ fn write_capture_readout(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use std::time::Duration;
     use twinleaf::device::capture::{Capture, CaptureStatus};
     use twinleaf::device::rpc::RpcMetaFlags;
-    use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
+    use twinleaf::proxy::Proxy;
+    use twinleaf::sim::{Config, Listen, Served};
     use twinleaf::DeviceRoute;
 
-    /// The simulated device, served from a thread until `stop` is set, and
-    /// a proxy of the test's own that opens it.
-    pub(crate) fn simulated(stop: &Arc<AtomicBool>) -> Proxy {
-        let url = crate::tools::simulate::serve(&["--no-drop"], stop.clone());
-        Proxy::host(HostOptions {
-            port: 0,
-            name: "a test".to_string(),
-            default: Some(Layout {
-                mounts: vec![Mount {
-                    url,
-                    source: DeviceRoute::root(),
-                    prefix: DeviceRoute::root(),
-                }],
-            }),
-            ..HostOptions::default()
-        })
-        .unwrap()
+    /// The simulated device, served from a thread until dropped, and a proxy of the test's own
+    /// that opens it.
+    pub(crate) fn simulated() -> (Served, Proxy) {
+        let config = Config {
+            no_drop: true,
+            ..Config::default()
+        };
+        Proxy::serving(config, Listen::Process).unwrap()
     }
 
     /// A capture of the simulated device taken a step at a time. It is idle
@@ -82,8 +72,7 @@ pub(crate) mod tests {
     /// refused, but not as busy.
     #[test]
     fn a_capture_is_taken_a_step_at_a_time() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let proxy = simulated(&stop);
+        let (_served, proxy) = simulated();
         let connection = Connection::open(&proxy.endpoint()).unwrap();
         let capture = Capture::new(&connection.device(DeviceRoute::root()), "test.capture");
 
@@ -108,7 +97,6 @@ pub(crate) mod tests {
             data.extend(block.wait().unwrap());
         }
         let past = capture.block(blocks).wait().unwrap_err();
-        stop.store(true, Ordering::Relaxed);
         proxy.shutdown();
 
         assert!(!past.is_busy(), "{past}");
@@ -124,8 +112,7 @@ pub(crate) mod tests {
     /// climbs at the FID's frequency.
     #[test]
     fn the_simulated_captures_read_and_print() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let proxy = simulated(&stop);
+        let (_served, proxy) = simulated();
         let connection = Connection::open(&proxy.endpoint()).unwrap();
         // A reply is the only word of a call, and a busy machine delays it.
         let device = (connection.device(DeviceRoute::root())).with_timeout(Duration::from_secs(30));
@@ -139,7 +126,6 @@ pub(crate) mod tests {
         let wait = Duration::from_secs(5);
         let fid = read_capture(&device, "fid.capture", wait).unwrap();
         let phase = read_capture(&device, "phase.capture", wait).unwrap();
-        stop.store(true, Ordering::Relaxed);
         proxy.shutdown();
 
         let mut printed = Vec::new();

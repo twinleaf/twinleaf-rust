@@ -18,7 +18,7 @@ use crate::session::{
 };
 use crate::tio;
 use crate::tio::rpc::{RpcArgs, RpcReply};
-use crate::tio::transport::is_local_tcp;
+use crate::tio::transport::{in_process, is_local_tcp};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -295,7 +295,7 @@ impl Connection {
         purpose: Purpose,
         open_timeout: Duration,
     ) -> std::io::Result<Connection> {
-        let session = match is_local_tcp(url) {
+        let session = match is_local_tcp(url) || in_process(url) {
             true => {
                 let named = ProxyAddress {
                     url: url.to_string(),
@@ -1056,17 +1056,19 @@ impl Device {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(turmoil)))]
 mod tests {
     use super::*;
     use crate::data::fixtures::metadata_records;
-    use crate::device::tests::fixtures::{self, open_through};
+    use crate::device::tests::fixtures::open_through;
+    use crate::device::tests::ENVIRONMENT;
     use crate::proto::rpc as wire_rpc;
+    use crate::proxy::tests::fixtures;
+    use crate::proxy::tests::fixtures::NAME;
     use crate::proxy::Proxy;
     use crate::session::tests::packets::{announcement, broadcast, samples};
     use crate::session::tests::wait_for;
     use crate::session::TestProxy;
-    use crate::tio::tests::sim::{self, Served, NAME};
     use crate::tio::tests::ClosedPort;
     use crate::tio::tests::WAIT;
     use std::thread;
@@ -1239,6 +1241,58 @@ mod tests {
         responder.join().unwrap();
     }
 
+    /// A call each device takes is sent to each device once, and to none again once answered.
+    #[tokio::test]
+    async fn a_call_each_sends_each_device_its_call_once() {
+        use crate::session::{parts, Update, Watch, WATCH};
+        let (tree, proxy) = tree_at(DeviceRoute::root(), 1);
+        let routes: [DeviceRoute; 2] = ["/1".parse().unwrap(), "/2".parse().unwrap()];
+        let responder = thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut quiet_from = None;
+            while quiet_from.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(300)) {
+                let Ok(packet) = proxy.sent.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                match packet.payload() {
+                    tio::packet::Payload::ProxyTx(request)
+                        if request.method == wire_rpc::Method::ByName(WATCH.as_bytes()) =>
+                    {
+                        if crate::session::decode::<Watch>(request.args)
+                            .is_ok_and(|watch| watch.table)
+                        {
+                            let table = vec![("test.status".to_string(), 0x8310)];
+                            let table = Update::Table(Ok((Some(1), None, table)), None);
+                            parts(request.id.value(), &table)
+                                .into_iter()
+                                .for_each(|part| proxy.send(part));
+                        }
+                    }
+                    tio::packet::Payload::RpcRequest(request) => {
+                        asked.push(packet.route());
+                        proxy.reply(request.id.value(), &[3], packet.route());
+                        quiet_from = (asked.len() >= 2).then(Instant::now);
+                    }
+                    _ => {}
+                }
+            }
+            asked
+        });
+
+        let results = tree.call_each("test.status", Some("3"), &routes).await;
+
+        let answered = |(_, outcome): &(DeviceRoute, Outcome)| {
+            matches!(
+                outcome,
+                Outcome::Ok(Some(crate::session::rpc::RpcValue::U64(3)))
+            )
+        };
+        assert!(results.iter().all(answered), "{results:?}");
+        let mut asked = responder.join().unwrap();
+        asked.sort();
+        assert_eq!(asked, routes);
+    }
+
     /// The name of the root device of `connection`.
     fn root_name(connection: &Connection) -> String {
         connection
@@ -1253,70 +1307,6 @@ mod tests {
             .clients()
             .iter()
             .any(|client| client.own_process && client.target.as_deref() == Some(target))
-    }
-
-    /// The call's own timeout decides how long a device may take, so a reply
-    /// within it arrives through the proxy however long it took. The call
-    /// waits twice [`WAIT`], so a slow test thread never runs it out.
-    #[test]
-    fn a_slow_reply_within_the_calls_timeout_arrives() {
-        let device = Served::start();
-        device.delay_replies(Duration::from_millis(2500));
-        let proxy = fixtures::proxy();
-
-        let connection = open_through(&proxy, &device.url).unwrap();
-
-        let root = connection
-            .device(DeviceRoute::root())
-            .with_timeout(WAIT * 2);
-        assert_eq!(root.get::<String>("dev.name").unwrap(), NAME);
-    }
-
-    /// Closing one clone ends every subscription and view of the connection,
-    /// though they outlive the clone, and the proxy lets the client go. A
-    /// device of it is lost as the proxy was lost, whether it was heard
-    /// or not.
-    #[test]
-    fn a_close_ends_every_handle_on_the_connection() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
-        let connection = open_through(&proxy, &device.url).unwrap();
-        let view = connection.device(DeviceRoute::root());
-        let unheard = connection.device("/9".parse().unwrap());
-        let presence = view.presence_updates();
-        assert_eq!(root_name(&connection), NAME);
-
-        connection.clone().close();
-        drop(connection);
-
-        let deadline = Instant::now() + WAIT;
-        let ended = loop {
-            match presence.recv_deadline(deadline) {
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(ended) => break ended,
-            }
-        };
-        assert_eq!(ended, RecvError::Closed);
-        assert!(view.get::<String>("dev.name").is_err());
-        for gone in [view.presence(), unheard.presence()] {
-            assert!(
-                matches!(
-                    gone,
-                    Presence::Lost {
-                        cause: Some(LostCause::ProxyLost),
-                        ..
-                    }
-                ),
-                "{gone:?}"
-            );
-        }
-        while !proxy.clients().is_empty() {
-            assert!(
-                Instant::now() < deadline,
-                "the proxy kept the closed client"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     /// Once the connection ends, a device lost before keeps the moment and
@@ -1382,72 +1372,6 @@ mod tests {
         );
     }
 
-    /// The routes of a tree come from the proxy, each as the client sees it
-    /// through the mount that shows it.
-    #[test]
-    fn the_routes_through_a_mount_come_from_the_proxy() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
-        let prefix: DeviceRoute = "/3".parse().unwrap();
-        let mounted = Layout {
-            mounts: vec![crate::session::Mount {
-                url: device.url.clone(),
-                source: DeviceRoute::root(),
-                prefix,
-            }],
-        };
-        let address = ProxyAddress {
-            url: proxy.endpoint(),
-            ensure: None,
-        };
-        let connection = Connection::mount_at(&address, &mounted, WAIT).unwrap();
-
-        let routes = connection.tree(DeviceRoute::root()).routes_updates();
-        let heard = wait_for(&routes, |routes| !routes.is_empty());
-        assert_eq!(heard, [prefix]);
-        assert_eq!(connection.tree(prefix).routes(), [prefix]);
-    }
-
-    /// A proxy whose link is another proxy keeps the state of the device
-    /// behind it as of any device. Its clients share one discovery, one walk
-    /// and one snapshot, which reach the device through the other proxy.
-    #[test]
-    fn clients_of_a_proxy_behind_a_proxy_share_its_state() {
-        let device = Served::start();
-        let upstream = fixtures::proxy_serving(&device.url);
-        let downstream = fixtures::proxy();
-        let asked = || ["dev.metadata", "rpc.listinfo", "test.amplitude"].map(|name| device.calls(name));
-        let mut first = None;
-        for _ in 0..2 {
-            let connection = open_through(&downstream, &upstream.endpoint()).unwrap();
-            let view = connection.device(DeviceRoute::root());
-            let metadata = view.metadata().expect("the proxy collects the metadata");
-            assert_eq!(metadata.device().name(), NAME);
-            let settings = view.settings().expect("the proxy reads the settings");
-            assert_eq!(settings.get("test.amplitude"), Some(&1f64.to_le_bytes()[..]));
-            assert_eq!(*first.get_or_insert_with(asked), asked());
-        }
-        assert_eq!(asked()[2], 1);
-    }
-
-    /// A device that numbers nothing lists no `settings.version`, so a client
-    /// gets its table and metadata, and its settings end empty and stay so.
-    #[test]
-    fn a_device_that_numbers_nothing_ends_with_no_settings() {
-        let unnumbered = sim::Device::default();
-        unnumbered.unnumbered.store(true, std::sync::atomic::Ordering::SeqCst);
-        let device = Served::of(unnumbered);
-        let proxy = fixtures::proxy_serving(&device.url);
-        let view = open_through(&proxy, "auto").unwrap().device(DeviceRoute::root());
-        let settings = view.settings_updates();
-        let table = view.rpc_registry().expect("the proxy loads the table");
-        assert!(table.find("settings.version").is_none());
-        let metadata = view.metadata().expect("the proxy collects the metadata");
-        assert!(!metadata.device().declares_protocol());
-        wait_for(&settings, |settings| settings.iter().next().is_none());
-        assert!(settings.recv_timeout(Duration::from_secs(1)).is_err());
-    }
-
     /// Point the variables a proxy is found or started by at `dir`, where
     /// no `tio` can be started and where a proxy started anyway would log.
     fn no_tio_in(dir: &std::path::Path) {
@@ -1472,12 +1396,11 @@ mod tests {
     }
 
     /// `TWINLEAF_PROXY` names the proxy a connection goes through, here a
-    /// proxy on a port of its own, which opens what the connection asks for.
+    /// proxy of the test's own, which opens what the connection asks for.
     #[test]
     fn twinleaf_proxy_names_the_proxy_a_connection_goes_through() {
-        let _environment = crate::chan::lock(&fixtures::ENVIRONMENT);
-        let device = Served::start();
-        let proxy = fixtures::proxy_serving(&device.url);
+        let _environment = crate::chan::lock(&ENVIRONMENT);
+        let (_device, proxy) = fixtures::proxied();
         let dir = tempfile::tempdir().unwrap();
         no_tio_in(dir.path());
 
@@ -1495,7 +1418,7 @@ mod tests {
     /// embeds one in its place.
     #[test]
     fn a_connection_through_a_proxy_that_does_not_answer_starts_none() {
-        let _environment = crate::chan::lock(&fixtures::ENVIRONMENT);
+        let _environment = crate::chan::lock(&ENVIRONMENT);
         let dir = tempfile::tempdir().unwrap();
         no_tio_in(dir.path());
         let closed = ClosedPort::new();
@@ -1548,9 +1471,9 @@ mod tests {
         if std::env::var_os(COUNTING).is_none() {
             return;
         }
-        let device = Served::start();
+        let device = fixtures::device();
         for proxy_first in [false, true] {
-            let proxy = fixtures::proxy();
+            let proxy = fixtures::proxy(None);
             let connection = open_through(&proxy, &device.url).unwrap();
             let samples = connection.samples();
             assert_eq!(root_name(&connection), NAME);

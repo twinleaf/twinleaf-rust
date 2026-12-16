@@ -1009,7 +1009,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::proto::rpc::{Method, RpcError};
     use crate::rt::BoxFuture;
-    use crate::tio::tests::sim::Served;
     use crate::tio::tests::{assert_took, ClosedPort, WAIT};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1609,9 +1608,9 @@ pub(crate) mod tests {
     /// build, fails every open, `auto` too, saying to update it.
     #[test]
     fn a_peer_that_never_answers_as_a_proxy_fails_every_open() {
-        let legacy = Served::start();
+        let legacy = crate::tio::transport::Endpoint::default();
         let address = ProxyAddress {
-            url: legacy.url.clone(),
+            url: legacy.url(),
             ensure: None,
         };
         for target in ["auto", TARGET] {
@@ -1623,7 +1622,7 @@ pub(crate) mod tests {
                 error.to_string(),
                 format!(
                     "{} is a proxy from an older build of twinleaf, or no proxy; update tio, or stop it",
-                    legacy.url
+                    legacy.url()
                 )
             );
         }

@@ -913,19 +913,19 @@ fn instance_url(
     Some(format!("{scheme}://{host}:{port}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(turmoil)))]
 mod tests {
     use super::*;
     use crate::chan::lock;
-    use crate::device::tests::fixtures::{self, ENVIRONMENT};
+    use crate::device::tests::{fixtures::open_through, ENVIRONMENT};
     use crate::proto::rpc::Method;
-    use crate::proxy::tests::fixtures::{attached, options};
+    use crate::proxy::tests::fixtures::NAME;
+    use crate::proxy::tests::fixtures::{self, attached};
     use crate::proxy::Proxy;
-    use crate::rt;
     use crate::session::TestProxy;
+    use crate::sim::{Asks, Config, Listen, Served};
     use crate::tio::packet::Payload;
-    use crate::tio::tests::sim::{self, Served, NAME};
-    use crate::tio::tests::{assert_took, ClosedPort, PAUSED_WAIT, WAIT};
+    use crate::tio::tests::{assert_took, wait_until, ClosedPort, PAUSED_WAIT, WAIT};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::thread;
@@ -1027,22 +1027,12 @@ mod tests {
         })
     }
 
-    /// Blocks until `done` holds, polling. Panics if it does not within
-    /// `timeout`.
-    fn wait_until(timeout: Duration, what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + timeout;
-        while !done() {
-            assert!(Instant::now() < deadline, "{what} within {timeout:?}");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// Each device has a probe task of its own, so a device that is slow to
     /// open delays no other.
     #[test]
     fn devices_are_probed_in_parallel() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
+        let device = fixtures::device();
+        let proxy = fixtures::proxy(None);
         let ports = Arc::new(Mutex::new(vec![twinleaf(SLOW), twinleaf(&device.url)]));
         let mut backend = backend(&proxy, &ports);
         let (release, held) = crate::chan::bounded::<()>(0);
@@ -1073,11 +1063,10 @@ mod tests {
     /// opened.
     #[test]
     fn an_unrecognized_port_is_never_opened() {
-        let unknown = Served::start();
-        let known = Served::start();
-        let proxy = fixtures::proxy();
+        let known = fixtures::device();
+        let proxy = fixtures::proxy(None);
         let ports = Arc::new(Mutex::new(vec![
-            port(&unknown.url, PortInterface::Unknown(0x1234, 0x5678)),
+            port(FIRST, PortInterface::Unknown(0x1234, 0x5678)),
             twinleaf(&known.url),
         ]));
         let mut backend = backend(&proxy, &ports);
@@ -1095,7 +1084,7 @@ mod tests {
         let discovery = start(config, backend);
 
         expect(&discovery, |event| match event {
-            DiscoveryEvent::Added(device) if device.url == unknown.url => Some(()),
+            DiscoveryEvent::Added(device) if device.url == FIRST => Some(()),
             _ => None,
         });
         assert_eq!(expect_named(&discovery, &known.url), NAME);
@@ -1104,35 +1093,31 @@ mod tests {
         drop(discovery);
 
         assert_eq!(*lock(&opened), std::slice::from_ref(&known.url));
-        assert_eq!(unknown.accepted(), 0);
     }
 
-    /// A probe opened by discovery alone closes when discovery stops, and
-    /// the proxy closes the device at once.
+    /// A probe opened by discovery alone closes when discovery stops.
     #[test]
     fn a_probe_only_link_is_released_when_discovery_stops() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
+        let device = fixtures::device();
+        let proxy = fixtures::proxy(None);
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let discovery = start(serial_only(), backend(&proxy, &ports));
         assert_eq!(expect_named(&discovery, &device.url), NAME);
-        assert_eq!(device.connections(), 1);
+        assert_eq!(proxy.clients().len(), 1);
 
         drop(discovery);
 
-        // Well within the time a device a client opened stays open.
-        wait_until(Duration::from_secs(2), "the device closed", || {
-            device.connections() == 0
+        wait_until(Duration::from_secs(2), "the probe closed", || {
+            proxy.clients().is_empty()
         });
-        assert!(proxy.clients().is_empty());
     }
 
     /// A serial scan that ends while discovery runs on closes its probe
     /// connections.
     #[test]
     fn a_scan_that_ends_closes_its_probes() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
+        let device = fixtures::device();
+        let proxy = fixtures::proxy(None);
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let mut backend = backend(&proxy, &ports);
         let failing = Arc::new(AtomicBool::new(false));
@@ -1145,12 +1130,12 @@ mod tests {
         });
         let discovery = start(serial_only(), backend);
         assert_eq!(expect_named(&discovery, &device.url), NAME);
-        assert_eq!(device.connections(), 1);
+        assert_eq!(proxy.clients().len(), 1);
 
         failing.store(true, Ordering::SeqCst);
 
         wait_until(Duration::from_secs(2), "the probe closed", || {
-            device.connections() == 0
+            proxy.clients().is_empty()
         });
         drop(discovery);
     }
@@ -1159,8 +1144,8 @@ mod tests {
     /// closes.
     #[test]
     fn a_port_that_goes_away_is_removed_and_its_probe_closes() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
+        let device = fixtures::device();
+        let proxy = fixtures::proxy(None);
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let discovery = start(serial_only(), backend(&proxy, &ports));
         assert_eq!(expect_named(&discovery, &device.url), NAME);
@@ -1172,8 +1157,8 @@ mod tests {
             DiscoveryEvent::Removed { url } if url == device.url => Some(()),
             _ => None,
         });
-        wait_until(Duration::from_secs(2), "the device closed", || {
-            device.connections() == 0
+        wait_until(Duration::from_secs(2), "the probe closed", || {
+            proxy.clients().is_empty()
         });
         let late = discovery.events().try_recv();
         assert!(late.is_err(), "an event came after the removal: {late:?}");
@@ -1183,8 +1168,8 @@ mod tests {
     /// take longer to open than the one before.
     #[test]
     fn a_failed_probe_is_tried_again_with_more_time() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
+        let device = fixtures::device();
+        let proxy = fixtures::proxy(None);
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let mut backend = backend(&proxy, &ports);
         let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -1211,14 +1196,26 @@ mod tests {
     /// found over it, and subdevices are reported only when they change.
     #[test]
     fn a_late_subdevice_is_found_over_the_same_connection() {
-        let hub = sim::Device::default();
-        hub.has_child.store(true, Ordering::SeqCst);
-        hub.silence_child(true);
-        let device = Served::of(hub);
-        let proxy = fixtures::proxy();
+        let child = DeviceRoute::from_hops(&[1]).unwrap();
+        let hub = Config {
+            layout: vec![DeviceRoute::root(), child],
+            ..Config::quiet(1)
+        };
+        let asks = Arc::new(Asks::default());
+        asks.ask(child, "test.silence", &[1]);
+        let device = Served::new(hub, Listen::Process, asks.clone()).unwrap();
+        let proxy = fixtures::proxy(None);
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let discovery = start(serial_only(), backend(&proxy, &ports));
         assert_eq!(expect_subdevices(&discovery, &device.url), []);
+        let probes = || {
+            proxy
+                .clients()
+                .iter()
+                .map(|client| client.id)
+                .collect::<Vec<_>>()
+        };
+        let probing = probes();
         // Several more checks of the routes, none of them reported.
         thread::sleep(PERIOD * 6);
         while let Ok(event) = discovery.events().try_recv() {
@@ -1228,44 +1225,26 @@ mod tests {
             );
         }
 
-        device.silence_child(false);
+        asks.ask(child, "dev.reboot", &[]);
         let found = expect_subdevices(&discovery, &device.url);
 
         assert_eq!(found, [("/1".to_string(), Some(NAME.to_string()))]);
-        assert_eq!(device.accepted(), 1);
-    }
-
-    /// A TCP URL on this machine names a proxy, so the name is read through
-    /// it, whatever proxy `TWINLEAF_PROXY` names.
-    #[test]
-    fn a_name_at_a_local_tcp_url_is_read_through_that_proxy() {
-        let _environment = lock(&ENVIRONMENT);
-        let device = Served::start();
-        let named = fixtures::proxy_serving(&device.url);
-        let closed = ClosedPort::new();
-        let silent = closed.url();
-
-        std::env::set_var("TWINLEAF_PROXY", &silent);
-        let name = query_name(&named.endpoint(), WAIT);
-
-        std::env::remove_var("TWINLEAF_PROXY");
-        assert_eq!(name.as_deref(), Some(NAME));
+        assert_eq!(probes(), probing);
     }
 
     /// A name is read through the proxy named, as a probe, so the device is
     /// open there but no choice for `auto`.
     #[test]
     fn query_name_via_reads_a_name_through_that_proxy_as_a_probe() {
-        let device = Served::start();
-        let proxy = fixtures::proxy();
+        let device = fixtures::device();
+        let proxy = fixtures::proxy(None);
 
         let name = query_name_via(&proxy.endpoint(), &device.url, WAIT);
 
         assert_eq!(name.as_deref(), Some(NAME));
-        assert_eq!(device.accepted(), 1);
         // With no device attached, auto finds the probed one no choice.
         if attached() == 0 {
-            let auto = fixtures::open_through(&proxy, "auto");
+            let auto = open_through(&proxy, "auto");
             assert!(auto.is_err(), "a probe made the device a choice for auto");
         }
     }
@@ -1482,62 +1461,93 @@ mod tests {
         }
     }
 
-    /// A session the async entry point starts runs every task on the runtime
-    /// it is awaited on, here one of a single thread, and never reaches the
-    /// crate's runtime. It lists the serial ports on a blocking thread of
-    /// that runtime, reports them as its first events, and probes them.
-    #[test]
-    fn an_async_session_runs_on_the_runtime_it_is_awaited_on() {
-        let device = Served::start();
-        let url = device.url.clone();
-        on_a_thread(move || {
-            rt::forbid_crate_runtime();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .thread_name("a test caller")
-                .on_thread_start(rt::forbid_crate_runtime)
-                .build()
-                .unwrap();
-            let caller = thread::current().id();
-            runtime.block_on(async {
-                let proxy = crate::proxy::host(options()).await.unwrap();
-                let ports = Arc::new(Mutex::new(vec![twinleaf(&url)]));
-                let mut backend = backend(&proxy, &ports);
-                let (listed, listings) = crate::chan::unbounded();
-                let list = backend.list.clone();
-                backend.list = Arc::new(move || {
-                    let thread = thread::current();
-                    let _ = listed.send((thread.id(), thread.name().map(str::to_string)));
-                    list()
-                });
+    /// The tests that run over the system's sockets.
+    #[cfg(not(shuttle))]
+    mod sockets {
+        use super::*;
+        use crate::proxy::tests::fixtures::options;
+        use crate::proxy::HostOptions;
+        use crate::rt;
+        use crate::session::Layout;
 
-                let discovery = Discovery::start_async_with(serial_only(), backend).await;
+        /// A TCP URL on this machine names a proxy, so the name is read through
+        /// it, whatever proxy `TWINLEAF_PROXY` names.
+        #[test]
+        fn a_name_at_a_local_tcp_url_is_read_through_that_proxy() {
+            let _environment = lock(&ENVIRONMENT);
+            let device = fixtures::device();
+            let options = HostOptions {
+                default: Some(Layout::single(&device.url)),
+                ..options()
+            };
+            let named = Proxy::host(options).unwrap();
+            let closed = ClosedPort::new();
+            let silent = closed.url();
 
-                let first = discovery.events().try_recv();
-                let reported =
-                    matches!(&first, Ok(DiscoveryEvent::Added(found)) if found.url == url);
-                assert!(reported, "the first event is {first:?}");
-                let (lister, named) = listings.try_recv().expect("the ports were listed");
-                assert_ne!(
-                    lister, caller,
-                    "the ports were listed on the runtime's thread"
-                );
-                assert_eq!(named.as_deref(), Some("a test caller"));
-                let name = async {
-                    loop {
-                        match discovery.events().recv_async().await {
-                            Ok(DiscoveryEvent::Named { name, .. }) => return name,
-                            Ok(_) => {}
-                            Err(error) => panic!("discovery ended: {error}"),
+            std::env::set_var("TWINLEAF_PROXY", &silent);
+            let name = query_name(&named.endpoint(), WAIT);
+
+            std::env::remove_var("TWINLEAF_PROXY");
+            assert_eq!(name.as_deref(), Some(NAME));
+        }
+
+        /// A session the async entry point starts runs every task on the runtime
+        /// it is awaited on, here one of a single thread, and never reaches the
+        /// crate's runtime. It lists the serial ports on a blocking thread of
+        /// that runtime, reports them as its first events, and probes them.
+        #[test]
+        fn an_async_session_runs_on_the_runtime_it_is_awaited_on() {
+            let device = fixtures::device();
+            let url = device.url.clone();
+            on_a_thread(move || {
+                rt::forbid_crate_runtime();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .thread_name("a test caller")
+                    .on_thread_start(rt::forbid_crate_runtime)
+                    .build()
+                    .unwrap();
+                let caller = thread::current().id();
+                runtime.block_on(async {
+                    let proxy = crate::proxy::host(options()).await.unwrap();
+                    let ports = Arc::new(Mutex::new(vec![twinleaf(&url)]));
+                    let mut backend = backend(&proxy, &ports);
+                    let (listed, listings) = crate::chan::unbounded();
+                    let list = backend.list.clone();
+                    backend.list = Arc::new(move || {
+                        let thread = thread::current();
+                        let _ = listed.send((thread.id(), thread.name().map(str::to_string)));
+                        list()
+                    });
+
+                    let discovery = Discovery::start_async_with(serial_only(), backend).await;
+
+                    let first = discovery.events().try_recv();
+                    let reported =
+                        matches!(&first, Ok(DiscoveryEvent::Added(found)) if found.url == url);
+                    assert!(reported, "the first event is {first:?}");
+                    let (lister, named) = listings.try_recv().expect("the ports were listed");
+                    assert_ne!(
+                        lister, caller,
+                        "the ports were listed on the runtime's thread"
+                    );
+                    assert_eq!(named.as_deref(), Some("a test caller"));
+                    let name = async {
+                        loop {
+                            match discovery.events().recv_async().await {
+                                Ok(DiscoveryEvent::Named { name, .. }) => return name,
+                                Ok(_) => {}
+                                Err(error) => panic!("discovery ended: {error}"),
+                            }
                         }
-                    }
-                };
-                let name = tokio::time::timeout(WAIT, name).await;
-                assert_eq!(name.expect("the name in time"), NAME);
-                discovery.shutdown_async().await;
-                proxy.shutdown_async().await;
+                    };
+                    let name = tokio::time::timeout(WAIT, name).await;
+                    assert_eq!(name.expect("the name in time"), NAME);
+                    discovery.shutdown_async().await;
+                    proxy.shutdown_async().await;
+                });
             });
-        });
+        }
     }
 
     /// The async shutdown returns once every probe has dropped its

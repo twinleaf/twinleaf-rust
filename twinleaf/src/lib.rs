@@ -10,6 +10,7 @@
 //! | `seam` | the channels, locks, timers and sockets, real or simulated | packets |
 //! | `rt` | the crate's runtime, and the system's sleep and console guards its threads hold | packets |
 //! | [`tio`] | packets, and the serial, TCP and UDP ports that move them | samples, RPC tables or the proxy |
+//! | `sim` | the simulated device a host is tested against, served over TCP or UDP | the call session, the proxy or the app |
 //! | [`data`] | samples decoded from packets, and their batches and exports, in the crate `twinleaf-data` re-exported here | transports or tasks |
 //! | `session` | the call session between an app and its proxy, not a device's boot session, with the device state, its store and the wire protocol of both ends | the proxy's links or the app's views |
 //! | [`proxy`] | each device link, shared among its clients | [`Connection`] and its views |
@@ -88,12 +89,16 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub use twinleaf_data as data;
+#[cfg(all(test, not(turmoil)))]
+mod compat;
 pub mod device;
 pub mod firmware;
 pub mod proxy;
 mod rt;
 mod seam;
 mod session;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 pub mod tio;
 
 use seam::{chan, net};

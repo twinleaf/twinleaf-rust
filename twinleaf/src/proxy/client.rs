@@ -859,11 +859,11 @@ fn values<T: Send + 'static>(receiver: Receiver<T>) -> BoxStream<'static, T> {
     .boxed()
 }
 
-/// Returns `true` if `url` is a TCP URL on this machine whose port is that
-/// of `endpoint`, the address this proxy answers at on this machine.
+/// Returns `true` if `url` is `endpoint`, the address this proxy answers at on this machine, or a
+/// TCP URL on this machine with its port.
 fn names_this_proxy(url: &str, endpoint: &str) -> bool {
     let port = |url| transport::tcp_host_port(url).map(|(_, port)| port);
-    is_local_tcp(url) && port(url) == port(endpoint)
+    url == endpoint || is_local_tcp(url) && port(url) == port(endpoint)
 }
 
 /// Returns the refusal of an open whose blocking step failed with `error`.
@@ -895,11 +895,18 @@ mod tests {
     /// The device a test opens.
     const DEVICE: &str = "tcp://device";
 
-    /// A local URL with no port names the proxy on the default port.
+    /// A local URL with the proxy's port, or with none, names the proxy on the default port.
     #[test]
-    fn a_url_with_no_port_names_the_proxy_on_the_default_port() {
+    fn a_local_url_names_the_proxy_on_its_port() {
         let endpoint = crate::proxy::endpoint_at(crate::proto::TCP_DEFAULT_PORT);
-        for url in ["tcp://::1", "tcp://[::1]", "tcp://localhost", &endpoint] {
+        let localhost = format!("tcp://localhost:{}", crate::proto::TCP_DEFAULT_PORT);
+        for url in [
+            "tcp://::1",
+            "tcp://[::1]",
+            "tcp://localhost",
+            &localhost,
+            &endpoint,
+        ] {
             assert!(names_this_proxy(url, &endpoint), "{url}");
         }
     }
@@ -1459,6 +1466,32 @@ mod tests {
             ),
             other => panic!("expected an answer, got {other:?}"),
         }
+    }
+
+    /// What a client sends that does not decode is skipped, ahead of its first request or after
+    /// its open, and the client is served after it.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_client_sends_that_does_not_decode_is_skipped() {
+        let mut client = connect(None, None);
+        let undecodable = [&[2, 0, 1, 0, 0][..], &[64, 0, 0, 0]].concat();
+        client.end.write(&undecodable).await;
+        let mut device = opened_and_answered(&mut client).await;
+        client.end.write(&undecodable).await;
+        let request = Packet::rpc_request("dev.name", &[], 7, DeviceRoute::root()).unwrap();
+        client.end.send(&request).await;
+
+        let asked = next(&mut device.end).await;
+        let Payload::RpcRequest(asked) = asked.payload() else {
+            panic!("expected the request, got {asked:?}");
+        };
+        let reply = Packet::rpc_reply(asked.id.value(), b"name", DeviceRoute::root()).unwrap();
+        device.end.send(&reply).await;
+        let answered = loop {
+            if let Payload::RpcReply(reply) = next(&mut client.end).await.payload() {
+                break reply.req_id.value();
+            }
+        };
+        assert_eq!(answered, 7);
     }
 
     /// A client that sends nothing is a legacy client once [`HELLO_TIMEOUT`]

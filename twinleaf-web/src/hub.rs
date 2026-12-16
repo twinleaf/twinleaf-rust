@@ -1435,9 +1435,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::wire::decode;
     use proptest::prelude::*;
+    use std::net::Ipv4Addr;
     use twinleaf::data::ops::Fpcs;
     use twinleaf::data::{ColumnArray, Continuity, PacketParser, StreamKey};
     use twinleaf::proto::data::{self as data, DataType};
+    use twinleaf::sim::{Config, Listen, Served};
     use twinleaf::tio::Packet;
     use twinleaf::{SessionId, StreamId};
     use twinleaf_data::fixtures::{describe, numbered, parser_at, segment_at, spiky, valued};
@@ -1783,20 +1785,21 @@ pub(crate) mod tests {
         assert!(times.last().is_some_and(|&t| (t - 1.05).abs() < 1e-9));
     }
 
-    /// The simulated device, which streams 5000 rows a second and drops
-    /// none, behind a proxy of the test's own, and a hub over a connection
-    /// to it.
-    struct Fed {
+    /// A layout served in this process, which drops no sample, behind a
+    /// proxy of the test's own, and a hub over a connection to it.
+    pub(crate) struct Fed {
         /// The URL the proxy opens the device at.
-        url: String,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        proxy: twinleaf::proxy::Proxy,
-        live: Live,
+        pub(crate) url: String,
+        config: Config,
+        pub(crate) served: Option<Served>,
+        pub(crate) proxy: twinleaf::proxy::Proxy,
+        pub(crate) connection: Connection,
+        pub(crate) live: Arc<Live>,
     }
 
     impl Drop for Fed {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.served = None;
             self.live.retire();
             self.proxy.shutdown();
         }
@@ -1806,45 +1809,51 @@ pub(crate) mod tests {
         const RATE: f64 = 5000.0;
 
         fn start() -> Fed {
-            use twinleaf::proxy::{HostOptions, Mount, Proxy};
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let url = twinleaf_tools::tools::simulate::serve(
-                &["--no-drop", "--samplerate", "5000"],
-                stop.clone(),
-            );
-            let root = DeviceRoute::root();
-            let proxy = Proxy::host(HostOptions {
-                port: 0,
-                name: "a test".to_string(),
-                default: Some(Layout {
-                    mounts: vec![Mount {
-                        url: url.clone(),
-                        source: root,
-                        prefix: root,
-                    }],
-                }),
-                ..HostOptions::default()
-            })
-            .unwrap();
+            Fed::over(Listen::Process)
+        }
+
+        /// The device that streams 5000 rows a second, served on `listen`.
+        fn over(listen: Listen) -> Fed {
+            let config = Config {
+                samplerate: Fed::RATE as u32,
+                ..Config::default()
+            };
+            Fed::serving(config, listen, None)
+        }
+
+        /// `config`'s layout served on `listen`, its hub looking firmware up
+        /// in `catalog`, or in the one the environment names.
+        pub(crate) fn serving(config: Config, listen: Listen, catalog: Option<Catalog>) -> Fed {
+            let config = Config {
+                no_drop: true,
+                ..config
+            };
+            let (served, proxy) = twinleaf::proxy::Proxy::serving(config.clone(), listen).unwrap();
+            let url = served.url.clone();
             let connection = Connection::open(&proxy.endpoint()).unwrap();
             let runtime = tokio::runtime::Handle::current();
-            let live = Live::over(connection, None, &runtime).unwrap();
+            let live = match catalog {
+                Some(catalog) => Live::with_catalog(connection.clone(), None, &runtime, catalog),
+                None => Live::over(connection.clone(), None, &runtime),
+            };
             Fed {
                 url,
-                stop,
+                config,
+                served: Some(served),
                 proxy,
-                live,
+                connection,
+                live: Arc::new(live.unwrap()),
             }
         }
 
         /// Serves the device again at the address it had, after it was
         /// stopped.
         fn restart(&mut self) {
-            let port = self.url.rsplit(':').next().unwrap().to_string();
-            self.stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let args = ["--no-drop", "--samplerate", "5000", "--port", &port];
-            let url = twinleaf_tools::tools::simulate::serve(&args, self.stop.clone());
-            assert_eq!(url, self.url);
+            let port = self.url.rsplit(':').next().unwrap().parse().unwrap();
+            let udp = Listen::Udp((Ipv4Addr::LOCALHOST, port).into());
+            let served = Served::new(self.config.clone(), udp, Arc::new(())).unwrap();
+            assert_eq!(served.url, self.url);
+            self.served = Some(served);
         }
     }
 
@@ -2003,7 +2012,7 @@ pub(crate) mod tests {
     /// has been down so far.
     #[tokio::test]
     async fn a_device_whose_link_drops_is_counted_and_the_pages_are_told() {
-        let fed = Fed::start();
+        let mut fed = Fed::start();
         let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
         next_message(snapshot, &mut changes, "device", |device| {
             device["presence"] == "alive"
@@ -2011,7 +2020,7 @@ pub(crate) mod tests {
         .await;
         // On a busy machine the link may have dropped before, and come back.
         let before = fed.live.losses.drops(DeviceRoute::root());
-        fed.stop.store(true, Ordering::Relaxed);
+        fed.served = None;
         let stopped = Instant::now();
         let dropped = |loss: &serde_json::Value| loss["link"]["times"].as_u64() > Some(before);
         let mut told = next_message(Vec::new(), &mut changes, "loss", dropped).await;
@@ -2305,11 +2314,14 @@ pub(crate) mod tests {
     async fn a_devices_log_packet_is_a_line_the_pages_hear_and_a_snapshot_holds() {
         let fed = Fed::start();
         let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
-        let said = |line: &serde_json::Value| line["source"] == "device" && !line["time"].is_null();
+        let said = |line: &serde_json::Value| {
+            line["source"] == "device"
+                && line["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("lucky number"))
+        };
         let line = next_message(snapshot, &mut changes, "log", said).await;
         assert_eq!(line["route"], "/");
-        let text = line["text"].as_str().unwrap();
-        assert!(text.contains("lucky number"), "{text}");
         let level = line["level"].as_str().unwrap();
         assert!(["error", "warn", "info"].contains(&level), "{level}");
         assert!(line.get("loss").is_none());
@@ -2363,13 +2375,13 @@ pub(crate) mod tests {
     /// down.
     #[tokio::test]
     async fn a_link_that_drops_and_returns_is_one_line_each_with_why_and_where() {
-        let mut fed = Fed::start();
+        let mut fed = Fed::over(Listen::Udp((Ipv4Addr::LOCALHOST, 0).into()));
         let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
         next_message(snapshot, &mut changes, "device", |device| {
             device["presence"] == "alive"
         })
         .await;
-        fed.stop.store(true, Ordering::Relaxed);
+        fed.served = None;
         let of_link = |line: &serde_json::Value| line["loss"]["cause"] == "link";
         let down = next_message(Vec::new(), &mut changes, "log", of_link).await;
         assert_eq!(down["route"], "/");

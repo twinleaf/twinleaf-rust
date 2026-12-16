@@ -207,7 +207,7 @@ impl fmt::Display for Layout {
 
 impl Layout {
     /// Creates a layout of the whole device at `url`, seen at the root.
-    pub(crate) fn single(url: &str) -> Layout {
+    pub fn single(url: &str) -> Layout {
         Layout {
             mounts: vec![Mount {
                 url: url.to_string(),

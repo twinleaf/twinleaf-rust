@@ -4,6 +4,9 @@ exclude_globs = [
     "twinleaf/src/seam/shuttle/**",
     "twinleaf/src/seam/turmoil/**",
     "**/tests/**",
+    # Nor is the Sim, which stands in for hardware.
+    "twinleaf/src/sim/**",
+    "twinleaf-device/src/sim/**",
 ]
 # The crates deny some lints, and a mutant that trips only a lint still runs.
 cap_lints = true

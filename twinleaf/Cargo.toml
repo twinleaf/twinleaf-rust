@@ -40,6 +40,8 @@ processing = ["twinleaf-data/processing"]
 # `data::fixtures`, the records, packet bytes and expected values for tests
 # of code that uses `data`.
 test-util = ["twinleaf-data/test-util"]
+# `sim`, the simulated device `tio simulate` serves, to test a host against.
+sim = ["twinleaf-device/sim"]
 
 [dependencies]
 bytes = "1"

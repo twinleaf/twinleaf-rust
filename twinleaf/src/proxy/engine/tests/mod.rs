@@ -572,6 +572,24 @@ fn a_link_packet_is_the_same_status_as_a_legacy_one() {
     assert!(lost(&link), "the link status lost the mount, got {link:?}");
 }
 
+/// A packet of a type the proxy takes no meaning from reaches a client as it came, but for its
+/// route, and never as the proxy's own.
+#[test]
+fn a_packet_of_no_known_type_reaches_a_client_untouched_but_for_its_route() {
+    let (store, mounts, proxy) = engine_with_mounts(&Supervisor::new());
+    let (outbox, prefix) = (Arc::<Outbox>::default(), route("/3"));
+    mounts.add(Mount::new(DeviceRoute::root(), prefix, &outbox, &store));
+    let (user, _) = Packet::from_slice_prefix(&[64, 0, 3, 0, 4, 0xAA, 0xBB]).unwrap();
+
+    proxy.send(user.clone());
+
+    let taken = take_until(&outbox, 1, |packet| packet.ptype() == user.ptype());
+    assert_eq!(
+        taken.last().unwrap().as_bytes(),
+        user.with_route(prefix).as_bytes()
+    );
+}
+
 /// The affected subtree contains the device, not the other way around. A
 /// device below a mount follows that mount's status, and a device on
 /// another mount does not.

@@ -683,8 +683,7 @@ pub(super) fn no_default() -> watch::Receiver<Option<Layout>> {
 mod tests {
     use super::*;
     use crate::proxy::tests::fixtures::{fakes, opened, First, Opened};
-    use crate::tio::tests::sim::Served;
-    use crate::tio::tests::{assert_took, PAUSED_WAIT, UNREACHABLE, WAIT};
+    use crate::tio::tests::{assert_took, PAUSED_WAIT, UNREACHABLE};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Barrier;
     use std::thread;
@@ -1087,40 +1086,6 @@ mod tests {
         assert_ne!(second.link().id(), first.link().id());
         assert_eq!(opened(&mut devices).await.url, DEVICE);
         assert_eq!(urls(&links).await, [DEVICE]);
-    }
-
-    /// Blocks until `link` has settled, and returns how.
-    fn settled(link: &Link) -> Readiness {
-        let deadline = std::time::Instant::now() + WAIT;
-        while link.readiness() == Readiness::Pending {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the link never settled"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        link.readiness()
-    }
-
-    /// A device that takes one connection at a time opens again at once
-    /// after its probe-only link closes. The new link waits for the old
-    /// worker to let go, so the device refuses nothing.
-    #[test]
-    fn a_device_reopened_as_its_link_closes_waits_for_the_old_worker() {
-        let device = Served::start();
-        let (links, owner) =
-            Links::new(&Supervisor::new(), None, DumpFlags::default(), no_default());
-        let probe = links.acquire_blocking(&device.url).unwrap();
-        assert_eq!(settled(probe.link()), Readiness::Ready);
-        drop(probe);
-
-        let open = links.acquire_blocking(&device.url).unwrap();
-
-        assert_eq!(settled(open.link()), Readiness::Ready);
-        assert_eq!((device.accepted(), device.refused()), (2, 0));
-        drop(open);
-        assert!(links.wait_finished(WAIT));
-        crate::rt::handle().block_on(owner.close());
     }
 
     #[test]

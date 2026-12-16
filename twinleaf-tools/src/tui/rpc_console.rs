@@ -424,15 +424,13 @@ impl ListStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use twinleaf::device::rpc::RpcRegistryError;
 
     /// A new table drops the settings the palette kept, and a failed load
     /// keeps them with the table they were read with.
     #[test]
     fn a_new_table_drops_the_kept_settings_and_a_failed_load_keeps_them() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let proxy = crate::tools::capture::tests::simulated(&stop);
+        let (_served, proxy) = crate::tools::capture::tests::simulated();
         let connection = twinleaf::Connection::open(&proxy.endpoint()).unwrap();
         let root = DeviceRoute::root();
         let device = connection.device(root);
@@ -442,6 +440,5 @@ mod tests {
         assert!(console.routes[&root].settings().is_some());
         console.on_registry(root, Ok(device.rpc_registry().unwrap()), root);
         assert!(console.routes[&root].settings().is_none());
-        stop.store(true, Ordering::Relaxed);
     }
 }

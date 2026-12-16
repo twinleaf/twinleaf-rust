@@ -6,12 +6,13 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Ipv4Addr;
 use std::net::TcpStream;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
+use twinleaf::sim::{Config, Listen, Served};
 use twinleaf::DeviceRoute;
 
 /// How long a test waits for the hub, on a machine however busy.
@@ -22,8 +23,16 @@ const WAIT: Duration = Duration::from_secs(60);
 fn proxy() -> &'static Proxy {
     static PROXY: OnceLock<Proxy> = OnceLock::new();
     PROXY.get_or_init(|| {
-        let stop = Arc::new(AtomicBool::new(false));
-        let url = twinleaf_tools::tools::simulate::serve(&["--no-drop"], stop);
+        let config = Config {
+            no_drop: true,
+            ..Config::default()
+        };
+        let served = Served::new(
+            config,
+            Listen::Udp((Ipv4Addr::LOCALHOST, 0).into()),
+            Arc::new(()),
+        );
+        let url = Box::leak(Box::new(served.unwrap())).url.clone();
         let root = DeviceRoute::root();
         let proxy = Proxy::host(HostOptions {
             port: 0,

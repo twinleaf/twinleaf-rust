@@ -117,7 +117,7 @@ pub(crate) mod chan {
     }
 }
 
-/// TCP sockets and name lookup.
+/// TCP and UDP sockets and name lookup.
 pub(crate) mod net {
     use socket2::{Domain, Protocol, SockRef, Socket, Type};
     use std::future::{self, Future};
@@ -127,6 +127,8 @@ pub(crate) mod net {
 
     pub(crate) type TcpStream = tokio::net::TcpStream;
     pub(crate) type TcpListener = tokio::net::TcpListener;
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) type UdpSocket = tokio::net::UdpSocket;
 
     /// Returns the addresses `address`, a `host:port`, resolves to.
     pub(crate) async fn lookup_host(address: String) -> io::Result<Vec<SocketAddr>> {

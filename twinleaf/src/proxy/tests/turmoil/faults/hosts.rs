@@ -6,9 +6,9 @@ use super::{APPS, CALL_TIMEOUT, MOST_APPS, OPEN_TIMEOUT};
 use crate::data::{Change, SampleBatch};
 use crate::device::Connection;
 use crate::proto::{ColumnId, DeviceRoute};
+pub(in crate::proxy::tests::turmoil) use crate::proxy::tests::turmoil::Did;
+use crate::proxy::tests::turmoil::STATUS;
 use crate::proxy::tests::turmoil::{child as child_route, World, DEVICE_PORT, PROXY_PORT};
-pub(in crate::proxy::tests::turmoil) use crate::tio::tests::sim::Did;
-use crate::tio::tests::sim::STATUS;
 use crate::proxy::{server, HostOptions, Listen};
 use crate::session::ProxyAddress;
 use crate::session::Purpose;
@@ -158,18 +158,19 @@ impl Batch {
             .windows(2)
             .all(|pair| pair[1] == pair[0].wrapping_add(1));
         let odd = batch.iter().find_map(|row| {
-            let value = row.value(ColumnId::new(2)).and_then(|value| value.try_as_f64());
+            let value = row
+                .value(ColumnId::new(2))
+                .and_then(|value| value.try_as_f64());
             (value != Some(f64::from(session))).then(|| format!("{value:?}"))
         });
         let boundary = batch.boundary().map(|boundary| Bound {
             change: boundary.change.as_ref().map(|change| match change {
                 Change::Initial => Changed::Initial,
-                Change::SessionChanged { old, new } | Change::TimeRefSessionChanged { old, new } => {
-                    Changed::Session {
-                        old: old.value(),
-                        new: new.value(),
-                    }
-                }
+                Change::SessionChanged { old, new }
+                | Change::TimeRefSessionChanged { old, new } => Changed::Session {
+                    old: old.value(),
+                    new: new.value(),
+                },
                 other => Changed::Other(format!("{other:?}")),
             }),
             lost: boundary.loss.as_ref().map(|loss| loss.samples),
@@ -424,7 +425,7 @@ async fn follow(
             }
             None => {}
         }
-        if alive && (sampled || world.device.withholds_metadata.load(Ordering::SeqCst)) {
+        if alive && (sampled || world.withheld.load(Ordering::SeqCst)) {
             control.warm[usize::from(app)].store(true, Ordering::SeqCst);
         }
     }

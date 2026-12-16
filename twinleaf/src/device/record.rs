@@ -196,7 +196,7 @@ fn drain<T, W: Write>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(turmoil)))]
 mod tests {
     use super::*;
     use crate::proto::data as wire;
@@ -265,13 +265,12 @@ mod tests {
     /// only that its stream ended.
     #[test]
     fn a_recording_ends_saying_the_proxy_stopped() {
-        use crate::device::tests::fixtures;
-        use crate::tio::tests::sim::Served;
+        use crate::device::tests::fixtures::open_through;
+        use crate::proxy::tests::fixtures;
         use crate::tio::tests::WAIT;
 
-        let device = Served::start();
-        let proxy = fixtures::proxy_serving(&device.url);
-        let connection = fixtures::open_through(&proxy, "auto").unwrap();
+        let (_device, proxy) = fixtures::proxied();
+        let connection = open_through(&proxy, "auto").unwrap();
         let tree = connection.tree(DeviceRoute::root());
         let mut recorder = Recorder::new(&tree, Vec::new(), RecordMode::Raw);
         let deadline = Instant::now() + WAIT;
@@ -293,20 +292,20 @@ mod tests {
     }
 
     /// A recording through a proxy begins with the metadata the proxy
-    /// collected, ahead of the first sample, and asks the device nothing
-    /// itself.
+    /// collected, ahead of the first sample.
     #[test]
     fn a_recording_describes_a_device_with_the_metadata_the_proxy_holds() {
-        use crate::device::tests::fixtures;
-        use crate::tio::tests::sim::Served;
+        use crate::device::tests::fixtures::open_through;
+        use crate::proxy::tests::fixtures;
         use crate::tio::tests::WAIT;
 
-        let device = Served::start();
-        let proxy = fixtures::proxy_serving(&device.url);
-        let connection = fixtures::open_through(&proxy, "auto").unwrap();
+        let (_device, proxy) = fixtures::proxied();
+        let connection = open_through(&proxy, "auto").unwrap();
         let route = DeviceRoute::root();
-        let held = connection.device(route).metadata().expect("the proxy holds metadata");
-        let asked = device.calls(wire::METADATA_RPC_METHOD);
+        let held = connection
+            .device(route)
+            .metadata()
+            .expect("the proxy holds metadata");
         let tree = connection.tree(route);
         let spy = Spy::default();
         let mut recorder = Recorder::new(&tree, spy.clone(), RecordMode::Described);
@@ -332,12 +331,11 @@ mod tests {
             Some(&held[..]),
             "the records the proxy holds, ahead of the samples"
         );
-        assert_eq!(device.calls(wire::METADATA_RPC_METHOD), asked);
     }
 
     /// A device that switches segment while samples of the old segment wait
     /// in the recorder's tap is recorded with every row of both segments,
-    /// and with no loss. The proxy sends the snapshot of the new segment
+    /// with no loss, and asks the device nothing itself. The proxy sends the snapshot of the new segment
     /// after the old segment's last samples, as the stream orders them.
     #[test]
     fn a_segment_switch_keeps_the_rows_the_tap_still_holds() {
@@ -383,6 +381,11 @@ mod tests {
                 assert!(Instant::now() < deadline, "the recorder never watched");
                 continue;
             };
+            assert_ne!(
+                packet.ptype(),
+                PacketType::RPC_REQ,
+                "the recorder asked the device"
+            );
             let packet::Payload::ProxyTx(request) = packet.payload() else {
                 continue;
             };
@@ -443,6 +446,10 @@ mod tests {
             "every row of both segments"
         );
         assert_eq!(recorder.samples_lost(), 0);
+        let sent = std::iter::from_fn(|| proxy.sent.try_recv().ok());
+        assert!(sent
+            .map(|packet| packet.ptype())
+            .all(|ptype| ptype != PacketType::RPC_REQ));
     }
 
     thread_local! {

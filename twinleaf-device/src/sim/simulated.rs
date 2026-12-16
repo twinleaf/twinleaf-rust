@@ -21,15 +21,18 @@ use std::vec::Vec;
 use twinleaf_proto::capture::{CaptureMetadata, Selector, Status, METADATA_VERSION};
 use twinleaf_proto::data::DataType;
 use twinleaf_proto::log::LogLevel;
-use twinleaf_proto::rpc::{RpcError, RpcMetaFlags};
+use twinleaf_proto::packet::{Packet, PacketType, PacketView, Payload};
+use twinleaf_proto::rpc::{self as wire, Method, RpcError, RpcMetaFlags};
 use twinleaf_proto::update::IMAGE_CHUNK_ENVELOPE;
-use twinleaf_proto::{BoardId, DeviceRoute, FirmwareMagic, HwRev, SessionId, StreamId};
+use twinleaf_proto::{
+    BoardId, DeviceRoute, FirmwareMagic, HwRev, RpcRequestId, SessionId, StreamId,
+};
 
 use super::board::{Board, Decay, Ramping, DEVICES};
-use super::{Link, Sim, Slot};
+use super::{Call, Link, Profile, Sim, Slot};
 use crate::data::{filter, ColumnDef, DataStream, Params, StreamDef};
 use crate::device::{Identity, SyncRequest};
-use crate::rpc::{Access, Capture, Reply, RpcSpec, STANDARD};
+use crate::rpc::{Access, Capture, Kind, Reply, RpcSpec, STANDARD};
 use crate::storage::update::{Package, Upload};
 use crate::Sink;
 
@@ -69,8 +72,7 @@ pub const FID_REPETITION_RATE: f64 = 1_000.0;
 /// The part of each repetition the ADC measures. The rest pumps.
 pub const FID_MEASURED: f64 = 0.75;
 /// Samples of one shot, 750 us at 2 MS/s.
-pub const FID_SAMPLES: usize =
-    (FID_SAMPLE_RATE / FID_REPETITION_RATE * FID_MEASURED) as usize;
+pub const FID_SAMPLES: usize = (FID_SAMPLE_RATE / FID_REPETITION_RATE * FID_MEASURED) as usize;
 /// Volts one count of the ADC is, 16 bits across 2.5 V either side of zero.
 pub const FID_VOLTS_PER_COUNT: f64 = 2.5 / 32768.0;
 /// How long after its trigger a shot is ready, one repetition. A device
@@ -171,16 +173,12 @@ impl super::Board<SEGMENTS> for Board {
     }
 }
 
-/// The entries a device that numbers nothing lacks, as a locked session lacks a privileged one.
-const UNNUMBERED_LACKS: [&str; 2] = ["settings.version", "rpc.description"];
-
-/// The table every simulated device answers. The standard table comes first,
-/// then the board's entries, then the captures, `test.drop` and `test.echo`,
-/// which no entry answers and so come back to the board as calls.
-fn table(config: &Config) -> &'static [RpcSpec] {
-    let lacks = |spec: &RpcSpec| config.unnumbered && UNNUMBERED_LACKS.contains(&spec.name);
+/// The table a simulated device with `ports` hub ports answers. The standard table comes first,
+/// then the board's entries, then the captures, [`TESTS`] and a C hub's [`C_HUB`], which no entry
+/// answers and so come back to the board as calls.
+fn table(config: &Config, ports: u8) -> &'static [RpcSpec] {
     let mut specs: Vec<RpcSpec> = (STANDARD.iter().cloned())
-        .map(|spec| match lacks(&spec) {
+        .map(|spec| match config.profile.lacks(spec.name) {
             true => spec.privileged(),
             false => spec,
         })
@@ -192,11 +190,40 @@ fn table(config: &Config) -> &'static [RpcSpec] {
                 .with_extra_meta((RpcMetaFlags::READABLE | RpcMetaFlags::CAPTURE).bits()),
         );
     }
-    specs.push(RpcSpec::std("test.drop", Access::WRITE));
-    specs.push(RpcSpec::std("test.echo", Access::WRITE));
+    specs.extend(TESTS.map(|name| RpcSpec::std(name, Access::WRITE)));
+    if config.profile == Profile::C && ports > 0 {
+        specs.extend(C_HUB);
+    }
     // Each device makes its table once and keeps it for the whole run.
     Box::leak(specs.into_boxed_slice())
 }
+
+/// The entries a test reaches the board's faults through, each answered in [`SimDevice::answer`].
+const TESTS: [&str; 5] = [
+    "test.drop",
+    "test.echo",
+    "test.silence",
+    "test.metadata.withhold",
+    "test.burst",
+];
+
+/// The entries a hub of the C profile answers, its port count and the rates of serial ports in bps.
+const C_HUB: [RpcSpec; 3] = [
+    RpcSpec::prop("dev.hub.count", Kind::Uint(1), Access::READ),
+    RpcSpec::prop(
+        "dev.hub.rate.max",
+        Kind::Uint(4),
+        Access::RW.union(Access::PERSISTENT),
+    ),
+    RpcSpec::prop(
+        "dev.hub.rate.default",
+        Kind::Uint(4),
+        Access::RW.union(Access::PERSISTENT).privileged(),
+    ),
+];
+
+/// The id of a request a device makes of itself, whose answer it drops.
+const WITHIN: RpcRequestId = RpcRequestId::new(0xF000);
 
 /// What one capture RPC serves, whatever a capture of it holds.
 struct Shape {
@@ -370,8 +397,56 @@ pub struct Config {
     pub build: String,
     /// What its sessions, noise and drops follow, so one seed runs alike.
     pub seed: u64,
-    /// Whether it numbers nothing, as a device of protocol 0 does. See [`Sim::unnumbered`].
-    pub unnumbered: bool,
+    /// The firmware it behaves as. An entry it lacks is privileged, so a locked session never
+    /// sees it, as the standard table answers by position.
+    pub profile: Profile,
+    /// The routes of its devices, one at each.
+    pub layout: Vec<DeviceRoute>,
+    /// Whether it samples only what a test reads, the status stream of the device at the root.
+    pub quiet: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            samplerate: 1000,
+            aux_rate: AUX_SAMPLE_RATE,
+            frequency: 10.0,
+            amplitude: 1.0,
+            noise: 0.01,
+            fid_frequency: 175_000.0,
+            fid_t2: 250e-6,
+            fid_amplitude: 1.0,
+            fid_noise: 0.01,
+            segment_seconds: 10,
+            no_drop: false,
+            upload: UploadKind::Image,
+            name: "tio-test".to_string(),
+            build: "2026-06-08/000001-DEV".to_string(),
+            seed: 1,
+            profile: Profile::Current,
+            layout: vec![DeviceRoute::root()],
+            quiet: false,
+        }
+    }
+}
+
+impl Config {
+    /// A layout a test reads little of, with slow streams of which only the root's status is
+    /// sampled, one segment and no random drops.
+    pub fn quiet(seed: u64) -> Config {
+        Config {
+            samplerate: 1,
+            aux_rate: 1,
+            frequency: 0.1,
+            noise: 0.0,
+            segment_seconds: u32::MAX,
+            no_drop: true,
+            seed,
+            quiet: true,
+            ..Config::default()
+        }
+    }
 }
 
 /// One simulated device, its board's waveforms and capture buffers around a [`Sim`] on one port.
@@ -395,6 +470,17 @@ pub struct SimDevice {
     next_log_ns: u64,
     next_log_level: usize,
     ramping: Ramping,
+    /// Which of its three streams it samples.
+    sampled: [bool; 3],
+    /// Whether it sends nothing, until it reboots.
+    silent: bool,
+    /// Whether it neither sends its metadata nor answers `dev.metadata`.
+    withholding: bool,
+    /// Its hub ports, counted to the highest its layout plugs a device into.
+    ports: u8,
+    /// The `dev.hub.rate.max` and `dev.hub.rate.default` a hub of the C profile holds, kept
+    /// across reboots as though saved.
+    rates: [u32; 2],
 }
 
 impl SimDevice {
@@ -402,6 +488,16 @@ impl SimDevice {
     /// `index` gives it a serial, a session and noise apart from the other
     /// devices.
     pub fn new(config: &Config, route: DeviceRoute, index: usize, now_ns: u64) -> Self {
+        let ports = (config.layout.iter())
+            .filter_map(|child| {
+                child
+                    .as_slice()
+                    .split_last()
+                    .filter(|(_, above)| *above == route.as_slice())
+            })
+            .map(|(&hop, _)| hop.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         let mut rng = GaussianRng::new((config.seed ^ (index as u64).rotate_left(48)) | 1);
         DEVICES.fetch_add(1, Ordering::Relaxed);
         let serial = match index {
@@ -414,7 +510,7 @@ impl SimDevice {
         let mut sim = Sim::new(
             identity,
             next_session(&mut rng),
-            table(config),
+            table(config, ports),
             {
                 let config = config.clone();
                 move || Board::new(&config)
@@ -431,7 +527,7 @@ impl SimDevice {
             UploadKind::Signed => Slot::Signed(PACKAGE, Upload::new()),
         });
         sim.upgraded = Identity::new(&config.name, UPGRADED_DESC, &serial, DEVICE_FIRMWARE);
-        sim.unnumbered = config.unnumbered;
+        sim.profile = config.profile;
         let next_log_ns = now_ns + next_log_delay_ns(&mut rng);
         let mut device = Self {
             route,
@@ -451,6 +547,15 @@ impl SimDevice {
             next_log_ns,
             next_log_level: 0,
             ramping: Ramping::default(),
+            sampled: [
+                !config.quiet,
+                !config.quiet || route.is_empty(),
+                !config.quiet,
+            ],
+            silent: false,
+            withholding: false,
+            ports,
+            rates: [2_000_000, 115_200],
         };
         // Firmware waits `dev.autostart` seconds before it acquires; the
         // simulator acquires from boot.
@@ -487,6 +592,13 @@ impl SimDevice {
 
     /// Answers a packet addressed to this device, and the board answers what no entry does.
     pub fn handle(&mut self, packet: &[u8], now_ns: u64, out: &mut impl Sink) {
+        if self.withholding
+            && PacketView::parse_prefix(packet).is_ok_and(|(view, _)| {
+                matches!(view.payload(), Ok(Payload::RpcRequest(request)) if request.method == Method::ByName(b"dev.metadata"))
+            })
+        {
+            return;
+        }
         let session = self.sim.control.device.session;
         self.sim.send(0, packet);
         self.drain(now_ns, out);
@@ -510,21 +622,60 @@ impl SimDevice {
     fn drain(&mut self, now_ns: u64, out: &mut impl Sink) {
         loop {
             while let Some(call) = self.sim.run(now_ns) {
-                let capture = SHAPES.iter().position(|shape| shape.rpc == call.name);
-                let answered = match (capture, call.name) {
-                    (Some(which), _) => self.capture_rpc(which, &call.args, now_ns),
-                    (None, "test.drop") => self.drop_rpc(&call.args),
-                    (None, "test.echo") => Ok([&self.session().value().to_le_bytes()[..], &call.args].concat()),
-                    (None, _) => Err(RpcError::NotFound),
-                };
-                self.sim
-                    .answer(&call, answered.as_deref().map_err(|&error| error));
+                self.answer(call, now_ns);
             }
             let Some(packet) = self.sim.collect(0) else {
                 return;
             };
-            out.send(&packet);
+            let (view, _) = PacketView::parse_prefix(&packet).expect("a sent packet");
+            let answers_within = match view.payload() {
+                Ok(Payload::RpcReply(reply)) => reply.req_id == WITHIN,
+                Ok(Payload::RpcError(error)) => error.req_id == WITHIN,
+                _ => false,
+            };
+            let withheld = self.withholding && view.header.ptype == PacketType::METADATA;
+            if !(self.silent || withheld || answers_within) {
+                out.send(&packet);
+            }
         }
+    }
+
+    /// Answers `call`, which no entry answers.
+    fn answer(&mut self, call: Call, now_ns: u64) {
+        let capture = SHAPES.iter().position(|shape| shape.rpc == call.name);
+        let answered = match (capture, call.name) {
+            (Some(which), _) => self.capture_rpc(which, &call.args, now_ns),
+            (None, "test.drop") => self.drop_rpc(&call.args),
+            (None, "test.echo") => {
+                Ok([&self.session().value().to_le_bytes()[..], &call.args].concat())
+            }
+            (None, "test.silence") => flag(&call.args).map(|on| {
+                self.silent = on;
+                Vec::new()
+            }),
+            (None, "test.metadata.withhold") => flag(&call.args).map(|on| {
+                self.withholding = on;
+                Vec::new()
+            }),
+            (None, "test.burst") => count(&call.args).map(|writes| {
+                (0..writes).for_each(|value| {
+                    self.sim
+                        .send(0, &within("test.status", &[(value % 255) as u8 + 1]))
+                });
+                Vec::new()
+            }),
+            (None, "dev.hub.count") => Ok(vec![self.ports]),
+            (None, "dev.hub.rate.max") => rate(&mut self.rates[0], &call.args),
+            (None, "dev.hub.rate.default") => rate(&mut self.rates[1], &call.args),
+            (None, _) => Err(RpcError::NotFound),
+        };
+        self.sim
+            .answer(&call, answered.as_deref().map_err(|&error| error));
+    }
+
+    /// Asks itself `name` with `args`, as a test reaching in does, and drops the answer.
+    pub fn ask(&mut self, name: &str, args: &[u8], now_ns: u64, out: &mut impl Sink) {
+        self.handle(&within(name, args), now_ns, out);
     }
 
     /// Puts the clocks at sample zero of an acquisition that started since they last looked.
@@ -664,6 +815,7 @@ impl SimDevice {
     fn booted(&mut self, now_ns: u64) {
         self.captures = SHAPES.each_ref().map(Captured::idle);
         self.ramping = Ramping::default();
+        self.silent = false;
         let _ = self.sim.acquire(SyncRequest::Start, now_ns);
         self.notes.push(format!(
             "{}: rebooted; new session id {}",
@@ -729,8 +881,7 @@ impl SimDevice {
         if self.main.taken == self.main.drop_at {
             self.notes.push(format!(
                 "{}: dropped sample {} of streams 1 and 2",
-                self.route,
-                self.main.taken
+                self.route, self.main.taken
             ));
             self.sim.skip(0, 1);
             self.sim.skip(1, 1);
@@ -749,9 +900,9 @@ impl SimDevice {
         let mut sample = [0u8; 16];
         sample[..8].copy_from_slice(&sine.to_le_bytes());
         sample[8..].copy_from_slice(&cosine.to_le_bytes());
-        self.sim.push(0, &sample);
         let [a, b, c, d] = self.session().value().to_le_bytes();
-        self.sim.push(1, &[status, SIGNAL_LEVEL, a, b, c, d]);
+        self.push(0, &sample);
+        self.push(1, &[status, SIGNAL_LEVEL, a, b, c, d]);
         self.main.taken += 1;
     }
 
@@ -764,8 +915,7 @@ impl SimDevice {
         if self.aux.taken == self.aux.drop_at {
             self.notes.push(format!(
                 "{}: dropped sample {} of stream 3",
-                self.route,
-                self.aux.taken
+                self.route, self.aux.taken
             ));
             self.sim.skip(2, 1);
             self.aux.taken += 1;
@@ -779,8 +929,15 @@ impl SimDevice {
         let mut sample = [0u8; 16];
         sample[..8].copy_from_slice(&triangle.to_le_bytes());
         sample[8..].copy_from_slice(&sawtooth.to_le_bytes());
-        self.sim.push(2, &sample);
+        self.push(2, &sample);
         self.aux.taken += 1;
+    }
+
+    /// Pushes `sample` onto `stream`, if it samples that stream.
+    fn push(&mut self, stream: usize, sample: &[u8]) {
+        if self.sampled[stream] {
+            self.sim.push(stream, sample);
+        }
     }
 
     fn next_drop_after(&mut self, current: u64, rate: u32) -> u64 {
@@ -822,6 +979,38 @@ impl SimDevice {
         self.sim.log(level, lucky, &message);
         self.next_log_ns = now_ns + next_log_delay_ns(&mut self.rng);
     }
+}
+
+/// A request with the id [`WITHIN`].
+fn within(name: &str, args: &[u8]) -> Vec<u8> {
+    let mut buf = [0u8; Packet::MAX_SIZE];
+    let len = wire::write_request(&mut buf, WITHIN, Method::ByName(name.as_bytes()), args)
+        .expect("a request fits");
+    buf[..len].to_vec()
+}
+
+/// The flag `args` set, one byte of 0 or 1.
+fn flag(args: &[u8]) -> Result<bool, RpcError> {
+    match args {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err(RpcError::Invalid),
+    }
+}
+
+/// The rate `held`, set first to the one `args` give if they give one.
+fn rate(held: &mut u32, args: &[u8]) -> Result<Vec<u8>, RpcError> {
+    if !args.is_empty() {
+        *held = count(args)?;
+    }
+    Ok(held.to_le_bytes().to_vec())
+}
+
+/// The count `args` give, a little endian `u32`.
+fn count(args: &[u8]) -> Result<u32, RpcError> {
+    args.try_into()
+        .map(u32::from_le_bytes)
+        .map_err(|_| RpcError::Invalid)
 }
 
 /// One shot of a free induction decay as a 16 bit ADC reads it out at

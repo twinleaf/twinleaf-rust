@@ -873,15 +873,15 @@ pub(crate) mod tests {
     /// mounting retires the hub and its connection.
     #[tokio::test]
     async fn a_mount_is_refused_while_an_upgrade_waits_or_runs() {
-        use crate::firmware::tests::{release, Bench, Fake, OLD_BUILD};
+        use crate::firmware::tests::{old, release, Bench, Fake};
         let catalog = Fake::listing(vec![release("2026-06-08", "000002")]);
-        let mut bench = Bench::start(&["--build", OLD_BUILD], catalog, None, &["/"]).await;
+        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
         let current = Current {
-            live: Some(bench.live.clone()),
+            live: Some(bench.fed.live.clone()),
             layout: None,
         };
         assert_eq!(mount_refusal(&current), None);
-        let page = bench.live.page();
+        let page = bench.fed.live.page();
         page.check();
         bench.catalog("/", "checked").await;
         let held = bench.catalog.hold_download();

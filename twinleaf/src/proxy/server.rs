@@ -98,6 +98,54 @@ impl Proxy {
         Ok(proxy)
     }
 
+    /// Starts a proxy with `options` as [`host`](Proxy::host) does, that binds no socket and takes
+    /// clients at an `inproc://` endpoint in this process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if starting it panicked.
+    #[cfg(any(test, feature = "sim"))]
+    pub fn host_in_process(options: HostOptions) -> io::Result<Proxy> {
+        let mut proxy = Supervisor::new().run("proxy host", async {
+            let (tasks, mut process) = (Supervisor::current(), transport::Endpoint::default());
+            let (proxy, mut server) = start(options, process.url(), &tasks);
+            let (lifeline, mut alive) = oneshot::channel::<Infallible>();
+            let mailbox = server.shared.server.clone();
+            tasks.spawn(format_args!("proxy {} accepting", proxy.endpoint), async move {
+                while let Some((stream, peer)) = tokio::select! { accepted = process.accept() => Some(accepted), _ = &mut alive => None } {
+                    if let Some(server) = mailbox.upgrade() {
+                        let _ = server.send(Notice::Pipe { stream, peer });
+                    }
+                }
+            });
+            server.in_process = Some(lifeline);
+            tasks.spawn(format_args!("proxy {}", proxy.endpoint), server.run());
+            Ok(proxy)
+        })?;
+        proxy.drop_waits = true;
+        Ok(proxy)
+    }
+
+    /// Serves `config`'s layout on `listen`, unwatched, behind a proxy hosted in this process as
+    /// [`host_in_process`](Proxy::host_in_process) hosts one, whose default it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the layout, or why it or the proxy could not start.
+    #[cfg(any(test, feature = "sim"))]
+    pub fn serving(
+        config: crate::sim::Config,
+        listen: crate::sim::Listen,
+    ) -> io::Result<(crate::sim::Served, Proxy)> {
+        let watch = std::sync::Arc::new(());
+        let served = crate::sim::Served::new(config, listen, watch).map_err(io::Error::other)?;
+        let proxy = Proxy::host_in_process(HostOptions {
+            default: Some(crate::session::Layout::single(&served.url)),
+            ..HostOptions::default()
+        })?;
+        Ok((served, proxy))
+    }
+
     /// Returns the URL a client on this machine connects to, such as
     /// `tcp://127.0.0.1:7855`.
     pub fn endpoint(&self) -> String {
@@ -187,7 +235,7 @@ impl Drop for Proxy {
 /// on a nonzero port. The message calls it a Twinleaf proxy if it answers
 /// `proxy.hello`. Also returns any error from binding the listeners or
 /// registering them with the runtime.
-pub(crate) async fn host(mut options: HostOptions) -> io::Result<Proxy> {
+pub(crate) async fn host(options: HostOptions) -> io::Result<Proxy> {
     let tasks = Supervisor::current();
     if options.port != 0 && answers_async(options.port).await {
         let endpoint = endpoint_at(options.port);
@@ -206,29 +254,28 @@ pub(crate) async fn host(mut options: HostOptions) -> io::Result<Proxy> {
     }
     let (v4, v6) = addresses(options.listen, LOOPBACK_SHARES_PORT);
     let listeners = Listeners::bind(v4, v6, options.port).await?;
-    let port = listeners.port()?;
+    let (proxy, mut server) = start(options, endpoint_at(listeners.port()?), &tasks);
+    server.listeners = listeners;
+    tasks.spawn(format_args!("proxy {}", proxy.endpoint), server.run());
+    Ok(proxy)
+}
+
+/// The handle of a proxy at `endpoint` hosted with `options`, and its server to run on `tasks`.
+fn start(mut options: HostOptions, endpoint: String, tasks: &Supervisor) -> (Proxy, Server) {
     let default = watch::channel(options.default.take());
     let registry = Links::new(
-        &tasks,
+        tasks,
         options.reconnect_timeout,
         options.dump,
         default.1.clone(),
     );
-    let (proxy, mut server) = Server::new(
-        options,
-        endpoint_at(port),
-        tasks.clone(),
-        registry,
-        default.0,
-    );
-    server.listeners = listeners;
+    let (proxy, server) = Server::new(options, endpoint, tasks.clone(), registry, default.0);
     log::info!(
         "Proxy hosted by {} at {}",
         server.shared.options.name,
         proxy.endpoint
     );
-    tasks.spawn(format_args!("proxy {}", proxy.endpoint), server.run());
-    Ok(proxy)
+    (proxy, server)
 }
 
 /// The proxy's server, which runs as the task "proxy <endpoint>". It accepts
@@ -256,6 +303,9 @@ pub(super) struct Server {
     idle_at: Instant,
     /// When accepting resumes after an accept failed.
     retry_at: Option<Instant>,
+    /// The lifeline of the task that takes connections at an endpoint in this process.
+    #[cfg(any(test, feature = "sim"))]
+    in_process: Option<oneshot::Sender<Infallible>>,
 }
 
 impl Server {
@@ -305,6 +355,8 @@ impl Server {
             next_id: 1,
             idle_at: Instant::now() + IDLE,
             retry_at: None,
+            #[cfg(any(test, feature = "sim"))]
+            in_process: None,
         };
         (proxy, server)
     }
@@ -321,6 +373,12 @@ impl Server {
                 notice = self.notices.recv() => match notice {
                     Some(Notice::Update { id, update, done }) => self.update(id, update, done),
                     Some(Notice::Speaks { stream, peer }) => self.serve(stream, peer),
+                    #[cfg(any(test, feature = "sim"))]
+                    Some(Notice::Pipe { stream, peer }) => {
+                        let (deliver, incoming) = crate::chan::bounded(worker::client_tx_channel_size());
+                        let port = transport::Port::from_pipe(stream, deliver, SOCKET_QUEUE, &self.shared.tasks);
+                        self.admit(port, incoming, peer);
+                    }
                     Some(Notice::Stop) | None => break,
                 },
                 accepted = self.listeners.accept(), if accepting => match accepted {
@@ -448,6 +506,17 @@ impl Server {
                 return;
             }
         };
+        self.admit(port, incoming, peer);
+    }
+
+    /// Adds the client at `peer` on `port`, which delivers to `incoming`, to the table, and spawns
+    /// its task.
+    fn admit(
+        &mut self,
+        port: transport::Port,
+        incoming: crate::chan::Receiver<transport::ReceiveResult>,
+        peer: SocketAddr,
+    ) {
         log::debug!("Accepted client from {}", peer);
         let id = self.next_id;
         self.next_id += 1;

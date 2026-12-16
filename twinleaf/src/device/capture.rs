@@ -547,17 +547,18 @@ fn decode_capture_values(raw: &[u8], meta: &CaptureMetadata) -> Result<Vec<f64>,
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(turmoil)))]
 mod tests {
     use super::*;
-    use crate::device::tests::fixtures::{open_through, proxy};
+    use crate::device::tests::fixtures::open_through;
     use crate::proto::DeviceRoute;
-    use crate::tio::tests::sim::Served;
+    use crate::proxy::tests::fixtures::{device, proxy};
+    use crate::sim::Served;
 
     /// The board's `test.capture`, opened through a proxy of the test's own, with both.
     fn test_capture() -> (Served, crate::proxy::Proxy, Capture) {
-        let device = Served::start();
-        let proxy = proxy();
+        let device = device();
+        let proxy = proxy(None);
         let connection = open_through(&proxy, &device.url).unwrap();
         let capture = Capture::new(&connection.device(DeviceRoute::root()), "test.capture");
         (device, proxy, capture)
@@ -567,10 +568,9 @@ mod tests {
     /// blocks in order are the capture, cut to its size.
     #[test]
     fn each_step_reads_what_its_selector_serves() {
-        let (device, _proxy, capture) = test_capture();
+        let (_device, _proxy, capture) = test_capture();
         assert_eq!(capture.rpc_name(), "test.capture");
         let whole = read_capture(&capture.device, "test.capture", crate::tio::tests::WAIT);
-        let calls = device.calls("test.capture");
 
         assert_eq!(capture.status().wait().unwrap(), CaptureStatus::Done);
         let metadata = capture.metadata().wait().unwrap();
@@ -593,7 +593,47 @@ mod tests {
             capture.metadata().await.unwrap()
         });
         assert_eq!(awaited, metadata);
-        assert_eq!(device.calls("test.capture") - calls, 2 + blocks.len() + 3);
+    }
+
+    /// Each step is one call of the capture's RPC with its selector, and a block no selector
+    /// reaches is refused with nothing sent.
+    #[test]
+    fn each_step_is_one_call_and_a_block_no_selector_reaches_sends_none() {
+        let (device, proxy) = Device::test_pair();
+        let capture = Capture::new(&device, "test.capture");
+        let responder = std::thread::spawn(move || {
+            let refused = |(route, name, args, id)| {
+                proxy.refuse(id, crate::proto::rpc::RpcError::NotFound, route);
+                (name, args)
+            };
+            let asked: Vec<(String, Vec<u8>)> = (0..4).map(|_| refused(proxy.call())).collect();
+            let more = proxy
+                .sent
+                .recv_timeout(std::time::Duration::from_millis(300));
+            (asked, more.map(|packet| packet.ptype()))
+        });
+
+        let steps = [
+            capture.trigger().wait().err(),
+            capture.status().wait().err(),
+            capture.metadata().wait().err(),
+        ];
+        let block = capture.block(3).wait();
+        let unreachable = capture.block(32768).wait();
+
+        assert!(
+            steps.iter().all(Option::is_some) && block.is_err(),
+            "{block:?}"
+        );
+        assert!(matches!(
+            unreachable,
+            Err(CaptureError::TooManyBlocks { blocks: 32769 })
+        ));
+        let (asked, more) = responder.join().unwrap();
+        let named = asked.iter().all(|(name, _)| name == "test.capture");
+        let selectors: std::collections::BTreeSet<_> = asked.iter().map(|(_, args)| args).collect();
+        assert!(named && selectors.len() == 4, "{asked:?}");
+        assert!(more.is_err(), "a step sent more: {more:?}");
     }
 
     /// A block the device refuses as busy says so, and a step the device
@@ -601,7 +641,7 @@ mod tests {
     /// with nothing sent, waited on or awaited.
     #[test]
     fn a_refused_step_says_whether_the_device_is_busy() {
-        let (device, _proxy, capture) = test_capture();
+        let (_device, _proxy, capture) = test_capture();
 
         let none = capture.block(0).wait().unwrap_err();
         assert!(
@@ -611,7 +651,6 @@ mod tests {
         capture.trigger().wait().unwrap();
         let busy = capture.block(0).wait().unwrap_err();
         assert!(busy.is_busy(), "{busy}");
-        assert_eq!(device.calls("test.capture"), 3);
 
         for index in [32768, u16::MAX] {
             let blocks = usize::from(index) + 1;
@@ -627,7 +666,6 @@ mod tests {
             runtime.block_on(capture.block(32768).into_future()),
             Err(CaptureError::TooManyBlocks { blocks: 32769 })
         ));
-        assert_eq!(device.calls("test.capture"), 3);
     }
 
     /// The blocks of a capture are its size over its block size, rounded

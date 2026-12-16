@@ -71,8 +71,8 @@ pub(super) enum Unjudged {
 fn simulation<'a>(case: &Case, world: &Arc<World>, control: &Arc<Control>) -> ::turmoil::Sim<'a> {
     Tracer::install();
     let swarm = &case.swarm;
-    (world.device.withholds_metadata).store(swarm.withheld, Ordering::SeqCst);
-    world.device.has_child.store(swarm.child, Ordering::SeqCst);
+    world.withheld.store(swarm.withheld, Ordering::SeqCst);
+    world.child.store(swarm.child, Ordering::SeqCst);
     let mut builder = ::turmoil::Builder::new();
     builder
         .simulation_duration(DURATION)
@@ -217,7 +217,7 @@ impl Driver<'_> {
                 sim.bounce(host.name());
                 self.down.remove(&host);
             }
-            Action::Silence(silent) => self.world.device.silence_child(silent),
+            Action::Silence(silent) => self.world.silence_child(silent),
             Action::Away(app, away) => {
                 self.control.away[usize::from(app)].store(away, Ordering::SeqCst);
             }

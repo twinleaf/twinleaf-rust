@@ -546,7 +546,7 @@ impl fmt::Debug for Packet {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn route(value: &str) -> DeviceRoute {
@@ -697,7 +697,7 @@ mod tests {
     }
 
     /// The packet a receiver decodes from `packet`'s bytes.
-    fn received(packet: &Packet) -> Packet {
+    pub(crate) fn received(packet: &Packet) -> Packet {
         Packet::from_wire(packet.clone().into_bytes()).expect("a valid packet")
     }
 
@@ -765,23 +765,6 @@ mod tests {
         ]);
     }
 
-    /// The legacy form knows no stop, so it says that reconnecting failed.
-    #[test]
-    fn a_legacy_stop_encodes_as_failed_to_reconnect() {
-        let packet = Packet::legacy_status(LinkStatus::Stopped);
-
-        assert_eq!(packet.as_bytes(), [64, 0, 1, 0, 2]);
-    }
-
-    /// Only the `PROXY_RX` form carries a stop, so a 4 in a type 64 packet is
-    /// some other `USER` packet and must not end its subtree's session.
-    #[test]
-    fn a_legacy_status_never_reads_as_stopped() {
-        let packet = Packet::from_wire(Bytes::from_static(&[64, 0, 1, 0, 4])).unwrap();
-
-        assert_eq!(packet.link_status(), Some(LinkStatus::Unknown(4)));
-    }
-
     #[test]
     fn a_proxy_request_decodes_as_it_was_sent() {
         let packet = received(&Packet::proxy_request("proxy.open", b"auto", 1).unwrap());
@@ -837,20 +820,6 @@ mod tests {
         assert_eq!(proxy_rx_of(&unknown), ProxyRx::Unknown(9, &[0xaa, 0xbb]));
     }
 
-    #[test]
-    fn a_legacy_status_decodes_as_it_was_sent() {
-        let packet = received(&Packet::legacy_status(LinkStatus::SensorReconnected));
-
-        assert!(matches!(
-            packet.payload(),
-            Payload::LegacyStatus(LinkStatus::SensorReconnected)
-        ));
-        assert!(matches!(
-            received(&Packet::legacy_status(LinkStatus::Stopped)).payload(),
-            Payload::LegacyStatus(LinkStatus::FailedToReconnect)
-        ));
-    }
-
     /// A `PROXY_RX` payload must name its kind, and a link must carry its
     /// status. Replies and errors too short to name a request fail the same
     /// way, as `RPC_REP` and `RPC_ERROR` do.
@@ -869,31 +838,6 @@ mod tests {
                 "{raw:?}"
             );
         }
-    }
-
-    /// Both forms announce the same status, which the legacy form can only
-    /// differ on for a stop.
-    #[test]
-    fn both_forms_announce_the_same_link_status() {
-        for status in [
-            LinkStatus::SensorDisconnected,
-            LinkStatus::SensorReconnected,
-            LinkStatus::FailedToReconnect,
-            LinkStatus::FailedToConnect,
-            LinkStatus::Unknown(9),
-        ] {
-            let link = received(&Packet::link(status));
-            let legacy = received(&Packet::legacy_status(status));
-
-            assert_eq!(link.ptype(), PacketType::PROXY_RX);
-            assert_eq!(legacy.ptype(), PacketType::PROXY_STATUS);
-            assert_eq!(link.link_status(), Some(status));
-            assert_eq!(legacy.link_status(), link.link_status());
-        }
-        assert_eq!(
-            Packet::link(LinkStatus::Stopped).link_status(),
-            Some(LinkStatus::Stopped)
-        );
     }
 
     #[test]

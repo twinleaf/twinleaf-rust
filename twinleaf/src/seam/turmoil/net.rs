@@ -82,6 +82,9 @@ pub(crate) struct Counted<T> {
 /// A turmoil stream, counted on its host while it lives.
 pub(crate) type TcpStream = Counted<turmoil::net::TcpStream>;
 
+/// A turmoil datagram socket.
+pub(crate) type UdpSocket = turmoil::net::UdpSocket;
+
 /// Returns the first byte `stream` has received, as the real backend's
 /// `peek_first` does.
 pub(crate) async fn peek_first(stream: &mut TcpStream) -> io::Result<Option<u8>> {
@@ -100,7 +103,11 @@ impl TcpStream {
     fn on_its_host(inner: turmoil::net::TcpStream) -> io::Result<TcpStream> {
         let local = inner.local_addr()?;
         let read = reading(local, inner.peer_addr()?);
-        Ok(Counted { inner, _live: Live::on(local.ip()), read })
+        Ok(Counted {
+            inner,
+            _live: Live::on(local.ip()),
+            read,
+        })
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {

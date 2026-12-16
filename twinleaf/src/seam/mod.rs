@@ -1,6 +1,6 @@
 //! The primitives the crate's tasks share, which its tests swap for
 //! simulated ones. Channels, locks, timers, task spawns and stream sets are
-//! in `chan`, and TCP sockets and name lookup in `net`. The crate root
+//! in `chan`, and TCP and UDP sockets and name lookup in `net`. The crate root
 //! imports the two, so the rest of the crate names them `crate::chan` and
 //! `crate::net`.
 //!

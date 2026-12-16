@@ -403,7 +403,7 @@ pub(crate) fn chosen_proxy() -> ProxyAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::tests::fixtures::ENVIRONMENT;
+    use crate::device::tests::ENVIRONMENT;
     use crate::tio::tests::{on_free_port, WAIT};
 
     /// Runs [`ensure_proxy_at`] for `port` with `embedded` as its slot.

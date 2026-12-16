@@ -131,15 +131,14 @@ fn kept(dir: &Path, under: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_page_tests_read_what_the_hub_sends() {
     use crate::devices::Kind;
-    use crate::firmware::tests::{Bench, Fake, OLD_BUILD};
+    use crate::firmware::tests::{old, Bench, Fake};
     use crate::protocol::{Message, Presence};
     use twinleaf::DeviceRoute;
 
-    let args = ["--build", OLD_BUILD];
-    let bench = Bench::start(&args, Fake::listing(Vec::new()), None, &["/"]).await;
+    let bench = Bench::start(old(), Fake::listing(Vec::new()), None, &["/"]).await;
     // The hub knows what the device runs. The test waits until it also
     // knows the device is alive and what its captures are of.
-    let devices = &bench.live.devices;
+    let devices = &bench.fed.live.devices;
     let root = DeviceRoute::root();
     let started = std::time::Instant::now();
     while !matches!(
@@ -158,7 +157,7 @@ async fn the_page_tests_read_what_the_hub_sends() {
     }
 
     let mut recorded = Recorded::default();
-    let settings = crate::devices::tests::settings(&bench.live.tree).await;
+    let settings = crate::devices::tests::settings(&bench.fed.live.tree).await;
     crate::hub::tests::record(&mut recorded, devices, settings);
     crate::logbook::tests::record(&mut recorded);
     crate::devices::tests::record(&mut recorded);
@@ -166,7 +165,7 @@ async fn the_page_tests_read_what_the_hub_sends() {
     crate::firmware::tests::record(&mut recorded);
     crate::wire::tests::record(&mut recorded);
     crate::discover::tests::record(&mut recorded);
-    crate::routes::tests::record(&mut recorded, &bench.live).await;
+    crate::routes::tests::record(&mut recorded, &bench.fed.live).await;
 
     let folder = Path::new(FOLDER);
     let stale: Vec<String> = (kept(folder, "").into_iter())

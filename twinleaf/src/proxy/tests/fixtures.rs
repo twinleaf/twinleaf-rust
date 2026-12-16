@@ -1,5 +1,6 @@
 //! The options of a test proxy and fake openers of devices, for the unit
-//! tests of `proxy` and of the modules above it, on a paused clock.
+//! tests of `proxy` and of the modules above it, on a paused clock, and layouts and proxies served
+//! in this process.
 
 use crate::proxy::link::Opens;
 use crate::proxy::worker::Opener;
@@ -23,8 +24,36 @@ pub(crate) fn options() -> HostOptions {
     }
 }
 
+/// The name a quiet layout's device answers `dev.name` with.
+pub(crate) const NAME: &str = "tio-test";
+
+/// A quiet layout of one device served in this process.
+#[cfg(not(turmoil))]
+pub(crate) fn device() -> crate::sim::Served {
+    let quiet = crate::sim::Config::quiet(1);
+    crate::sim::Served::new(quiet, crate::sim::Listen::Process, Arc::new(())).unwrap()
+}
+
+/// A quiet layout of one device served in this process, and a proxy in this process whose default
+/// it is.
+#[cfg(not(turmoil))]
+pub(crate) fn proxied() -> (crate::sim::Served, crate::proxy::Proxy) {
+    crate::proxy::Proxy::serving(crate::sim::Config::quiet(1), crate::sim::Listen::Process).unwrap()
+}
+
+/// A proxy in this process whose default is `default`.
+#[cfg(not(turmoil))]
+pub(crate) fn proxy(default: Option<crate::session::Layout>) -> crate::proxy::Proxy {
+    crate::proxy::Proxy::host_in_process(HostOptions {
+        default,
+        ..options()
+    })
+    .unwrap()
+}
+
 /// Returns how many Twinleaf serial devices are attached to this machine.
 /// `auto` considers them too.
+#[cfg(not(turmoil))]
 pub(crate) fn attached() -> usize {
     crate::proxy::auto::attached().len()
 }

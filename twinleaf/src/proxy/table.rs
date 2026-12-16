@@ -23,6 +23,12 @@ pub(super) enum Notice {
     /// A connection that sent a first byte of the packet protocol, or
     /// nothing in its wait, to serve as a client.
     Speaks { stream: TcpStream, peer: SocketAddr },
+    /// A connection to the proxy's endpoint in this process.
+    #[cfg(any(test, feature = "sim"))]
+    Pipe {
+        stream: tokio::io::DuplexStream,
+        peer: SocketAddr,
+    },
     /// A stop of the proxy.
     Stop,
 }

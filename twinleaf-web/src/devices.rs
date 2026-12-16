@@ -824,26 +824,13 @@ pub(crate) mod tests {
     /// first and then each group's. An entry of a device that states nothing holds no more.
     #[test]
     fn the_table_view_holds_what_the_device_states() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
+        use twinleaf::proxy::Proxy;
+        use twinleaf::sim::{Config, Listen};
         use twinleaf::Connection;
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let mounts = vec![Mount {
-            url: twinleaf_tools::tools::simulate::serve(&[], stop.clone()),
-            source: DeviceRoute::root(),
-            prefix: DeviceRoute::root(),
-        }];
-        let proxy = Proxy::host(HostOptions {
-            port: 0,
-            name: "a test".to_string(),
-            default: Some(Layout { mounts }),
-            ..HostOptions::default()
-        })
-        .unwrap();
+        let (_served, proxy) = Proxy::serving(Config::default(), Listen::Process).unwrap();
         let connection = Connection::open(&proxy.endpoint()).unwrap();
         let table = connection.device(DeviceRoute::root()).rpc_registry();
-        stop.store(true, Ordering::Relaxed);
         proxy.shutdown();
 
         let Frame::Text(text) = table_message(DeviceRoute::root(), &table).frame() else {
@@ -1192,11 +1179,11 @@ pub(crate) mod tests {
     /// a page joining then is sent, until the next read with the new table.
     #[tokio::test]
     async fn a_replaced_table_holds_no_values_until_the_next_read() {
-        use crate::firmware::tests::{release, Bench, Fake, OLD_BUILD};
+        use crate::firmware::tests::{old, release, Bench, Fake};
         let catalog = Fake::listing(vec![release("2026-06-08", "000002")]);
-        let mut bench = Bench::start(&["--build", OLD_BUILD], catalog, None, &["/"]).await;
-        let (_, mut changes) = bench.live.snapshot(0).await.unwrap();
-        let page = bench.live.page();
+        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
+        let (_, mut changes) = bench.fed.live.snapshot(0).await.unwrap();
+        let page = bench.fed.live.page();
         page.check();
         bench.catalog("/", "checked").await;
         page.upgrade("/", crate::firmware::Wanted::Latest).unwrap();

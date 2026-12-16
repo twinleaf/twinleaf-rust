@@ -111,6 +111,18 @@ impl FakeEnd {
         sent.expect("the port holds its end of the pipe");
     }
 
+    /// Sends `bytes` to the port as they are, whether or not they decode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the port has let go of its end of the pipe.
+    pub(crate) async fn write(&mut self, bytes: &[u8]) {
+        self.peer
+            .write_all(bytes)
+            .await
+            .expect("the port holds its end of the pipe");
+    }
+
     /// Returns the next packet the port wrote, or `None` once the port has
     /// let go of its end of the pipe.
     ///

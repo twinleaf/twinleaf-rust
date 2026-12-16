@@ -17,15 +17,13 @@ use std::vec;
 use std::vec::Vec;
 
 use heapless::deque::Deque;
-use twinleaf_proto::log::LogLevel;
-use twinleaf_proto::data::{
-    self, MetadataType, METADATA_HEADER_SIZE, METADATA_REPLY_FRAME_HEADER,
-};
+use twinleaf_proto::data::{self, MetadataType, METADATA_HEADER_SIZE, METADATA_REPLY_FRAME_HEADER};
 use twinleaf_proto::heartbeat::Heartbeat;
+use twinleaf_proto::log::LogLevel;
 use twinleaf_proto::packet::{Header, Lane, Packet, PacketType, PacketView, Payload};
+use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::rpc::{Method, REPLY_HEADER_SIZE};
 use twinleaf_proto::settings::Setting;
-use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
 
@@ -360,6 +358,24 @@ impl Slot {
     }
 }
 
+/// The firmware a device behaves as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// The firmware built on this crate.
+    #[default]
+    Current,
+    /// Firmware of protocol 0, which numbers nothing, announces only `rpc.hash`, sends a device
+    /// head with no protocol byte and lacks `settings.version` and `rpc.description`.
+    C,
+}
+
+impl Profile {
+    /// Whether a device of this profile lacks the entry `name`.
+    pub fn lacks(self, name: &str) -> bool {
+        self == Profile::C && ["settings.version", "rpc.description"].contains(&name)
+    }
+}
+
 /// A request no table entry answers, handed back for the board to answer with [`Sim::answer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
@@ -400,9 +416,8 @@ pub struct Sim<B: Board<N>, const N: usize> {
     /// The time reference of a parent whose pulses and SYNC packets the device follows, naming
     /// the clock's second zero by its `start_time`, or `None` for a device that free-runs.
     pub reference: Option<Timeref>,
-    /// Whether it numbers nothing, as a device of protocol 0 does. Its heartbeats carry the session
-    /// alone, `rpc.hash` is the one setting it announces, and its device head has no protocol byte.
-    pub unnumbered: bool,
+    /// The firmware it behaves as.
+    pub profile: Profile,
     described: Vec<RpcRequestId>,
     fresh: Box<dyn Fn() -> B>,
     ports: Ports,
@@ -456,7 +471,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             slot: None,
             upgraded: None,
             reference: None,
-            unnumbered: false,
+            profile: Profile::Current,
             described: Vec::new(),
             started: None,
             synced: now_ns,
@@ -468,7 +483,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// `port`'s host sends `packet`, which waits on its link until the port reads it.
     pub fn send(&mut self, port: usize, packet: &[u8]) {
         self.ports.ports[port].inbound.push_back(packet.to_vec());
-        if !self.unnumbered {
+        if self.profile == Profile::Current {
             return;
         }
         let Ok((view, _)) = PacketView::parse_prefix(packet) else {
@@ -588,9 +603,9 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             if at.link.frees(at.freed, at.held()) {
                 at.freed = 0;
             }
-            let sent = match self.unnumbered {
-                true => unnumbered(packet, &mut self.described),
-                false => Some(packet),
+            let sent = match self.profile {
+                Profile::C => unnumbered(packet, &mut self.described),
+                Profile::Current => Some(packet),
             };
             if sent.is_some() {
                 return sent;
@@ -1000,7 +1015,8 @@ fn unnumbered(mut packet: Vec<u8>, described: &mut Vec<RpcRequestId>) -> Option<
         packet[record] -= 1;
     };
     let shortened = |mut packet: Vec<u8>, cut: u16| {
-        let mut header = Header::parse(packet.first_chunk().expect("a header")).expect("a sent header");
+        let mut header =
+            Header::parse(packet.first_chunk().expect("a header")).expect("a sent header");
         header.payload_size -= cut;
         header.write(packet.first_chunk_mut().expect("a header"));
         Some(packet)

@@ -2244,6 +2244,42 @@ mod tests {
         worker.stop().await;
     }
 
+    /// A device may take as long as the call's own timeout allows, so a reply that comes
+    /// seconds after a port's request reaches the port under the id it asked with.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reply_reaches_the_port_that_asked() {
+        let (open, mut ends) = fakes(TransportKind::Tcp);
+        let mut worker = Running::start(open, None);
+        let mut device = opened(&mut ends).await;
+        device.send(&heartbeat()).await;
+        assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
+        let (mount, outbox) = mount("/");
+        let (input, from_client) = mpsc::channel(1);
+        worker
+            .commands
+            .send(OpenPort { mount, from_client })
+            .await
+            .unwrap();
+        input
+            .send(Packet::rpc_request("dev.name", &[], 9, DeviceRoute::root()).unwrap())
+            .await
+            .unwrap();
+        let sent = timeout(WAIT, device.recv()).await.unwrap().unwrap();
+        let packet::Payload::RpcRequest(request) = sent.payload() else {
+            panic!("expected the request, got {:?}", sent.payload());
+        };
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        device
+            .send(&Packet::rpc_reply(request.id.value(), b"d", sent.route()).unwrap())
+            .await;
+        let answer = answered(&mut worker.port, &outbox).await;
+        let packet::Payload::RpcReply(reply) = answer.payload() else {
+            panic!("expected the reply, got {:?}", answer.payload());
+        };
+        assert_eq!(reply.req_id.value(), 9);
+        worker.stop().await;
+    }
+
     /// A port that fails with an I/O error loses the device as one that
     /// closes does, so the worker reconnects instead of stopping. The port it
     /// had stays, and hears the device drop out, come back, and send again.

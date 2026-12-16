@@ -144,6 +144,21 @@ impl Port {
         port.start(tasks, format_args!("twinleaf port tcp://{peer}"), run)
     }
 
+    /// Starts the task of a port over `stream`, one end of a pipe to an endpoint in this process,
+    /// framed as TCP, by `rules` on `tasks`.
+    #[cfg(any(test, feature = "sim"))]
+    fn start_pipe(
+        stream: tokio::io::DuplexStream,
+        rules: Rules,
+        rx: Delivery,
+        tx_size: usize,
+        tasks: &Supervisor,
+    ) -> Port {
+        let (port, task) = Port::with_task(TransportKind::Tcp, None, rules, rx, tx_size);
+        let run = task.run_stream(stream, codec::tcp::Codec::default());
+        port.start(tasks, "twinleaf port inproc://", run)
+    }
+
     /// Opens a [`Port`] for the device or proxy at `url`. The port delivers
     /// what it receives to `rx` and drops what does not fit. It closes once
     /// nothing receives from `rx`. Blocks while it resolves the address and
@@ -198,6 +213,17 @@ impl Port {
     ///
     /// Returns an error if `url` is not valid or the link cannot be opened.
     pub(crate) async fn open(url: &str, rx: Delivery, tasks: &Supervisor) -> io::Result<Port> {
+        #[cfg(any(test, feature = "sim"))]
+        if let Some(number) = url.strip_prefix("inproc://") {
+            let stream = super::inproc::connect(number)?;
+            return Ok(Port::start_pipe(
+                stream,
+                tcp::RULES,
+                rx,
+                DEFAULT_TX_CHANNEL_SIZE,
+                tasks,
+            ));
+        }
         let Some((link, address, family)) = ip_address(url) else {
             let (url, on) = (url.to_string(), tasks.clone());
             let opening = tasks.spawn_blocking(move || Port::new_on(&url, rx, &on));
@@ -209,7 +235,7 @@ impl Port {
     /// Returns `true` if dropping an [`open`](Self::open) of `url` in flight
     /// leaves nothing open, as for a TCP or UDP link.
     pub(crate) fn opens_as_future(url: &str) -> bool {
-        ip_address(url).is_some()
+        ip_address(url).is_some() || super::in_process(url)
     }
 
     /// Closes the port. Waits until its task has written what was queued and
@@ -272,6 +298,18 @@ impl Port {
             tx_size,
             tasks,
         ))
+    }
+
+    /// Creates a [`Port`] over `stream`, a connection to an endpoint in this
+    /// process, as [`from_tcp`](Self::from_tcp) does over a TCP stream.
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) fn from_pipe(
+        stream: tokio::io::DuplexStream,
+        rx: Delivery,
+        tx_size: usize,
+        tasks: &Supervisor,
+    ) -> Port {
+        Port::start_pipe(stream, tcp::CLIENT_RULES, rx, tx_size, tasks)
     }
 
     /// Sends `packet` to the port, and waits while the port's queue is full.

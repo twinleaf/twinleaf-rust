@@ -1,0 +1,127 @@
+//! The description a client reads of a device, through a proxy in this process.
+
+use super::*;
+use crate::session::rpc::{RpcEnd, RpcKind, RpcRange, RpcRelation, RpcTarget};
+use twinleaf_device::sim::simulated::PASSWORD;
+
+/// Through a proxy, a client's table states each fact the board declares, its groups, roles,
+/// units, ranges, relations, confirms, choices, an output and edges. A locked client is listed
+/// no privileged entry and reads an edge from one as hidden, named in the table an unlock brings.
+#[test]
+fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
+    let (_served, proxy) = proxied();
+    let connection = Connection::open(&proxy.endpoint()).unwrap();
+    let device = connection.device(DeviceRoute::root());
+    let tables = device.rpc_registry_updates();
+    let mut next = || {
+        let table = tables.recv_timeout(WAIT);
+        table.expect("a table in time").expect("a table that loads")
+    };
+    let locked = next();
+    device.raw_rpc("dev.priv", PASSWORD.as_bytes()).unwrap();
+    let unlocked = std::iter::repeat_with(&mut next)
+        .find(|table| table.hash != locked.hash)
+        .unwrap();
+    drop(connection);
+    drop(proxy);
+
+    let entry = |name: &str| RpcTarget::Entry(name.to_string());
+    let end = |name: &str| RpcEnd::Entry(name.to_string());
+    for table in [&locked, &unlocked] {
+        let find = |name: &str| table.find(name).unwrap();
+        let groups = table.groups();
+        assert_eq!(
+            groups.iter().map(|group| &group.name).collect::<Vec<_>>(),
+            ["load", "ramp", "shot"]
+        );
+        assert_eq!(groups[2].reason, Some(entry("shot.conflict")));
+        assert_eq!(
+            groups[0].entries,
+            ["load.current", "load.resistance", "load.power"]
+        );
+        let current = find("load.current");
+        assert_eq!(
+            (current.kind, current.unit.as_str(), current.group),
+            (RpcKind::Request, "mA", Some(0))
+        );
+        assert_eq!(
+            current.range,
+            Some(RpcRange::Float {
+                size: 4,
+                min: 0.0,
+                max: 100.0,
+                step: None
+            })
+        );
+        let power = find("load.power");
+        assert_eq!(
+            (power.kind, power.unit.as_str(), &power.relation),
+            (
+                RpcKind::View,
+                "mW",
+                &RpcRelation::ViewOf(entry("load.current"))
+            )
+        );
+        let confirms = |name| {
+            let marks = find(name).marks;
+            (marks.confirm_true, marks.confirm_false, marks.choice)
+        };
+        assert_eq!(confirms("ramp.enable"), (true, false, false));
+        let level = find("ramp.level");
+        assert_eq!(
+            (level.unit.as_str(), &level.relation, level.range),
+            (
+                "V",
+                &RpcRelation::OwnedBy(entry("ramp.enable")),
+                Some(RpcRange::Uint {
+                    size: 4,
+                    min: 0,
+                    max: 10,
+                    step: None
+                })
+            )
+        );
+        assert_eq!(
+            (&find("ramp.most").relation, &find("ramp.least").relation),
+            (
+                &RpcRelation::UpperLimitOf(entry("ramp.level")),
+                &RpcRelation::LowerLimitOf(entry("ramp.level"))
+            )
+        );
+        assert_eq!(confirms("ramp.pace"), (false, false, true));
+        assert_eq!(find("ramp.pace").names, ["still", "slow", "fast"]);
+        assert_eq!(
+            (find("shot.conflict").kind, find("shot.rate").unit.as_str()),
+            (RpcKind::Reason, "Hz")
+        );
+        let rate = find("timer.rate");
+        assert_eq!(
+            (find("ramp.turns").kind, rate.kind, rate.unit.as_str()),
+            (RpcKind::Report, RpcKind::Report, "Hz")
+        );
+        assert_eq!(table.outputs(), ["ramp.sweep"]);
+        assert!(table.columns().is_empty());
+        let sweep = RpcEnd::Output("ramp.sweep".to_string());
+        assert!(table.edges().contains(&(end("ramp.pace"), sweep)));
+    }
+    let hidden: Vec<&str> = unlocked
+        .iter()
+        .map(|desc| desc.full_name.as_str())
+        .filter(|name| locked.find(name).is_none())
+        .collect();
+    assert_eq!(
+        hidden,
+        [
+            "dev.priv.lock",
+            "dev.priv.password",
+            "shot.gap",
+            "sim.devices"
+        ]
+    );
+    let start = end("shot.second.start");
+    assert!(locked.edges().contains(&(RpcEnd::Hidden, start.clone())));
+    assert!(unlocked.edges().contains(&(end("shot.gap"), start)));
+    assert!(unlocked
+        .edges()
+        .contains(&(end("load.resistance"), end("load.power"))));
+}

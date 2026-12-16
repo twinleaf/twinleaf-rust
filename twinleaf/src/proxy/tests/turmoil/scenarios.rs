@@ -181,8 +181,8 @@ fn a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle() {
     const IDLE: Duration = Duration::from_secs(60);
     each_seed(|seed| {
         let world = Arc::new(World::default());
-        world.device.withholds_metadata.store(true, Ordering::SeqCst);
-        world.device.has_child.store(true, Ordering::SeqCst);
+        world.withheld.store(true, Ordering::SeqCst);
+        world.child.store(true, Ordering::SeqCst);
         let mut sim = simulation(&world, seed);
         let app = world.clone();
         sim.client("app", async move {
@@ -192,7 +192,7 @@ fn a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle() {
             let _metadata = child.metadata_updates();
             wait_for(&presence, Duration::from_secs(10), alive).await;
             sleep(Duration::from_secs(5)).await;
-            app.device.silence_child(true);
+            app.silence_child(true);
             wait_for(&presence, Duration::from_secs(10), lost).await;
             app.reach(1);
             sleep(IDLE).await;
@@ -218,7 +218,7 @@ fn a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle() {
 fn a_hub_child_heard_again_after_going_quiet_loads_its_table_again() {
     each_seed(|seed| {
         let world = Arc::new(World::default());
-        world.device.has_child.store(true, Ordering::SeqCst);
+        world.child.store(true, Ordering::SeqCst);
         let mut sim = simulation(&world, seed);
         let app = world.clone();
         sim.client("app", async move {
@@ -230,9 +230,9 @@ fn a_hub_child_heard_again_after_going_quiet_loads_its_table_again() {
             sleep(Duration::from_secs(5)).await;
             let before = app.table_calls(child());
             assert!(before > 0, "the child's table was never loaded");
-            app.device.silence_child(true);
+            app.silence_child(true);
             wait_for(&presence, Duration::from_secs(10), lost).await;
-            app.device.silence_child(false);
+            app.silence_child(false);
             wait_for(&presence, Duration::from_secs(10), alive).await;
             sleep(Duration::from_secs(5)).await;
             let after = app.table_calls(child());
@@ -270,7 +270,11 @@ fn an_app_behind_on_announcements_hears_how_many_it_missed() {
             let last = first + u32::from(BURST);
             let stall = async {
                 ::turmoil::hold("app", "proxy");
-                opening.device.burst(u32::from(BURST));
+                (opening.device).ask(
+                    DeviceRoute::root(),
+                    "test.burst",
+                    &u32::from(BURST).to_le_bytes(),
+                );
                 sleep(Duration::from_millis(1500)).await;
                 ::turmoil::release("app", "proxy");
             };

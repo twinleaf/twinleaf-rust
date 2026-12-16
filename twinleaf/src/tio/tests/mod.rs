@@ -1,8 +1,5 @@
-//! Test fixtures for `tio` and every layer above it, the device `tio simulate`
-//! runs on a loopback port, ports and URLs nothing answers, and the limits a test
-//! waits within.
-
-pub(crate) mod sim;
+//! Test fixtures for `tio` and every layer above it, ports and URLs nothing
+//! answers, and the limits a test waits within.
 
 use std::fmt::Debug;
 use std::io;
@@ -32,6 +29,20 @@ pub(crate) fn binds_every_interface(test: &str) -> bool {
     }
     eprintln!("skipped {test}, which binds every interface. Run it with {ALL_INTERFACES}=1");
     false
+}
+
+/// Blocks until `done` holds, polling. Panics if it does not within
+/// `timeout`.
+#[cfg(not(turmoil))]
+pub(crate) fn wait_until(timeout: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A URL that nothing answers. Opening it fails at once on every platform.

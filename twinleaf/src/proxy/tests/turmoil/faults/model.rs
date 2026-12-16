@@ -2,10 +2,10 @@
 //! reads from the log of one case.
 
 use super::hosts::{Event, Logged, Seen, Shown, Stats};
-use crate::tio::tests::sim::Did;
 use super::laws::status_is;
 use super::schedule::{Action, Case, Host, Pair, Way};
 use super::{LONGEST_BLIP, QUIET, SOCKET_LOSS};
+use crate::proxy::tests::turmoil::Did;
 use crate::session::RecvError;
 use crate::tio::packet::LinkStatus;
 use std::collections::{BTreeMap, BTreeSet};
@@ -262,7 +262,14 @@ impl<'a> Model<'a> {
             let at = *at;
             match event {
                 Event::Did(action) => model.did(at, seq, *action, &mut open),
-                Event::Device(index, Did::Booted { child: false, session, hash }) => {
+                Event::Device(
+                    index,
+                    Did::Booted {
+                        child: false,
+                        session,
+                        hash,
+                    },
+                ) => {
                     model.boots.push(BootSeen {
                         index: *index,
                         session: *session,
@@ -272,7 +279,14 @@ impl<'a> Model<'a> {
                     });
                     booted.push(seq);
                 }
-                Event::Device(_, Did::Booted { child: true, session, hash }) => {
+                Event::Device(
+                    _,
+                    Did::Booted {
+                        child: true,
+                        session,
+                        hash,
+                    },
+                ) => {
                     model.child_boots.push((at, *session, *hash));
                 }
                 Event::Device(_, Did::Accepted) => {
@@ -286,8 +300,18 @@ impl<'a> Model<'a> {
                 Event::Device(_, Did::Ended { connection }) => {
                     logged_ends.insert(*connection, at);
                 }
-                Event::Device(index, Did::Asked { connection, child, name, args }) => {
-                    let hash = (name == "rpc.hash").then(|| model.hash_at(*child, at)).flatten();
+                Event::Device(
+                    index,
+                    Did::Asked {
+                        connection,
+                        child,
+                        name,
+                        args,
+                    },
+                ) => {
+                    let hash = (name == "rpc.hash")
+                        .then(|| model.hash_at(*child, at))
+                        .flatten();
                     model.asked.push(Asked {
                         at,
                         boot: *index,
@@ -684,8 +708,16 @@ impl<'a> Model<'a> {
     /// each with its start.
     pub(super) fn sessions(&self, child: bool) -> Vec<(u64, u32)> {
         match child {
-            false => self.boots.iter().map(|boot| (boot.start, boot.session)).collect(),
-            true => self.child_boots.iter().map(|&(start, session, _)| (start, session)).collect(),
+            false => self
+                .boots
+                .iter()
+                .map(|boot| (boot.start, boot.session))
+                .collect(),
+            true => self
+                .child_boots
+                .iter()
+                .map(|&(start, session, _)| (start, session))
+                .collect(),
         }
     }
 

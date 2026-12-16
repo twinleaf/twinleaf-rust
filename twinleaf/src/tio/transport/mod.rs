@@ -14,7 +14,9 @@
 //! [`try_send`](Port::try_send), or [`send_async`](Port::send_async) from a
 //! task.
 
-mod codec;
+pub(crate) mod codec;
+#[cfg(any(test, feature = "sim"))]
+mod inproc;
 mod port;
 #[cfg(feature = "serial")]
 mod serial;
@@ -24,6 +26,8 @@ mod tcp;
 pub(crate) mod tests;
 mod udp;
 
+#[cfg(any(test, feature = "sim"))]
+pub(crate) use inproc::Endpoint;
 pub(crate) use port::Port;
 pub(crate) use tcp::CONNECT_TIMEOUT;
 
@@ -165,9 +169,14 @@ pub(crate) fn is_local_tcp(url: &str) -> bool {
     }
 }
 
-/// Returns `true` if `url` names a TCP link.
+/// Returns `true` if `url` names a TCP link, or a link in this process framed as one.
 pub(crate) fn is_tcp(url: &str) -> bool {
-    matches!(ip_address(url), Some((IpLink::Tcp, ..)))
+    matches!(ip_address(url), Some((IpLink::Tcp, ..))) || in_process(url)
+}
+
+/// Returns `true` if `url` names an endpoint in this process, which only a build with `sim` has.
+pub(crate) fn in_process(url: &str) -> bool {
+    cfg!(any(test, feature = "sim")) && url.starts_with("inproc://")
 }
 
 /// Returns the host and port of a TCP `url`, with the default port if it

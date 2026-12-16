@@ -828,15 +828,16 @@ impl Firmware {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::hub::Live;
+    use crate::hub::tests::Fed;
     use crate::protocol::Frame;
     use serde_json::{json, Value};
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use tokio::sync::broadcast;
     use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
-    use twinleaf::Connection;
+    use twinleaf::sim::{Config, Listen, Served, UploadKind};
 
     /// How long a test waits for what must come, on a machine however busy.
     const WAIT: Duration = Duration::from_secs(90);
@@ -844,6 +845,13 @@ pub(crate) mod tests {
     const QUIET: Duration = Duration::from_millis(1500);
     /// A build older than the newest release the tests' catalogs list.
     pub(crate) const OLD_BUILD: &str = "2026-01-10/aaaaaa";
+    /// A device of [`OLD_BUILD`].
+    pub(crate) fn old() -> Config {
+        Config {
+            build: OLD_BUILD.to_string(),
+            ..Config::default()
+        }
+    }
     /// What a simulated device of [`OLD_BUILD`] says it runs.
     const OLD_DESC: &str = "Twinleaf tio-test R1 ((null)) [2026-01-10/aaaaaa]";
     /// What a simulated device says it runs after an upgrade.
@@ -974,21 +982,10 @@ pub(crate) mod tests {
     /// over the proxy's connection to them, which looks firmware up in the
     /// test's catalog.
     pub(crate) struct Bench {
-        stop: Arc<AtomicBool>,
-        proxy: Proxy,
-        connection: Connection,
-        pub(crate) live: Arc<Live>,
+        pub(crate) fed: Fed,
         pub(crate) catalog: Arc<Fake>,
         /// Every change the hub sent since it started.
         changes: broadcast::Receiver<Arc<Frame>>,
-    }
-
-    impl Drop for Bench {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            self.live.retire();
-            self.proxy.shutdown();
-        }
     }
 
     /// The messages of `frames`.
@@ -1003,43 +1000,20 @@ pub(crate) mod tests {
     }
 
     impl Bench {
-        /// Starts the simulator `args` start, behind a hub whose catalog is
-        /// `catalog` and whose downloads are kept in `cache`, and waits
-        /// until the hub knows what each device at `routes` runs.
+        /// Starts the layout `config` gives, which drops no sample, behind a hub
+        /// whose catalog is `catalog` and whose downloads are kept in `cache`,
+        /// and waits until the hub knows what each device at `routes` runs.
         pub(crate) async fn start(
-            args: &[&str],
+            config: Config,
             catalog: Arc<Fake>,
             cache: Option<PathBuf>,
             routes: &[&str],
         ) -> Bench {
-            let stop = Arc::new(AtomicBool::new(false));
-            let args: Vec<&str> = ["--no-drop"].iter().chain(args).copied().collect();
-            let url = twinleaf_tools::tools::simulate::serve(&args, stop.clone());
-            let root = DeviceRoute::root();
-            let proxy = Proxy::host(HostOptions {
-                port: 0,
-                name: "a test".to_string(),
-                default: Some(Layout {
-                    mounts: vec![Mount {
-                        url,
-                        source: root,
-                        prefix: root,
-                    }],
-                }),
-                ..HostOptions::default()
-            })
-            .unwrap();
-            let connection = Connection::open(&proxy.endpoint()).unwrap();
-            let runtime = tokio::runtime::Handle::current();
-            let source = Catalog::new(catalog.clone(), cache);
-            let live = Live::with_catalog(connection.clone(), None, &runtime, source).unwrap();
-            let live = Arc::new(live);
-            let (snapshot, changes) = live.snapshot(0).await.unwrap();
+            let source = Some(Catalog::new(catalog.clone(), cache));
+            let fed = Fed::serving(config, Listen::Process, source);
+            let (snapshot, changes) = fed.live.snapshot(0).await.unwrap();
             let mut bench = Bench {
-                stop,
-                proxy,
-                connection,
-                live,
+                fed,
                 catalog,
                 changes,
             };
@@ -1114,7 +1088,7 @@ pub(crate) mod tests {
         /// The newest message of type `kind` of the device at `route` that a
         /// snapshot holds.
         async fn newest(&self, kind: &str, route: &str) -> Option<Value> {
-            let (snapshot, _) = self.live.snapshot(0).await.unwrap();
+            let (snapshot, _) = self.fed.live.snapshot(0).await.unwrap();
             messages(&snapshot)
                 .into_iter()
                 .find(|message| message["type"] == kind && message["route"] == route)
@@ -1141,7 +1115,7 @@ pub(crate) mod tests {
 
         /// What the device at `route` says it runs, asked past the hub.
         async fn desc(&self, route: &str) -> String {
-            let device = self.connection.device(route.parse().unwrap());
+            let device = self.fed.connection.device(route.parse().unwrap());
             tokio::task::spawn_blocking(move || device.get::<String>("dev.desc"))
                 .await
                 .unwrap()
@@ -1349,9 +1323,8 @@ pub(crate) mod tests {
             std::env::temp_dir().join(format!("twinleaf-web-firmware-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         let catalog = Fake::listing(releases());
-        let args = ["--build", OLD_BUILD];
-        let mut bench = Bench::start(&args, catalog, Some(cache.clone()), &["/"]).await;
-        let page = bench.live.page();
+        let mut bench = Bench::start(old(), catalog, Some(cache.clone()), &["/"]).await;
+        let page = bench.fed.live.page();
 
         let known = bench.newest("firmware", "/").await.unwrap();
         assert_eq!(
@@ -1421,8 +1394,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_release_the_page_chose_is_installed() {
         let catalog = Fake::listing(releases());
-        let mut bench = Bench::start(&["--build", OLD_BUILD], catalog, None, &["/"]).await;
-        let page = bench.live.page();
+        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
+        let page = bench.fed.live.page();
         let missing = "the catalog lists no such firmware for /".to_string();
         assert_eq!(page.upgrade("/", Wanted::Latest), Err(missing.clone()));
 
@@ -1456,8 +1429,9 @@ pub(crate) mod tests {
     /// is nothing to run again, and taking it back clears it.
     #[tokio::test]
     async fn a_file_the_page_sent_is_installed() {
-        let mut bench = Bench::start(&[], Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.live.page();
+        let mut bench =
+            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
+        let page = bench.fed.live.page();
         let bytes = image(IMAGE);
         let file = || Wanted::File {
             name: "image.bin".into(),
@@ -1501,8 +1475,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_upgrade_cancelled_while_it_downloads_sends_the_device_nothing() {
         let catalog = Fake::listing(releases());
-        let mut bench = Bench::start(&["--build", OLD_BUILD], catalog, None, &["/"]).await;
-        let page = bench.live.page();
+        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
+        let page = bench.fed.live.page();
         page.check();
         bench.catalog("/", "checked").await;
 
@@ -1522,7 +1496,7 @@ pub(crate) mod tests {
         };
         tokio::time::timeout(WAIT, downloaded).await.unwrap();
         assert_eq!(bench.told_in_quiet("upgrade").await, Vec::<Value>::new());
-        assert!(!bench.live.upgrading());
+        assert!(!bench.fed.live.upgrading());
         assert_eq!(bench.desc("/").await, OLD_DESC);
     }
 
@@ -1530,8 +1504,9 @@ pub(crate) mod tests {
     /// nothing is stopped or sent.
     #[tokio::test]
     async fn a_package_to_a_device_that_takes_images_fails_at_the_check() {
-        let mut bench = Bench::start(&[], Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.live.page();
+        let mut bench =
+            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
+        let page = bench.fed.live.page();
         let wanted = Wanted::File {
             name: "package.bin".into(),
             bytes: package(1000),
@@ -1555,9 +1530,12 @@ pub(crate) mod tests {
     /// An image fails the check on a device that takes signed packages.
     #[tokio::test]
     async fn an_image_to_a_device_that_takes_packages_fails_at_the_check() {
-        let args = ["--upload", "signed"];
-        let mut bench = Bench::start(&args, Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.live.page();
+        let config = Config {
+            upload: UploadKind::Signed,
+            ..Config::default()
+        };
+        let mut bench = Bench::start(config, Fake::listing(Vec::new()), None, &["/"]).await;
+        let page = bench.fed.live.page();
         let wanted = Wanted::File {
             name: "image.bin".into(),
             bytes: image(IMAGE),
@@ -1581,8 +1559,9 @@ pub(crate) mod tests {
     /// upgrade at the upload.
     #[tokio::test]
     async fn an_upload_the_device_stops_answering_fails_at_the_upload() {
-        let mut bench = Bench::start(&[], Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.live.page();
+        let mut bench =
+            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
+        let page = bench.fed.live.page();
         let wanted = Wanted::File {
             name: "large.bin".into(),
             bytes: image(MAX_IMAGE as usize / 2),
@@ -1591,7 +1570,7 @@ pub(crate) mod tests {
         bench
             .upgrades("/", |state| state["sent"].as_u64() > Some(0))
             .await;
-        bench.stop.store(true, Ordering::Relaxed);
+        bench.fed.served = None;
         let states = bench.upgrades("/", settled).await;
         let failed = &states[states.len() - 1];
         assert_eq!(failed["state"], "failed", "{states:?}");
@@ -1604,8 +1583,8 @@ pub(crate) mod tests {
     async fn a_failed_download_is_run_again_and_installs_the_release() {
         let catalog = Fake::listing(releases());
         *catalog.failures.lock().unwrap() = 1;
-        let mut bench = Bench::start(&["--build", OLD_BUILD], catalog, None, &["/"]).await;
-        let (asker, other) = (bench.live.page(), bench.live.page());
+        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
+        let (asker, other) = (bench.fed.live.page(), bench.fed.live.page());
         asker.check();
         bench.catalog("/", "checked").await;
 
@@ -1650,9 +1629,10 @@ pub(crate) mod tests {
     /// each state, and a refused ask is the asker's alone, no change.
     #[tokio::test]
     async fn a_page_that_connects_during_an_upgrade_finds_it_in_its_snapshot() {
-        let mut bench = Bench::start(&[], Fake::listing(Vec::new()), None, &["/"]).await;
-        let (asker, other) = (bench.live.page(), bench.live.page());
-        let (_, mut heard) = bench.live.snapshot(0).await.unwrap();
+        let mut bench =
+            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
+        let (asker, other) = (bench.fed.live.page(), bench.fed.live.page());
+        let (_, mut heard) = bench.fed.live.snapshot(0).await.unwrap();
         let file = || Wanted::File {
             name: "image.bin".into(),
             bytes: image(IMAGE),
@@ -1662,7 +1642,7 @@ pub(crate) mod tests {
             .upgrades("/", |state| state["state"] == "finalizing")
             .await;
 
-        let (snapshot, _) = bench.live.snapshot(0).await.unwrap();
+        let (snapshot, _) = bench.fed.live.snapshot(0).await.unwrap();
         let snapshot = messages(&snapshot);
         let at = |kind: &str| {
             snapshot
@@ -1698,9 +1678,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upgrades_run_one_at_a_time_in_the_order_asked() {
         let routes = ["/0", "/1", "/2"];
-        let args = ["--layout", "/0,/1,/2"];
-        let mut bench = Bench::start(&args, Fake::listing(Vec::new()), None, &routes).await;
-        let page = bench.live.page();
+        let layout = routes.iter().map(|route| route.parse().unwrap()).collect();
+        let config = Config {
+            layout,
+            ..Config::default()
+        };
+        let mut bench = Bench::start(config, Fake::listing(Vec::new()), None, &routes).await;
+        let page = bench.fed.live.page();
         let file = || Wanted::File {
             name: "image.bin".into(),
             bytes: image(IMAGE),
@@ -1752,8 +1736,8 @@ pub(crate) mod tests {
     async fn the_catalog_is_looked_up_only_when_a_page_asks() {
         let catalog = Fake::listing(Vec::new());
         catalog.list(Err("offline".into()));
-        let mut bench = Bench::start(&["--build", OLD_BUILD], catalog, None, &["/"]).await;
-        let page = bench.live.page();
+        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
+        let page = bench.fed.live.page();
         let known = bench.newest("firmware", "/").await.unwrap();
         assert_eq!(known["catalog"], json!({"state": "unchecked"}));
         assert_eq!(bench.told_in_quiet("firmware").await, Vec::<Value>::new());
@@ -1788,8 +1772,9 @@ pub(crate) mod tests {
     /// catalog, and the catalog offers it nothing.
     #[tokio::test]
     async fn a_development_build_is_never_looked_up() {
-        let mut bench = Bench::start(&[], Fake::listing(releases()), None, &["/"]).await;
-        let page = bench.live.page();
+        let mut bench =
+            Bench::start(Config::default(), Fake::listing(releases()), None, &["/"]).await;
+        let page = bench.fed.live.page();
         page.check();
         let checked = bench.catalog("/", "checked").await;
         assert_eq!(
@@ -1989,12 +1974,17 @@ pub(crate) mod tests {
         let port: u16 = variable("TL_SERVE_PORT").parse().unwrap();
         let seconds: u64 = variable("TL_SERVE_SECONDS").parse().unwrap();
         let sim = std::env::var("TL_SERVE_SIM").unwrap_or_default();
-        let args: Vec<&str> = ["--no-drop"]
+        let args = ["tio-simulate", "--no-drop"]
             .into_iter()
-            .chain(sim.split_whitespace())
-            .collect();
-        let stop = Arc::new(AtomicBool::new(false));
-        let url = twinleaf_tools::tools::simulate::serve(&args, stop.clone());
+            .chain(sim.split_whitespace());
+        let config = <twinleaf_tools::SimulateCli as clap::Parser>::parse_from(args).config(1);
+        let served = Served::new(
+            config,
+            Listen::Udp((Ipv4Addr::LOCALHOST, 0).into()),
+            Arc::new(()),
+        )
+        .unwrap();
+        let url = served.url.clone();
         let root = DeviceRoute::root();
         // The hub the page's first request starts finds its proxy by this.
         std::env::set_var("TWINLEAF_PROXY", format!("tcp://127.0.0.1:{port}"));
@@ -2014,7 +2004,7 @@ pub(crate) mod tests {
         .unwrap();
         println!("serving http://127.0.0.1:{port} for {seconds} s");
         tokio::time::sleep(Duration::from_secs(seconds)).await;
-        stop.store(true, Ordering::Relaxed);
+        drop(served);
         proxy.shutdown();
     }
 }
