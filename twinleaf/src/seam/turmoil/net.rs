@@ -70,13 +70,11 @@ impl Drop for Live {
     }
 }
 
-/// A turmoil stream or one of its halves, counted on its host while it
-/// lives. The two halves of a stream share its count until both are
-/// dropped.
+/// A turmoil stream, counted on its host while it lives.
 #[derive(Debug)]
 pub(crate) struct Counted<T> {
     inner: T,
-    live: Arc<Live>,
+    _live: Live,
     /// The count of the bytes the stream has read.
     read: Arc<AtomicU64>,
 }
@@ -97,20 +95,12 @@ pub(crate) fn into_foreign(_stream: TcpStream) -> Option<crate::seam::ForeignStr
     None
 }
 
-/// The read half of a counted stream.
-pub(crate) type ReadHalf = Counted<turmoil::net::tcp::OwnedReadHalf>;
-
-/// The write half of a counted stream.
-pub(crate) type WriteHalf = Counted<turmoil::net::tcp::OwnedWriteHalf>;
-
 impl TcpStream {
-    /// Counts `inner` as live on its host until it and its halves are
-    /// dropped.
+    /// Counts `inner` as live on its host until it is dropped.
     fn on_its_host(inner: turmoil::net::TcpStream) -> io::Result<TcpStream> {
         let local = inner.local_addr()?;
-        let live = Arc::new(Live::on(local.ip()));
         let read = reading(local, inner.peer_addr()?);
-        Ok(Counted { inner, live, read })
+        Ok(Counted { inner, _live: Live::on(local.ip()), read })
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -135,22 +125,6 @@ impl TcpStream {
     pub(crate) async fn peek_first(&mut self) -> io::Result<Option<u8>> {
         let mut first = [0];
         Ok((self.inner.peek(&mut first).await? == 1).then_some(first[0]))
-    }
-
-    /// Splits the stream into its halves.
-    pub(crate) fn into_split(self) -> (ReadHalf, WriteHalf) {
-        let (reading, writing) = self.inner.into_split();
-        let read = Counted {
-            inner: reading,
-            live: self.live.clone(),
-            read: self.read.clone(),
-        };
-        let write = Counted {
-            inner: writing,
-            live: self.live,
-            read: self.read,
-        };
-        (read, write)
     }
 }
 

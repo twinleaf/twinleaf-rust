@@ -924,9 +924,8 @@ mod tests {
     use crate::rt;
     use crate::session::TestProxy;
     use crate::tio::packet::Payload;
-    use crate::tio::tests::device::FakeDevice;
+    use crate::tio::tests::sim::{self, Served, NAME};
     use crate::tio::tests::{assert_took, ClosedPort, PAUSED_WAIT, WAIT};
-    use crate::tio::Packet;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::thread;
@@ -1042,7 +1041,7 @@ mod tests {
     /// open delays no other.
     #[test]
     fn devices_are_probed_in_parallel() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
         let ports = Arc::new(Mutex::new(vec![twinleaf(SLOW), twinleaf(&device.url)]));
         let mut backend = backend(&proxy, &ports);
@@ -1063,7 +1062,7 @@ mod tests {
         });
         let discovery = start(serial_only(), backend);
 
-        assert_eq!(expect_named(&discovery, &device.url), "FAKE");
+        assert_eq!(expect_named(&discovery, &device.url), NAME);
 
         assert!(!slow_done.load(Ordering::SeqCst), "the probes ran in turn");
         drop(release);
@@ -1074,8 +1073,8 @@ mod tests {
     /// opened.
     #[test]
     fn an_unrecognized_port_is_never_opened() {
-        let unknown = FakeDevice::start();
-        let known = FakeDevice::start();
+        let unknown = Served::start();
+        let known = Served::start();
         let proxy = fixtures::proxy();
         let ports = Arc::new(Mutex::new(vec![
             port(&unknown.url, PortInterface::Unknown(0x1234, 0x5678)),
@@ -1099,7 +1098,7 @@ mod tests {
             DiscoveryEvent::Added(device) if device.url == unknown.url => Some(()),
             _ => None,
         });
-        assert_eq!(expect_named(&discovery, &known.url), "FAKE");
+        assert_eq!(expect_named(&discovery, &known.url), NAME);
         // Several more listings of the ports.
         thread::sleep(PERIOD * 4);
         drop(discovery);
@@ -1112,11 +1111,11 @@ mod tests {
     /// the proxy closes the device at once.
     #[test]
     fn a_probe_only_link_is_released_when_discovery_stops() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let discovery = start(serial_only(), backend(&proxy, &ports));
-        assert_eq!(expect_named(&discovery, &device.url), "FAKE");
+        assert_eq!(expect_named(&discovery, &device.url), NAME);
         assert_eq!(device.connections(), 1);
 
         drop(discovery);
@@ -1132,7 +1131,7 @@ mod tests {
     /// connections.
     #[test]
     fn a_scan_that_ends_closes_its_probes() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let mut backend = backend(&proxy, &ports);
@@ -1145,7 +1144,7 @@ mod tests {
             list()
         });
         let discovery = start(serial_only(), backend);
-        assert_eq!(expect_named(&discovery, &device.url), "FAKE");
+        assert_eq!(expect_named(&discovery, &device.url), NAME);
         assert_eq!(device.connections(), 1);
 
         failing.store(true, Ordering::SeqCst);
@@ -1160,11 +1159,11 @@ mod tests {
     /// closes.
     #[test]
     fn a_port_that_goes_away_is_removed_and_its_probe_closes() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let discovery = start(serial_only(), backend(&proxy, &ports));
-        assert_eq!(expect_named(&discovery, &device.url), "FAKE");
+        assert_eq!(expect_named(&discovery, &device.url), NAME);
         assert_eq!(expect_subdevices(&discovery, &device.url), []);
 
         lock(&ports).clear();
@@ -1184,7 +1183,7 @@ mod tests {
     /// take longer to open than the one before.
     #[test]
     fn a_failed_probe_is_tried_again_with_more_time() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let mut backend = backend(&proxy, &ports);
@@ -1201,7 +1200,7 @@ mod tests {
         });
         let discovery = start(serial_only(), backend);
 
-        assert_eq!(expect_named(&discovery, &device.url), "FAKE");
+        assert_eq!(expect_named(&discovery, &device.url), NAME);
 
         drop(discovery);
         let first = PROBE_TIMEOUT;
@@ -1212,7 +1211,10 @@ mod tests {
     /// found over it, and subdevices are reported only when they change.
     #[test]
     fn a_late_subdevice_is_found_over_the_same_connection() {
-        let device = FakeDevice::start();
+        let hub = sim::Device::default();
+        hub.has_child.store(true, Ordering::SeqCst);
+        hub.silence_child(true);
+        let device = Served::of(hub);
         let proxy = fixtures::proxy();
         let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
         let discovery = start(serial_only(), backend(&proxy, &ports));
@@ -1226,21 +1228,10 @@ mod tests {
             );
         }
 
-        let subdevice: DeviceRoute = "/1".parse().unwrap();
-        let booted = AtomicBool::new(true);
-        let found = thread::scope(|scope| {
-            scope.spawn(|| {
-                while booted.load(Ordering::SeqCst) {
-                    device.send(Packet::heartbeat(subdevice));
-                    thread::sleep(Duration::from_millis(50));
-                }
-            });
-            let found = expect_subdevices(&discovery, &device.url);
-            booted.store(false, Ordering::SeqCst);
-            found
-        });
+        device.silence_child(false);
+        let found = expect_subdevices(&discovery, &device.url);
 
-        assert_eq!(found, [("/1".to_string(), Some("FAKE".to_string()))]);
+        assert_eq!(found, [("/1".to_string(), Some(NAME.to_string()))]);
         assert_eq!(device.accepted(), 1);
     }
 
@@ -1249,7 +1240,7 @@ mod tests {
     #[test]
     fn a_name_at_a_local_tcp_url_is_read_through_that_proxy() {
         let _environment = lock(&ENVIRONMENT);
-        let device = FakeDevice::start();
+        let device = Served::start();
         let named = fixtures::proxy_serving(&device.url);
         let closed = ClosedPort::new();
         let silent = closed.url();
@@ -1258,19 +1249,19 @@ mod tests {
         let name = query_name(&named.endpoint(), WAIT);
 
         std::env::remove_var("TWINLEAF_PROXY");
-        assert_eq!(name.as_deref(), Some("FAKE"));
+        assert_eq!(name.as_deref(), Some(NAME));
     }
 
     /// A name is read through the proxy named, as a probe, so the device is
     /// open there but no choice for `auto`.
     #[test]
     fn query_name_via_reads_a_name_through_that_proxy_as_a_probe() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
 
         let name = query_name_via(&proxy.endpoint(), &device.url, WAIT);
 
-        assert_eq!(name.as_deref(), Some("FAKE"));
+        assert_eq!(name.as_deref(), Some(NAME));
         assert_eq!(device.accepted(), 1);
         // With no device attached, auto finds the probed one no choice.
         if attached() == 0 {
@@ -1497,7 +1488,7 @@ mod tests {
     /// that runtime, reports them as its first events, and probes them.
     #[test]
     fn an_async_session_runs_on_the_runtime_it_is_awaited_on() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let url = device.url.clone();
         on_a_thread(move || {
             rt::forbid_crate_runtime();
@@ -1542,7 +1533,7 @@ mod tests {
                     }
                 };
                 let name = tokio::time::timeout(WAIT, name).await;
-                assert_eq!(name.expect("the name in time"), "FAKE");
+                assert_eq!(name.expect("the name in time"), NAME);
                 discovery.shutdown_async().await;
                 proxy.shutdown_async().await;
             });

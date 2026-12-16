@@ -1,7 +1,7 @@
 //! Scenarios over turmoil's simulated network. A device, the proxy and an
 //! app each run on a host of their own, on a virtual clock, and the test
 //! cuts, delays and restarts the links between them. The device is the
-//! one of `fake_device`, over TCP, and samples once a second. The scenarios
+//! one `tio simulate` runs, over TCP, and samples once a second. The scenarios
 //! are in `scenarios`, and the generated fault schedules in `faults`.
 //!
 //! Each scenario runs with several seeds, each on a thread of its own. A
@@ -14,12 +14,10 @@ compile_error!(
     "the turmoil tests need `--cfg tokio_unstable`, under which turmoil seeds each host's runtime"
 );
 
-mod fake_device;
 mod faults;
 mod scenarios;
 mod trace;
 
-use fake_device::device;
 use trace::{traced, Traced, Tracer};
 
 use crate::data::{Change, SampleBatch};
@@ -30,18 +28,15 @@ use crate::seam::turmoil::{polls, seeded};
 use crate::session::ProxyAddress;
 use crate::session::Purpose;
 use crate::session::{Presence, Receiver, RecvError};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use crate::tio::tests::sim::{self, NAME, STATUS};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{sleep, timeout, Instant};
 
 const DEVICE_PORT: u16 = 7855;
 const PROXY_PORT: u16 = 7856;
-const TABLE_HASH: u32 = 0x5157_0001;
-
-/// How much the hub child's session and table hash grow at each of its
-/// reboots.
-const CHILD_REBOOT_STEP: u32 = 0x100;
 
 /// How long one step of a simulation may take in real time. A step takes
 /// well under a millisecond. A spawned task that spins fails a run at once,
@@ -49,34 +44,43 @@ const CHILD_REBOOT_STEP: u32 = 0x100;
 /// its step.
 const SPIN_LIMIT: Duration = Duration::from_secs(60);
 
-/// What the hosts of one scenario share, and how its device behaves.
-#[derive(Default)]
+/// What the hosts of one scenario share.
 struct World {
-    /// How many times the device has started. Its session is 7 on its first
-    /// boot and one more on each restart.
-    boots: AtomicU32,
-    /// Set for a device that never sends its metadata, so the proxy keeps
-    /// asking for it.
-    withholds_metadata: AtomicBool,
-    /// Set for a device that has a hub child at `/1`, which heartbeats with
-    /// its own session.
-    has_child: AtomicBool,
-    /// Set while the hub child sends nothing.
-    child_silent: AtomicBool,
-    /// Every RPC the device was asked, by route and name.
-    calls: Mutex<Vec<(DeviceRoute, Vec<u8>)>>,
+    /// The device, across its boots.
+    device: Arc<sim::Device>,
     /// What the app has reached, for the test to act on between steps.
     phase: AtomicU8,
     /// Set once the proxy listens, which the app waits for before it opens.
     proxy_listens: AtomicBool,
-    /// How many connections the device accepted.
-    accepted: AtomicU32,
-    /// How many times the hub child has rebooted, once at the end of each of
-    /// its silences.
-    child_reboots: AtomicU32,
     /// What the hosts and the driver of a case saw, in the order they saw
     /// it, as the checker of `faults` reads it.
-    log: Mutex<Vec<faults::Logged>>,
+    log: Arc<Mutex<Vec<faults::Logged>>>,
+}
+
+impl Default for World {
+    fn default() -> World {
+        let log: Arc<Mutex<Vec<faults::Logged>>> = Arc::default();
+        let device = Arc::new(sim::Device::default());
+        let logging = log.clone();
+        device.log(move |boot, did| written(&logging, elapsed(), faults::Event::Device(boot, did)));
+        World {
+            device,
+            phase: AtomicU8::default(),
+            proxy_listens: AtomicBool::default(),
+            log,
+        }
+    }
+}
+
+/// The virtual time of the host that runs.
+fn elapsed() -> Duration {
+    ::turmoil::sim_elapsed().unwrap_or_default()
+}
+
+/// Writes `event` to `log` at `at`.
+fn written(log: &Mutex<Vec<faults::Logged>>, at: Duration, event: faults::Event) {
+    let at = at.as_millis() as u64;
+    crate::chan::lock(log).push(faults::Logged { at, event });
 }
 
 impl World {
@@ -84,39 +88,35 @@ impl World {
         self.phase.store(phase, Ordering::SeqCst);
     }
 
-    /// Silences the hub child, or lets it be heard again. A child heard
-    /// again after a silence has rebooted, as a silence stands for its
-    /// reboot.
-    fn silence_child(&self, silent: bool) {
-        if self.child_silent.swap(silent, Ordering::SeqCst) && !silent {
-            self.child_reboots.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
     /// Writes `event` to the log at the virtual time of the host that saw
     /// it.
     fn write(&self, event: faults::Event) {
-        let at = ::turmoil::sim_elapsed().unwrap_or_default();
-        self.write_at(at, event);
+        written(&self.log, elapsed(), event);
     }
 
     /// Writes `event` to the log at `at`, as the driver does between steps.
     fn write_at(&self, at: Duration, event: faults::Event) {
-        let at = at.as_millis() as u64;
-        crate::chan::lock(&self.log).push(faults::Logged { at, event });
+        written(&self.log, at, event);
     }
 
     /// How many of the RPCs that load a table `route` was asked.
     fn table_calls(&self, route: DeviceRoute) -> usize {
-        let calls = crate::chan::lock(&self.calls);
-        let loads =
-            |(at, name): &&(DeviceRoute, Vec<u8>)| *at == route && name.starts_with(b"rpc.");
-        calls.iter().filter(loads).count()
+        let asked = self.device.asked();
+        let loads = |(at, name): &&(DeviceRoute, String)| *at == route && name.starts_with("rpc.");
+        asked.iter().filter(loads).count()
     }
 }
 
 fn child() -> DeviceRoute {
     "/1".parse().expect("a route")
+}
+
+/// Serves the device on [`DEVICE_PORT`] until its host stops, a boot of its own each time the
+/// host starts.
+async fn device(world: Arc<World>) -> ::turmoil::Result {
+    let listener = crate::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEVICE_PORT)).await?;
+    sim::serve(world.device.clone(), listener).await;
+    Ok(())
 }
 
 /// Hosts the proxy on [`PROXY_PORT`] until its host stops.
@@ -303,7 +303,7 @@ async fn answers(device: &Device) {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         match timeout(Duration::from_secs(5), device.submit("dev.name", &[])).await {
-            Ok(Ok(name)) => return assert_eq!(name, b"FAKE"),
+            Ok(Ok(name)) => return assert_eq!(name, NAME.as_bytes()),
             other => assert!(Instant::now() < deadline, "no answer: {other:?}"),
         }
         sleep(Duration::from_millis(500)).await;
@@ -333,6 +333,10 @@ impl Watched {
                 Err(RecvError::Lagged(_)) => continue,
                 Err(error) => panic!("the samples ended with {error:?}"),
             };
+            let key = batch.stream_key();
+            if !key.route.is_empty() || key.stream_id.value() != STATUS {
+                continue;
+            }
             let session = batch.metadata().device().session().value();
             let numbers = batch.sample_numbers();
             let (first, last) = (numbers[0].value(), numbers[numbers.len() - 1].value());
@@ -352,7 +356,10 @@ impl Watched {
                 }
                 Some((was, _)) if was != session => {
                     let change = boundary.and_then(|b| b.change.as_ref());
-                    let changed = matches!(change, Some(Change::SessionChanged { .. }));
+                    let changed = matches!(
+                        change,
+                        Some(Change::SessionChanged { .. } | Change::TimeRefSessionChanged { .. })
+                    );
                     assert!(changed, "session {was} to {session}: {boundary:?}");
                 }
                 _ => {}

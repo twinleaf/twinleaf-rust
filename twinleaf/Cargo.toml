@@ -72,6 +72,7 @@ proptest-state-machine = "0.9"
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
 twinleaf-data = { path = "../twinleaf-data", features = ["test-util"] }
+twinleaf-device = { path = "../twinleaf-device", features = ["sim"] }
 tokio = { version = "1.47", features = ["test-util"] }
 
 # The test backends of `src/seam`, which `cargo test-shuttle` and

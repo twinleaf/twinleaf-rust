@@ -683,7 +683,7 @@ pub(super) fn no_default() -> watch::Receiver<Option<Layout>> {
 mod tests {
     use super::*;
     use crate::proxy::tests::fixtures::{fakes, opened, First, Opened};
-    use crate::tio::tests::device::FakeDevice;
+    use crate::tio::tests::sim::Served;
     use crate::tio::tests::{assert_took, PAUSED_WAIT, UNREACHABLE, WAIT};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Barrier;
@@ -1107,8 +1107,7 @@ mod tests {
     /// worker to let go, so the device refuses nothing.
     #[test]
     fn a_device_reopened_as_its_link_closes_waits_for_the_old_worker() {
-        let device = FakeDevice::start();
-        device.exclusive();
+        let device = Served::start();
         let (links, owner) =
             Links::new(&Supervisor::new(), None, DumpFlags::default(), no_default());
         let probe = links.acquire_blocking(&device.url).unwrap();

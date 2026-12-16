@@ -7,6 +7,8 @@ use crate::data::{Change, SampleBatch};
 use crate::device::Connection;
 use crate::proto::{ColumnId, DeviceRoute};
 use crate::proxy::tests::turmoil::{child as child_route, World, DEVICE_PORT, PROXY_PORT};
+pub(in crate::proxy::tests::turmoil) use crate::tio::tests::sim::Did;
+use crate::tio::tests::sim::STATUS;
 use crate::proxy::{server, HostOptions, Listen};
 use crate::session::ProxyAddress;
 use crate::session::Purpose;
@@ -34,29 +36,8 @@ pub(in crate::proxy::tests::turmoil) enum Event {
     Did(Action),
     WarmedUp,
     Healed,
-    /// A boot of the device.
-    Boot {
-        index: u32,
-        session: u32,
-    },
-    /// A connection the device accepted. The device numbers its connections
-    /// in the order it accepts them, from 0.
-    Accepted,
-    /// The end of a connection of the device, at the end of what it read or
-    /// at a write that failed.
-    Ended {
-        connection: u32,
-    },
-    /// An RPC the device was asked in the boot of `index` on its connection
-    /// `connection`, and for `rpc.hash` the hash it answered.
-    Asked {
-        index: u32,
-        connection: u32,
-        child: bool,
-        name: String,
-        args: Vec<u8>,
-        hash: Option<u32>,
-    },
+    /// What a boot of the device did, by the boot's index.
+    Device(u32, Did),
     /// What an app saw.
     App(u8, Seen),
     /// What the proxy host counted.
@@ -125,7 +106,7 @@ pub(in crate::proxy::tests::turmoil) struct Batch {
     /// Whether its numbers step by one.
     pub(super) steps: bool,
     pub(super) boundary: Option<Bound>,
-    /// A value that is not the session, if any is.
+    /// A session column that is not the session, if any is.
     pub(super) odd: Option<String>,
 }
 
@@ -165,37 +146,42 @@ impl Stats {
 }
 
 impl Batch {
-    fn of(batch: &SampleBatch) -> Batch {
+    /// What `batch` shows, if it is of the root's stream that carries the session.
+    fn of(batch: &SampleBatch) -> Option<Batch> {
+        let key = batch.stream_key();
+        if !key.route.is_empty() || key.stream_id.value() != STATUS {
+            return None;
+        }
         let session = batch.metadata().device().session().value();
         let numbers: Vec<u32> = batch.sample_numbers().iter().map(|n| n.value()).collect();
         let steps = numbers
             .windows(2)
             .all(|pair| pair[1] == pair[0].wrapping_add(1));
         let odd = batch.iter().find_map(|row| {
-            let value = row
-                .value(ColumnId::new(0))
-                .and_then(|value| value.try_as_f64());
-            (value != Some(f64::from(session as f32))).then(|| format!("{value:?}"))
+            let value = row.value(ColumnId::new(2)).and_then(|value| value.try_as_f64());
+            (value != Some(f64::from(session))).then(|| format!("{value:?}"))
         });
         let boundary = batch.boundary().map(|boundary| Bound {
             change: boundary.change.as_ref().map(|change| match change {
                 Change::Initial => Changed::Initial,
-                Change::SessionChanged { old, new } => Changed::Session {
-                    old: old.value(),
-                    new: new.value(),
-                },
+                Change::SessionChanged { old, new } | Change::TimeRefSessionChanged { old, new } => {
+                    Changed::Session {
+                        old: old.value(),
+                        new: new.value(),
+                    }
+                }
                 other => Changed::Other(format!("{other:?}")),
             }),
             lost: boundary.loss.as_ref().map(|loss| loss.samples),
         });
-        Batch {
+        Some(Batch {
             session,
             first: numbers[0],
             last: numbers[numbers.len() - 1],
             steps,
             boundary,
             odd,
-        }
+        })
     }
 }
 
@@ -375,7 +361,9 @@ async fn follow(
             got = samples.recv_async(), if !over[2] => match got {
                 Ok(batch) => {
                     sampled = true;
-                    say(Seen::Batch(Batch::of(&batch)));
+                    if let Some(batch) = Batch::of(&batch) {
+                        say(Seen::Batch(batch));
+                    }
                     None
                 }
                 Err(error) => Some((Feed::Samples, error)),
@@ -436,7 +424,7 @@ async fn follow(
             }
             None => {}
         }
-        if alive && (sampled || world.withholds_metadata.load(Ordering::SeqCst)) {
+        if alive && (sampled || world.device.withholds_metadata.load(Ordering::SeqCst)) {
             control.warm[usize::from(app)].store(true, Ordering::SeqCst);
         }
     }

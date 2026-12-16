@@ -266,10 +266,10 @@ mod tests {
     #[test]
     fn a_recording_ends_saying_the_proxy_stopped() {
         use crate::device::tests::fixtures;
-        use crate::tio::tests::device::FakeDevice;
+        use crate::tio::tests::sim::Served;
         use crate::tio::tests::WAIT;
 
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy_serving(&device.url);
         let connection = fixtures::open_through(&proxy, "auto").unwrap();
         let tree = connection.tree(DeviceRoute::root());
@@ -292,50 +292,47 @@ mod tests {
         assert_eq!(ended.to_string(), "the proxy stopped");
     }
 
-    /// A recording through a proxy describes the device with the metadata
-    /// the proxy collected, ahead of the first sample, and asks the device
-    /// nothing itself.
+    /// A recording through a proxy begins with the metadata the proxy
+    /// collected, ahead of the first sample, and asks the device nothing
+    /// itself.
     #[test]
     fn a_recording_describes_a_device_with_the_metadata_the_proxy_holds() {
         use crate::device::tests::fixtures;
-        use crate::tio::tests::device::FakeDevice;
+        use crate::tio::tests::sim::Served;
         use crate::tio::tests::WAIT;
 
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy_serving(&device.url);
         let connection = fixtures::open_through(&proxy, "auto").unwrap();
         let route = DeviceRoute::root();
+        let held = connection.device(route).metadata().expect("the proxy holds metadata");
+        let asked = device.calls(wire::METADATA_RPC_METHOD);
         let tree = connection.tree(route);
         let spy = Spy::default();
         let mut recorder = Recorder::new(&tree, spy.clone(), RecordMode::Described);
         let deadline = Instant::now() + WAIT;
-        let mut sent = 0;
         while !written(&spy.written())
             .iter()
             .any(|packet| packet.is_data())
         {
             assert!(Instant::now() < deadline, "no sample was recorded");
-            device.send(samples(sent, route));
-            sent += 1;
             let wake = Instant::now() + std::time::Duration::from_millis(50);
             recorder.step(Some(wake)).unwrap();
         }
 
-        let described: Vec<Vec<u8>> = crate::tio::tests::device::description()
-            .into_iter()
-            .map(|record| broadcast(record, route).as_bytes().to_vec())
-            .collect();
         let head: Vec<Vec<u8>> = written(&spy.written())
             .iter()
             .take_while(|packet| !packet.is_data())
             .filter(|packet| packet.ptype() == PacketType::METADATA)
             .map(|packet| packet.as_bytes().to_vec())
             .collect();
+        let held = held.metadata_packets(route).unwrap();
         assert_eq!(
-            head, described,
-            "the device's own records, ahead of its samples"
+            head.get(..held.len()),
+            Some(&held[..]),
+            "the records the proxy holds, ahead of the samples"
         );
-        assert_eq!(device.calls(wire::METADATA_RPC_METHOD), 1);
+        assert_eq!(device.calls(wire::METADATA_RPC_METHOD), asked);
     }
 
     /// A device that switches segment while samples of the old segment wait

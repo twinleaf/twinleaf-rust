@@ -4,21 +4,25 @@
 //! passes packets by their hops and says nothing of its own.
 
 use std::collections::BTreeSet;
+use std::format;
+use std::string::String;
+use std::vec::Vec;
 
-use twinleaf::proto::packet::{Packet, PacketView};
-use twinleaf::proto::route::{pop_hop, push_hop};
-use twinleaf::proto::DeviceRoute;
-use twinleaf_device::hub::{self, Event, Events, Hub, PortSink};
-use twinleaf_device::Sink;
+use twinleaf_proto::packet::{Packet, PacketView};
+use twinleaf_proto::route::{pop_hop, push_hop};
+use twinleaf_proto::DeviceRoute;
 
-use super::device::SimDevice;
+use crate::hub::{self, Event, Events, Hub, PortSink};
+use crate::Sink;
+
+use super::simulated::SimDevice;
 
 /// Every hop a route may name.
 const PORTS: usize = 256;
 
 /// Packets a node sends up, in the order it sent them.
 #[derive(Default)]
-pub(super) struct Queue(pub(super) Vec<Vec<u8>>);
+pub struct Queue(pub Vec<Vec<u8>>);
 
 impl Sink for Queue {
     fn send(&mut self, packet: &[u8]) {
@@ -44,7 +48,7 @@ impl Events<()> for Unheeded {
 }
 
 /// One route of the tree, with or without a device at it.
-pub(super) struct Node {
+pub struct Node {
     device: Option<SimDevice>,
     /// The ports of the device here. A route with no device has none.
     hub: Hub<(), PORTS>,
@@ -66,7 +70,7 @@ impl Node {
     ///
     /// Returns what is wrong with the layout, a route given twice or a route
     /// reached through a port of a device that has nothing plugged into it.
-    pub(super) fn build(devices: Vec<SimDevice>) -> Result<Self, String> {
+    pub fn build(devices: Vec<SimDevice>) -> Result<Self, String> {
         let routes: BTreeSet<DeviceRoute> = devices.iter().map(|device| device.route).collect();
         if routes.len() != devices.len() {
             let mut seen = BTreeSet::new();
@@ -106,7 +110,7 @@ impl Node {
     }
 
     /// Every device of the tree, parents before their children.
-    pub(super) fn devices(&self) -> Vec<&SimDevice> {
+    pub fn devices(&self) -> Vec<&SimDevice> {
         let mut devices: Vec<&SimDevice> = self.device.iter().collect();
         for (_, child) in &self.children {
             devices.extend(child.devices());
@@ -116,7 +120,7 @@ impl Node {
 
     /// Hands a packet from the host to the route it names. `buf` holds the
     /// packet at its start.
-    pub(super) fn route_down(&mut self, buf: &mut [u8], now_ns: u64, up: &mut Queue) {
+    pub fn route_down(&mut self, buf: &mut [u8], now_ns: u64, up: &mut Queue) {
         let Ok((view, len)) = PacketView::parse_prefix(buf) else {
             return;
         };
@@ -155,7 +159,7 @@ impl Node {
 
     /// Sends what is due at `now_ns` from every device of the tree, and lets
     /// each hub unplug the children it stopped hearing.
-    pub(super) fn tick(&mut self, now_ns: u64, up: &mut Queue) {
+    pub fn tick(&mut self, now_ns: u64, up: &mut Queue) {
         if let Some(device) = &mut self.device {
             device.tick(now_ns, up);
             self.hub.handle(
@@ -176,7 +180,7 @@ impl Node {
     }
 
     /// Does `act` to every device of the tree, and sends up what each sent.
-    pub(super) fn each(
+    pub fn each(
         &mut self,
         now_ns: u64,
         up: &mut Queue,
@@ -236,7 +240,7 @@ fn ancestors(route: DeviceRoute) -> impl Iterator<Item = DeviceRoute> {
 }
 
 /// The nearest route above `route` that `routes` leaves without a device.
-pub(super) fn missing_parent(
+pub fn missing_parent(
     routes: &BTreeSet<DeviceRoute>,
     route: &DeviceRoute,
 ) -> Option<DeviceRoute> {

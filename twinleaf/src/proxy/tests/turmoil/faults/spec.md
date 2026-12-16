@@ -1,5 +1,5 @@
-Generated fault schedules over turmoil. Each case starts the fake device,
-the proxy and one to three apps on hosts of their own, applies a generated
+Generated fault schedules over turmoil. Each case starts the device, the
+proxy and one to three apps on hosts of their own, applies a generated
 schedule of faults to the links and hosts between them, heals everything,
 and then waits for the system to come back. A checker judges the log the
 hosts write against the laws below.
@@ -28,44 +28,40 @@ The driver writes
 - the case's seed and swarm parameters.
 
 The device writes
-- each boot and its session, 7 on the first boot and one more on each
-  later one,
+- each boot of the device and of its hub child, with its session and
+  the hash of its table,
 - each connection it accepts, and its end, by end of file, a failed
   write or a write that waited 20 s, at which it stops serving the
   connection,
 - each RPC request it receives, with the boot, the connection, the route,
-  the name, the arguments and, for `rpc.hash`, the hash it answered.
+  the name and the arguments.
 
-The fake device of `proxy/tests/turmoil/fake_device.rs` behaves so that its log can serve as
-the oracle.
-- A new connection's first sample number is the larger of the whole
-  seconds since the boot and one more than the highest number the boot has
-  sent on any connection. After that each live connection counts on its
-  own, as `serve` in `proxy/tests/turmoil/fake_device.rs` does, so a stale connection and a
-  new one can send the same numbers. A proxy reads one connection at a
-  time, and S1 judges what reaches the apps.
-- The sample's one `F32` column holds the boot's session, which S4
-  compares with the metadata the sample was decoded under.
+The device is the one `tio simulate` runs, behind the host of
+`tio/tests/sim.rs`, so that its log can serve as the oracle.
+- Its samples are numbered from the boot's acquisition on, across its
+  connections. A proxy reads one connection at a time, and S1 judges what
+  reaches the apps.
+- The `session` column of the root's status stream holds the session
+  that took each sample, which S4 compares with the metadata the sample
+  was decoded under. The host passes on that stream alone, and stops each
+  device's metadata carousel as it boots, so that a slow link carries
+  what the laws read.
 - It answers `test.echo` with its session as four little endian bytes
   followed by the call's arguments. Each app numbers its calls with a
   counter of its own, and sends the app's index and that number as the
   arguments, the call's nonce, so nonces replay with the seed.
-- Its `rpc.hash` at the root is `0x5157_0001` plus the boot's index, and
-  at the hub child that plus `0x100` times the number of the child's
-  reboots so far. A silence of the child stands for its reboot, which
-  ends with the silence. A device's table changes only with new firmware,
-  which always comes with a new session, so the child's session grows by
-  `0x100` at each reboot too, from the boot's. So a table read before a
-  reboot of the device or of the child never matches the device after
-  it, and the engine, which loads a table again once a device is heard in
-  another session or after a loss, is held to load it.
-- The hub child's heartbeat carries the child's session, as the root's
-  carries the boot's.
+- Each boot draws its session from its seed, and the hub child one of
+  its own. A silence of the child stands for its reboot, which ends with
+  the silence and moves the child's session on by one. The table's hash
+  is the firmware's, the same at every boot, so a table read before a
+  reboot of the device or of the child matches the device after it in
+  its hash alone, and the engine, which loads a table again once a device
+  is heard in another session or after a loss, is held to load it.
 
-The fake device also does what the firmware does over TCP, as far as
+The device also does what the firmware does over TCP, as far as
 turmoil lets it.
-- It serves one connection at a time. It listens only while it serves
-  none, so a connect that comes while a connection lives is refused.
+- It serves one connection at a time, and closes each connect that comes
+  while a connection lives as soon as it accepts it.
 - It drops a peer that has left what it wrote unacknowledged for 20 s.
   turmoil has no acknowledgements, so the device takes what its peer has
   read as acknowledged, from a count of the bytes each stream reads that
@@ -74,7 +70,7 @@ turmoil lets it.
   a peer that acknowledges and stops reading, which the firmware never
   does. The proxy reads its connection for as long as it holds it, so no
   case reaches that. The firmware's keepalive of 5 s probes only an idle
-  connection, and the device sends a heartbeat every 300 ms.
+  connection, and the device sends a heartbeat every 200 ms.
 - A connection the proxy has let go therefore lives on at the device
   until the device reads the proxy's close, until a write fails at the
   proxy host's reset, or for 20 s after its peer last read, and until
@@ -84,7 +80,7 @@ turmoil lets it.
   outage ends, and waits out the 20 s where a real one would hear the
   reset of its next retransmission.
 
-Four things outside the fake device behave differently in a turmoil
+Four things outside the device behave differently in a turmoil
 build, the first three in the turmoil backend of `seam/turmoil`.
 - `Supervisor::spawn_blocking` runs its work as a task of the host. A
   blocking thread ends in real time, so the step that hears it would
@@ -95,7 +91,7 @@ build, the first three in the turmoil backend of `seam/turmoil`.
   turmoil's `net/tcp/stream.rs` adds its socket to the host's table
   before the handshake and never removes it when the connect is refused
   or times out. The wrapper also counts the bytes each stream reads,
-  which the fake device takes as its peer's acknowledgements.
+  which the device's host takes as its peer's acknowledgements.
 - Each task the crate spawns, through `chan::spawn_on` or
   `Supervisor::spawn_in_map`, counts as live on its runtime until it is
   dropped, which `live_tasks` reads.
@@ -263,7 +259,7 @@ in `twinleaf-data/src/decode/state.rs` see neither a gap nor a step back).
 S2. Continuity is told exactly. Between two batches of one connection in
 one session, when the second's first number is one more than the first's
 last, the second has no boundary at all. When it is not, the boundary's
-change is none and its `Loss` counts exactly the missing numbers. The fake
+change is none and its `Loss` counts exactly the missing numbers. The
 device sends one segment, so no rollover or other change is due.
 - Safety postcondition, checked at every batch.
 - Source the doc of `Boundary` in `twinleaf-data/src/model/continuity.rs`
@@ -322,7 +318,7 @@ S6. A reply is the device's answer, from one delivery.
   connections.
 - (c) A reply never crosses a device reboot. A call the boot that received
   it did not answer ends in an error, never in a later boot's reply. With
-  the fake device, (c) follows from (a) and (b).
+  this device, (c) follows from (a) and (b).
 - Safety invariant, checked at every `Done` and every device log entry.
 - Source the module doc of `proxy::worker`, which answers a request a
   lost or restarted device leaves with an RPC error, read as never
@@ -397,7 +393,7 @@ through `W`, the slack covering the latencies of two samples.
   every sample.
 
 L3. The device answers. A `test.echo` sent after `H' + B` succeeds from
-the current boot, and `dev.name` returns `FAKE`.
+the current boot, and `dev.name` returns the device's name.
 - Liveness, checked after the heal.
 - Source the module doc of `proxy::worker`, on how the worker hands
   packets to the engine and answers the ports' requests.
@@ -598,7 +594,7 @@ call succeeds, and the device accepts one connection. A hold of the
 device link is within its margin when the hold, 300 ms and the largest
 latency add up to under 3 s. A hold of an app link is within its margin
 when the hold and the largest latency add up to under 3 s, as with a
-window of 4 the proxy's writes stall through the hold and the drain
+window of 8 the proxy's writes stall through the hold and the drain
 timeout is 3 s.
 - Metamorphic, the fault free outcome being the other side, checked at
   the end of the case.
@@ -681,7 +677,7 @@ proxy.
    `Sim::bounce`.
 9. `RebootInBlip { app, hold_ms, at_ms }`, a blip of an app's link with a
    device kill `at_ms` into it, drawn only in cases with `tcp_capacity`
-   of 4. It reaches S4, which needs packets waiting in that app's outbox
+   of 8. It reaches S4, which needs packets waiting in that app's outbox
    when the new boot's metadata arrives, and which random steps reach in
    about one case in three hundred.
 10. `CrashProxy { style, down_ms }`, with the same two styles as the
@@ -729,7 +725,7 @@ Each case draws its swarm parameters.
   law.
 - `enable_random_order` or not.
 - A largest latency of 100 ms or 500 ms, which the heal restores.
-- `tcp_capacity` of 64 or 4. The small window lets a short hold fill an
+- `tcp_capacity` of 64 or 8. The small window lets a short hold fill an
   app's socket, so the outbox holds packets, and ends a tainted
   connection sooner.
 - Each step kind enabled or not, even odds, so that no kind crowds out
@@ -829,8 +825,8 @@ the last column.
 | Table reload after a failed load | 5 s | `RELOAD_DELAY` in `proxy/engine/mod.rs` | |
 | Drain and close | 3 s and 1 s | `DRAIN_TIMEOUT` and `CLOSE_TIMEOUT` in `tio/transport/mod.rs` | `SOCKET_LOSS`, `CLOSE_TIMEOUT` |
 | Idle link | 5 s | `IDLE` in `proxy/mod.rs` | `IDLE_CLOSE` |
-| Fake heartbeat and sample | 300 ms and 1 s | `serve` in `proxy/tests/turmoil/fake_device.rs` | `SAMPLE_GAP` |
-| Fake device drops a peer that leaves what it wrote unread | 20 s | `UNACKNOWLEDGED` in `proxy/tests/turmoil/fake_device.rs` | |
+| Device heartbeat and sample | 200 ms and 1 s | `heartbeat::PERIOD` in twinleaf-proto, `config` in `tio/tests/sim.rs` | `SAMPLE_GAP` |
+| Device drops a peer that leaves what it wrote unread | 20 s | `UNACKNOWLEDGED` in `tio/tests/sim.rs` | |
 | App open timeout and retry | 10 s and 1 s | `app` in `hosts.rs` | `OPEN_TIMEOUT` |
 | Largest latency after the heal | 100 ms or 500 ms | the case's own | |
 

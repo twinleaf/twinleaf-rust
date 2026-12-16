@@ -7,6 +7,10 @@
 
 extern crate std;
 
+pub mod board;
+pub mod simulated;
+pub mod tree;
+
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::vec;
@@ -14,7 +18,13 @@ use std::vec::Vec;
 
 use heapless::deque::Deque;
 use twinleaf_proto::log::LogLevel;
-use twinleaf_proto::packet::{Lane, Packet, PacketType, PacketView};
+use twinleaf_proto::data::{
+    self, MetadataType, METADATA_HEADER_SIZE, METADATA_REPLY_FRAME_HEADER,
+};
+use twinleaf_proto::heartbeat::Heartbeat;
+use twinleaf_proto::packet::{Header, Lane, Packet, PacketType, PacketView, Payload};
+use twinleaf_proto::rpc::{Method, REPLY_HEADER_SIZE};
+use twinleaf_proto::settings::Setting;
 use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
@@ -390,6 +400,10 @@ pub struct Sim<B: Board<N>, const N: usize> {
     /// The time reference of a parent whose pulses and SYNC packets the device follows, naming
     /// the clock's second zero by its `start_time`, or `None` for a device that free-runs.
     pub reference: Option<Timeref>,
+    /// Whether it numbers nothing, as a device of protocol 0 does. Its heartbeats carry the session
+    /// alone, `rpc.hash` is the one setting it announces, and its device head has no protocol byte.
+    pub unnumbered: bool,
+    described: Vec<RpcRequestId>,
     fresh: Box<dyn Fn() -> B>,
     ports: Ports,
     shutdown: Option<Shutdown>,
@@ -442,6 +456,8 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             slot: None,
             upgraded: None,
             reference: None,
+            unnumbered: false,
+            described: Vec::new(),
             started: None,
             synced: now_ns,
         };
@@ -452,6 +468,18 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// `port`'s host sends `packet`, which waits on its link until the port reads it.
     pub fn send(&mut self, port: usize, packet: &[u8]) {
         self.ports.ports[port].inbound.push_back(packet.to_vec());
+        if !self.unnumbered {
+            return;
+        }
+        let Ok((view, _)) = PacketView::parse_prefix(packet) else {
+            return;
+        };
+        let Ok(Payload::RpcRequest(request)) = view.payload() else {
+            return;
+        };
+        if own(&view) && request.method == Method::ByName(b"dev.metadata") {
+            self.described.push(request.id);
+        }
     }
 
     /// Runs the board's task until it waits on its links, or hands back a call no entry answers
@@ -552,14 +580,22 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 
     /// The oldest packet on `port`'s link, which its host collects.
     pub fn collect(&mut self, port: usize) -> Option<Vec<u8>> {
-        let port = &mut self.ports.ports[port];
-        let (lost, packet) = port.outbound.pop_front()?;
-        port.collected = lost;
-        port.freed += packet.len();
-        if port.link.frees(port.freed, port.held()) {
-            port.freed = 0;
+        loop {
+            let at = &mut self.ports.ports[port];
+            let (lost, packet) = at.outbound.pop_front()?;
+            at.collected = lost;
+            at.freed += packet.len();
+            if at.link.frees(at.freed, at.held()) {
+                at.freed = 0;
+            }
+            let sent = match self.unnumbered {
+                true => unnumbered(packet, &mut self.described),
+                false => Some(packet),
+            };
+            if sent.is_some() {
+                return sent;
+            }
         }
-        Some(packet)
     }
 
     /// The oldest packet a host sent toward a child, with the port it came in on, as the hub's
@@ -650,6 +686,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             .collect::<Vec<_>>();
         self.ports = Ports::new(hosts, data_capacity(&self.streams));
         self.shutdown = None;
+        self.described.clear();
         self.boot(session, now_ns);
     }
 
@@ -949,6 +986,66 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 }
 
 /// The synchronizer of `device`'s board, free-running on its own clock until it follows a parent.
+/// Whether `view` is the device's own, not a child's that passes through it.
+fn own(view: &PacketView<'_>) -> bool {
+    view.route().is_ok_and(|route| route.is_empty())
+}
+
+/// `packet` as a device that numbers nothing sends it, or `None` for an announcement it never
+/// makes.
+fn unnumbered(mut packet: Vec<u8>, described: &mut Vec<RpcRequestId>) -> Option<Vec<u8>> {
+    let protocol = data::Device::HEAD_SIZE - 1;
+    let headless = |packet: &mut Vec<u8>, record: usize| {
+        packet.remove(record + protocol);
+        packet[record] -= 1;
+    };
+    let shortened = |mut packet: Vec<u8>, cut: u16| {
+        let mut header = Header::parse(packet.first_chunk().expect("a header")).expect("a sent header");
+        header.payload_size -= cut;
+        header.write(packet.first_chunk_mut().expect("a header"));
+        Some(packet)
+    };
+    let view = PacketView::parse_exact(&packet).expect("a sent packet");
+    if !own(&view) {
+        return Some(packet);
+    }
+    let mut buf = [0u8; Packet::MAX_SIZE];
+    let written = match view.payload().expect("a sent packet") {
+        Payload::Heartbeat(Heartbeat::Session { session, .. }) => Heartbeat::Session {
+            session,
+            settings: None,
+        }
+        .write(&mut buf),
+        Payload::Setting(setting) if setting.name == b"rpc.hash" => Setting {
+            seq: None,
+            ends: false,
+            ..setting
+        }
+        .write(&mut buf),
+        Payload::Setting(_) => return None,
+        Payload::Metadata(record, _) if record.kind() == MetadataType::Device => {
+            headless(&mut packet, Header::SIZE + METADATA_HEADER_SIZE);
+            return shortened(packet, 1);
+        }
+        Payload::RpcReply(reply) if described.contains(&reply.req_id) => {
+            let id = reply.req_id;
+            described.retain(|described| *described != id);
+            let (mut at, mut cut) = (Header::SIZE + REPLY_HEADER_SIZE, 0);
+            while let Some(&[kind, len]) = packet.get(at..at + METADATA_REPLY_FRAME_HEADER) {
+                let device = MetadataType::from(kind) == MetadataType::Device;
+                if device {
+                    headless(&mut packet, at + METADATA_REPLY_FRAME_HEADER);
+                    (packet[at + 1], cut) = (len - 1, cut + 1);
+                }
+                at += METADATA_REPLY_FRAME_HEADER + usize::from(len) - usize::from(device);
+            }
+            return shortened(packet, cut);
+        }
+        _ => return Some(packet),
+    };
+    Some(buf[..written.expect("an announcement fits a packet")].to_vec())
+}
+
 fn synchronizer<B: crate::declare::Board>(device: &Device<B>) -> Synchronizer {
     let identity = &device.identity.serial;
     let local = Reference {

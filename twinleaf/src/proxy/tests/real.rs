@@ -5,7 +5,7 @@ use crate::proxy::*;
 use crate::rt::Supervisor;
 use crate::session::{decode, encode, Introduction};
 use crate::tio::packet::{LinkStatus, Packet, Payload, ProxyRx};
-use crate::tio::tests::device::FakeDevice;
+use crate::tio::tests::sim::{Served, NAME};
 use crate::tio::tests::WAIT;
 use crate::tio::transport;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
@@ -233,7 +233,7 @@ fn a_second_proxy_on_a_port_in_use_binds_nothing_and_says_what_holds_it() {
         )
     );
 
-    let device = FakeDevice::start();
+    let device = Served::start();
     let port = device.url.rsplit(':').next().unwrap().parse().unwrap();
     let refused = Proxy::host(HostOptions { port, ..options() }).unwrap_err();
 
@@ -281,7 +281,7 @@ fn a_proxy_listens_on_both_loopback_addresses() {
 /// `auto`, one holder at a time and bound to what it holds, until it leaves.
 #[test]
 fn a_held_default_serves_auto_until_its_holder_leaves() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let prefix: DeviceRoute = "/3".parse().unwrap();
     let layout = Layout {
         mounts: vec![Mount {
@@ -305,7 +305,7 @@ fn a_held_default_serves_auto_until_its_holder_leaves() {
     let client = TestClient::connect(&proxy.endpoint());
     client.hello(4243, "tio monitor");
     assert_eq!(client.open("auto"), Ok("default".to_string()));
-    assert_eq!(client.dev_name_at(prefix, 7), "FAKE");
+    assert_eq!(client.dev_name_at(prefix, 7), NAME);
     let rival = TestClient::connect(&proxy.endpoint());
     rival.hello(4244, "rival");
     let refused = rival.control("proxy.default", &encode(&layout), 2);
@@ -348,7 +348,7 @@ fn a_hosted_proxy_refuses_to_lend_its_default() {
 
 /// Returns a proxy whose default is `device`, and a proxy whose default
 /// mounts that proxy at `/2`.
-fn proxy_behind_proxy(device: &FakeDevice) -> (Proxy, Proxy) {
+fn proxy_behind_proxy(device: &Served) -> (Proxy, Proxy) {
     let upstream = Proxy::host(HostOptions {
         default: Some(Layout::single(&device.url)),
         ..options()
@@ -374,13 +374,13 @@ fn proxy_behind_proxy(device: &FakeDevice) -> (Proxy, Proxy) {
 /// A client of the first reaches the device behind the second.
 #[test]
 fn a_proxy_that_mounts_another_is_its_control_client() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let (upstream, downstream) = proxy_behind_proxy(&device);
     let client = TestClient::connect(&downstream.endpoint());
     client.hello(4242, "two proxies away");
     client.open("default").unwrap();
 
-    assert_eq!(client.dev_name_at("/2".parse().unwrap(), 7), "FAKE");
+    assert_eq!(client.dev_name_at("/2".parse().unwrap(), 7), NAME);
     let links: Vec<_> = upstream
         .clients()
         .into_iter()
@@ -395,12 +395,12 @@ fn a_proxy_that_mounts_another_is_its_control_client() {
 /// up.
 #[test]
 fn a_device_lost_behind_a_mounted_proxy_is_a_status_at_its_mount() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let (upstream, downstream) = proxy_behind_proxy(&device);
     let client = TestClient::connect(&downstream.endpoint());
     client.hello(4242, "two proxies away");
     client.open("default").unwrap();
-    assert_eq!(client.dev_name_at("/2".parse().unwrap(), 7), "FAKE");
+    assert_eq!(client.dev_name_at("/2".parse().unwrap(), 7), NAME);
     let linked = upstream.clients().len();
 
     device.drop_connections();
@@ -418,7 +418,7 @@ fn a_device_lost_behind_a_mounted_proxy_is_a_status_at_its_mount() {
 /// refused.
 #[test]
 fn a_client_mounts_the_layout_it_names() {
-    let (first, second) = (FakeDevice::start(), FakeDevice::start());
+    let (first, second) = (Served::start(), Served::start());
     let proxy = Proxy::host(options()).unwrap();
     let at = |prefix: &str| prefix.parse::<DeviceRoute>().unwrap();
     let layout = Layout {
@@ -439,8 +439,8 @@ fn a_client_mounts_the_layout_it_names() {
         reply.map(|reply| decode::<String>(&reply).unwrap()),
         Ok(layout.to_string())
     );
-    assert_eq!(client.dev_name_at(at("/1"), 7), "FAKE");
-    assert_eq!(client.dev_name_at(at("/2"), 8), "FAKE");
+    assert_eq!(client.dev_name_at(at("/1"), 7), NAME);
+    assert_eq!(client.dev_name_at(at("/2"), 8), NAME);
     let targets: Vec<_> = proxy
         .clients()
         .into_iter()
@@ -467,7 +467,7 @@ fn a_client_mounts_the_layout_it_names() {
 /// `auto`, so it leaves the one that answered the only choice.
 #[test]
 fn auto_counts_only_the_links_that_answered() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     // It takes connections but never says anything.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let silent_url = format!("tcp://{}", silent.local_addr().unwrap());
@@ -488,7 +488,7 @@ fn auto_counts_only_the_links_that_answered() {
     let auto = TestClient::connect(&proxy.endpoint());
     auto.hello(4244, "auto");
     assert_eq!(auto.open("auto"), Ok(device.url.clone()));
-    assert_eq!(auto.dev_name(7), "FAKE");
+    assert_eq!(auto.dev_name(7), NAME);
 }
 
 /// `auto` shares the link it chose as it is. A replug that moved the
@@ -496,7 +496,7 @@ fn auto_counts_only_the_links_that_answered() {
 /// none, so the URL must not be looked up again.
 #[test]
 fn auto_shares_the_link_it_chose_though_its_url_no_longer_finds_it() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let proxy = Proxy::host(options()).unwrap();
     let opener = TestClient::connect(&proxy.endpoint());
     opener.hello(4242, "opener");
@@ -507,7 +507,7 @@ fn auto_shares_the_link_it_chose_though_its_url_no_longer_finds_it() {
     let auto = TestClient::connect(&proxy.endpoint());
     auto.hello(4243, "auto");
     assert_eq!(auto.open("auto"), Ok(device.url.clone()));
-    assert_eq!(auto.dev_name(7), "FAKE");
+    assert_eq!(auto.dev_name(7), NAME);
     assert_eq!(device.accepted(), 1);
     assert_eq!(proxy.links.users(), 2);
 }
@@ -553,7 +553,7 @@ fn a_client_that_hangs_up_mid_wait_is_let_go() {
 fn a_packet_that_does_not_decode_is_skipped_and_the_client_stays() {
     use std::io::Write;
 
-    let device = FakeDevice::start();
+    let device = Served::start();
     let proxy = Proxy::host(options()).unwrap();
     let port: u16 = proxy
         .endpoint()
@@ -577,13 +577,13 @@ fn a_packet_that_does_not_decode_is_skipped_and_the_client_stays() {
     undecodable(&mut early_raw);
     early.hello(4242, "early");
     early.open(&device.url).unwrap();
-    assert_eq!(early.dev_name(7), "FAKE");
+    assert_eq!(early.dev_name(7), NAME);
 
     let (mut late_raw, late) = connect();
     late.hello(4243, "late");
     late.open(&device.url).unwrap();
     undecodable(&mut late_raw);
-    assert_eq!(late.dev_name(7), "FAKE");
+    assert_eq!(late.dev_name(7), NAME);
 
     assert_eq!(proxy.clients().len(), 2);
 }
@@ -593,7 +593,7 @@ fn a_packet_that_does_not_decode_is_skipped_and_the_client_stays() {
 /// same link.
 #[test]
 fn a_legacy_client_reaches_the_device_auto_opens() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let proxy = Proxy::host(options()).unwrap();
     let opener = TestClient::connect(&proxy.endpoint());
     opener.hello(4242, "opener");
@@ -601,7 +601,7 @@ fn a_legacy_client_reaches_the_device_auto_opens() {
 
     let legacy = TestClient::connect(&proxy.endpoint());
 
-    assert_eq!(legacy.dev_name(7), "FAKE");
+    assert_eq!(legacy.dev_name(7), NAME);
     assert_eq!(device.accepted(), 1);
 }
 
@@ -630,7 +630,7 @@ fn a_proxy_refuses_to_mount_itself() {
 /// ways, but for its route.
 #[test]
 fn a_user_packet_passes_through_untouched() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let prefix: DeviceRoute = "/3".parse().unwrap();
     let layout = Layout {
         mounts: vec![Mount {
@@ -650,7 +650,7 @@ fn a_user_packet_passes_through_untouched() {
     let auto = TestClient::connect(&proxy.endpoint());
     auto.hello(4243, "auto");
     auto.open("auto").unwrap();
-    assert_eq!(auto.dev_name_at(prefix, 7), "FAKE");
+    assert_eq!(auto.dev_name_at(prefix, 7), NAME);
     let (user, _) = Packet::from_slice_prefix(&[64, 0, 3, 0, 4, 0xAA, 0xBB]).unwrap();
 
     device.send(user.clone());
@@ -701,7 +701,7 @@ fn shuts_down_in_time(proxy: Arc<Proxy>) -> bool {
 /// clients, the table without it, and the proxy able to stop.
 #[test]
 fn a_panic_in_a_client_task_wedges_nothing() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let proxy = Arc::new(Proxy::host(options()).unwrap());
     let first = TestClient::connect(&proxy.endpoint());
     first.hello(4242, "first");
@@ -715,7 +715,7 @@ fn a_panic_in_a_client_task_wedges_nothing() {
     let second = TestClient::connect(&proxy.endpoint());
     second.hello(4244, "second");
     assert_eq!(second.open(&device.url), Ok(device.url.clone()));
-    assert_eq!(second.dev_name(7), "FAKE");
+    assert_eq!(second.dev_name(7), NAME);
     let deadline = Instant::now() + WAIT;
     while proxy.clients().len() > 2 {
         assert!(
@@ -742,7 +742,7 @@ fn a_panic_in_a_client_task_wedges_nothing() {
 
 /// Hosts a proxy, and connects a client that opened `device` and one
 /// that opened nothing. Returns the proxy and both clients.
-fn hosted_with_clients(device: &FakeDevice) -> (Arc<Proxy>, TestClient, TestClient) {
+fn hosted_with_clients(device: &Served) -> (Arc<Proxy>, TestClient, TestClient) {
     let proxy = Arc::new(Proxy::host(options()).unwrap());
     let user = TestClient::connect(&proxy.endpoint());
     user.hello(4242, "user");
@@ -754,7 +754,7 @@ fn hosted_with_clients(device: &FakeDevice) -> (Arc<Proxy>, TestClient, TestClie
 
 /// Asserts that `proxy` has stopped accepting clients and let go of
 /// `device`.
-fn assert_let_go(proxy: &Proxy, device: &FakeDevice) {
+fn assert_let_go(proxy: &Proxy, device: &Served) {
     let endpoint = proxy.endpoint();
     let connected = TcpStream::connect(endpoint.trim_start_matches("tcp://"));
     assert!(connected.is_err(), "the proxy still accepts clients");
@@ -769,7 +769,7 @@ fn assert_let_go(proxy: &Proxy, device: &FakeDevice) {
 /// stop, waiters return, and the device is let go.
 #[test]
 fn a_panic_in_a_core_task_stops_the_proxy_cleanly() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let (proxy, user, watcher) = hosted_with_clients(&device);
 
     proxy.links.panic();
@@ -920,7 +920,7 @@ fn proxy_stop_is_accepted_only_when_the_host_is_stoppable() {
 
 #[test]
 fn clients_lists_who_said_hello_and_what_they_opened() {
-    let device = FakeDevice::start();
+    let device = Served::start();
     let proxy = Proxy::host(options()).unwrap();
     let other = TestClient::connect(&proxy.endpoint());
     other.hello(4242, "other");

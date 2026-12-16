@@ -12,6 +12,7 @@ use super::{
     SOCKET_LOSS, WINDOW,
 };
 use crate::session::RecvError;
+use crate::tio::tests::sim::NAME;
 use crate::tio::packet::LinkStatus;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,7 +41,7 @@ macro_rules! broke {
 /// 1. S6 (b) and (c). May the proxy send a request again to a device that
 ///    reconnected, or does a request reach the device at most once?
 /// 2. S1. The docs promise order and loss only. The user chose "never
-///    twice", which also needs the fake device of section 1.
+///    twice", which also needs the device of section 1.
 /// 3. S9. Does the module doc of `proxy` on the `Stopped` status mean a
 ///    crashed proxy sends no `Stopped`, or only that one may be lost?
 /// 4. L6 (c). Letting a client that hangs up mid open go at once is stated
@@ -552,7 +553,7 @@ impl<'a> Judge<'a> {
                 _ => None,
             })
         });
-        if named != Some(Ok("FAKE".to_string())) {
+        if named != Some(Ok(NAME.to_string())) {
             broke!(out, "L3", due => "app {app}'s dev.name gave {named:?}");
         }
         let routes = match self.model.case.swarm.child {

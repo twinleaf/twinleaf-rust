@@ -45,12 +45,11 @@ macro_rules! terminal_eprintln {
     };
 }
 
-mod board;
+#[cfg(test)]
 mod device;
-mod tree;
 
-use device::SimDevice;
-use tree::{Node, Queue};
+use twinleaf_device::sim::simulated::{self, SimDevice};
+use twinleaf_device::sim::tree::{self, Node, Queue};
 
 pub fn run_simulate(cli: SimulateCli) -> eyre::Result<()> {
     let mut simulator = Simulator::new(&cli)?;
@@ -132,47 +131,6 @@ fn terminal_error_line(args: std::fmt::Arguments<'_>) {
     let _ = stderr.flush();
 }
 
-struct GaussianRng {
-    state: u64,
-    cached: Option<f64>,
-}
-
-impl GaussianRng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed,
-            cached: None,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn next_unit(&mut self) -> f64 {
-        let raw = self.next_u64() >> 11;
-        ((raw as f64) + 1.0) / ((1u64 << 53) as f64 + 1.0)
-    }
-
-    fn next_gaussian(&mut self) -> f64 {
-        if let Some(value) = self.cached.take() {
-            return value;
-        }
-
-        let u1 = self.next_unit();
-        let u2 = self.next_unit();
-        let radius = (-2.0 * u1.ln()).sqrt();
-        let phase = std::f64::consts::TAU * u2;
-        self.cached = Some(radius * phase.sin());
-        radius * phase.cos()
-    }
-}
-
 fn unix_duration() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -205,10 +163,12 @@ impl Simulator {
         let booted = Instant::now();
         let mut routes = cli.layout.clone();
         routes.sort();
+        let seed = unix_duration().as_nanos() as u64 ^ u64::from(cli.port).rotate_left(32);
+        let config = cli.config(seed);
         let devices = routes
             .iter()
             .enumerate()
-            .map(|(index, route)| SimDevice::new(cli, *route, index, 0))
+            .map(|(index, route)| SimDevice::new(&config, *route, index, 0))
             .collect();
         let mut tree =
             Node::build(devices).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
@@ -287,7 +247,16 @@ impl Simulator {
         self.expire_client();
         let mut sent = Queue::default();
         self.tree.tick(self.now_ns(), &mut sent);
-        self.send(sent)
+        self.send(sent)?;
+        self.tell();
+        Ok(())
+    }
+
+    /// Prints what the devices noted since they were last asked.
+    fn tell(&mut self) {
+        self.tree.each(0, &mut Queue::default(), &mut |device, _| {
+            device.notes.drain(..).for_each(|note| terminal_println!("{note}"));
+        });
     }
 
     /// Prints what the devices stream. Every device of a layout streams the
@@ -305,12 +274,12 @@ impl Simulator {
         terminal_println!(
             "  stream 2: status={} signal_level={}",
             board.status(),
-            device::SIGNAL_LEVEL
+            simulated::SIGNAL_LEVEL
         );
         terminal_println!(
             "  stream 3: aux triangle/sawtooth at {} Hz sampled at {} Hz",
-            device::AUX_WAVE_FREQUENCY,
-            device::AUX_SAMPLE_RATE
+            simulated::AUX_WAVE_FREQUENCY,
+            board.aux_rate()
         );
         if cli.no_drop {
             terminal_println!("  random sample drops disabled (--no-drop)");
@@ -322,23 +291,23 @@ impl Simulator {
         terminal_println!(
             "  capture buffer: test.capture(-1) trigger, test.capture(-2) status, \
              test.capture(-3) metadata, {}-{} f32 samples, ~{:.1}s delay",
-            device::CAPTURE_SAMPLES_MIN,
-            device::CAPTURE_SAMPLES_MAX,
-            device::CAPTURE_DELAY_NS as f64 / 1e9
+            simulated::CAPTURE_SAMPLES_MIN,
+            simulated::CAPTURE_SAMPLES_MAX,
+            simulated::CAPTURE_DELAY_NS as f64 / 1e9
         );
         terminal_println!(
             "  capture fid.capture: one FID shot, {} i16 samples at {} MS/s, frequency={} Hz T2={} s amplitude={} V noise={} V, ready {} ms after its trigger",
-            device::FID_SAMPLES,
-            device::FID_SAMPLE_RATE / 1e6,
+            simulated::FID_SAMPLES,
+            simulated::FID_SAMPLE_RATE / 1e6,
             board.fid_frequency(),
             board.decay().t2,
             board.decay().amplitude,
             board.decay().noise,
-            device::FID_DELAY_NS as f64 / 1e6
+            simulated::FID_DELAY_NS as f64 / 1e6
         );
         terminal_println!(
             "  capture phase.capture: the unwrapped phase of such a shot, {} f32 samples in rad",
-            device::FID_SAMPLES
+            simulated::FID_SAMPLES
         );
         match cli.upload {
             crate::UploadKind::Image => {
@@ -354,9 +323,9 @@ impl Simulator {
                 };
                 terminal_println!(
                     "  firmware upload: signed development packages, magic {:?} board {:?} revision {}, signature unchecked",
-                    text(device::PACKAGE.magic.as_bytes()),
-                    text(device::PACKAGE.board_id.as_bytes()),
-                    device::PACKAGE.hw_rev.value()
+                    text(simulated::PACKAGE.magic.as_bytes()),
+                    text(simulated::PACKAGE.board_id.as_bytes()),
+                    simulated::PACKAGE.hw_rev.value()
                 )
             }
         }
@@ -380,6 +349,7 @@ impl Simulator {
             Command::Quit => return Ok(false),
         }
         self.send(sent)?;
+        self.tell();
         Ok(true)
     }
 
@@ -830,7 +800,7 @@ mod tests {
             Err(RpcError::Busy.value())
         );
 
-        std::thread::sleep(Duration::from_nanos(device::CAPTURE_DELAY_NS));
+        std::thread::sleep(Duration::from_nanos(simulated::CAPTURE_DELAY_NS));
         assert_eq!(
             capture(&mut simulator, Selector::Status),
             Ok(vec![Status::Done.code()])
@@ -843,7 +813,7 @@ mod tests {
     #[test]
     fn a_dropped_sample_leaves_a_gap() {
         let cli = SimulateCli::parse_from(["tio-simulate", "--no-drop"]);
-        let mut device = SimDevice::new(&cli, DeviceRoute::root(), 0, 0);
+        let mut device = SimDevice::new(&cli.config(1), DeviceRoute::root(), 0, 0);
         let mut sent = Queue::default();
         let started = (0..)
             .find_map(|ms| {
@@ -1003,11 +973,11 @@ mod tests {
     fn package_header(len: u32) -> Vec<u8> {
         let mut header = [0; HEADER_SIZE];
         PackageHeader {
-            magic: device::PACKAGE.magic.as_bytes(),
+            magic: simulated::PACKAGE.magic.as_bytes(),
             format: FORMAT_VERSION,
             header_size: HEADER_SIZE as u16,
-            board_id: device::PACKAGE.board_id.as_bytes(),
-            hw_rev: device::PACKAGE.hw_rev.value(),
+            board_id: simulated::PACKAGE.board_id.as_bytes(),
+            hw_rev: simulated::PACKAGE.hw_rev.value(),
             flags: FLAG_DEVELOPMENT,
             image_len: len,
             signature: &[0; 64],
@@ -1064,7 +1034,7 @@ mod tests {
         let sessions: BTreeSet<_> = devices.iter().map(|device| device.session()).collect();
         assert_eq!(serials.len(), 3);
         assert_eq!(sessions.len(), 3);
-        assert_eq!(devices[0].serial(), device::DEVICE_SERIAL);
+        assert_eq!(devices[0].serial(), simulated::DEVICE_SERIAL);
     }
 
     #[test]

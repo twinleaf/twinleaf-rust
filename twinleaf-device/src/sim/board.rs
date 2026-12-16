@@ -4,13 +4,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use twinleaf::proto::rpc::RpcError;
-use twinleaf_device::declare::Take;
-use twinleaf_device::rpc::Publish;
-use twinleaf_device::timeline::clock::{self, Clocks, Period};
-use twinleaf_device::{diagnostics, plan, report, settings, timeline};
+use twinleaf_proto::rpc::RpcError;
 
-use crate::SimulateCli;
+use super::simulated::Config;
+use crate::declare::Take;
+use crate::rpc::Publish;
+use crate::timeline::clock::{self, Clocks, Period};
+use crate::{diagnostics, plan, report, settings, timeline};
 
 /// Timer clocks in a second.
 const CLOCK: Clocks = Clocks(10_000);
@@ -42,7 +42,7 @@ fn positive(value: f64) -> Result<f64, RpcError> {
 
 plan! {
     /// The waves the streams carry.
-    pub(super) struct Test(samplerate: u32, amplitude: f64, frequency: f64, noise: f64) {
+    pub(super) struct Test(samplerate: u32, aux_rate: u32, amplitude: f64, frequency: f64, noise: f64) {
         /// Volts at the crest.
         request amplitude as "test.amplitude": f64 = *amplitude, checked(nonnegative);
         /// Its frequency, in Hz.
@@ -80,13 +80,13 @@ plan! {
 
 /// One shot's decay as the board's entries set it.
 #[derive(Clone, Copy)]
-pub(super) struct Decay {
+pub struct Decay {
     /// Volts at the start of the shot.
-    pub(super) amplitude: f64,
+    pub amplitude: f64,
     /// Seconds the envelope takes to fall to 1/e.
-    pub(super) t2: f64,
+    pub t2: f64,
     /// Volts of noise in each sample, one standard deviation.
-    pub(super) noise: f64,
+    pub noise: f64,
 }
 
 impl Decay {
@@ -192,10 +192,10 @@ diagnostics! {
 
 settings! {
     /// Every entry the board adds, in table order.
-    pub(super) struct Board(cli: &SimulateCli) {
-        test: Test = Test::new(cli.samplerate, cli.amplitude, cli.frequency, cli.noise),
+    pub struct Board(config: &Config) {
+        test: Test = Test::new(config.samplerate, config.aux_rate, config.amplitude, config.frequency, config.noise),
         go: Go = Go::new(),
-        fid: Fid = Fid::new(cli.fid_frequency, cli.fid_t2, cli.fid_amplitude, cli.fid_noise),
+        fid: Fid = Fid::new(config.fid_frequency, config.fid_t2, config.fid_amplitude, config.fid_noise),
         load: Load = Load::new(),
         ramp: Ramp = Ramp::new(Mutex::new(None), Mutex::new(None)),
         swept: Swept = Swept::new(AtomicU32::new(0)),
@@ -207,32 +207,42 @@ settings! {
 
 impl Board {
     /// Samples a second the sine and status streams take.
-    pub(super) fn samplerate(&self) -> u32 {
+    pub fn samplerate(&self) -> u32 {
         self.test.samplerate
     }
 
-    pub(super) fn amplitude(&self) -> f64 {
+    /// Samples a second the aux stream takes.
+    pub fn aux_rate(&self) -> u32 {
+        self.test.aux_rate
+    }
+
+    /// The sine's amplitude, in V.
+    pub fn amplitude(&self) -> f64 {
         self.test.amplitude()
     }
 
-    pub(super) fn frequency(&self) -> f64 {
+    /// The sine's frequency, in Hz.
+    pub fn frequency(&self) -> f64 {
         self.test.frequency()
     }
 
-    pub(super) fn noise(&self) -> f64 {
+    /// White noise on the sine, in V/sqrt(Hz).
+    pub fn noise(&self) -> f64 {
         self.test.noise()
     }
 
-    pub(super) fn status(&self) -> u8 {
+    /// The status the status stream carries.
+    pub fn status(&self) -> u8 {
         self.test.status()
     }
 
     /// The precession frequency the shots wander about, in Hz.
-    pub(super) fn fid_frequency(&self) -> f64 {
+    pub fn fid_frequency(&self) -> f64 {
         self.fid.frequency()
     }
 
-    pub(super) fn decay(&self) -> Decay {
+    /// One shot's decay as the entries set it.
+    pub fn decay(&self) -> Decay {
         Decay {
             amplitude: self.fid.amplitude(),
             t2: self.fid.t2(),

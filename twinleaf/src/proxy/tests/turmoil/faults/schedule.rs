@@ -514,7 +514,7 @@ fn step(swarm: &Swarm) -> BoxedStrategy<Step> {
         });
         kinds.push(reboot.boxed());
     }
-    if on.reboot_in_blip && swarm.tcp_capacity == 4 {
+    if on.reboot_in_blip && swarm.tcp_capacity == 8 {
         let blip = (app.clone(), 1_000u64..=LONGEST_BLIP)
             .prop_flat_map(|(app, hold_ms)| (Just(app), Just(hold_ms), 0..=hold_ms / 2));
         let reboot = blip.prop_map(|(app, hold_ms, at_ms)| Step::RebootInBlip {
@@ -564,7 +564,7 @@ fn gap() -> BoxedStrategy<u64> {
 fn swarm() -> impl Strategy<Value = Swarm> {
     let apps = prop_oneof![1 => Just(1u8), 2 => 2u8..=3];
     let latency = prop_oneof![Just(100u64), Just(500u64)];
-    let capacity = prop_oneof![Just(64usize), Just(4usize)];
+    let capacity = prop_oneof![Just(64usize), Just(8usize)];
     let kinds = proptest::array::uniform10(any::<bool>());
     let drawn = (
         apps,

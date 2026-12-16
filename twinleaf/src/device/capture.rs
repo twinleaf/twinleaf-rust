@@ -552,50 +552,48 @@ mod tests {
     use super::*;
     use crate::device::tests::fixtures::{open_through, proxy};
     use crate::proto::DeviceRoute;
-    use crate::tio::tests::device::FakeDevice;
+    use crate::tio::tests::sim::Served;
 
-    /// The capture of a fake device, `fake.capture`, opened through a proxy
-    /// of the test's own, with both.
-    fn fake_capture() -> (FakeDevice, crate::proxy::Proxy, Capture) {
-        let device = FakeDevice::start();
+    /// The board's `test.capture`, opened through a proxy of the test's own, with both.
+    fn test_capture() -> (Served, crate::proxy::Proxy, Capture) {
+        let device = Served::start();
         let proxy = proxy();
         let connection = open_through(&proxy, &device.url).unwrap();
-        let capture = Capture::new(&connection.device(DeviceRoute::root()), "fake.capture");
+        let capture = Capture::new(&connection.device(DeviceRoute::root()), "test.capture");
         (device, proxy, capture)
     }
 
-    /// Each step reads what its selector serves, waited on or awaited, and
-    /// the blocks in order are the capture, cut to its size.
+    /// Each step reads what its selector serves, waited on or awaited, in one call, and the
+    /// blocks in order are the capture, cut to its size.
     #[test]
     fn each_step_reads_what_its_selector_serves() {
-        let (device, _proxy, capture) = fake_capture();
-        assert_eq!(capture.rpc_name(), "fake.capture");
+        let (device, _proxy, capture) = test_capture();
+        assert_eq!(capture.rpc_name(), "test.capture");
+        let whole = read_capture(&capture.device, "test.capture", crate::tio::tests::WAIT);
+        let calls = device.calls("test.capture");
 
-        capture.trigger().wait().unwrap();
         assert_eq!(capture.status().wait().unwrap(), CaptureStatus::Done);
         let metadata = capture.metadata().wait().unwrap();
-        assert_eq!((metadata.name.as_str(), metadata.length), ("Fake", 5));
-        assert_eq!(metadata.block_count().unwrap(), 2);
-        let blocks = [capture.block(0), capture.block(1)].map(|block| block.wait().unwrap());
-        assert_eq!(blocks, [vec![1, 2, 3, 4], vec![5, 0, 0, 0]]);
+        let blocks: Vec<Vec<u8>> = (0..metadata.block_count().unwrap())
+            .map(|block| capture.block(block).wait().unwrap())
+            .collect();
         let readout = CaptureReadout::new(metadata.clone(), blocks.concat());
-        assert_eq!(readout.data, [1, 2, 3, 4, 5]);
-        assert_eq!(readout.values_f64().unwrap(), [0.5, 1.0, 1.5, 2.0, 2.5]);
+        assert_eq!(whole.unwrap(), readout);
+        let padded = CaptureReadout::new(metadata.clone(), [blocks.concat(), vec![0; 3]].concat());
+        assert_eq!(padded, readout);
+        let first = f32::from_le_bytes(readout.data[..4].try_into().unwrap());
+        assert_eq!(readout.values_f64().unwrap()[0], f64::from(first));
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         let awaited = runtime.block_on(async {
-            capture.trigger().await.unwrap();
             assert_eq!(capture.status().await.unwrap(), CaptureStatus::Done);
-            assert_eq!(capture.block(1).await.unwrap(), [5, 0, 0, 0]);
+            assert_eq!(capture.block(0).await.unwrap(), blocks[0]);
             capture.metadata().await.unwrap()
         });
         assert_eq!(awaited, metadata);
-        assert_eq!(device.calls("fake.capture"), 9);
-
-        let whole = read_capture(&capture.device, "fake.capture", crate::tio::tests::WAIT);
-        assert_eq!(whole.unwrap(), readout);
+        assert_eq!(device.calls("test.capture") - calls, 2 + blocks.len() + 3);
     }
 
     /// A block the device refuses as busy says so, and a step the device
@@ -603,16 +601,17 @@ mod tests {
     /// with nothing sent, waited on or awaited.
     #[test]
     fn a_refused_step_says_whether_the_device_is_busy() {
-        let (device, _proxy, capture) = fake_capture();
+        let (device, _proxy, capture) = test_capture();
 
-        let busy = capture.block(7).wait().unwrap_err();
-        assert!(busy.is_busy(), "{busy}");
-        let past = capture.block(2).wait().unwrap_err();
+        let none = capture.block(0).wait().unwrap_err();
         assert!(
-            matches!(past, CaptureError::Rpc(_)) && !past.is_busy(),
-            "{past}"
+            matches!(none, CaptureError::Rpc(_)) && !none.is_busy(),
+            "{none}"
         );
-        assert_eq!(device.calls("fake.capture"), 2);
+        capture.trigger().wait().unwrap();
+        let busy = capture.block(0).wait().unwrap_err();
+        assert!(busy.is_busy(), "{busy}");
+        assert_eq!(device.calls("test.capture"), 3);
 
         for index in [32768, u16::MAX] {
             let blocks = usize::from(index) + 1;
@@ -628,7 +627,7 @@ mod tests {
             runtime.block_on(capture.block(32768).into_future()),
             Err(CaptureError::TooManyBlocks { blocks: 32769 })
         ));
-        assert_eq!(device.calls("fake.capture"), 2);
+        assert_eq!(device.calls("test.capture"), 3);
     }
 
     /// The blocks of a capture are its size over its block size, rounded

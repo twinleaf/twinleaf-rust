@@ -36,13 +36,16 @@ fn a_device_that_restarts_comes_back_in_a_new_session() {
         let app = world.clone();
         sim.client("app", async move {
             let mut opened = App::open(&app).await?;
+            let first = opened.watched.last.map(|(session, _)| session);
             app.reach(1);
-            let rebooted =
-                |p: &Presence| matches!(p, Presence::Alive { session: Some(s) } if s.value() == 8);
+            let rebooted = |p: &Presence| {
+                matches!(p, Presence::Alive { session: Some(s) } if Some(s.value()) != first)
+            };
             wait_for(&opened.presence, Duration::from_secs(30), rebooted).await;
             opened.watch(Duration::from_secs(5)).await;
             answers(&opened.device).await;
-            assert_eq!(opened.watched.last.map(|(session, _)| session), Some(8));
+            let last = opened.watched.last.map(|(session, _)| session);
+            assert!(last.is_some() && last != first, "{first:?} then {last:?}");
             Ok(())
         });
         step_until(&mut sim, &world, 1);
@@ -153,12 +156,12 @@ fn a_device_on_a_slow_link_stays_alive_and_answers() {
                 let asked = Instant::now();
                 let answered =
                     timeout(Duration::from_secs(5), app.device.submit("dev.name", &[])).await;
-                let named = matches!(&answered, Ok(Ok(name)) if name == b"FAKE");
+                let named = matches!(&answered, Ok(Ok(name)) if name == NAME.as_bytes());
                 assert!(named, "{answered:?} after {:?}", asked.elapsed());
                 app.watch(Duration::from_millis(500)).await;
             }
             assert_eq!(app.watched.boundaries, Vec::<String>::new());
-            let accepted = opening.accepted.load(Ordering::SeqCst);
+            let accepted = opening.device.accepted();
             assert_eq!(accepted, 1, "the proxy connected to the device again");
             Ok(())
         });
@@ -178,8 +181,8 @@ fn a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle() {
     const IDLE: Duration = Duration::from_secs(60);
     each_seed(|seed| {
         let world = Arc::new(World::default());
-        world.withholds_metadata.store(true, Ordering::SeqCst);
-        world.has_child.store(true, Ordering::SeqCst);
+        world.device.withholds_metadata.store(true, Ordering::SeqCst);
+        world.device.has_child.store(true, Ordering::SeqCst);
         let mut sim = simulation(&world, seed);
         let app = world.clone();
         sim.client("app", async move {
@@ -189,7 +192,7 @@ fn a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle() {
             let _metadata = child.metadata_updates();
             wait_for(&presence, Duration::from_secs(10), alive).await;
             sleep(Duration::from_secs(5)).await;
-            app.silence_child(true);
+            app.device.silence_child(true);
             wait_for(&presence, Duration::from_secs(10), lost).await;
             app.reach(1);
             sleep(IDLE).await;
@@ -215,7 +218,7 @@ fn a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle() {
 fn a_hub_child_heard_again_after_going_quiet_loads_its_table_again() {
     each_seed(|seed| {
         let world = Arc::new(World::default());
-        world.has_child.store(true, Ordering::SeqCst);
+        world.device.has_child.store(true, Ordering::SeqCst);
         let mut sim = simulation(&world, seed);
         let app = world.clone();
         sim.client("app", async move {
@@ -227,9 +230,9 @@ fn a_hub_child_heard_again_after_going_quiet_loads_its_table_again() {
             sleep(Duration::from_secs(5)).await;
             let before = app.table_calls(child());
             assert!(before > 0, "the child's table was never loaded");
-            app.silence_child(true);
+            app.device.silence_child(true);
             wait_for(&presence, Duration::from_secs(10), lost).await;
-            app.silence_child(false);
+            app.device.silence_child(false);
             wait_for(&presence, Duration::from_secs(10), alive).await;
             sleep(Duration::from_secs(5)).await;
             let after = app.table_calls(child());
@@ -266,11 +269,8 @@ fn an_app_behind_on_announcements_hears_how_many_it_missed() {
             };
             let last = first + u32::from(BURST);
             let stall = async {
-                let burst = |(_, name): &(DeviceRoute, Vec<u8>)| name == b"test.burst";
-                while !crate::chan::lock(&opening.calls).iter().any(burst) {
-                    sleep(Duration::from_millis(1)).await;
-                }
                 ::turmoil::hold("app", "proxy");
+                opening.device.burst(u32::from(BURST));
                 sleep(Duration::from_millis(1500)).await;
                 ::turmoil::release("app", "proxy");
             };
@@ -279,6 +279,7 @@ fn an_app_behind_on_announcements_hears_how_many_it_missed() {
                 while next <= last {
                     match changes.recv_async().await {
                         Ok(change) if change.seq == Some(next) => next += 1,
+                        Ok(change) if change.seq.is_some_and(|seq| seq <= first) => {}
                         Ok(change) => panic!("{:?} heard where {next} was due", change.seq),
                         Err(RecvError::Lagged(skipped)) => {
                             next += skipped as u32;
@@ -289,12 +290,7 @@ fn an_app_behind_on_announcements_hears_how_many_it_missed() {
                 }
                 Ok(missed)
             };
-            let (burst, (), missed) = tokio::join!(
-                device.submit("test.burst", &BURST.to_le_bytes()),
-                stall,
-                heard
-            );
-            burst?;
+            let ((), missed) = tokio::join!(stall, heard);
             assert!(missed? > 0, "the app never fell behind");
             let caught_up = async {
                 while settings.recv_async().await?.version() != Some(last) {}
@@ -312,10 +308,10 @@ fn an_app_behind_on_announcements_hears_how_many_it_missed() {
 /// Once the proxy follows a device's settings and a write of a setting
 /// returns, a receiver of the settings opened before it holds the commit the
 /// device announced ahead of the reply, without waiting for it. Each write
-/// moves the setting and a report in one commit.
+/// moves the setting and a view in one commit.
 #[test]
 fn a_write_returns_once_the_settings_hold_its_commit() {
-    const WRITES: u8 = 200;
+    const WRITES: u16 = 200;
     each_seed(|seed| {
         let world = Arc::new(World::default());
         let mut sim = simulation(&world, seed);
@@ -332,20 +328,17 @@ fn a_write_returns_once_the_settings_hold_its_commit() {
                 }
             };
             let mut stale = Vec::new();
-            for amplitude in 2..WRITES + 2 {
-                let written = device.submit("test.amplitude", &[amplitude]).await?;
-                assert_eq!(written, [amplitude]);
+            for write in 0..WRITES {
+                let current = f32::from(write % 100 + 1).to_le_bytes();
+                let power = (f32::from_le_bytes(current).powi(2) * 20.0 / 1000.0).to_le_bytes();
+                let written = device.submit("load.current", &current).await?;
+                assert_eq!(written, current);
                 while let Some(read) = settings.try_recv()? {
                     held = read;
                 }
-                let shown = (held.get("test.amplitude"), held.get("test.level"));
-                if shown
-                    != (
-                        Some(&[amplitude][..]),
-                        Some(&[amplitude.wrapping_mul(2)][..]),
-                    )
-                {
-                    stale.push(amplitude);
+                let shown = (held.get("load.current"), held.get("load.power"));
+                if shown != (Some(&current[..]), Some(&power[..])) {
+                    stale.push(write);
                 }
             }
             assert!(

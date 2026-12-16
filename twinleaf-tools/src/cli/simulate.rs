@@ -2,6 +2,7 @@
 
 use clap::{Parser, ValueEnum};
 use twinleaf::DeviceRoute;
+use twinleaf_device::sim::simulated::{self, Config, AUX_SAMPLE_RATE};
 
 use super::{nonneg_f64, parse_device_route, positive_f64, ListenOn};
 
@@ -89,6 +90,33 @@ pub struct SimulateCli {
         value_parser = build
     )]
     pub(crate) build: String,
+}
+
+impl SimulateCli {
+    /// What each device of the layout comes up with, its randomness following `seed`.
+    pub(crate) fn config(&self, seed: u64) -> Config {
+        Config {
+            samplerate: self.samplerate,
+            aux_rate: AUX_SAMPLE_RATE,
+            frequency: self.frequency,
+            amplitude: self.amplitude,
+            noise: self.noise,
+            fid_frequency: self.fid_frequency,
+            fid_t2: self.fid_t2,
+            fid_amplitude: self.fid_amplitude,
+            fid_noise: self.fid_noise,
+            segment_seconds: self.segment_seconds,
+            no_drop: self.no_drop,
+            upload: match self.upload {
+                UploadKind::Image => simulated::UploadKind::Image,
+                UploadKind::Signed => simulated::UploadKind::Signed,
+            },
+            name: self.name.clone(),
+            build: self.build.clone(),
+            seed,
+            unnumbered: false,
+        }
+    }
 }
 
 /// The longest name `dev.name` holds.

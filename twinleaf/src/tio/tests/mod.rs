@@ -1,8 +1,8 @@
-//! Test fixtures for `tio` and every layer above it, a fake device on a
-//! loopback port, ports and URLs nothing answers, and the limits a test
+//! Test fixtures for `tio` and every layer above it, the device `tio simulate`
+//! runs on a loopback port, ports and URLs nothing answers, and the limits a test
 //! waits within.
 
-pub(crate) mod device;
+pub(crate) mod sim;
 
 use std::fmt::Debug;
 use std::io;

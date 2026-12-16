@@ -2,10 +2,10 @@
 //! reads from the log of one case.
 
 use super::hosts::{Event, Logged, Seen, Shown, Stats};
+use crate::tio::tests::sim::Did;
 use super::laws::status_is;
 use super::schedule::{Action, Case, Host, Pair, Way};
 use super::{LONGEST_BLIP, QUIET, SOCKET_LOSS};
-use crate::proxy::tests::turmoil::{CHILD_REBOOT_STEP, TABLE_HASH};
 use crate::session::RecvError;
 use crate::tio::packet::LinkStatus;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,6 +64,8 @@ pub(super) fn measure(spans: &[Span], from: u64, to: u64) -> u64 {
 pub(super) struct BootSeen {
     pub(super) index: u32,
     pub(super) session: u32,
+    /// The hash of its table.
+    pub(super) hash: u32,
     pub(super) start: u64,
     /// When the device was killed, or never.
     pub(super) end: u64,
@@ -215,6 +217,8 @@ pub(super) struct Model<'a> {
     /// When the hub child was silent.
     pub(super) silences: Vec<Span>,
     pub(super) boots: Vec<BootSeen>,
+    /// Each boot of the hub child, its start, its session and the hash of its table.
+    child_boots: Vec<(u64, u32, u32)>,
     /// The connections the device accepted, in the order of their numbers.
     pub(super) device_conns: Vec<DeviceConn>,
     /// When a connection of the device was tainted.
@@ -242,6 +246,7 @@ impl<'a> Model<'a> {
             away: BTreeMap::new(),
             silences: Vec::new(),
             boots: Vec::new(),
+            child_boots: Vec::new(),
             device_conns: Vec::new(),
             taints: Vec::new(),
             asked: Vec::new(),
@@ -257,16 +262,20 @@ impl<'a> Model<'a> {
             let at = *at;
             match event {
                 Event::Did(action) => model.did(at, seq, *action, &mut open),
-                Event::Boot { index, session } => {
+                Event::Device(index, Did::Booted { child: false, session, hash }) => {
                     model.boots.push(BootSeen {
                         index: *index,
                         session: *session,
+                        hash: *hash,
                         start: at,
                         end: u64::MAX,
                     });
                     booted.push(seq);
                 }
-                Event::Accepted => {
+                Event::Device(_, Did::Booted { child: true, session, hash }) => {
+                    model.child_boots.push((at, *session, *hash));
+                }
+                Event::Device(_, Did::Accepted) => {
                     model.device_conns.push(DeviceConn {
                         accepted: at,
                         logged: None,
@@ -274,25 +283,21 @@ impl<'a> Model<'a> {
                     });
                     accepted.push(seq);
                 }
-                Event::Ended { connection } => {
+                Event::Device(_, Did::Ended { connection }) => {
                     logged_ends.insert(*connection, at);
                 }
-                Event::Asked {
-                    index,
-                    connection,
-                    child,
-                    name,
-                    args,
-                    hash,
-                } => model.asked.push(Asked {
-                    at,
-                    boot: *index,
-                    connection: *connection,
-                    child: *child,
-                    name,
-                    args,
-                    hash: *hash,
-                }),
+                Event::Device(index, Did::Asked { connection, child, name, args }) => {
+                    let hash = (name == "rpc.hash").then(|| model.hash_at(*child, at)).flatten();
+                    model.asked.push(Asked {
+                        at,
+                        boot: *index,
+                        connection: *connection,
+                        child: *child,
+                        name,
+                        args,
+                        hash,
+                    })
+                }
                 Event::App(app, seen) => model.events[usize::from(*app)].push((at, seen)),
                 Event::Proxy(stats) => model.stats.push((at, stats)),
                 Event::Streams(streams) => model.streams.push((at, *streams)),
@@ -654,41 +659,34 @@ impl<'a> Model<'a> {
             .copied()
     }
 
-    /// How many times the hub child has rebooted by `at`, once at the end of
-    /// each of its silences, as the fake device counts.
-    fn child_reboots(&self, at: u64) -> u32 {
-        let ended = |span: &&Span| span.to <= at;
-        self.silences.iter().filter(ended).count() as u32
-    }
-
-    /// The hash the device answers at the hub child, or at the root, at
-    /// `at`. The child's grows with each of its reboots.
-    pub(super) fn hash_at(&self, child: bool, at: u64) -> Option<u32> {
-        let boot = self.boot_at(at)?;
-        let reboots = if child { self.child_reboots(at) } else { 0 };
-        Some(TABLE_HASH + boot.index + CHILD_REBOOT_STEP * reboots)
-    }
-
-    /// The session the device has at the hub child, or at the root, at
+    /// The session and the hash of the table the device has at the hub child, or at the root, at
     /// `at`.
-    pub(super) fn session_at(&self, child: bool, at: u64) -> Option<u32> {
-        let boot = self.boot_at(at)?;
-        let reboots = if child { self.child_reboots(at) } else { 0 };
-        Some(boot.session + CHILD_REBOOT_STEP * reboots)
+    fn booted_at(&self, child: bool, at: u64) -> Option<(u32, u32)> {
+        match child {
+            false => self.boot_at(at).map(|boot| (boot.session, boot.hash)),
+            true => (self.child_boots.iter().rev())
+                .find(|(start, ..)| *start <= at)
+                .map(|&(_, session, hash)| (session, hash)),
+        }
     }
 
-    /// The sessions the device has at the hub child, or at the root, in the
-    /// order they start, each with its start. One starts at each boot, and
-    /// at the child at the end of each silence.
+    /// The hash of the table the device has at the hub child, or at the root, at `at`.
+    pub(super) fn hash_at(&self, child: bool, at: u64) -> Option<u32> {
+        Some(self.booted_at(child, at)?.1)
+    }
+
+    /// The session the device has at the hub child, or at the root, at `at`.
+    pub(super) fn session_at(&self, child: bool, at: u64) -> Option<u32> {
+        Some(self.booted_at(child, at)?.0)
+    }
+
+    /// The sessions the device has at the hub child, or at the root, in the order they start,
+    /// each with its start.
     pub(super) fn sessions(&self, child: bool) -> Vec<(u64, u32)> {
-        let mut starts: Vec<u64> = self.boots.iter().map(|boot| boot.start).collect();
-        if child {
-            starts.extend(self.silences.iter().map(|span| span.to));
+        match child {
+            false => self.boots.iter().map(|boot| (boot.start, boot.session)).collect(),
+            true => self.child_boots.iter().map(|&(start, session, _)| (start, session)).collect(),
         }
-        starts.sort();
-        starts.dedup();
-        let session = |at: u64| Some((at, self.session_at(child, at)?));
-        starts.into_iter().filter_map(session).collect()
     }
 
     /// The `test.echo` the device was first asked with `nonce`.

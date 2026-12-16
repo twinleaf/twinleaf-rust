@@ -1066,7 +1066,7 @@ mod tests {
     use crate::session::tests::packets::{announcement, broadcast, samples};
     use crate::session::tests::wait_for;
     use crate::session::TestProxy;
-    use crate::tio::tests::device::FakeDevice;
+    use crate::tio::tests::sim::{self, Served, NAME};
     use crate::tio::tests::ClosedPort;
     use crate::tio::tests::WAIT;
     use std::thread;
@@ -1260,7 +1260,7 @@ mod tests {
     /// waits twice [`WAIT`], so a slow test thread never runs it out.
     #[test]
     fn a_slow_reply_within_the_calls_timeout_arrives() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         device.delay_replies(Duration::from_millis(2500));
         let proxy = fixtures::proxy();
 
@@ -1269,7 +1269,7 @@ mod tests {
         let root = connection
             .device(DeviceRoute::root())
             .with_timeout(WAIT * 2);
-        assert_eq!(root.get::<String>("dev.name").unwrap(), "FAKE");
+        assert_eq!(root.get::<String>("dev.name").unwrap(), NAME);
     }
 
     /// Closing one clone ends every subscription and view of the connection,
@@ -1278,13 +1278,13 @@ mod tests {
     /// or not.
     #[test]
     fn a_close_ends_every_handle_on_the_connection() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
         let connection = open_through(&proxy, &device.url).unwrap();
         let view = connection.device(DeviceRoute::root());
         let unheard = connection.device("/9".parse().unwrap());
         let presence = view.presence_updates();
-        assert_eq!(root_name(&connection), "FAKE");
+        assert_eq!(root_name(&connection), NAME);
 
         connection.clone().close();
         drop(connection);
@@ -1386,7 +1386,7 @@ mod tests {
     /// through the mount that shows it.
     #[test]
     fn the_routes_through_a_mount_come_from_the_proxy() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy();
         let prefix: DeviceRoute = "/3".parse().unwrap();
         let mounted = Layout {
@@ -1413,21 +1413,39 @@ mod tests {
     /// and one snapshot, which reach the device through the other proxy.
     #[test]
     fn clients_of_a_proxy_behind_a_proxy_share_its_state() {
-        let device = FakeDevice::start();
+        let device = Served::start();
         let upstream = fixtures::proxy_serving(&device.url);
         let downstream = fixtures::proxy();
+        let asked = || ["dev.metadata", "rpc.listinfo", "test.amplitude"].map(|name| device.calls(name));
+        let mut first = None;
         for _ in 0..2 {
             let connection = open_through(&downstream, &upstream.endpoint()).unwrap();
             let view = connection.device(DeviceRoute::root());
             let metadata = view.metadata().expect("the proxy collects the metadata");
-            assert_eq!(metadata.device().name(), "FAKE");
+            assert_eq!(metadata.device().name(), NAME);
             let settings = view.settings().expect("the proxy reads the settings");
-            assert_eq!(settings.get("test.amplitude"), Some(&[1u8][..]));
+            assert_eq!(settings.get("test.amplitude"), Some(&1f64.to_le_bytes()[..]));
+            assert_eq!(*first.get_or_insert_with(asked), asked());
         }
+        assert_eq!(asked()[2], 1);
+    }
 
-        let asked =
-            ["dev.metadata", "rpc.listinfo", "test.amplitude"].map(|name| device.calls(name));
-        assert_eq!(asked, [1, 1 + 2, 1]);
+    /// A device that numbers nothing lists no `settings.version`, so a client
+    /// gets its table and metadata, and its settings end empty and stay so.
+    #[test]
+    fn a_device_that_numbers_nothing_ends_with_no_settings() {
+        let unnumbered = sim::Device::default();
+        unnumbered.unnumbered.store(true, std::sync::atomic::Ordering::SeqCst);
+        let device = Served::of(unnumbered);
+        let proxy = fixtures::proxy_serving(&device.url);
+        let view = open_through(&proxy, "auto").unwrap().device(DeviceRoute::root());
+        let settings = view.settings_updates();
+        let table = view.rpc_registry().expect("the proxy loads the table");
+        assert!(table.find("settings.version").is_none());
+        let metadata = view.metadata().expect("the proxy collects the metadata");
+        assert!(!metadata.device().declares_protocol());
+        wait_for(&settings, |settings| settings.iter().next().is_none());
+        assert!(settings.recv_timeout(Duration::from_secs(1)).is_err());
     }
 
     /// Point the variables a proxy is found or started by at `dir`, where
@@ -1458,7 +1476,7 @@ mod tests {
     #[test]
     fn twinleaf_proxy_names_the_proxy_a_connection_goes_through() {
         let _environment = crate::chan::lock(&fixtures::ENVIRONMENT);
-        let device = FakeDevice::start();
+        let device = Served::start();
         let proxy = fixtures::proxy_serving(&device.url);
         let dir = tempfile::tempdir().unwrap();
         no_tio_in(dir.path());
@@ -1467,7 +1485,7 @@ mod tests {
         let named = Connection::open("auto");
 
         clear_variables();
-        assert_eq!(root_name(&named.unwrap()), "FAKE");
+        assert_eq!(root_name(&named.unwrap()), NAME);
         assert!(opened(&proxy, "default"));
         assert_none_started(dir.path());
     }
@@ -1530,12 +1548,12 @@ mod tests {
         if std::env::var_os(COUNTING).is_none() {
             return;
         }
-        let device = FakeDevice::start();
+        let device = Served::start();
         for proxy_first in [false, true] {
             let proxy = fixtures::proxy();
             let connection = open_through(&proxy, &device.url).unwrap();
             let samples = connection.samples();
-            assert_eq!(root_name(&connection), "FAKE");
+            assert_eq!(root_name(&connection), NAME);
             match proxy_first {
                 true => drop((proxy, connection)),
                 false => drop((connection, proxy)),
