@@ -169,16 +169,15 @@
 //! Every case is valid by construction. Hosts and ports are taken modulo
 //! their counts and no op has a precondition, so a shrunk case stays valid.
 //! Each case draws how its links lose, duplicate, delay, reorder and hold
-//! back packets past the timeout, whether heartbeats fall freely among the
-//! other packets, and its firmware, legacy or wrapping or neither. Each op
-//! carries its own seed, which every random choice draws from until the
-//! next op. Shrinking away one op keeps the seeds of the others, though the
-//! ops after it move earlier, as each op's time counts from the one before.
-//! On links that reorder, the device stays off longer than any packet
-//! takes, so no packet of one session arrives after the next began.
-//! Wrapping firmware boots each session at most eight announcements short
-//! of the wrap, after it loads its stored settings, so caches apply
-//! announcements across it.
+//! back packets past the timeout, and its firmware, legacy or wrapping or
+//! neither. Each op carries its own seed, which every random choice draws
+//! from until the next op. Shrinking away one op keeps the seeds of the
+//! others, though the ops after it move earlier, as each op's time counts
+//! from the one before. On links that reorder, the device stays off longer
+//! than any packet takes, so no packet of one session arrives after the
+//! next began. Wrapping firmware boots each session at most eight
+//! announcements short of the wrap, after it loads its stored settings, so
+//! caches apply announcements across it.
 //!
 //! The classes counted are those of [`Class`]. With
 //! `TWINLEAF_SETTINGS_CLASSES` set, [`exercise`] prints each class's total
@@ -227,7 +226,7 @@
 //! a device that is never read.
 
 use crate::proto::heartbeat::Heartbeat;
-use crate::proto::packet::{Lane, Packet as WirePacket, PacketType, PacketView};
+use crate::proto::packet::{Packet as WirePacket, PacketType, PacketView};
 use crate::proto::rpc::{self as wire, Method, Request, RpcError};
 use crate::proto::settings::Setting as Announcement;
 use crate::proto::{DeviceRoute, RpcRequestId, SessionId};
@@ -514,8 +513,6 @@ struct Faults {
     jitter_ms: u64,
     /// Packets held back past the timeout, per mille.
     late: u32,
-    /// Whether logs interleave freely with the rest of what a port sends.
-    free_events: bool,
 }
 
 impl Faults {
@@ -1140,30 +1137,6 @@ impl<'c> World<'c> {
         }
     }
 
-    /// Puts what the device sent `port` on its link as the firmware would, in
-    /// the order sent unless logs fall freely between the rest.
-    fn distribute(
-        &mut self,
-        port: usize,
-        sent: Vec<(Lane, Vec<u8>)>,
-        version: Option<RpcRequestId>,
-    ) {
-        let stamp = self.stamp();
-        let (mut events, mut ordered): (VecDeque<_>, VecDeque<_>) =
-            match self.case.faults.free_events {
-                true => sent.into_iter().partition(|(lane, _)| *lane == Lane::Event),
-                false => (VecDeque::new(), sent.into_iter().collect()),
-            };
-        while let Some((_, packet)) = match (events.is_empty(), ordered.is_empty()) {
-            (false, false) if self.rng.chance(500) => events.pop_front(),
-            (false, true) => events.pop_front(),
-            (true, _) | (false, false) => ordered.pop_front(),
-        } {
-            let wired = self.wire(&packet, version);
-            self.send(port, Direction::Up(stamp), wired);
-        }
-    }
-
     /// The packet the firmware sends for what the device wrote, its sequence
     /// numbers offset toward a wrap, or left off where the firmware lacks them.
     fn wire(&self, packet: &[u8], version: Option<RpcRequestId>) -> Vec<u8> {
@@ -1341,7 +1314,7 @@ impl<'c> World<'c> {
             if tapped.is_empty() && sent.iter().all(|(_, sent)| sent.is_empty()) {
                 break;
             }
-            for (_, packet) in tapped {
+            for packet in tapped {
                 match PacketView::parse_prefix(&packet).map(|(view, _)| view.header.ptype) {
                     Ok(PacketType::SETTING) => self.record(&packet),
                     Ok(PacketType::HEARTBEAT) => self.refreshed = true,
@@ -1349,8 +1322,12 @@ impl<'c> World<'c> {
                     Ok(_) | Err(_) => {}
                 }
             }
-            sent.into_iter()
-                .for_each(|(port, sent)| self.distribute(port, sent, version));
+            for (port, packets) in sent {
+                let stamp = self.stamp();
+                for packet in packets {
+                    self.send(port, Direction::Up(stamp), self.wire(&packet, version));
+                }
+            }
         }
         let due = self.host.deadline_ns().filter(|&at| at != self.tick_at);
         if let Some(at) = due {
@@ -1404,13 +1381,13 @@ impl<'c> World<'c> {
     }
 
     /// What `port` hands its link until it waits, each flush done at once.
-    fn transmit(&mut self, port: usize) -> Vec<(Lane, Vec<u8>)> {
+    fn transmit(&mut self, port: usize) -> Vec<Vec<u8>> {
         let mut buf = [0u8; WirePacket::MAX_SIZE];
         let mut sent = Vec::new();
         loop {
             let input = match self.host.poll_port(port, &mut buf) {
-                Outgoing::Transmit { lane, len } => {
-                    sent.push((lane, buf[..len].to_vec()));
+                Outgoing::Transmit { len, .. } => {
+                    sent.push(buf[..len].to_vec());
                     Input::Room(port)
                 }
                 Outgoing::Flush => Input::Flushed(port),
@@ -2473,17 +2450,15 @@ fn faults() -> impl Strategy<Value = Faults> {
         0u64..10,
         0u64..20,
         prop_oneof![2 => Just(0u32), 1 => Just(5), 1 => Just(30)],
-        any::<bool>(),
     )
         .prop_map(
-            |(drop, duplicate, reorder, delay_ms, jitter_ms, late, free_events)| Faults {
+            |(drop, duplicate, reorder, delay_ms, jitter_ms, late)| Faults {
                 drop,
                 duplicate,
                 reorder,
                 delay_ms,
                 jitter_ms,
                 late,
-                free_events,
             },
         )
 }
