@@ -16,22 +16,20 @@ use std::collections::VecDeque;
 use std::vec;
 use std::vec::Vec;
 
-use heapless::deque::Deque;
 use twinleaf_proto::data::{self, MetadataType, METADATA_HEADER_SIZE, METADATA_REPLY_FRAME_HEADER};
 use twinleaf_proto::heartbeat::Heartbeat;
 use twinleaf_proto::log::LogLevel;
-use twinleaf_proto::packet::{Header, Lane, Packet, PacketType, PacketView, Payload};
+use twinleaf_proto::packet::{Header, Packet, PacketView, Payload};
 use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::rpc::{Method, REPLY_HEADER_SIZE};
 use twinleaf_proto::settings::Setting;
 use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
 
-use crate::control::{self, Control, Effects, Event, Seen};
 use crate::data::{DataStream, Params, Timeref};
-use crate::device::{self, Entries, FlashOp, Identity, Lanes, Pending, SyncRequest};
-use crate::egress::{self, Cursor, Next, Replies, Route};
-use crate::host::{self, Losses, Owned, Rings, Shutdown};
+use crate::device::{Entries, FlashOp, Identity, SyncRequest};
+use crate::egress;
+use crate::host::{Host, Input, Losses, Outgoing, Output, Owned};
 use crate::rpc::RpcSpec;
 use crate::storage::conf;
 use crate::storage::update::{Package, Take, Upload};
@@ -39,7 +37,7 @@ use crate::sync::{
     AcquisitionError, CounterDomain, Effect, PulseConfig, Reference, ReferenceIdentity,
     Synchronizer, TimeStatus,
 };
-use crate::{Device, Sink};
+use crate::Device;
 
 /// Nanoseconds in a second.
 const SECOND: u64 = 1_000_000_000;
@@ -81,9 +79,8 @@ impl Link {
     }
 }
 
-/// One port as the host keeps it, and its link each way.
+/// One port's link each way, what the host has not collected and what it lost by the last it did.
 struct Port {
-    host: host::Port<DEPTH>,
     link: Link,
     inbound: VecDeque<Vec<u8>>,
     outbound: VecDeque<(u64, Vec<u8>)>,
@@ -93,10 +90,9 @@ struct Port {
 }
 
 impl Port {
-    /// A port at the first packet of every ring since boot, its credits given and its links empty.
-    fn new((open, link): (bool, Link)) -> Self {
+    /// A port whose links are empty.
+    fn new(link: Link) -> Self {
         Self {
-            host: host::Port::new(open),
             link,
             inbound: VecDeque::new(),
             outbound: VecDeque::new(),
@@ -105,9 +101,7 @@ impl Port {
             flushing: false,
         }
     }
-}
 
-impl Port {
     /// The bytes its link holds that the host has not collected.
     fn held(&self) -> usize {
         self.outbound.iter().map(|(_, packet)| packet.len()).sum()
@@ -117,98 +111,10 @@ impl Port {
     /// its host has not collected.
     fn blocked(&self) -> bool {
         let held = self.held() + self.freed;
-        self.host.open()
-            && match self.flushing {
-                true => held > 0,
-                false => !self.link.room(held),
-            }
-    }
-}
-
-/// The rings every port reads, each port's own replies, places and links, the inbox every port
-/// hands requests to, and what the hub's switch takes toward a child, at a board's sizes.
-struct Ports {
-    rings: Owned<Box<[u8]>>,
-    ports: Vec<Port>,
-    inbox: Deque<(usize, Packet), { egress::INBOX }>,
-    routed: VecDeque<(usize, Vec<u8>)>,
-}
-
-impl Ports {
-    /// Empty rings, the data ring of `data` bytes, and a port for each of `hosts`, open or not on
-    /// its link.
-    fn new(hosts: impl IntoIterator<Item = (bool, Link)>, data: usize) -> Self {
-        let ring = |capacity| vec![0; capacity].into_boxed_slice();
-        Self {
-            rings: Owned::new(
-                ring(egress::CONTROL_CAPACITY),
-                ring(egress::LOG_CAPACITY),
-                ring(data),
-            ),
-            ports: hosts.into_iter().map(Port::new).collect(),
-            inbox: Deque::new(),
-            routed: VecDeque::new(),
+        match self.flushing {
+            true => held > 0,
+            false => !self.link.room(held),
         }
-    }
-
-    /// Writes `packet` where [`egress::route`] sends it, a reply to `asking`.
-    fn write(&mut self, packet: &[u8], asking: Option<usize>) {
-        let lane = match egress::route(packet) {
-            Some(Route::Reply) => {
-                if let Some(port) = asking {
-                    let reply = Packet::from_slice(packet).expect("a reply fits a packet");
-                    let control = self.rings.head(Lane::Control);
-                    self.ports[port].host.reply(control, reply);
-                }
-                return;
-            }
-            Some(Route::Control) => Lane::Control,
-            Some(Route::Data) => Lane::Data,
-            Some(Route::Event) => Lane::Event,
-            None => panic!("the device writes whole packets"),
-        };
-        (self.rings.push(lane, packet)).expect("the device writes whole packets");
-    }
-
-    /// Takes a credit of `port` for a request it reads, if one is free.
-    fn credit(&mut self, port: usize) -> bool {
-        self.ports[port].host.replies().credit()
-    }
-
-    /// `port` reads what its host sent while the inbox and its credits take it, handing a request
-    /// to the inbox, one toward a child to the switch, and dropping the rest; whether it read any.
-    fn read(&mut self, port: usize) -> bool {
-        let mut read = false;
-        while let Some(packet) = self.ports[port].inbound.front() {
-            let heading = PacketView::parse_prefix(packet).ok().map(|(view, _)| {
-                (
-                    view.routing.is_empty(),
-                    view.header.ptype == PacketType::RPC_REQ,
-                )
-            });
-            let held = match heading {
-                Some((true, true)) => self.inbox.is_full() || !self.credit(port),
-                Some((false, true)) => !self.credit(port),
-                Some((false, false) | (true, false)) | None => false,
-            };
-            if held {
-                return read;
-            }
-            let packet = self.ports[port]
-                .inbound
-                .pop_front()
-                .expect("a packet waits");
-            match heading {
-                Some((true, true)) => {
-                    let request = Packet::from_slice(&packet).expect("a request fits a packet");
-                    assert!(self.inbox.push_back((port, request)).is_ok());
-                }
-                Some((false, true | false)) => self.routed.push_back((port, packet)),
-                Some((true, false)) | None => {}
-            }
-            read = true;
-        }
-        read
     }
 }
 
@@ -228,21 +134,20 @@ pub enum Slot {
 impl Slot {
     fn upload(&mut self, chunk: &[u8], now_ns: u64) -> Result<Vec<u8>, RpcError> {
         match self {
-            Self::Image { uploaded, .. } if chunk.is_empty() => Ok(uploaded.to_le_bytes().to_vec()),
             Self::Image { envelope, uploaded } => {
                 *uploaded = uploaded.saturating_add(chunk.len().saturating_sub(*envelope) as u32);
-                Ok(Vec::new())
+                Ok(uploaded.to_le_bytes().to_vec())
             }
             Self::Signed(_, upload) if chunk.is_empty() => {
                 Ok(upload.cursor(now_ns).to_le_bytes().to_vec())
             }
-            Self::Signed(package, upload) => match upload.chunk(package, chunk, now_ns)? {
-                Take::Header { .. } => Ok(Vec::new()),
-                Take::Image(image) => {
-                    image.written();
-                    Ok(Vec::new())
-                }
-            },
+            Self::Signed(package, upload) => {
+                let offset = match upload.chunk(package, chunk, now_ns)? {
+                    Take::Header { .. } => 0,
+                    Take::Image(image) => image.written(),
+                };
+                Ok(offset.to_le_bytes().to_vec())
+            }
         }
     }
 
@@ -303,20 +208,15 @@ pub struct Call {
     pub args: Vec<u8>,
 }
 
-/// What one turn of a board's task did.
-enum Turn {
-    /// Nothing, every port waiting on its link, its host or the inbox.
-    Waiting,
-    /// It handled a request, or a port sent or read.
-    Moved,
-    /// It handed back a call no entry answers.
-    Call(Call),
-}
+/// The ports a simulated device's host keeps, more than any simulation links.
+pub const PORTS: usize = 4;
 
-/// A device, its streams and its ports, with the storage and acquisition a board would own.
+/// The host a simulated device runs on.
+type Simulated<B> = Host<B, Owned<Box<[u8]>, PORTS, DEPTH>, PORTS>;
+
+/// A device on its host, its streams and its ports' links, with the storage and acquisition a
+/// board would own.
 pub struct Sim<B: Board<N>, const N: usize> {
-    /// The control actor and the device it answers for.
-    pub control: Control<B>,
     /// Its streams, in id order.
     pub streams: Vec<DataStream<N>>,
     /// The configuration `dev.conf.save` or an autosave stored.
@@ -332,14 +232,17 @@ pub struct Sim<B: Board<N>, const N: usize> {
     pub reference: Option<Timeref>,
     /// The firmware it behaves as.
     pub profile: Profile,
-    described: Vec<RpcRequestId>,
+    host: Simulated<B>,
+    table: &'static [RpcSpec],
+    password: String,
     fresh: Box<dyn Fn() -> B>,
-    ports: Ports,
-    shutdown: Option<Shutdown>,
+    described: Vec<RpcRequestId>,
+    ports: Vec<Port>,
+    routed: VecDeque<(usize, Vec<u8>)>,
+    hours: u32,
     flashing: Option<(FlashOp, u64)>,
     acquiring: Option<(Result<(), RpcError>, u64)>,
     sync: Synchronizer,
-    time_status: u8,
     started: Option<u64>,
     synced: u64,
 }
@@ -358,28 +261,19 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     ) -> Self {
         let board = fresh();
         let streams = board.streams();
-        let hosts = links.into_iter().map(|link| (true, link));
-        let mut ports = Ports::new(hosts, data_capacity(&streams));
-        let device = Device::new(
-            identity,
-            session,
-            table,
-            board,
-            password,
-            now_ns,
-            &streams[..],
-            &mut Wires::new(&mut ports, None),
-        );
+        let host = power_on(identity, session, table, board, password, now_ns, &streams);
         let mut sim = Self {
+            sync: synchronizer(host.device()),
+            host,
+            table,
+            password: password.into(),
             fresh: Box::new(fresh),
-            sync: synchronizer(&device),
-            control: Control::new(device),
+            ports: links.into_iter().map(Port::new).collect(),
+            routed: VecDeque::new(),
+            hours: 0,
             flashing: None,
             acquiring: None,
-            time_status: 0,
             streams,
-            ports,
-            shutdown: None,
             stored: None,
             writes: 0,
             slot: None,
@@ -390,13 +284,24 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             started: None,
             synced: now_ns,
         };
-        sim.synchronize(now_ns);
+        (0..sim.ports.len()).for_each(|port| sim.open(port, now_ns));
+        sim.boot(now_ns);
         sim
+    }
+
+    /// The device it simulates.
+    pub fn device(&self) -> &Device<B> {
+        self.host.device()
+    }
+
+    /// Whether the storage or the acquisition holds work it finishes once the clock moves on.
+    pub fn busy(&self) -> bool {
+        self.flashing.is_some() || self.acquiring.is_some()
     }
 
     /// `port`'s host sends `packet`, which waits on its link until the port reads it.
     pub fn send(&mut self, port: usize, packet: &[u8]) {
-        self.ports.ports[port].inbound.push_back(packet.to_vec());
+        self.ports[port].inbound.push_back(packet.to_vec());
         if self.profile == Profile::Current {
             return;
         }
@@ -412,43 +317,83 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     }
 
     /// Runs the board's task until it waits on its links, or hands back a call no entry answers
-    /// for the board to answer before it runs on.
+    /// for the board to answer before it runs on: the host does what is due, then each port in
+    /// turn sends into its link while it has room and reads what the host takes.
     pub fn run(&mut self, now_ns: u64) -> Option<Call> {
         loop {
-            match self.turn(now_ns) {
-                Turn::Waiting => return None,
-                Turn::Moved => {}
-                Turn::Call(call) => return Some(call),
+            if let Some(call) = self.drive(now_ns) {
+                return Some(call);
+            }
+            let served = (0..self.ports.len())
+                .filter(|&port| self.serve(port, now_ns))
+                .count();
+            if served == 0 {
+                return None;
             }
         }
     }
 
-    /// One turn in a board's order: the device handles what the inbox holds, then each port in
-    /// turn sends into its link while it has room and reads what the inbox takes.
-    fn turn(&mut self, now_ns: u64) -> Turn {
-        let mut handled = self.flashed(now_ns) | self.acquired(now_ns);
-        while let Some((port, request)) = self.ports.inbox.pop_front() {
-            handled = true;
-            let (view, _) = PacketView::parse_prefix(request.as_slice()).expect("a read packet");
-            if let Some(call) = self.step(Event::Packet(port, view), now_ns) {
-                return Turn::Call(call);
+    /// Does what the host asks until it waits, the storage and acquisition finishing what they
+    /// took once the clock moves on; a call no entry answers comes back.
+    fn drive(&mut self, now_ns: u64) -> Option<Call> {
+        loop {
+            self.finish(now_ns);
+            let mut out = [0; Packet::MAX_SIZE];
+            match self.host.poll(now_ns, &self.streams[..], &mut out) {
+                Output::Load => {
+                    let image = self.stored.as_deref().ok_or(RpcError::State);
+                    let loaded = Input::Loaded {
+                        image,
+                        hours: Ok(self.hours),
+                    };
+                    self.host.handle(loaded, now_ns, &self.streams[..]);
+                }
+                Output::Confirm => {
+                    (self.host).handle(Input::Flashed(Ok(&[])), now_ns, &self.streams[..]);
+                }
+                Output::Lifetime(hours) => {
+                    self.hours = hours;
+                    (self.host).handle(Input::Flashed(Ok(&[])), now_ns, &self.streams[..]);
+                }
+                Output::Flash(op) => self.flashing = Some((op, now_ns)),
+                Output::Acquire(request) => {
+                    self.acquiring = Some((self.acquire(request, now_ns), now_ns));
+                }
+                Output::Withdraw => {
+                    let withdrawn = Input::Withdrawn { unserved: false };
+                    self.host.handle(withdrawn, now_ns, &self.streams[..]);
+                }
+                Output::Call {
+                    port,
+                    id,
+                    name,
+                    len,
+                } => {
+                    let args = out[..len].to_vec();
+                    return Some(Call {
+                        port,
+                        id,
+                        name,
+                        args,
+                    });
+                }
+                Output::Route { port, len } => self.routed.push_back((port, out[..len].to_vec())),
+                Output::LogLevel(_) => {}
+                Output::Reset => {
+                    let session = self.device().session.value().wrapping_add(1);
+                    self.reboot(SessionId::new(session), now_ns);
+                }
+                Output::Idle => return None,
             }
-        }
-        let served = (0..self.ports.ports.len())
-            .filter(|&port| self.serve(port, now_ns))
-            .count();
-        match handled || served > 0 {
-            true => Turn::Moved,
-            false => Turn::Waiting,
         }
     }
 
-    /// `port` reads what the inbox takes from its host and then sends one packet, by turns, until
+    /// `port` reads what the host takes from its host and then sends one packet, by turns, until
     /// it has nothing to send or waits on its link; whether it did either.
     fn serve(&mut self, port: usize, now_ns: u64) -> bool {
         let mut moved = false;
-        while !self.ports.ports[port].blocked() {
-            let read = self.ports.read(port);
+        while !self.ports[port].blocked() {
+            let read = self.read(port, now_ns);
             let sent = self.transmit(port, now_ns);
             moved |= read | sent;
             if !sent {
@@ -458,52 +403,63 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         moved
     }
 
-    /// Hands `port`'s link the packet it sends next, or reports the port drained once a fence's
+    /// `port` hands the host what its host sent while the host takes it; whether it handed any.
+    fn read(&mut self, port: usize, now_ns: u64) -> bool {
+        let mut read = false;
+        while let Some(packet) = self.ports[port].inbound.front() {
+            let received = Input::Received { port, packet };
+            if !self.host.handle(received, now_ns, &self.streams[..]) {
+                break;
+            }
+            self.ports[port].inbound.pop_front();
+            read = true;
+        }
+        read
+    }
+
+    /// Hands `port`'s link the packet it sends next, or reports the port flushed once a fence's
     /// flush found the link empty; whether there was either.
     fn transmit(&mut self, port: usize, now_ns: u64) -> bool {
-        let at = &mut self.ports.ports[port];
-        if core::mem::take(&mut at.flushing) {
-            at.host.flushed();
-            self.drained(now_ns);
+        if core::mem::take(&mut self.ports[port].flushing) {
+            self.host
+                .handle(Input::Flushed(port), now_ns, &self.streams[..]);
             return true;
         }
         let mut out = [0; Packet::MAX_SIZE];
-        let (len, lagged) = match at.host.poll(&self.ports.rings, &mut out) {
-            Next::Packet { len, .. } => (len, None),
-            Next::Lagged { len, behind } => (len, Some(behind)),
-            Next::Flush => {
-                at.flushing = true;
-                return true;
+        match self.host.poll_port(port, &mut out) {
+            Outgoing::Transmit { len, .. } => {
+                let lost = overwritten(self.host.port(port).losses());
+                self.ports[port]
+                    .outbound
+                    .push_back((lost, out[..len].to_vec()));
+                self.host
+                    .handle(Input::Room(port), now_ns, &self.streams[..]);
+                true
             }
-            Next::Idle => return false,
-        };
-        let lost = overwritten(at.host.losses());
-        at.outbound.push_back((lost, out[..len].to_vec()));
-        at.host.sent(true);
-        if let Some(behind) = lagged {
-            self.log(LogLevel::WARNING, behind, egress::LAGGED);
+            Outgoing::Flush => {
+                self.ports[port].flushing = true;
+                true
+            }
+            Outgoing::Idle => false,
         }
-        true
     }
 
     /// Gives back a credit of `port` whose request a child will not answer.
     pub fn refund(&mut self, port: usize) {
-        self.ports.ports[port].host.replies().refund();
+        (self.host).handle(Input::Refund(port), 0, &self.streams[..]);
     }
 
     /// Answers `call` on the port that asked.
     pub fn answer(&mut self, call: &Call, result: Result<&[u8], RpcError>) {
-        device::answer(
-            Pending::local(call.id),
-            result,
-            &mut self.wires(Some(call.port)),
-        );
+        let (port, id) = (call.port, call.id);
+        let answered = Input::Answered { port, id, result };
+        self.host.handle(answered, 0, &self.streams[..]);
     }
 
     /// The oldest packet on `port`'s link, which its host collects.
     pub fn collect(&mut self, port: usize) -> Option<Vec<u8>> {
         loop {
-            let at = &mut self.ports.ports[port];
+            let at = &mut self.ports[port];
             let (lost, packet) = at.outbound.pop_front()?;
             at.collected = lost;
             at.freed += packet.len();
@@ -523,57 +479,44 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// The oldest packet a host sent toward a child, with the port it came in on, as the hub's
     /// switch takes it.
     pub fn routed(&mut self) -> Option<(usize, Vec<u8>)> {
-        self.ports.routed.pop_front()
+        self.routed.pop_front()
     }
 
     /// The packets the rings overwrote before what `port`'s host collected last, or before it
     /// opened the port.
     pub fn lost(&self, port: usize) -> u64 {
-        self.ports.ports[port].collected
+        self.ports[port].collected
     }
 
-    /// Hands the synchronizer what is due by `now_ns`, sends what is due then, and stores what an
-    /// autosave hands back.
+    /// Hands the synchronizer what is due by `now_ns`; what the host has due then, [`Sim::run`]
+    /// does.
     pub fn tick(&mut self, now_ns: u64) {
-        if (self.shutdown.as_ref()).is_some_and(|shutdown| shutdown.due(now_ns)) {
-            self.reset(now_ns);
-        }
         self.synchronize(now_ns);
-        self.flashed(now_ns);
-        self.acquired(now_ns);
-        self.step(Event::Tick, now_ns);
     }
 
     /// Stream `stream` takes one sample.
     pub fn push(&mut self, stream: usize, sample: &[u8]) {
-        let mut data = Wires::new(&mut self.ports, None);
-        self.streams[stream].push(sample, &mut data);
+        self.streams[stream].push(sample, &mut self.host);
     }
 
     /// Stream `stream` loses `count` samples.
     pub fn skip(&mut self, stream: usize, count: u32) {
-        let mut data = Wires::new(&mut self.ports, None);
-        self.streams[stream].skip(count, &mut data);
+        self.streams[stream].skip(count, &mut self.host);
     }
 
     /// Every stream sends the packet it is filling.
     pub fn flush(&mut self) {
-        let mut data = Wires::new(&mut self.ports, None);
-        self.streams
-            .iter_mut()
-            .for_each(|stream| stream.flush(&mut data));
+        (self.streams.iter_mut()).for_each(|stream| stream.flush(&mut self.host));
     }
 
     /// Stream `stream` acquires with `params` from its next segment.
     pub fn retune(&mut self, stream: usize, params: Params) {
-        let mut data = Wires::new(&mut self.ports, None);
-        self.streams[stream].retune(params, &mut data);
+        self.streams[stream].retune(params, &mut self.host);
     }
 
     /// Stream `stream` begins a new segment.
     pub fn rollover(&mut self, stream: usize) {
-        let mut data = Wires::new(&mut self.ports, None);
-        self.streams[stream].rollover(&mut data);
+        self.streams[stream].rollover(&mut self.host);
     }
 
     /// Asks the synchronizer for `request` at `now_ns`, as `dev.start`, `dev.stop` and
@@ -593,111 +536,73 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         self.started
     }
 
-    /// Power-cycles into `session`: every lane empties, the board's entries go back to their
-    /// defaults and then to what is stored, and the streams are built anew.
+    /// Power-cycles into `session`: every lane empties and a TCP host loses its link, the board
+    /// comes up at its defaults and loads what is stored, and the streams are built anew. What a
+    /// task signalled before it is lost.
     pub fn reboot(&mut self, session: SessionId, now_ns: u64) {
-        let hosts = self
-            .ports
-            .ports
-            .iter()
-            .map(|port| (port.host.open(), port.link))
-            .collect::<Vec<_>>();
-        self.ports = Ports::new(hosts, data_capacity(&self.streams));
-        self.shutdown = None;
-        self.described.clear();
-        self.boot(session, now_ns);
-    }
-
-    /// Fences every port at the logs written so far, to reset once each has sent what came
-    /// before, or at [`egress::FENCE_NS`] regardless; a closed port drains on its turn.
-    fn shut_down(&mut self, now_ns: u64) {
-        let Ports { rings, ports, .. } = &mut self.ports;
-        let hosts = ports.iter_mut().map(|port| &mut port.host);
-        self.shutdown = Some(Shutdown::new(hosts, rings, now_ns));
-    }
-
-    /// Counts a port drained, and resets once every port has.
-    fn drained(&mut self, now_ns: u64) {
-        let ports = self.ports.ports.len();
-        if (self.shutdown.as_mut()).is_some_and(|shutdown| shutdown.drained(ports)) {
-            self.reset(now_ns);
-        }
-    }
-
-    /// Resets into the next session, as a board does once its ports drained.
-    fn reset(&mut self, now_ns: u64) {
-        let session = SessionId::new(self.control.device.session.value().wrapping_add(1));
-        self.reboot(session, now_ns);
-    }
-
-    /// Comes up in `session` on emptied lanes. What a task signalled before it is lost, and each
-    /// task is handed the entries as the boot leaves them.
-    fn boot(&mut self, session: SessionId, now_ns: u64) {
-        struct Lost;
-        impl Sink for Lost {
-            fn send(&mut self, _: &[u8]) {}
-        }
-        (self.flashing, self.acquiring) = (None, None);
-        let device = &mut self.control.device;
-        if let Some(identity) = self.upgraded.take() {
-            device.identity = identity;
-        }
-        device.refresh(now_ns, &mut Lost);
-        *device.settings_mut() = (self.fresh)();
-        self.streams = device.settings().streams();
-        self.control.reboot(
+        let identity = (self.upgraded.take()).unwrap_or_else(|| self.device().identity.clone());
+        let board = (self.fresh)();
+        self.streams = board.streams();
+        self.host = power_on(
+            identity,
             session,
+            self.table,
+            board,
+            &self.password,
             now_ns,
-            &self.streams[..],
-            &mut Wires::new(&mut self.ports, None),
+            &self.streams,
         );
-        let stored = self.stored.clone();
-        let restored = stored.as_deref().ok_or(RpcError::State);
-        self.step(Event::Loaded(restored), now_ns);
+        let links = self.ports.iter().map(|port| port.link).collect::<Vec<_>>();
+        self.ports = links.iter().copied().map(Port::new).collect();
+        self.routed.clear();
+        self.described.clear();
+        (self.flashing, self.acquiring) = (None, None);
         if let Some(slot) = &mut self.slot {
             slot.emptied();
         }
-        self.sync = synchronizer(&self.control.device);
+        self.sync = synchronizer(self.host.device());
         (self.started, self.synced) = (None, now_ns);
-        self.synchronize(now_ns);
-        self.step(Event::Tick, now_ns);
+        (links.into_iter().enumerate())
+            .filter(|&(_, link)| link == Link::Uart)
+            .for_each(|(port, _)| self.open(port, now_ns));
+        self.boot(now_ns);
     }
 
-    /// A host opens `port`, which discarded what came while it was closed, and every port hears
-    /// a heartbeat and every record.
+    /// Loads what is stored and follows the clock, as a boot does.
+    fn boot(&mut self, now_ns: u64) {
+        self.drive(now_ns);
+        self.synchronize(now_ns);
+    }
+
+    /// A host opens `port`, which discards what came while it was closed.
     pub fn connect(&mut self, port: usize, now_ns: u64) {
-        while self.transmit(port, now_ns) {}
-        let opened = &mut self.ports.ports[port];
-        opened.host.connect();
-        opened.collected = overwritten(opened.host.losses());
-        let mut wires = Wires::new(&mut self.ports, Some(port));
-        (self.control.device).connected(&self.streams[..], now_ns, &mut wires);
+        self.transmit(port, now_ns);
+        self.open(port, now_ns);
+    }
+
+    /// A host listens on `port` from what the rings hold now.
+    fn open(&mut self, port: usize, now_ns: u64) {
+        let connected = Input::Connected {
+            port,
+            listening: true,
+        };
+        self.host.handle(connected, now_ns, &self.streams[..]);
+        self.ports[port].collected = overwritten(self.host.port(port).losses());
     }
 
     /// The host lets `port` go, its link losing what either end had not read, and the port drops
-    /// what it queued and the requests waiting or served, reports a flush under way drained, and
-    /// discards what comes.
+    /// what it queued and the requests waiting or served, and discards what comes.
     pub fn disconnect(&mut self, port: usize, now_ns: u64) {
-        let closed = &mut self.ports.ports[port];
-        closed.flushing = false;
-        let flushing = closed.host.disconnect();
-        closed.inbound.clear();
-        closed.outbound.clear();
-        closed.freed = 0;
-        if flushing {
-            self.drained(now_ns);
-        }
-        while self.transmit(port, now_ns) {}
+        (self.host).handle(Input::Disconnected(port), now_ns, &self.streams[..]);
+        self.ports[port] = Port::new(self.ports[port].link);
+        self.transmit(port, now_ns);
     }
 
     /// Sends `packet`, which a child sent up wearing its hop, where [`egress::route`] sends it, a
     /// reply to `asking`, as a hub forwards it.
     pub fn forward(&mut self, packet: &[u8], asking: Option<usize>) {
-        self.ports.write(packet, asking);
-    }
-
-    fn wires(&mut self, asking: Option<usize>) -> Wires<'_> {
-        Wires::new(&mut self.ports, asking)
+        let forwarded = Input::Forward { packet, asking };
+        self.host.handle(forwarded, 0, &self.streams[..]);
     }
 
     /// Hands the synchronizer, each at its instant, every edge of the reference with its SYNC
@@ -712,10 +617,8 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                 return;
             }
             self.synced = at;
-            self.sync
-                .set_autostart_seconds(self.control.device.autostart());
-            self.sync
-                .set_input_delay_ns(self.control.device.sync_delay_ns());
+            self.sync.set_autostart_seconds(self.device().autostart());
+            self.sync.set_input_delay_ns(self.device().sync_delay_ns());
             let counter = (at % SECOND) as u32;
             match pulsed {
                 true => self.sync.capture(counter, at),
@@ -739,71 +642,36 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// Does at `at` what the synchronizer asks of a board, its counter on time for every arm.
     fn act(&mut self, at: u64) {
         while let Some(effect) = self.sync.effect((at % SECOND) as u32, at) {
-            let mut data = Wires::new(&mut self.ports, None);
+            let data = &mut self.host;
             match effect {
                 Effect::Arm(_) | Effect::Disarm => {}
                 Effect::Start(timeref) => {
                     self.streams.iter_mut().for_each(|stream| {
                         stream
-                            .start(timeref.clone(), &mut data)
+                            .start(timeref.clone(), data)
                             .expect("a stopped stream starts")
                     });
                     self.started = Some(at);
                 }
                 Effect::Stop => {
-                    self.streams
-                        .iter_mut()
-                        .for_each(|stream| stream.stop(&mut data));
+                    self.streams.iter_mut().for_each(|stream| stream.stop(data));
                     self.started = None;
                 }
                 Effect::Relabel { from, to } => self
                     .streams
                     .iter_mut()
-                    .for_each(|stream| stream.relabel(from, to.clone(), &mut data)),
-                Effect::Status(status) => self.time_status = status.announced.code(),
+                    .for_each(|stream| stream.relabel(from, to.clone(), data)),
+                Effect::Status(status) => {
+                    let code = status.announced.code();
+                    data.handle(Input::Status(code), at, &self.streams[..]);
+                }
                 Effect::Holdover(held) => self
                     .streams
                     .iter_mut()
                     .for_each(|stream| stream.set_holdover(held)),
-                Effect::Log(level, message, value) => self.log(level, value.unwrap_or(0), message),
+                Effect::Log(level, message, value) => data.log(level, value.unwrap_or(0), message),
             }
         }
-    }
-
-    /// Hands the control actor `event`, then does what it leaves to a board, the synchronizer and
-    /// the flash finishing once the clock moves on; a call no entry answers comes back.
-    fn step(&mut self, event: Event<'_, usize>, now_ns: u64) -> Option<Call> {
-        let seen = Seen {
-            time_status: self.time_status,
-        };
-        let Effects {
-            call,
-            flash,
-            acquire,
-            confirm: _,
-            reboot,
-            loglevel: _,
-            log,
-        } = (self.control).step(event, now_ns, seen, &self.streams[..], &mut self.ports);
-        if let Some((level, message)) = log {
-            self.log(level, 0, message);
-        }
-        let call = call.map(|(asker, name, args)| Call {
-            port: asker.port,
-            id: asker.id,
-            name,
-            args: args.to_vec(),
-        });
-        if let Some(op) = flash {
-            self.flashing = Some((op, now_ns));
-        }
-        if let Some(request) = acquire {
-            self.acquiring = Some((self.acquire(request, now_ns), now_ns));
-        }
-        if reboot {
-            self.shut_down(now_ns);
-        }
-        call
     }
 
     /// Merge what a save hands the flash into what it stores.
@@ -815,72 +683,68 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         Ok(())
     }
 
-    /// Finishes the operation the flash took at an earlier time, the device having served on
-    /// meanwhile; whether one finished.
-    fn flashed(&mut self, now_ns: u64) -> bool {
-        let finished = self.flashing.take_if(|(_, taken)| *taken < now_ns);
-        let done = finished.is_some();
-        if let Some((op, _)) = finished {
-            self.flash(op, now_ns);
+    /// Hands the host what the flash and the acquisition took at an earlier time, the device
+    /// having served on meanwhile.
+    fn finish(&mut self, now_ns: u64) {
+        if let Some((op, _)) = self.flashing.take_if(|(_, taken)| *taken < now_ns) {
+            let flashed = self.flash(op, now_ns);
+            let flashed = flashed.as_deref().map_err(|&error| error);
+            self.host
+                .handle(Input::Flashed(flashed), now_ns, &self.streams[..]);
         }
-        done
+        if let Some((outcome, _)) = self.acquiring.take_if(|(_, taken)| *taken < now_ns) {
+            self.host
+                .handle(Input::Acquired(outcome), now_ns, &self.streams[..]);
+        }
     }
 
-    /// Hands the control actor the outcome of the request the synchronizer took at an earlier
-    /// time, then the deadline if it passed, every request handed over having been taken; whether
-    /// one finished.
-    fn acquired(&mut self, now_ns: u64) -> bool {
-        let finished = self.acquiring.take_if(|(_, taken)| *taken < now_ns);
-        let done = finished.is_some();
-        if let Some((outcome, _)) = finished {
-            self.step(Event::Acquired(outcome), now_ns);
-        }
-        if self.control.deadline().is_some_and(|due| due <= now_ns) {
-            self.step(Event::Expired { unserved: false }, now_ns);
-        }
-        done
-    }
-
-    /// What the flash does, in memory, its outcome handed back to the control actor.
-    fn flash(&mut self, op: FlashOp, now_ns: u64) {
-        let flashed: Result<Vec<u8>, RpcError> = match op {
+    /// What the flash does, in memory: its reply, or the configuration a load reads.
+    fn flash(&mut self, op: FlashOp, now_ns: u64) -> Result<Vec<u8>, RpcError> {
+        let slot = self.slot.as_mut().ok_or(RpcError::State);
+        match op {
             FlashOp::ConfSave(image) => self.store(&image).map(|()| Vec::new()),
             FlashOp::ConfReset => {
                 self.stored = None;
                 Ok(Vec::new())
             }
-            FlashOp::ConfLoad => {
-                let stored = self.stored.clone();
-                let loaded = stored.as_deref().ok_or(RpcError::State);
-                self.step(Event::Loaded(loaded), now_ns);
-                return;
-            }
-            FlashOp::Upload(chunk) => self
-                .slot
-                .as_mut()
-                .map_or(Err(RpcError::State), |slot| slot.upload(&chunk, now_ns)),
-            FlashOp::Upgrade => {
-                let upgraded =
-                    (self.slot.as_mut()).map_or(Err(RpcError::State), |slot| slot.upgrade(now_ns));
-                self.step(Event::Upgraded(upgraded), now_ns);
-                return;
-            }
-            FlashOp::Abort => self.slot.as_mut().map_or(Err(RpcError::State), |slot| {
-                slot.abort().map(|()| Vec::new())
-            }),
-        };
-        let flashed = flashed.as_deref().map_err(|&error| error);
-        self.step(Event::Flashed(flashed), now_ns);
+            FlashOp::ConfLoad => self
+                .stored
+                .as_deref()
+                .map(<[u8]>::to_vec)
+                .ok_or(RpcError::State),
+            FlashOp::Upload(chunk) => slot?.upload(&chunk, now_ns),
+            FlashOp::Upgrade => slot?.upgrade(now_ns).map(|()| Vec::new()),
+            FlashOp::Abort => slot?.abort().map(|()| Vec::new()),
+        }
     }
 
     /// Logs `message` with `data` on every port's event lane, as the device's threshold lets it.
     pub fn log(&mut self, level: LogLevel, data: u32, message: &str) {
-        let mut wires = Wires::new(&mut self.ports, None);
-        self.control.device.log(level, data, message, &mut wires);
+        self.host.log(level, data, message);
     }
 }
 
-/// The synchronizer of `device`'s board, free-running on its own clock until it follows a parent.
+/// A host powered on at `now_ns` in `session` for `board`, on rings of a board's sizes.
+fn power_on<B: Board<N>, const N: usize>(
+    identity: Identity,
+    session: SessionId,
+    table: &'static [RpcSpec],
+    board: B,
+    password: &str,
+    now_ns: u64,
+    streams: &[DataStream<N>],
+) -> Simulated<B> {
+    let ring = |capacity| vec![0; capacity].into_boxed_slice();
+    let buffers = Owned::new(
+        ring(egress::CONTROL_CAPACITY),
+        ring(egress::LOG_CAPACITY),
+        ring(data_capacity(streams)),
+    );
+    Host::new(
+        identity, session, table, board, password, now_ns, streams, buffers,
+    )
+}
+
 /// Whether `view` is the device's own, not a child's that passes through it.
 fn own(view: &PacketView<'_>) -> bool {
     view.route().is_ok_and(|route| route.is_empty())
@@ -942,6 +806,7 @@ fn unnumbered(mut packet: Vec<u8>, described: &mut Vec<RpcRequestId>) -> Option<
     Some(buf[..written.expect("an announcement fits a packet")].to_vec())
 }
 
+/// The synchronizer of `device`'s board, free-running on its own clock until it follows a parent.
 fn synchronizer<B: crate::declare::Board>(device: &Device<B>) -> Synchronizer {
     let identity = &device.identity.serial;
     let local = Reference {
@@ -979,50 +844,4 @@ fn data_capacity<const N: usize>(streams: &[DataStream<N>]) -> usize {
             })
             .sum(),
     )
-}
-
-/// Every port's lanes as the device writes into them, a reply going only to the port that asked.
-struct Wires<'a> {
-    ports: &'a mut Ports,
-    asking: Option<usize>,
-}
-
-impl<'a> Wires<'a> {
-    fn new(ports: &'a mut Ports, asking: Option<usize>) -> Self {
-        Self { ports, asking }
-    }
-}
-
-impl Lanes for Wires<'_> {
-    fn reply(&mut self, packet: &[u8]) {
-        self.ports.write(packet, self.asking);
-    }
-
-    fn announce(&mut self, packet: &[u8]) {
-        self.ports.write(packet, self.asking);
-    }
-
-    fn event(&mut self, packet: &[u8]) {
-        self.ports.write(packet, self.asking);
-    }
-}
-
-impl control::Wires<usize> for Ports {
-    fn send(&mut self, packet: &[u8], asking: Option<usize>) {
-        self.write(packet, asking);
-    }
-}
-
-impl control::Slots<usize> for Ports {
-    fn visit(&mut self, visit: &mut dyn FnMut(usize, Cursor, &mut Replies)) {
-        let control = self.rings.head(Lane::Control);
-        (self.ports.iter_mut().enumerate())
-            .for_each(|(port, opened)| visit(port, control, opened.host.replies()));
-    }
-}
-
-impl Sink for Wires<'_> {
-    fn send(&mut self, packet: &[u8]) {
-        self.ports.write(packet, self.asking);
-    }
 }

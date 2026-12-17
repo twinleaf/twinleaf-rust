@@ -69,8 +69,6 @@ pub struct Effects<'p, P> {
     pub confirm: bool,
     /// The reply is written: flush every port, then reset.
     pub reboot: bool,
-    /// What the platform's own logging is gated on from here on.
-    pub loglevel: LogLevel,
     /// A line for the platform's log.
     pub log: Option<(LogLevel, &'static str)>,
 }
@@ -227,17 +225,10 @@ impl<S: Board> Control<S> {
         }
     }
 
-    /// Power-cycles the device as [`Device::reboot`] does, its workers idle and every request
-    /// they held forgotten.
-    pub fn reboot(
-        &mut self,
-        session: twinleaf_proto::SessionId,
-        now_ns: u64,
-        streams: &(impl Streams + ?Sized),
-        lanes: &mut (impl Lanes + ?Sized),
-    ) {
-        (self.flash, self.acquisition) = (Flashing::Idle, Acquiring::Idle);
-        self.device.reboot(session, now_ns, streams, lanes);
+    /// When [`Event::Tick`] next has something to do: the device's tick, and its autosave only
+    /// while the flash is idle.
+    pub fn due(&self) -> u64 {
+        (self.device).deadline(matches!(self.flash, Flashing::Idle))
     }
 
     /// Act on `event` at `now_ns`, writing every reply and announcement into `wires` and keeping
@@ -257,7 +248,6 @@ impl<S: Board> Control<S> {
             acquire: None,
             confirm: false,
             reboot: false,
-            loglevel: self.device.loglevel(),
             log: None,
         };
         let mut owed = None;
@@ -371,7 +361,6 @@ impl<S: Board> Control<S> {
             self.acquisition = Acquiring::Handed(now_ns + ANSWER_TIMEOUT_NS);
             effects.acquire = Some(request);
         }
-        effects.loglevel = self.device.loglevel();
         effects
     }
 

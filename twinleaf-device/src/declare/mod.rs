@@ -74,7 +74,7 @@ use crate::storage::conf;
 use twinleaf_proto::rpc::RpcError;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// A board's part that states how many entries it visits, so its board's table is sized at
 /// compile time, and the shares by path it reads and keeps, so its board orders its plans.

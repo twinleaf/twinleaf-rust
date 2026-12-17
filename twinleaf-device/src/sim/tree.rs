@@ -9,9 +9,9 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use twinleaf_proto::packet::{write_routing, Packet, PacketType, PacketView};
+use twinleaf_proto::packet::{write_routing, Packet, PacketView};
 use twinleaf_proto::route::{pop_hop, push_hop};
-use twinleaf_proto::rpc::{self, Answer, Request, RpcError};
+use twinleaf_proto::rpc::{self, Answer, RpcError};
 use twinleaf_proto::{DeviceRoute, RpcRequestId};
 
 use crate::hub::{self, Event, Events, Hub, PortSink, DEADLINE_NS};
@@ -153,10 +153,7 @@ impl Node {
             return;
         };
         let mut down = Down::default();
-        let request = (view.header.ptype == PacketType::RPC_REQ)
-            .then(|| Request::parse(view.payload))
-            .flatten()
-            .map(|request| request.id);
+        let request = hub::asked(&view);
         let forwards = match (&self.device, &mut self.hub) {
             (Some(_), Ports::Current(hub)) => {
                 hub.handle(
@@ -169,9 +166,7 @@ impl Node {
                 false
             }
             (Some(_), Ports::C(waiting)) => match request {
-                Some(id) if waiting.len() == REMAPS => {
-                    let route =
-                        DeviceRoute::from_wire(view.routing).expect("a packet's hops fit a route");
+                Some((route, id)) if waiting.len() == REMAPS => {
                     let mut refused = [0u8; Packet::MAX_SIZE];
                     let len = rpc::write_error(&mut refused, id, RpcError::NoBufs)
                         .expect("an error fits a packet");
@@ -180,7 +175,7 @@ impl Node {
                     up.send(&refused[..len]);
                     false
                 }
-                Some(id) => {
+                Some((_, id)) => {
                     waiting.push((port, id, now_ns + DEADLINE_NS));
                     true
                 }

@@ -88,10 +88,19 @@ impl Listener {
     }
 }
 
-/// Serves `bench` on `listener` until the task that runs it ends, at the pace of its beat.
+/// Serves `bench` on `listener` until the task that runs it ends, at the pace of its beat. A reset
+/// of the device at the root lets its host go, as the board's socket closes.
 pub async fn serve(mut bench: Bench, Listener(mut port): Listener) {
     let born = Instant::now() - RUNNING;
     let mut beat = tokio::time::interval(bench.beat());
+    let root = |bench: &Bench| {
+        let devices = bench.devices();
+        devices
+            .iter()
+            .find(|device| device.route.is_empty())
+            .map(|device| device.session())
+    };
+    let mut session = root(&bench);
     loop {
         for packet in bench.watch.inject() {
             match packet.payload() {
@@ -105,6 +114,10 @@ pub async fn serve(mut bench: Bench, Listener(mut port): Listener) {
             }
         }
         if let Some(left) = port.send(std::mem::take(&mut bench.up)).await {
+            bench.watch.saw(bench.boot, Event::Ended(left));
+        }
+        let reset = std::mem::replace(&mut session, root(&bench)) != session;
+        if let Some(left) = reset.then(|| port.drop_peer()).flatten() {
             bench.watch.saw(bench.boot, Event::Ended(left));
         }
         let heard = tokio::select! {
@@ -127,7 +140,6 @@ pub async fn serve(mut bench: Bench, Listener(mut port): Listener) {
                     bench.watch.saw(bench.boot, Event::Ended(replaced));
                 }
                 bench.watch.saw(bench.boot, Event::Connected(peer));
-                bench.connected();
                 sent
             }
             Heard::Refused(peer) => {

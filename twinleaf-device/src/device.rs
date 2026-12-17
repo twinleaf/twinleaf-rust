@@ -18,15 +18,15 @@ use heapless::String;
 use twinleaf_proto::data::{self, Metadata, MetadataFlags};
 use twinleaf_proto::description::{Length, Sink as Described, Window};
 use twinleaf_proto::heartbeat::{self, Heartbeat};
-use twinleaf_proto::log::{LogLevel, LogMessage, MAX_MESSAGE_SIZE};
-use twinleaf_proto::packet::{Packet, PacketType, PacketView, WriteError};
+use twinleaf_proto::log::{LogLevel, LogMessage, LOG_HEADER_SIZE, MAX_MESSAGE_SIZE};
+use twinleaf_proto::packet::{Header, Packet, PacketType, PacketView, WriteError};
 use twinleaf_proto::route;
 use twinleaf_proto::rpc::{self, Method, Request, RpcError};
 use twinleaf_proto::settings::Setting as Announcement;
 use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::metadata::{self, Streams};
-use crate::declare::{entry, update, Board, Found, Has, Place, Reached};
+use crate::declare::{entry, update, Board, Found, Place, Reached};
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
 use crate::rpc::{describe, finite, hash_with, GroupFacts, Relation};
 use crate::rpc::{Scalar, Text, REPLY_MAX, UID_SIZE};
@@ -219,8 +219,6 @@ pub struct Actions<'p> {
     pub deferred: Option<(Pending<'p>, Deferred, &'p [u8])>,
     /// The reply is written: flush the port that asked, then reset.
     pub reboot: bool,
-    /// What the platform's own logging is gated on from here on.
-    pub loglevel: LogLevel,
     /// What the device has to say on the platform's own log.
     pub log: Option<(LogLevel, &'static str)>,
 }
@@ -355,8 +353,6 @@ pub struct Device<S: Board> {
     privileged: bool,
     /// The password `dev.priv` takes, which is never announced or broadcast.
     password: Text<PASSWORD_MAX>,
-    /// The password a boot starts from.
-    booted_password: Text<PASSWORD_MAX>,
     carousel: metadata::Carousel,
     settings: S,
     next_beat: u64,
@@ -413,7 +409,6 @@ impl<S: Board> Device<S> {
             table,
             privileged: false,
             password: Text::from(password),
-            booted_password: Text::from(password),
             carousel: metadata::Carousel::default(),
             settings,
             next_beat: 0,
@@ -426,7 +421,13 @@ impl<S: Board> Device<S> {
             time_status: 0,
             sync_status: 0,
         };
-        device.open(now_ns, streams, lanes);
+        let mut control = announcements(lanes);
+        device.beat(now_ns, &mut control);
+        send(&mut control, &[], |buf| {
+            Metadata::Device(device.record(streams)).write(MetadataFlags::UPDATE, buf)
+        });
+        device.carousel =
+            metadata::Carousel::new(now_ns, device.pass_ns(), device.record(streams), streams);
         let mut nowhere = ();
         let mut quiet = device.announcer(&mut nowhere);
         update(&mut device.settings, &mut Pass::new(Ask::Take, &mut quiet));
@@ -436,6 +437,13 @@ impl<S: Board> Device<S> {
     /// Restores lifetime powered-on hours without changing the current boot clock.
     pub fn restore_lifetime(&mut self, hours: u32) {
         self.lifetime_hours = hours;
+    }
+
+    /// `dev.lifetime` at `now_ns`: the hours restored and this boot's whole hours since.
+    pub fn lifetime(&self, now_ns: u64) -> u32 {
+        u32::try_from(now_ns.saturating_sub(self.booted_ns) / NANOS_PER_HOUR)
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.lifetime_hours)
     }
 
     /// The RPC table.
@@ -529,29 +537,6 @@ impl<S: Board> Device<S> {
         }
     }
 
-    /// Tell a host that has just connected everything it needs: a heartbeat,
-    /// and every metadata record.
-    pub fn connected(
-        &mut self,
-        streams: &(impl Streams + ?Sized),
-        now_ns: u64,
-        out: &mut impl Sink,
-    ) {
-        self.beat(now_ns, out);
-        let record = self.record(streams);
-        let mut sweep = metadata::Sweep::new();
-        while let Some((item, last)) = sweep.step(record, streams) {
-            let flags = match last {
-                true => MetadataFlags::UPDATE | MetadataFlags::LAST,
-                false => MetadataFlags::UPDATE,
-            };
-            send(out, &[], |buf| item.write(flags, buf));
-            if last {
-                return;
-            }
-        }
-    }
-
     /// Act on one input, writing what it answers into the lane of the port
     /// that asked and what it announces into the lane every port drains.
     pub fn handle<'p>(
@@ -565,7 +550,6 @@ impl<S: Board> Device<S> {
             call: None,
             deferred: None,
             reboot: false,
-            loglevel: self.loglevel(),
             log: None,
         };
         match input {
@@ -604,7 +588,7 @@ impl<S: Board> Device<S> {
                 self.end(&mut commit, now_ns);
                 if actions.reboot {
                     let why = "rebooting at a host's request";
-                    self.log(LogLevel::WARNING, 0, why, &mut events(&mut *lanes));
+                    log(LogLevel::WARNING, 0, why, &mut events(&mut *lanes));
                 }
                 if let Some((pending, reply, result)) = answered {
                     answer(pending, result.map(|()| reply.as_slice()), &mut to(lanes));
@@ -612,7 +596,6 @@ impl<S: Board> Device<S> {
             }
             Input::Packet(_) => {}
         }
-        actions.loglevel = self.loglevel();
         actions
     }
 
@@ -931,62 +914,6 @@ impl<S: Board> Device<S> {
         (read.and(password).and(pass.outcome), pass.repaired)
     }
 
-    /// Send `message` as a LOG packet, unless `level` is beneath the
-    /// threshold `dev.loglevel` holds. A message too long for one packet is
-    /// truncated at a character boundary.
-    pub fn log(&self, level: LogLevel, data: u32, message: &str, out: &mut impl Sink) {
-        if level.value() > self.settings.standard().loglevel() {
-            return;
-        }
-        let end = (0..=message.len().min(MAX_MESSAGE_SIZE))
-            .rev()
-            .find(|&end| message.is_char_boundary(end))
-            .expect("zero is a character boundary");
-        let entry = LogMessage {
-            level,
-            data,
-            message: &message.as_bytes()[..end],
-        };
-        send(out, &[], |buf| entry.write(buf));
-    }
-
-    /// Power-cycle: a new session, and the heartbeat, log threshold,
-    /// `settings.version`, and uptime a boot starts from, opened as [`Device::new`] opens one.
-    pub fn reboot(
-        &mut self,
-        session: SessionId,
-        now_ns: u64,
-        streams: &(impl Streams + ?Sized),
-        lanes: &mut (impl Lanes + ?Sized),
-    ) {
-        self.session = session;
-        self.booted_ns = now_ns;
-        self.password = self.booted_password;
-        *Has::<Standard>::get(&mut self.settings) = Standard::new();
-        self.privileged = false;
-        self.settings_version = 0;
-        self.dirty_since = None;
-        self.stores = [0; TABLE_MAX / 32];
-        self.open(now_ns, streams, lanes);
-    }
-
-    /// Open the session on control, a heartbeat ahead of the device record, and start the
-    /// carousel's pass over.
-    fn open(
-        &mut self,
-        now_ns: u64,
-        streams: &(impl Streams + ?Sized),
-        lanes: &mut (impl Lanes + ?Sized),
-    ) {
-        let mut control = announcements(lanes);
-        self.beat(now_ns, &mut control);
-        send(&mut control, &[], |buf| {
-            Metadata::Device(self.record(streams)).write(MetadataFlags::UPDATE, buf)
-        });
-        self.carousel =
-            metadata::Carousel::new(now_ns, self.pass_ns(), self.record(streams), streams);
-    }
-
     /// Nanoseconds the carousel takes for a pass, or zero for none.
     fn pass_ns(&self) -> u64 {
         u64::from(self.settings.standard().broadcast_period()) * NANOS_PER_MILLI
@@ -1038,10 +965,11 @@ impl<S: Board> Device<S> {
         self.dirty_since = Some(now_ns);
     }
 
-    /// When [`Device::tick`] next has something to send or save.
-    pub fn deadline(&self) -> u64 {
-        let save = self
-            .dirty_since
+    /// When [`Device::tick`] next has something to send, or to save while `saving` a save may
+    /// start.
+    pub fn deadline(&self, saving: bool) -> u64 {
+        let save = (self.dirty_since)
+            .filter(|_| saving)
             .map_or(u64::MAX, |at| at + AUTOSAVE_INTERVAL);
         self.next_beat
             .min(save)
@@ -1057,9 +985,7 @@ impl<S: Board> Device<S> {
     /// Begin a commit at `now_ns` whose announcements go to `out`, with the device's own reports,
     /// the settings' and what each task signalled brought up to date.
     fn begin<'a>(&mut self, now_ns: u64, out: &'a mut dyn Sink) -> Announcer<'a> {
-        let hours = u32::try_from(now_ns.saturating_sub(self.booted_ns) / NANOS_PER_HOUR)
-            .unwrap_or(u32::MAX)
-            .saturating_add(self.lifetime_hours);
+        let hours = self.lifetime(now_ns);
         let mut commit = self.announcer(out);
         if core::mem::replace(&mut self.lifetime, hours) != hours {
             flag(&mut commit.dirty, Std::Lifetime as usize);
@@ -1218,6 +1144,25 @@ fn announce(version: &mut u32, out: &mut impl Sink, name: &str, reply: &[u8], en
         ends,
     };
     send(out, &[], |buf| setting.write(buf));
+}
+
+/// Writes a LOG packet of `message` into `buf`, cut at a character boundary to what `buf` and a
+/// packet hold, and returns its length.
+pub fn log_packet(level: LogLevel, data: u32, message: &str, buf: &mut [u8]) -> usize {
+    let room = (buf.len() - Header::SIZE - LOG_HEADER_SIZE).min(MAX_MESSAGE_SIZE);
+    let end = (0..=room.min(message.len())).rfind(|&end| message.is_char_boundary(end));
+    let message = &message.as_bytes()[..end.expect("zero is a character boundary")];
+    let entry = LogMessage {
+        level,
+        data,
+        message,
+    };
+    entry.write(buf).expect("a buffer that holds a LOG head")
+}
+
+/// Send `message` as a LOG packet, cut to what one packet carries.
+pub(crate) fn log(level: LogLevel, data: u32, message: &str, out: &mut impl Sink) {
+    send(out, &[], |buf| Ok(log_packet(level, data, message, buf)));
 }
 
 /// Send one packet back along `routing`. Every writer is bounded by the
@@ -1458,12 +1403,8 @@ impl Announcer<'_> {
     fn log(&mut self, level: LogLevel, why: Reason) {
         let mut message = Reply::new();
         let _ = why.encode(&mut message);
-        let log = LogMessage {
-            level,
-            data: 0,
-            message: &message,
-        };
-        send(&mut self.events, &[], |buf| log.write(buf));
+        let message = core::str::from_utf8(&message).expect("a reason is text");
+        log(level, 0, message, &mut self.events);
     }
 }
 
@@ -1949,7 +1890,6 @@ pub(crate) mod tests {
         reboot: bool,
         pub(crate) deferred: Option<(RpcRequestId, Deferred)>,
         pub(crate) logged: Vec<(LogLevel, &'static str)>,
-        loglevel: LogLevel,
     }
 
     pub(crate) fn table(mut settings: impl declare::Board) -> &'static [RpcSpec] {
@@ -2021,7 +1961,6 @@ pub(crate) mod tests {
             reboot: false,
             deferred: None,
             logged: Vec::new(),
-            loglevel: DEFAULT_LOGLEVEL,
         }
     }
 
@@ -2085,13 +2024,11 @@ pub(crate) mod tests {
                 reboot,
                 deferred,
                 logged,
-                loglevel,
             } = self;
             let Actions {
                 call,
                 deferred: handed,
                 reboot: restart,
-                loglevel: threshold,
                 log,
             } = device.handle(&streams[..], input, now_ns, lanes);
             if let Some((pending, _, _)) = call {
@@ -2099,7 +2036,6 @@ pub(crate) mod tests {
             }
             *deferred = handed.map(|(pending, work, _)| (pending.id, work));
             *reboot = restart;
-            *loglevel = threshold;
             logged.extend(log);
         }
 
@@ -2123,22 +2059,8 @@ pub(crate) mod tests {
             &self.lanes.to
         }
 
-        /// The connect burst, as a platform sends it.
-        fn connect(&mut self, now_ns: u64) -> &Sent {
-            self.lanes.to = Sent::default();
-            self.device
-                .connected(&self.streams[..], now_ns, &mut self.lanes.to);
-            &self.lanes.to
-        }
-
         fn table(&self) -> &'static [RpcSpec] {
             self.device.table()
-        }
-
-        /// Boot the device again into `session`, its opening on the lanes.
-        fn boot(&mut self, session: SessionId, now_ns: u64) {
-            self.device
-                .reboot(session, now_ns, &self.streams[..], &mut self.lanes);
         }
 
         /// How many entries `rpc.list` says this session has.
@@ -2572,8 +2494,7 @@ pub(crate) mod tests {
         assert_eq!(device.ask("dev.priv.password", b"hunter2").value(), b"");
         let image = saved(&mut device);
 
-        device.boot(SessionId::new(2), BOOT);
-        assert_eq!(device.ask("dev.priv", &[]).value(), &[0], "a boot locks");
+        let mut device = harness();
         device.drive(Input::Loaded(None, Ok(&image)), BOOT);
         assert_eq!(
             device.ask("dev.priv", PASSWORD.as_bytes()).error(),
@@ -2698,57 +2619,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// What a host learns the moment it connects, ending on the record that
-    /// closes the sweep.
-    #[test]
-    fn connecting_sends_a_heartbeat_and_the_sweep() {
-        let mut device = harness();
-        let views = device.connect(BOOT).views();
-        let types: Vec<_> = views.iter().map(|view| view.header.ptype).collect();
-        assert_eq!(
-            types,
-            [
-                PacketType::HEARTBEAT,
-                PacketType::METADATA,
-                PacketType::METADATA,
-                PacketType::METADATA,
-                PacketType::METADATA,
-            ]
-        );
-        assert_eq!(
-            Heartbeat::parse(views[0].payload),
-            Some(Heartbeat::Session {
-                session: SESSION,
-                settings: Some(0)
-            })
-        );
-        let kinds: Vec<_> = views[1..]
-            .iter()
-            .map(|view| data::split_metadata(view.payload).unwrap())
-            .map(|(kind, flags, _)| {
-                (
-                    MetadataType::from(kind),
-                    flags.contains(MetadataFlags::LAST),
-                )
-            })
-            .collect();
-        use MetadataType::*;
-        assert_eq!(
-            kinds,
-            [
-                (Device, false),
-                (Stream, false),
-                (Segment, false),
-                (Column, true)
-            ]
-        );
-        assert_eq!(device.device.deadline(), BOOT + HEARTBEAT_INTERVAL);
-    }
-
     #[test]
     fn heartbeats_are_due_every_interval() {
         let mut device = harness();
-        device.connect(BOOT);
         let mut sent = Sent::default();
 
         assert!(device
@@ -2769,7 +2642,7 @@ pub(crate) mod tests {
             )
             .is_none());
         assert_eq!(sent.views()[0].header.ptype, PacketType::HEARTBEAT);
-        assert_eq!(device.device.deadline(), BOOT + 2 * HEARTBEAT_INTERVAL);
+        assert_eq!(device.device.deadline(true), BOOT + 2 * HEARTBEAT_INTERVAL);
     }
 
     /// A heartbeat carries the sequence number of the last announcement, so a
@@ -2793,22 +2666,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A write to `dev.loglevel` reaches the gate the platform's own logging is
-    /// checked against.
-    #[test]
-    fn writing_dev_loglevel_carries_the_threshold_back_to_the_platform() {
-        let mut device = harness();
-        assert_eq!(
-            device.ask("dev.loglevel", &[]).value(),
-            [LogLevel::INFO.value()]
-        );
-        assert_eq!(device.loglevel, LogLevel::INFO);
-        device.ask("dev.loglevel", &[LogLevel::DEBUG.value()]);
-        assert_eq!(device.loglevel, LogLevel::DEBUG);
-    }
-
-    /// The write is announced to the port that asked and counted, and what it
-    /// left is what the device's own logging is gated on.
+    /// The write is announced to the port that asked and counted.
     #[test]
     fn writing_dev_loglevel_raises_the_threshold_and_announces_it() {
         let mut device = harness();
@@ -2819,61 +2677,25 @@ pub(crate) mod tests {
             announced,
             [("dev.loglevel".to_owned(), vec![LogLevel::DEBUG.value()])]
         );
-
-        let mut sent = Sent::default();
-        device
-            .device
-            .log(LogLevel::DEBUG, 0, "now heard", &mut sent);
-        assert_eq!(sent.0.len(), 1);
-
         assert_eq!(
             device.ask("settings.version", &[]).value(),
             1u32.to_le_bytes()
         );
     }
 
+    /// A message is cut at a character boundary to what its buffer holds, and to what a packet
+    /// carries in a larger one.
     #[test]
-    fn a_message_is_logged_at_the_threshold_and_dropped_beneath_it() {
-        let device = harness();
-        let mut sent = Sent::default();
-        device.device.log(LogLevel::DEBUG, 1, "chatter", &mut sent);
-        assert!(sent.0.is_empty());
-
-        device.device.log(LogLevel::INFO, 7, "up", &mut sent);
-        device.device.log(LogLevel::CRITICAL, 8, "vbus", &mut sent);
-        let types: Vec<_> = sent.views().iter().map(|view| view.header.ptype).collect();
-        assert_eq!(types, [PacketType::LOG, PacketType::LOG]);
-        let logged: Vec<_> = sent
-            .views()
-            .iter()
-            .map(|view| LogMessage::parse(view.payload).unwrap())
-            .map(|entry| (entry.level, entry.data, entry.message.to_vec()))
-            .collect();
-        assert_eq!(
-            logged,
-            [
-                (LogLevel::INFO, 7, b"up".to_vec()),
-                (LogLevel::CRITICAL, 8, b"vbus".to_vec())
-            ]
-        );
-    }
-
-    #[test]
-    fn a_message_too_long_for_a_packet_is_truncated_at_a_character_boundary() {
-        let device = harness();
-        let mut sent = Sent::default();
+    fn a_message_too_long_for_its_buffer_is_truncated_at_a_character_boundary() {
         let message = "é".repeat(MAX_MESSAGE_SIZE);
-        device.device.log(LogLevel::ERROR, 0, &message, &mut sent);
-
-        let [view] = sent.views()[..] else {
-            panic!("one packet");
-        };
-        let entry = LogMessage::parse(view.payload).unwrap();
-        assert_eq!(entry.message.len(), MAX_MESSAGE_SIZE - 1);
-        assert_eq!(
-            core::str::from_utf8(entry.message),
-            Ok(&message[..MAX_MESSAGE_SIZE - 1])
-        );
+        let head = Header::SIZE + LOG_HEADER_SIZE;
+        for (room, kept) in [(Packet::MAX_SIZE, MAX_MESSAGE_SIZE - 1), (head + 9, 8)] {
+            let mut buf = vec![0; room];
+            let len = log_packet(LogLevel::ERROR, 7, &message, &mut buf);
+            let entry = LogMessage::parse(&buf[Header::SIZE..len]).unwrap();
+            let expected = (LogLevel::ERROR, 7, &message.as_bytes()[..kept]);
+            assert_eq!((entry.level, entry.data, entry.message), expected);
+        }
     }
 
     #[test]
@@ -2895,30 +2717,6 @@ pub(crate) mod tests {
         let answered = device.ask("dev.reboot", b"now");
         assert_eq!(answered.error(), RpcError::ArgsSize);
         assert!(!device.reboot);
-    }
-
-    /// A power cycle is a new session, and the threshold, `settings.version`,
-    /// and uptime a boot starts from.
-    #[test]
-    fn a_reboot_restores_what_a_boot_starts_from() {
-        let mut device = harness();
-        device.ask("dev.loglevel", &[LogLevel::DEBUG.value()]);
-
-        let later = BOOT + 3 * NANOS_PER_HOUR;
-        device.boot(SessionId::new(10), later);
-        assert_eq!(device.device.session, SessionId::new(10));
-        assert_eq!(
-            device.ask_at("dev.loglevel", &[], later).value(),
-            [DEFAULT_LOGLEVEL.value()]
-        );
-        assert_eq!(
-            device.ask_at("settings.version", &[], later).value(),
-            0u32.to_le_bytes()
-        );
-        assert_eq!(
-            device.ask_at("dev.uptime", &[], later).value(),
-            0u32.to_le_bytes()
-        );
     }
 
     /// A packet the device never answers proves nothing and says nothing.
@@ -2973,51 +2771,47 @@ pub(crate) mod tests {
     /// later heartbeat shares their lane.
     #[test]
     fn a_session_opens_on_every_port_with_its_heartbeat_and_record() {
-        let mut device = harness();
-        let rebooted = SessionId::new(SESSION.value() + 1);
+        let none: [DataStream<4>; 0] = [];
         let mut lanes = Ports {
             ports: Default::default(),
             asking: 1,
         };
-        device
-            .device
-            .reboot(rebooted, BOOT, &device.streams[..], &mut lanes);
+        let identity = identity().hardware("COMM-USB", "STM32G484xE", &[0xAB; 12], 8);
+        let (board, table) = (Board::new(), table(Board::new()));
+        let mut device = Device::new(
+            identity,
+            SESSION,
+            table,
+            board,
+            PASSWORD,
+            BOOT,
+            &none[..],
+            &mut lanes,
+        );
+        device.tick(BOOT + HEARTBEAT_INTERVAL, &none[..], &mut lanes);
         for port in &lanes.ports {
             let views = port.views();
+            let types: Vec<PacketType> = views.iter().map(|view| view.header.ptype).collect();
+            assert_eq!(
+                types,
+                [
+                    PacketType::HEARTBEAT,
+                    PacketType::METADATA,
+                    PacketType::HEARTBEAT
+                ]
+            );
             assert_eq!(
                 Heartbeat::parse(views[0].payload),
                 Some(Heartbeat::Session {
-                    session: rebooted,
+                    session: SESSION,
                     settings: Some(0),
                 })
             );
             assert!(matches!(
                 twinleaf_proto::data::Metadata::parse(views[1].payload),
-                Some((twinleaf_proto::data::Metadata::Device(record), _)) if record.session == rebooted
+                Some((twinleaf_proto::data::Metadata::Device(record), _)) if record.session == SESSION
             ));
         }
-
-        device.boot(rebooted, BOOT);
-        device.device.tick(
-            BOOT + HEARTBEAT_INTERVAL,
-            &device.streams[..],
-            &mut device.lanes,
-        );
-        let control: Vec<PacketType> = device
-            .lanes
-            .to
-            .views()
-            .iter()
-            .map(|view| view.header.ptype)
-            .collect();
-        assert_eq!(
-            control,
-            [
-                PacketType::HEARTBEAT,
-                PacketType::METADATA,
-                PacketType::HEARTBEAT
-            ]
-        );
     }
 
     #[test]
@@ -3443,23 +3237,13 @@ pub(crate) mod tests {
         assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
     }
 
-    /// A stored `dev.loglevel` is the threshold the platform boots on.
-    #[test]
-    fn a_restored_loglevel_reaches_the_platform() {
-        let mut device = harness();
-        let image = image(&[("dev.loglevel", &LogLevel::DEBUG.value().to_le_bytes()[..])]);
-
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
-        assert_eq!(device.loglevel, LogLevel::DEBUG);
-    }
-
     /// A device and its streams on a [`Sim`](crate::sim::Sim), alone or as the hub of children,
     /// read by hosts on its ports that each merge its lanes in an order of their own.
     mod contract {
         use super::*;
         use crate::data::Timeref;
-        use crate::egress;
         use crate::sim::{self, Link, Sim};
+        use crate::{egress, hub};
         use proptest::prelude::*;
         use proptest::strategy::ValueTree;
         use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
@@ -3578,6 +3362,7 @@ pub(crate) mod tests {
         /// hub's ports, and the gaps the hub forwarded where a child's port lost packets.
         struct World {
             devices: Vec<Sim<Board, 4>>,
+            links: Vec<Link>,
             hosts: Vec<Host>,
             askers: Vec<Vec<(RpcRequestId, usize)>>,
             gaps: u64,
@@ -3588,15 +3373,15 @@ pub(crate) mod tests {
         }
 
         impl World {
-            /// A hub with `children`, booted with `ports` hosts on its ports.
-            fn new(children: usize, ports: usize) -> Self {
+            /// A hub with `children`, booted with a host at the end of each of its `links`.
+            fn new(children: usize, links: &[Link]) -> Self {
                 let devices = (0..=children)
                     .map(|at| match at {
-                        0 => booted(1, &vec![Link::Tcp; ports]),
+                        0 => booted(1, links),
                         child => booted(0x100 * child as u32, &[Link::Uart]),
                     })
                     .collect();
-                let hosts = (0..ports)
+                let hosts = (0..links.len())
                     .map(|port| Host {
                         first_id: (port as u16) << 12,
                         next_id: (port as u16) << 12,
@@ -3606,6 +3391,7 @@ pub(crate) mod tests {
                     .collect();
                 Self {
                     devices,
+                    links: links.to_vec(),
                     hosts,
                     askers: vec![Vec::new(); children + 1],
                     gaps: 0,
@@ -3615,11 +3401,11 @@ pub(crate) mod tests {
                 }
             }
 
-            /// One device and one host, every host reading eagerly.
-            fn alone() -> Self {
+            /// One device and one host on `link`, every host reading eagerly.
+            fn alone(link: Link) -> Self {
                 Self {
                     eager: true,
-                    ..Self::new(0, 1)
+                    ..Self::new(0, &[link])
                 }
             }
 
@@ -3699,18 +3485,22 @@ pub(crate) mod tests {
             }
 
             /// A device boots again into its next session: the hub's hosts lose their traces and
-            /// the hub every request it passed on, and a child's unanswered requests are excused
-            /// and their credits given back.
+            /// its TCP hosts their links, which they open again, the hub every request it passed
+            /// on, and a child's unanswered requests are excused and their credits given back.
             fn reboot(&mut self, at: usize) {
                 let device = &mut self.devices[at];
-                let session = SessionId::new(device.control.device.session.value().wrapping_add(1));
+                let session = SessionId::new(device.device().session.value().wrapping_add(1));
                 device.reboot(session, self.now);
                 match at {
                     0 => {
                         self.askers.iter_mut().for_each(Vec::clear);
                         self.hosts.iter_mut().for_each(Host::cut);
-                        (0..self.hosts.len())
-                            .for_each(|port| self.hosts[port].lost = self.lost(port));
+                        (0..self.hosts.len()).for_each(|port| {
+                            if self.links[port] == Link::Tcp {
+                                self.devices[0].connect(port, self.now);
+                            }
+                            self.hosts[port].lost = self.lost(port);
+                        });
                     }
                     child => self.askers[child].drain(..).for_each(|(id, port)| {
                         self.devices[0].refund(port);
@@ -3764,11 +3554,13 @@ pub(crate) mod tests {
                         return;
                     }
                     routed.into_iter().for_each(|(port, mut packet)| {
+                        let (view, _) = PacketView::parse_prefix(&packet).expect("a routed packet");
+                        let asked = hub::asked(&view);
                         let (hop, len) =
                             route::pop_hop(&mut packet).expect("a routed packet's hop");
                         packet.truncate(len);
                         let child = usize::from(hop);
-                        if let Some(request) = asked(&packet) {
+                        if let Some((_, request)) = asked {
                             self.askers[child].push((request, port));
                         }
                         self.devices[child].send(0, &packet);
@@ -3858,11 +3650,7 @@ pub(crate) mod tests {
                         self.take(&Step::Wait(1));
                         self.settle();
                     });
-                    heard(self) != before
-                        || self
-                            .devices
-                            .iter()
-                            .any(|device| device.control.deadline().is_some())
+                    heard(self) != before || self.devices.iter().any(Sim::busy)
                 } {}
             }
 
@@ -3959,15 +3747,6 @@ pub(crate) mod tests {
             fn keeps(&mut self) {
                 assert_eq!(self.broken(), []);
             }
-        }
-
-        /// The request `packet` is, if it is one.
-        fn asked(packet: &[u8]) -> Option<RpcRequestId> {
-            let (view, _) = PacketView::parse_prefix(packet).ok()?;
-            (view.header.ptype == PacketType::RPC_REQ)
-                .then(|| rpc::Request::parse(view.payload))
-                .flatten()
-                .map(|request| request.id)
         }
 
         /// The request `packet` answers, if it is an answer.
@@ -4358,7 +4137,7 @@ pub(crate) mod tests {
 
             /// A bench whose hosts, if they keep up, have heard each session open before asking.
             fn init_test(bench: &Bench) -> World {
-                let mut world = World::new(bench.children, bench.hosts.len());
+                let mut world = World::new(bench.children, &vec![Link::Tcp; bench.hosts.len()]);
                 if KEEP_UP {
                     world.settle();
                 }
@@ -4440,7 +4219,7 @@ pub(crate) mod tests {
         /// so the second's announcement leaves ahead of the first's reply.
         #[test]
         fn a_child_announces_a_second_write_ahead_of_the_first_s_reply() {
-            let mut world = World::new(1, 1);
+            let mut world = World::new(1, &[Link::Tcp]);
             world.settle();
             [
                 Step::Send(0, 1, "board.first", vec![1, 0, 0, 0]),
@@ -4457,7 +4236,7 @@ pub(crate) mod tests {
         /// frees at once are both announced, behind that backlog, before the first one's reply.
         #[test]
         fn writes_to_a_full_link_are_announced_ahead_of_their_replies() {
-            let mut world = World::new(0, 1);
+            let mut world = World::new(0, &[Link::Tcp]);
             [
                 Step::Read(0, 1),
                 Step::Sample(0, 341),
@@ -4473,7 +4252,7 @@ pub(crate) mod tests {
         /// write's announcement reaches the stalled host ahead of the read's reply.
         #[test]
         fn a_stalled_host_hears_another_host_s_write_before_its_read() {
-            let mut world = World::new(0, 2);
+            let mut world = World::new(0, &[Link::Tcp; 2]);
             world.settle();
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
             world.started();
@@ -4493,7 +4272,7 @@ pub(crate) mod tests {
         /// whose retune sends a row at once never runs ahead of one still filling a packet.
         #[test]
         fn a_gap_sends_every_stream_s_rows_before_it_first() {
-            let mut world = World::new(0, 1);
+            let mut world = World::new(0, &[Link::Tcp]);
             [
                 Step::Sample(0, 24),
                 Step::Ask(0, 0, "dev.restart", Vec::new()),
@@ -4516,7 +4295,7 @@ pub(crate) mod tests {
         /// revision the contract holds it to.
         #[test]
         fn a_device_declares_the_revision_it_keeps_as_it_boots() {
-            let mut world = World::alone();
+            let mut world = World::alone(Link::Tcp);
             world.settle();
             let views = world.views();
             assert_eq!(views[0].header.ptype, PacketType::HEARTBEAT);
@@ -4531,7 +4310,7 @@ pub(crate) mod tests {
         /// a restart's next segment says a start opened it, where a switch's does not.
         #[test]
         fn a_stop_closes_each_stream_after_its_last_row() {
-            let mut world = World::alone();
+            let mut world = World::alone(Link::Tcp);
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
             world.started();
             world.take(&Step::Sample(0, 15));
@@ -4572,7 +4351,7 @@ pub(crate) mod tests {
         /// whole second and keeps the contract across it.
         #[test]
         fn the_wire_limit_rollover_keeps_the_contract() {
-            let mut world = World::alone();
+            let mut world = World::alone(Link::Tcp);
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
             world.started();
             world.take(&Step::Sample(0, 5));
@@ -4593,7 +4372,7 @@ pub(crate) mod tests {
         /// and start, which is lawful as the reference is another.
         #[test]
         fn a_reference_that_steps_back_keeps_the_contract() {
-            let mut world = World::alone();
+            let mut world = World::alone(Link::Tcp);
             world.take(&Step::Wait(5 * SECOND));
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
             world.started();
@@ -4610,7 +4389,7 @@ pub(crate) mod tests {
         /// heartbeat and record, so the settings it numbers from one again follow them.
         #[test]
         fn a_reboot_no_host_connects_to_opens_its_session_with_its_heartbeat() {
-            let mut world = World::alone();
+            let mut world = World::alone(Link::Uart);
             world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
             world.take(&Step::Sample(0, 5));
             world.take(&Step::Ask(0, 0, "board.first", 8u32.to_le_bytes().to_vec()));
@@ -4628,6 +4407,7 @@ pub(crate) mod tests {
                     PacketType::LOG,
                     PacketType::LOG,
                     PacketType::RPC_REQ,
+                    PacketType::SETTING,
                     PacketType::SETTING,
                     PacketType::RPC_REP
                 ]
@@ -4656,7 +4436,7 @@ pub(crate) mod tests {
         #[test]
         fn every_save_in_a_burst_is_answered_in_order_the_waiting_ones_riding_one_write() {
             for burst in [2usize, 8, 32] {
-                let mut world = World::alone();
+                let mut world = World::alone(Link::Tcp);
                 (1..burst).for_each(|_| world.take(&Step::Send(0, 0, "dev.conf.save", Vec::new())));
                 world.take(&Step::Ask(0, 0, "dev.conf.save", Vec::new()));
                 world.answers_each_request_once();
@@ -4678,7 +4458,7 @@ pub(crate) mod tests {
         #[test]
         fn every_stop_in_a_burst_is_answered_in_order_the_first_after_its_segments_close() {
             for burst in [2usize, 8, 32] {
-                let mut world = World::alone();
+                let mut world = World::alone(Link::Tcp);
                 world.take(&Step::Ask(0, 0, "dev.start", Vec::new()));
                 world.started();
                 (1..burst).for_each(|_| world.take(&Step::Send(0, 0, "dev.stop", Vec::new())));
@@ -4704,7 +4484,7 @@ pub(crate) mod tests {
         #[test]
         fn requests_waiting_when_the_port_closes_or_the_device_reboots_go_unanswered() {
             for closing in [Step::Reconnect(0), Step::Reboot(0)] {
-                let mut world = World::alone();
+                let mut world = World::alone(Link::Tcp);
                 (0..4).for_each(|_| world.take(&Step::Ask(0, 0, "dev.conf.save", Vec::new())));
                 world.take(&closing);
                 let first = world.hosts[0].next_id;
@@ -4719,7 +4499,7 @@ pub(crate) mod tests {
         /// A device's `sync.status` is the time status its synchronizer last stated.
         #[test]
         fn sync_status_reads_what_the_synchronizer_stated() {
-            let mut world = World::alone();
+            let mut world = World::alone(Link::Tcp);
             world.take(&Step::Wait(5 * SECOND));
             world.take(&Step::Ask(0, 0, "sync.status", Vec::new()));
             let views = world.views();

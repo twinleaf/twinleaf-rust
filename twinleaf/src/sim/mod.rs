@@ -91,11 +91,6 @@ impl Bench {
         self.step(|tree, now, up| tree.tick(now, up));
     }
 
-    /// Tells every device that a host connected.
-    pub fn connected(&mut self) {
-        self.step(|tree, now, up| tree.each(now, up, &mut |device, up| device.connected(now, up)));
-    }
-
     /// Hands `packet` from the host down the layout.
     pub fn handle(&mut self, packet: &Packet) {
         let mut raw = [0u8; crate::proto::packet::Packet::MAX_SIZE];
@@ -165,7 +160,7 @@ impl Bench {
                 (
                     device.route,
                     device.session().value(),
-                    device.sim.control.device.hash(),
+                    device.sim.device().hash(),
                 )
             })
             .collect();

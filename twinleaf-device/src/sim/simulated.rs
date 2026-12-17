@@ -517,7 +517,10 @@ impl SimDevice {
             },
             PASSWORD,
             now_ns,
-            [Link::Tcp],
+            [match route.is_empty() {
+                true => Link::Tcp,
+                false => Link::Uart,
+            }],
         );
         sim.slot = Some(match config.upload {
             UploadKind::Image => Slot::Image {
@@ -566,12 +569,12 @@ impl SimDevice {
 
     /// Its serial.
     pub fn serial(&self) -> &str {
-        &self.sim.control.device.identity.serial
+        &self.sim.device().identity.serial
     }
 
     /// The session it is in.
     pub fn session(&self) -> SessionId {
-        self.sim.control.device.session
+        self.sim.device().session
     }
 
     /// When the acquisition the clocks follow started, while one runs.
@@ -581,13 +584,7 @@ impl SimDevice {
 
     /// Its board's entries.
     pub fn board(&self) -> &Board {
-        self.sim.control.device.settings()
-    }
-
-    /// Sends what a host that just connected needs to know.
-    pub fn connected(&mut self, now_ns: u64, out: &mut impl Sink) {
-        self.sim.connect(0, now_ns);
-        self.drain(now_ns, out);
+        self.sim.device().settings()
     }
 
     /// Answers a packet addressed to this device, and the board answers what no entry does.
@@ -599,30 +596,23 @@ impl SimDevice {
         {
             return;
         }
-        let session = self.sim.control.device.session;
         self.sim.send(0, packet);
         self.drain(now_ns, out);
         self.follow();
-        self.send(session, now_ns, out);
-    }
-
-    /// Sends the host what the port holds, and comes up as the board does if a reset since
-    /// `session` was waiting for the port to drain.
-    fn send(&mut self, session: SessionId, now_ns: u64, out: &mut impl Sink) {
-        self.drain(now_ns, out);
-        if self.sim.control.device.session != session {
-            self.booted(now_ns);
-            self.follow();
-            self.drain(now_ns, out);
-        }
     }
 
     /// Sends the host what the port holds as the board's task runs, the board answering what no
-    /// entry does.
+    /// entry does, and comes up as the board does once the board resets.
     fn drain(&mut self, now_ns: u64, out: &mut impl Sink) {
+        let mut session = self.session();
         loop {
             while let Some(call) = self.sim.run(now_ns) {
                 self.answer(call, now_ns);
+            }
+            if core::mem::replace(&mut session, self.session()) != session {
+                self.booted(now_ns);
+                self.follow();
+                continue;
             }
             let Some(packet) = self.sim.collect(0) else {
                 return;
@@ -706,13 +696,13 @@ impl SimDevice {
             TEST_CAPTURE => self.sine_capture(),
             FID_CAPTURE => {
                 let frequency = self.precession(now_ns);
-                let decay = self.sim.control.device.settings().decay();
+                let decay = self.sim.device().settings().decay();
                 let data = fid_shot(frequency, decay, &mut self.rng);
                 (data, FID_SAMPLES, 0.0, 1.0 / FID_SAMPLE_RATE)
             }
             PHASE_CAPTURE => {
                 let frequency = self.precession(now_ns);
-                let decay = self.sim.control.device.settings().decay();
+                let decay = self.sim.device().settings().decay();
                 let data = phase_shot(frequency, decay, &mut self.rng);
                 (data, FID_SAMPLES, 0.0, 1.0 / FID_SAMPLE_RATE)
             }
@@ -744,7 +734,7 @@ impl SimDevice {
         let span = CAPTURE_SAMPLES_MAX - CAPTURE_SAMPLES_MIN + 1;
         let count = CAPTURE_SAMPLES_MIN + (self.rng.next_u64() as usize % span);
         let rate = f64::from(self.main.rate);
-        let board = self.sim.control.device.settings();
+        let board = self.sim.device().settings();
         let (amplitude, frequency) = (board.amplitude(), board.frequency());
         let noise_sigma = board.noise() * (rate / 2.0).sqrt();
         let start = self.main.taken;
@@ -769,7 +759,7 @@ impl SimDevice {
             self.wander.offset = self.wander.offset * kept + moved;
             self.wander.at_ns = now_ns;
         }
-        self.sim.control.device.settings().fid_frequency() * (1.0 + self.wander.offset)
+        self.sim.device().settings().fid_frequency() * (1.0 + self.wander.offset)
     }
 
     /// Ends each capture whose delay has passed.
@@ -803,15 +793,15 @@ impl SimDevice {
     /// Power-cycles into a new session. The board's entries go back to their
     /// defaults and then to what is stored, and the acquisition starts afresh.
     pub fn reboot(&mut self, now_ns: u64, out: &mut impl Sink) {
-        let session = SessionId::new(self.sim.control.device.session.value().wrapping_add(1));
+        let session = SessionId::new(self.sim.device().session.value().wrapping_add(1));
         self.sim.reboot(session, now_ns);
         self.booted(now_ns);
         self.follow();
         self.drain(now_ns, out);
     }
 
-    /// Comes up as the board does, with an idle capture, an acquisition from boot and the records
-    /// a host needs.
+    /// Comes up as the board does, with an idle capture and an acquisition from boot, and a host
+    /// on TCP opens its link again.
     fn booted(&mut self, now_ns: u64) {
         self.captures = SHAPES.each_ref().map(Captured::idle);
         self.ramping = Ramping::default();
@@ -820,9 +810,11 @@ impl SimDevice {
         self.notes.push(format!(
             "{}: rebooted; new session id {}",
             self.route,
-            self.sim.control.device.session.value()
+            self.sim.device().session.value()
         ));
-        self.sim.connect(0, now_ns);
+        if self.route.is_empty() {
+            self.sim.connect(0, now_ns);
+        }
     }
 
     /// Drops the next sample of each clock, as a random drop does.
@@ -849,8 +841,7 @@ impl SimDevice {
     /// Sends the heartbeat, log message and samples due at `now_ns`. A configuration left unsaved long
     /// enough is stored, as firmware's autosave does.
     pub fn tick(&mut self, now_ns: u64, out: &mut impl Sink) {
-        let session = self.sim.control.device.session;
-        self.ramping.run(self.sim.control.device.settings(), now_ns);
+        self.ramping.run(self.sim.device().settings(), now_ns);
         self.sim.tick(now_ns);
         self.follow();
         self.update_captures(now_ns);
@@ -868,7 +859,7 @@ impl SimDevice {
             }
             self.sim.flush();
         }
-        self.send(session, now_ns, out);
+        self.drain(now_ns, out);
     }
 
     /// Takes the next sine and status sample.
@@ -890,7 +881,7 @@ impl SimDevice {
             return;
         }
         let rate = f64::from(self.main.rate);
-        let board = self.sim.control.device.settings();
+        let board = self.sim.device().settings();
         let (amplitude, frequency) = (board.amplitude(), board.frequency());
         let noise_sigma = board.noise() * (rate / 2.0).sqrt();
         let status = board.status();

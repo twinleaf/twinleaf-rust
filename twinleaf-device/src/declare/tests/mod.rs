@@ -25,7 +25,7 @@ mod laws;
 use commits::Guarded;
 
 /// This thread's cell of `T`, which a test running beside it never sees.
-fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
+pub(crate) fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
     thread_local! {
         static CELLS: RefCell<HashMap<TypeId, &'static (dyn Any + Send + Sync)>> =
             RefCell::new(HashMap::new());

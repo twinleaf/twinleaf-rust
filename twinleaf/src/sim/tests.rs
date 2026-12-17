@@ -37,11 +37,9 @@ fn slow() -> Config {
     }
 }
 
-/// `config`'s layout on a bench, with a host connected.
+/// `config`'s layout on a bench.
 pub(crate) fn bench(config: Config) -> Bench {
-    let mut bench = Bench::new(&config, 0, Arc::new(())).expect("a layout");
-    bench.connected();
-    bench
+    Bench::new(&config, 0, Arc::new(())).expect("a layout")
 }
 
 /// Each stream's batches in `up`, as their first timestamp, their last, and their boundary.
@@ -382,13 +380,14 @@ fn each_capture_has_a_buffer_of_its_own() {
 }
 
 /// A restart, by one `dev.restart` or by `dev.stop` and then `dev.start`,
-/// reaches a host as a restart of every stream with no loss, and the new
-/// acquisition's samples come after the last of the one before.
+/// reaches a host that heard a pass of the carousel as a restart of every
+/// stream with no loss, and the new acquisition's samples come after the last
+/// of the one before.
 #[test]
 fn a_restart_reaches_a_host_with_no_loss_and_goes_on_in_time() {
     for asks in [&["dev.restart"][..], &["dev.stop", "dev.start"]] {
         let mut bench = bench(slow());
-        bench.run(3);
+        bench.run(6);
         for name in asks {
             bench.tell(name);
             bench.run(1);
@@ -483,11 +482,6 @@ fn a_pulse_too_long_for_its_shot_is_held_on_the_clauses_that_collide() {
     assert_eq!(rest(&mut bench), 28i32.to_le_bytes());
 }
 
-/// `config`'s layout on a bench, with no host yet.
-fn unconnected(config: Config) -> Bench {
-    Bench::new(&config, 0, Arc::new(())).expect("a layout")
-}
-
 /// A layout of a device at each of `routes`.
 pub(crate) fn layout(routes: &str) -> Config {
     Config {
@@ -513,13 +507,11 @@ fn answered(up: &[Packet], id: u16) -> bool {
     })
 }
 
-/// Each device of a layout tells a host that connects it is there, at its own route, and nothing
+/// Each device of a layout tells its host it is there as it boots, at its own route, and nothing
 /// speaks for a route the layout leaves out.
 #[test]
 fn a_layout_boots_a_device_at_each_route() {
-    let mut bench = unconnected(layout("/1,/1/0,/3"));
-    bench.up.clear();
-    bench.connected();
+    let bench = bench(layout("/1,/1/0,/3"));
     assert_eq!(
         routes(&bench.up, |_| true),
         ["/1", "/1/0", "/3"].map(route).into()
@@ -759,7 +751,7 @@ fn a_signed_upload_takes_a_package_and_reboots_into_it() {
 /// The devices of a layout tell themselves apart by serial and session.
 #[test]
 fn the_devices_of_a_layout_have_their_own_serials_and_sessions() {
-    let bench = unconnected(layout("/,/0,/1"));
+    let bench = bench(layout("/,/0,/1"));
     let devices = bench.devices();
     assert_eq!(
         devices

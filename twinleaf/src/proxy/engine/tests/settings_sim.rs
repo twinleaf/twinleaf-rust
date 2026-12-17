@@ -1335,12 +1335,22 @@ impl<'c> World<'c> {
         self.boots += 1;
         let session = SessionId::new(self.boots.wrapping_mul(0x9E37_79B9) ^ self.case.seed as u32);
         let mut early = Out::default();
-        self.device.reboot(session, self.now, &(), &mut early);
-        let settings = self.device.settings_mut();
-        *settings = Sim {
-            measured: core::mem::take(&mut settings.measured),
+        let settings = Sim {
+            measured: core::mem::take(&mut self.device.settings_mut().measured),
             ..Sim::new()
         };
+        let identity = self.device.identity.clone();
+        let now = self.now;
+        self.device = Device::new(
+            identity,
+            session,
+            table(),
+            settings,
+            PASSWORD,
+            now,
+            &(),
+            &mut early,
+        );
         let (booted, values) = self.read_all(&mut early);
         let known = early.announced().count();
         let mut out = Out::default();
@@ -1419,7 +1429,7 @@ impl<'c> World<'c> {
         });
         self.record(&out);
         self.distribute(out, None, None);
-        self.tick_at = self.device.deadline();
+        self.tick_at = self.device.deadline(true);
         self.schedule(self.tick_at, Wake::Tick);
     }
 

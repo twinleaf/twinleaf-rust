@@ -1,0 +1,926 @@
+extern crate std;
+
+use std::boxed::Box;
+use std::collections::{BTreeSet, VecDeque};
+use std::vec;
+use std::vec::Vec;
+
+use proptest::prelude::*;
+use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
+use twinleaf_proto::packet::{Header, Payload};
+use twinleaf_proto::route;
+use twinleaf_proto::rpc::{self, Answer, Method};
+
+use super::*;
+use crate::control::ANSWER_TIMEOUT_NS;
+use crate::declare::tests::{cell, Follow};
+use crate::device::tests::{identity, image, table, Alone, Board, PASSWORD};
+use crate::device::Entries;
+use crate::egress::FENCE_NS;
+use crate::storage::conf;
+use crate::Sink;
+
+/// Its ports: a TCP host that a reset lets go, and a UART parent that falls silent and speaks.
+const PORTS: usize = 2;
+/// Replies each port's queue holds.
+const DEPTH: usize = 4;
+/// The hop of the one child the hub routes to.
+const CHILD: u8 = 1;
+/// The text of every log the driver writes, numbered by its data.
+const LOGGED: &str = "machine";
+/// The logs a boot's load writes for what the driver's flash holds.
+const RESTORED: [&str; 2] = [
+    "restored the saved configuration",
+    "no saved configuration; using compiled defaults",
+];
+
+type Tested = Host<Board, Owned<Box<[u8]>, PORTS, DEPTH>, PORTS>;
+
+/// A request a host sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Read,
+    Write,
+    Save,
+    Start,
+    Reboot,
+    Child,
+    Garbled,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Ask(usize, Ask),
+    Serve { port: usize, collected: bool },
+    Finish { failed: bool },
+    Wait(u64),
+    Toggle(usize),
+    Sample(u32),
+    Log(u32),
+    Child { port: usize, answered: bool },
+}
+
+/// The steps a driver takes, in any order, from a board booted at any time.
+struct Steps;
+
+impl ReferenceStateMachine for Steps {
+    type State = u64;
+    type Transition = Step;
+
+    fn init_state() -> BoxedStrategy<u64> {
+        (0..4 * CHECKPOINT_NS).boxed()
+    }
+
+    fn transitions(_: &u64) -> BoxedStrategy<Step> {
+        let ask = prop_oneof![
+            3 => Just(Ask::Read),
+            3 => Just(Ask::Write),
+            1 => Just(Ask::Save),
+            1 => Just(Ask::Start),
+            1 => Just(Ask::Reboot),
+            2 => Just(Ask::Child),
+            1 => Just(Ask::Garbled),
+        ];
+        let wait = prop_oneof![
+            8 => 1..100_000_000u64,
+            2 => Just(FENCE_NS),
+            1 => Just(ANSWER_TIMEOUT_NS),
+            1 => Just(CONFIRM_NS),
+            1 => Just(CHECKPOINT_NS),
+        ];
+        prop_oneof![
+            4 => (0..PORTS, ask).prop_map(|(port, ask)| Step::Ask(port, ask)),
+            8 => (0..PORTS, any::<bool>())
+                .prop_map(|(port, collected)| Step::Serve { port, collected }),
+            2 => any::<bool>().prop_map(|failed| Step::Finish { failed }),
+            3 => wait.prop_map(Step::Wait),
+            1 => (0..PORTS).prop_map(Step::Toggle),
+            3 => (1..24u32).prop_map(Step::Sample),
+            2 => (1..12u32).prop_map(Step::Log),
+            2 => (0..PORTS, any::<bool>())
+                .prop_map(|(port, answered)| Step::Child { port, answered }),
+        ]
+        .boxed()
+    }
+
+    fn apply(booted: u64, _: &Step) -> u64 {
+        booted
+    }
+}
+
+/// A request a port took and has not answered: what it asks, the value a write sets, whether its
+/// port announced that write, and the announcements it had lost when taken.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    id: RpcRequestId,
+    ask: Ask,
+    value: u32,
+    announced: bool,
+    lost: u32,
+}
+
+/// What the driver's worker holds for the host.
+#[allow(clippy::large_enum_variant)]
+enum Work {
+    Load,
+    Confirm,
+    Lifetime(u32),
+    Flash(FlashOp),
+}
+
+/// One boot as the driver follows it: its load, its worker, its acquisition and its withdrawal, a
+/// reboot its load holds back, its image's confirmation, and its lifetime checkpoints.
+#[derive(Default)]
+struct Boot {
+    at: u64,
+    fresh: bool,
+    work: Option<Work>,
+    acquired: Option<u64>,
+    withdrawing: bool,
+    held: bool,
+    vouched: bool,
+    confirmed: bool,
+    restored: u32,
+    loaded_ms: u32,
+    checkpoint: Option<u64>,
+}
+
+/// The last numbered sample and log a port's host heard, each with the port's losses then.
+#[derive(Clone, Copy, Debug, Default)]
+struct Heard {
+    sample: Option<(u32, u32)>,
+    log: Option<(u32, u32)>,
+}
+
+/// A board's driver around the host: its clock, boot, links, flash and hub, what each port's
+/// host asked, was excused from and heard, and the fence a reboot set.
+struct Driver {
+    host: Tested,
+    now: u64,
+    session: u32,
+    boot: Boot,
+    holders: [Holder; PORTS],
+    inbound: [VecDeque<(Ask, Vec<u8>)>; PORTS],
+    flushing: [bool; PORTS],
+    asked: [Vec<Asked>; PORTS],
+    excused: [BTreeSet<RpcRequestId>; PORTS],
+    routed: [VecDeque<RpcRequestId>; PORTS],
+    heard: [Heard; PORTS],
+    fence: Option<(u64, [bool; PORTS])>,
+    stored: Option<Entries>,
+    hours: u32,
+    ids: u16,
+    values: u32,
+    samples: u32,
+    logs: u32,
+}
+
+/// A packet of `ptype` whose payload is `id`.
+fn numbered(ptype: PacketType, id: u32) -> Vec<u8> {
+    let mut head = [0; Header::SIZE];
+    Header::new(ptype, 4).write(&mut head);
+    [&head[..], &id.to_le_bytes()].concat()
+}
+
+/// The request `id` for `name` with `args`, through `hop` if it names one.
+fn request(id: RpcRequestId, name: &str, args: &[u8], hop: Option<u8>) -> Vec<u8> {
+    let mut buf = [0; Packet::MAX_SIZE];
+    let len = rpc::write_request(&mut buf, id, Method::ByName(name.as_bytes()), args).unwrap();
+    let len = hop.map_or(len, |hop| route::push_hop(&mut buf, hop).unwrap());
+    buf[..len].to_vec()
+}
+
+/// A host whose board powers on at `now_ns` in `session`, on log and data rings small enough to
+/// overwrite.
+fn powered(session: u32, now_ns: u64) -> Tested {
+    let ring = |capacity| vec![0; capacity].into_boxed_slice();
+    let buffers = Owned::new(ring(egress::CONTROL_CAPACITY), ring(512), ring(64));
+    let session = SessionId::new(session);
+    let (board, table) = (Board::new(), table(Board::new()));
+    Host::new(
+        identity(),
+        session,
+        table,
+        board,
+        PASSWORD,
+        now_ns,
+        &(),
+        buffers,
+    )
+}
+
+/// What `host` has written into each of its rings.
+fn heads(host: &Tested) -> [Cursor; 3] {
+    [Lane::Control, Lane::Event, Lane::Data].map(|lane| host.wires.buffers.head(lane))
+}
+
+impl Driver {
+    fn new(booted: u64) -> Self {
+        let mut driver = Self {
+            host: powered(1, booted),
+            now: booted,
+            session: 1,
+            boot: Boot {
+                at: booted,
+                fresh: true,
+                ..Boot::default()
+            },
+            holders: [Holder::Absent; PORTS],
+            inbound: Default::default(),
+            flushing: [false; PORTS],
+            asked: Default::default(),
+            excused: Default::default(),
+            routed: Default::default(),
+            heard: Default::default(),
+            fence: None,
+            stored: None,
+            hours: 0,
+            ids: 0,
+            values: 100,
+            samples: 0,
+            logs: 0,
+        };
+        (0..PORTS).for_each(|port| driver.hold(port, Holder::Listening));
+        driver.run();
+        driver
+    }
+
+    /// `port`'s host takes the port as `holder`, or lets it go and with it what it asked.
+    fn hold(&mut self, port: usize, holder: Holder) {
+        let input = match holder {
+            Holder::Absent => Input::Disconnected(port),
+            Holder::Silent => Input::Connected {
+                port,
+                listening: false,
+            },
+            Holder::Listening => Input::Connected {
+                port,
+                listening: true,
+            },
+        };
+        self.host.handle(input, self.now, &());
+        if holder == Holder::Absent {
+            let asked = self.asked[port].drain(..).map(|asked| asked.id);
+            self.excused[port].extend(asked);
+            self.inbound[port].clear();
+            (self.flushing[port], self.heard[port]) = (false, Heard::default());
+            if let Some((_, drained)) = &mut self.fence {
+                drained[port] = true;
+            }
+        }
+        self.holders[port] = holder;
+    }
+
+    /// The host does all it can at the clock, the driver answering what it asks.
+    fn run(&mut self) {
+        for _ in 0..10_000 {
+            let mut out = [0; Packet::MAX_SIZE];
+            let output = self.host.poll(self.now, &(), &mut out);
+            assert!(
+                !core::mem::take(&mut self.boot.fresh) || matches!(output, Output::Load),
+                "a boot's first output is its load"
+            );
+            let boot = &mut self.boot;
+            let work = match output {
+                Output::Load => Work::Load,
+                Output::Confirm => {
+                    assert!(!boot.confirmed, "a boot confirms its image once");
+                    assert!(
+                        boot.vouched || self.now >= boot.at + CONFIRM_NS,
+                        "an image is confirmed once a request vouches for it, or five minutes on"
+                    );
+                    boot.confirmed = true;
+                    Work::Confirm
+                }
+                Output::Lifetime(hours) => {
+                    assert!(
+                        boot.checkpoint.is_some_and(|due| self.now >= due),
+                        "a lifetime checkpoint comes no sooner than it is due"
+                    );
+                    let since = u32::try_from((self.now - boot.at) / CHECKPOINT_NS).unwrap();
+                    assert_eq!(
+                        hours,
+                        boot.restored + since,
+                        "a checkpoint stores the hours restored and those since boot"
+                    );
+                    assert!(
+                        hours > self.hours,
+                        "a checkpoint stores hours not yet stored"
+                    );
+                    Work::Lifetime(hours)
+                }
+                Output::Flash(op) => {
+                    assert!(
+                        boot.confirmed,
+                        "a flash operation waits for the image's confirmation"
+                    );
+                    Work::Flash(op)
+                }
+                Output::Acquire(_) => {
+                    let asked = boot.acquired.replace(self.now);
+                    assert!(asked.is_none(), "one acquisition waits at a time");
+                    continue;
+                }
+                Output::Withdraw => {
+                    assert!(!boot.withdrawing, "an acquisition is withdrawn once");
+                    assert!(
+                        boot.acquired
+                            .is_some_and(|at| self.now >= at + ANSWER_TIMEOUT_NS),
+                        "an acquisition is withdrawn at its answer's timeout"
+                    );
+                    boot.withdrawing = true;
+                    continue;
+                }
+                Output::Call { port, id, .. } => {
+                    let result = Err(RpcError::NotFound);
+                    let answered = Input::Answered { port, id, result };
+                    self.host.handle(answered, self.now, &());
+                    continue;
+                }
+                Output::Route { port, len } => {
+                    let (view, _) = PacketView::parse_prefix(&out[..len]).unwrap();
+                    if let Ok(Payload::RpcRequest(routed)) = view.payload() {
+                        self.routed[port].push_back(routed.id);
+                    }
+                    continue;
+                }
+                Output::LogLevel(_) => continue,
+                Output::Reset => {
+                    self.reset();
+                    continue;
+                }
+                Output::Idle => {
+                    let due = self.host.deadline_ns();
+                    assert!(
+                        due.is_none_or(|due| due > self.now),
+                        "idle at {} with {due:?} due",
+                        self.now
+                    );
+                    assert!(
+                        (self.fence).is_none_or(|(_, drained)| drained.contains(&false)),
+                        "idle with every port drained past the fence"
+                    );
+                    let free = boot.work.is_none();
+                    assert!(
+                        !free || boot.confirmed || !boot.vouched,
+                        "idle with an image a request vouched for unconfirmed"
+                    );
+                    assert!(
+                        !free || boot.checkpoint.is_none_or(|due| self.now < due),
+                        "idle with a lifetime checkpoint overdue"
+                    );
+                    return;
+                }
+            };
+            assert!(
+                boot.work.replace(work).is_none(),
+                "a storage operation starts while another is under way"
+            );
+        }
+        panic!("the host never idles at {}", self.now);
+    }
+
+    /// The board resets into its next session, its hub with it: its TCP host is let go and its
+    /// UART parent stays.
+    fn reset(&mut self) {
+        let (at, drained) = (self.fence.take()).expect("a reset only follows a reboot");
+        assert!(
+            self.now >= at + FENCE_NS || drained.iter().all(|&drained| drained),
+            "reset at {} before the fence at {at} drained {drained:?}",
+            self.now
+        );
+        self.session += 1;
+        self.host = powered(self.session, self.now);
+        self.boot = Boot {
+            at: self.now,
+            fresh: true,
+            ..Boot::default()
+        };
+        let parent = self.holders[1];
+        (0..PORTS).for_each(|port| {
+            self.hold(port, Holder::Absent);
+            self.excused[port].clear();
+            self.routed[port].clear();
+        });
+        self.hold(1, parent);
+    }
+
+    /// Time runs on `ns`, the host woken only at its deadlines, and between them it has nothing
+    /// to do.
+    fn wait(&mut self, ns: u64) {
+        let until = self.now + ns;
+        while let Some(due) = self.host.deadline_ns().filter(|&due| due <= until) {
+            self.now = due;
+            self.run();
+        }
+        self.now = until;
+        let (written, mut out) = (heads(&self.host), [0; Packet::MAX_SIZE]);
+        let idle = matches!(self.host.poll(self.now, &(), &mut out), Output::Idle);
+        assert!(
+            idle && heads(&self.host) == written,
+            "the host has something to do at {} that no deadline named",
+            self.now
+        );
+    }
+
+    /// `port`'s host sends `ask`, which waits on its link.
+    fn ask(&mut self, port: usize, ask: Ask) {
+        if self.holders[port] == Holder::Absent {
+            return;
+        }
+        self.ids += 1;
+        let id = RpcRequestId::new(self.ids);
+        let value = self.values.to_le_bytes();
+        let packet = match ask {
+            Ask::Read => request(id, "board.first", &[], None),
+            Ask::Write => request(id, "board.first", &value, None),
+            Ask::Save => request(id, "dev.conf.save", &[], None),
+            Ask::Start => request(id, "dev.start", &[], None),
+            Ask::Reboot => request(id, "dev.reboot", &[], None),
+            Ask::Child => request(id, "dev.name", &[], Some(CHILD)),
+            Ask::Garbled => {
+                let mut packet = request(id, "dev.name", &[], Some(CHILD));
+                packet[Header::SIZE + 2..][..2].fill(u8::MAX);
+                packet
+            }
+        };
+        self.values += u32::from(ask == Ask::Write);
+        self.inbound[port].push_back((ask, packet));
+    }
+
+    /// The board writes its next numbered sample.
+    fn sample(&mut self) {
+        self.samples += 1;
+        let sample = numbered(PacketType::stream(1).unwrap(), self.samples);
+        self.host.send(&sample);
+    }
+
+    /// The board logs its next numbered message.
+    fn log(&mut self) {
+        self.logs += 1;
+        (self.host).log(LogLevel::WARNING, self.logs, LOGGED);
+    }
+
+    /// `port` hands the host what its host sent while it takes it, then sends one packet, or
+    /// reports the flush it handed its link done; whether its link had anything to do.
+    fn serve(&mut self, port: usize, collected: bool) -> bool {
+        while let Some((ask, packet)) = self.inbound[port].pop_front() {
+            let received = Input::Received {
+                port,
+                packet: &packet,
+            };
+            if !self.host.handle(received, self.now, &()) {
+                self.inbound[port].push_front((ask, packet));
+                break;
+            }
+            self.took(port, ask, &packet);
+            self.run();
+        }
+        if core::mem::take(&mut self.flushing[port]) {
+            self.host.handle(Input::Flushed(port), self.now, &());
+            if let Some((_, drained)) = &mut self.fence {
+                drained[port] = true;
+            }
+            self.run();
+            return true;
+        }
+        let mut out = [0; Packet::MAX_SIZE];
+        let (lagged, logged) = (self.host.port(port).losses().data, heads(&self.host)[1]);
+        let outgoing = self.host.poll_port(port, &mut out);
+        let behind = self.host.port(port).losses().data;
+        assert_eq!(
+            heads(&self.host)[1] != logged,
+            behind > lagged && self.holders[port] == Holder::Listening && behind.is_power_of_two(),
+            "a listening port the data ring overtook warns at each power of two it missed"
+        );
+        match outgoing {
+            Outgoing::Transmit { lane, len } => {
+                self.heard(port, lane, &out[..len], collected);
+                let sent = match collected {
+                    true => Input::Room(port),
+                    false => Input::Uncollected(port),
+                };
+                self.host.handle(sent, self.now, &());
+            }
+            Outgoing::Flush => self.flushing[port] = true,
+            Outgoing::Idle => {}
+        }
+        self.run();
+        outgoing != Outgoing::Idle
+    }
+
+    /// `port` took `ask` from its host, as `packet`.
+    fn took(&mut self, port: usize, ask: Ask, packet: &[u8]) {
+        let (view, _) = PacketView::parse_prefix(packet).unwrap();
+        let Ok(Payload::RpcRequest(taken)) = view.payload() else {
+            return assert_eq!(ask, Ask::Garbled, "a host sends requests");
+        };
+        self.boot.vouched |= ask != Ask::Child;
+        if ask == Ask::Reboot {
+            match self.boot.work {
+                Some(Work::Load) => self.boot.held = true,
+                Some(Work::Confirm | Work::Lifetime(_) | Work::Flash(_)) | None => self.fence(),
+            }
+        }
+        self.asked[port].push(Asked {
+            id: taken.id,
+            ask,
+            value: (taken.args.first_chunk()).map_or(0, |value| u32::from_le_bytes(*value)),
+            announced: false,
+            lost: self.host.port(port).losses().announcements,
+        });
+        let outstanding = self.asked[port].len();
+        assert!(
+            outstanding <= DEPTH,
+            "port {port} holds {outstanding} requests"
+        );
+    }
+
+    /// The host fences every port for a reboot, a port no host holds drained already, its time up
+    /// at the first reboot's.
+    fn fence(&mut self) {
+        let at = self.fence.map_or(self.now, |(at, _)| at);
+        let drained = core::array::from_fn(|port| self.holders[port] == Holder::Absent);
+        self.fence = Some((at, drained));
+    }
+
+    /// `port` handed its link `packet` on `lane`, which its host heard unless it left a log,
+    /// which the port sends again.
+    fn heard(&mut self, port: usize, lane: Lane, packet: &[u8], collected: bool) {
+        let (view, _) = PacketView::parse_prefix(packet).unwrap();
+        let losses = self.host.port(port).losses();
+        let gap = |last: Option<(u32, u32)>, id: u32, lost: u32| {
+            last.map_or((0, 0), |(seen, then)| (id - seen - 1, lost - then))
+        };
+        match lane {
+            Lane::Control => {
+                if let Some(answer) = Answer::parse(view.header.ptype, view.payload) {
+                    return self.answered(port, answer, losses);
+                }
+                let Ok(Payload::Setting(setting)) = view.payload() else {
+                    return;
+                };
+                (self.asked[port].iter_mut())
+                    .filter(|asked| {
+                        setting.name == b"board.first" && setting.reply == asked.value.to_le_bytes()
+                    })
+                    .for_each(|asked| asked.announced = true);
+            }
+            Lane::Event => {
+                assert_eq!(
+                    (self.holders[port], self.host.port(port).holder()),
+                    (Holder::Listening, Holder::Listening),
+                    "a log reaches only a port its host listens on"
+                );
+                let Ok(Payload::Log(log)) = view.payload() else {
+                    return;
+                };
+                if RESTORED.map(str::as_bytes).contains(&log.message) {
+                    assert_eq!(
+                        log.data, self.boot.loaded_ms,
+                        "a boot's load logs the milliseconds since boot"
+                    );
+                }
+                if collected && log.message == LOGGED.as_bytes() {
+                    let (missed, counted) = gap(self.heard[port].log, log.data, losses.events);
+                    assert!(missed <= counted, "{missed} logs lost, {counted} counted");
+                    self.heard[port].log = Some((log.data, losses.events));
+                }
+            }
+            Lane::Data => {
+                let id = u32::from_le_bytes(view.payload[..4].try_into().unwrap());
+                let (missed, counted) = gap(self.heard[port].sample, id, losses.data);
+                assert_eq!(missed, counted, "every lost sample is counted");
+                self.heard[port].sample = Some((id, losses.data));
+            }
+        }
+    }
+
+    /// `port` sent `answer`, to a request it took and had not answered, or was excused from.
+    fn answered(&mut self, port: usize, answer: Answer, losses: Losses) {
+        let id = answer.req_id();
+        assert!(
+            !matches!(answer, Answer::Error(error) if RpcError::from(error.code) == RpcError::Internal),
+            "port {port} answers {id:?} with the internal error of a request with no slot"
+        );
+        if self.excused[port].remove(&id) {
+            return;
+        }
+        let at = (self.asked[port].iter().position(|asked| asked.id == id))
+            .unwrap_or_else(|| panic!("port {port} answers {id:?}, which it holds no request for"));
+        let asked = self.asked[port].remove(at);
+        assert!(
+            asked.ask != Ask::Write || asked.announced || losses.announcements > asked.lost,
+            "port {port} answers the write {id:?} ahead of its announcement"
+        );
+    }
+
+    /// The worker finishes what the host handed it, the flash and acquisition having `failed`
+    /// or not, a withdrawn acquisition taken back if it failed and answered after if not.
+    fn finish(&mut self, failed: bool) {
+        let acquired = self.boot.acquired.take().is_some();
+        let withdrawn = core::mem::take(&mut self.boot.withdrawing);
+        let answers = match (acquired, withdrawn, failed) {
+            (true, true, true) => [Some(Input::Withdrawn { unserved: true }), None],
+            (true, true, false) => [
+                Some(Input::Withdrawn { unserved: false }),
+                Some(Input::Acquired(Ok(()))),
+            ],
+            (true, false, true) => [Some(Input::Acquired(Err(RpcError::State))), None],
+            (true, false, false) => [Some(Input::Acquired(Ok(()))), None],
+            (false, true, true | false) => panic!("a withdrawal with no acquisition"),
+            (false, false, true | false) => [None, None],
+        };
+        (answers.into_iter().flatten()).for_each(|input| {
+            self.host.handle(input, self.now, &());
+        });
+        let flashed = match (self.boot.work.take(), failed) {
+            (None, true | false) => return self.run(),
+            (Some(Work::Load), failed) => {
+                let (image, hours) = match failed {
+                    true => (Err(RpcError::State), Err(RpcError::State)),
+                    false => (
+                        self.stored.as_deref().ok_or(RpcError::State),
+                        Ok(self.hours),
+                    ),
+                };
+                let since_ms = (self.now - self.boot.at) / 1_000_000;
+                self.boot.loaded_ms = u32::try_from(since_ms).unwrap();
+                self.boot.restored = self.hours;
+                self.boot.checkpoint = (!failed).then_some(self.boot.at + CHECKPOINT_NS);
+                self.host
+                    .handle(Input::Loaded { image, hours }, self.now, &());
+                if core::mem::take(&mut self.boot.held) {
+                    self.fence();
+                }
+                return self.run();
+            }
+            (Some(Work::Lifetime(_)), true) => {
+                self.boot.checkpoint = Some(self.now + RETRY_NS);
+                Err(RpcError::State)
+            }
+            (Some(Work::Confirm | Work::Flash(_)), true) => Err(RpcError::State),
+            (Some(Work::Confirm), false) => Ok(Vec::new()),
+            (Some(Work::Lifetime(hours)), false) => {
+                self.hours = hours;
+                let next = u64::from(hours - self.boot.restored + 1);
+                self.boot.checkpoint = Some(self.boot.at + next * CHECKPOINT_NS);
+                Ok(Vec::new())
+            }
+            (Some(Work::Flash(FlashOp::ConfSave(image))), false) => {
+                conf::merge(self.stored.get_or_insert_default(), &image).map(|()| Vec::new())
+            }
+            (Some(Work::Flash(FlashOp::ConfReset)), false) => {
+                self.stored = None;
+                Ok(Vec::new())
+            }
+            (Some(Work::Flash(FlashOp::ConfLoad)), false) => self
+                .stored
+                .as_deref()
+                .map(<[u8]>::to_vec)
+                .ok_or(RpcError::State),
+            (Some(Work::Flash(FlashOp::Upload(_) | FlashOp::Upgrade | FlashOp::Abort)), false) => {
+                Err(RpcError::State)
+            }
+        };
+        let flashed = flashed.as_deref().map_err(|&error| error);
+        self.host.handle(Input::Flashed(flashed), self.now, &());
+        self.run();
+    }
+
+    /// The hub hands `port` its child's answer to the oldest request routed from it, or gives
+    /// its credit back and hands the late answer to no port.
+    fn child(&mut self, port: usize, answered: bool) {
+        let Some(id) = self.routed[port].pop_front() else {
+            return;
+        };
+        let mut buf = [0; Packet::MAX_SIZE];
+        rpc::write_reply(&mut buf, id, b"child").unwrap();
+        let len = route::push_hop(&mut buf, CHILD).unwrap();
+        if !answered {
+            self.host.handle(Input::Refund(port), self.now, &());
+            self.asked[port].retain(|asked| asked.id != id);
+            self.excused[port].remove(&id);
+        }
+        let forwarded = Input::Forward {
+            packet: &buf[..len],
+            asking: answered.then_some(port),
+        };
+        self.host.handle(forwarded, self.now, &());
+        self.run();
+    }
+
+    /// The TCP host lets its port go or takes it again; the UART's parent falls silent or speaks.
+    fn toggle(&mut self, port: usize) {
+        let holder = match (self.holders[port], port == 0) {
+            (Holder::Listening, true) => Holder::Absent,
+            (Holder::Listening, false) => Holder::Silent,
+            (Holder::Absent | Holder::Silent, true | false) => Holder::Listening,
+        };
+        self.hold(port, holder);
+        self.run();
+    }
+
+    /// Every host listens and the driver serves all until nothing is left to do.
+    fn quiesce(&mut self) {
+        for _ in 0..2_000 {
+            (0..PORTS).for_each(|port| (0..DEPTH).for_each(|_| self.child(port, true)));
+            let sending = (0..PORTS)
+                .flat_map(|port| [port; 8])
+                .fold(false, |sending, port| self.serve(port, true) | sending);
+            let working = self.boot.work.is_some();
+            self.finish(false);
+            self.wait(10_000_000);
+            (0..PORTS).for_each(|port| self.hold(port, Holder::Listening));
+            let inbound = self.inbound.iter().any(|inbound| !inbound.is_empty());
+            let routed = self.routed.iter().any(|routed| !routed.is_empty());
+            if !(sending || working || inbound || routed || self.fence.is_some()) {
+                return;
+            }
+        }
+    }
+
+    /// Once nothing is left to do each request was answered, every port hears the last sample and
+    /// log, and each takes a request per reply.
+    fn settle(&mut self) {
+        self.quiesce();
+        self.sample();
+        self.log();
+        self.run();
+        self.quiesce();
+        assert!(
+            self.asked.iter().all(Vec::is_empty),
+            "every request is answered, not {:?}",
+            self.asked
+        );
+        let last = (Some(self.samples), Some(self.logs));
+        assert!(
+            (self.heard.iter())
+                .all(|heard| (heard.sample.map(|(id, _)| id), heard.log.map(|(id, _)| id)) == last),
+            "every port hears the last sample and log, not {:?}",
+            self.heard
+        );
+        for port in 0..PORTS {
+            assert_eq!(
+                self.host.credits(port),
+                DEPTH,
+                "port {port} has every credit free once nothing waits"
+            );
+            (0..=DEPTH).for_each(|_| self.ask(port, Ask::Read));
+            let taken = (0..=DEPTH)
+                .take_while(|_| {
+                    let (_, packet) = self.inbound[port].pop_front().unwrap();
+                    let received = Input::Received {
+                        port,
+                        packet: &packet,
+                    };
+                    let took = self.host.handle(received, self.now, &());
+                    if took {
+                        self.took(port, Ask::Read, &packet);
+                    }
+                    self.run();
+                    took
+                })
+                .count();
+            assert_eq!(
+                taken, DEPTH,
+                "port {port} takes a request for each reply it holds"
+            );
+        }
+    }
+}
+
+impl StateMachineTest for Driver {
+    type SystemUnderTest = Self;
+    type Reference = Steps;
+
+    fn init_test(booted: &u64) -> Self {
+        Self::new(*booted)
+    }
+
+    fn apply(mut driver: Self, _: &u64, step: Step) -> Self {
+        match step {
+            Step::Ask(port, ask) => driver.ask(port, ask),
+            Step::Serve { port, collected } => {
+                driver.serve(port, collected);
+            }
+            Step::Finish { failed } => driver.finish(failed),
+            Step::Wait(ns) => driver.wait(ns),
+            Step::Toggle(port) => driver.toggle(port),
+            Step::Sample(count) => {
+                (0..count).for_each(|_| driver.sample());
+                driver.run();
+            }
+            Step::Log(count) => {
+                (0..count).for_each(|_| driver.log());
+                driver.run();
+            }
+            Step::Child { port, answered } => driver.child(port, answered),
+        }
+        driver
+    }
+
+    fn teardown(mut driver: Self, _: u64) {
+        driver.settle();
+    }
+}
+
+/// The host keeps its reply slots and rings in the buffers it was handed, so moving it copies
+/// neither.
+#[test]
+fn a_host_holds_no_buffer_that_grows_with_its_depth_or_rings() {
+    type Buffered = Owned<Box<[u8]>, 2, 8>;
+    let own = size_of::<Host<Board, Buffered, 2>>() - size_of::<Buffered>();
+    let slots = size_of::<Replies<[egress::Slot; 8]>>();
+    assert!(own < slots, "host {own} bytes, a port's slots {slots}");
+}
+
+/// Logs, each with its level.
+type Said = Vec<(LogLevel, Vec<u8>)>;
+
+/// One port's buffers, which keep every log the device wrote and every log its event lane took.
+struct Logging(Owned<Box<[u8]>, 1, 8>, Said, Said);
+
+impl Buffers for Logging {
+    fn push(&mut self, lane: Lane, packet: &[u8]) -> Result<(), Refused> {
+        if lane == Lane::Event {
+            let log = LogMessage::parse(&packet[Header::SIZE..]).unwrap();
+            self.2.push((log.level, log.message.to_vec()));
+        }
+        self.0.push(lane, packet)
+    }
+
+    fn head(&self, lane: Lane) -> Cursor {
+        self.0.head(lane)
+    }
+
+    fn read(
+        &self,
+        lane: Lane,
+        place: &mut Place,
+        out: &mut [u8; Packet::MAX_SIZE],
+    ) -> (u32, Option<usize>) {
+        self.0.read(lane, place, out)
+    }
+
+    fn replies(&mut self, port: usize) -> &mut Replies {
+        self.0.replies(port)
+    }
+
+    fn logged(&mut self, log: LogMessage<'_>) {
+        self.1.push((log.level, log.message.to_vec()));
+    }
+}
+
+/// Every log the device writes reaches `logged` once, in order, and the event lane carries those
+/// at or under the level the device held as each was written: a step's own at the level it began
+/// with, and the rest at the level a restore or a request last left, which the platform is told.
+#[test]
+fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
+    use LogLevel as L;
+    let ring = || vec![0; 8192].into_boxed_slice();
+    let board = || Alone::new(Follow::new());
+    let logs = Logging(Owned::new(ring(), ring(), ring()), Vec::new(), Vec::new());
+    let (id, table) = (SessionId::new(1), table(board()));
+    let mut host = Host::new(identity(), id, table, board(), PASSWORD, 0, &(), logs);
+    let (mut out, mut told) = ([0; Packet::MAX_SIZE], Vec::new());
+    let mut run = |host: &mut Host<Alone<Follow>, Logging, 1>| loop {
+        match host.poll(0, &(), &mut out) {
+            Output::LogLevel(level) => told.push(level),
+            Output::Idle => break,
+            _ => {}
+        }
+    };
+    run(&mut host);
+    let saved = image(&[("dev.loglevel", &[L::WARNING.value()])]);
+    let (image, hours) = (Ok(&saved[..]), Err(RpcError::State));
+    host.handle(Input::Loaded { image, hours }, 0, &());
+    run(&mut host);
+    let mut written = vec![(L::WARNING, L::INFO, "restored the saved configuration")];
+    let levels = [L::DEBUG, L::CRITICAL, L::ERROR, L::INFO, L::WARNING];
+    let steps = core::iter::once(L::WARNING).chain(levels).zip(levels);
+    for (id, (was, now)) in (1..).zip(steps) {
+        cell::<u32>().lock().unwrap().replace(11);
+        let packet = &request(RpcRequestId::new(id), "dev.loglevel", &[now.value()], None);
+        assert!(host.handle(Input::Received { port: 0, packet }, 0, &()));
+        run(&mut host);
+        (0..=4).for_each(|at| host.log(L::new(at), 0, "said"));
+        written.push((was, L::WARNING, "follow.level"));
+        written.extend((0..=4).map(|at| (now, L::new(at), "said")));
+    }
+    let heard = |&(_, level, text): &(L, L, &str)| (level, text.as_bytes().to_vec());
+    let reached = written.iter().filter(|(at, level, _)| level <= at);
+    let Logging(_, logged, events) = &host.wires.buffers;
+    assert_eq!(*logged, written.iter().map(heard).collect::<Vec<_>>());
+    assert_eq!(*events, reached.map(heard).collect::<Vec<_>>());
+    assert_eq!(told, [[L::WARNING].as_slice(), &levels].concat());
+}
+
+prop_state_machine! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Whatever its links, hosts, worker and hub do, the host answers each request once, behind
+    /// its announcement and within its credits, resets past the fence and loses only what it counts.
+    #[test]
+    fn the_host_keeps_its_laws_whatever_its_driver_does(sequential 1..120 => Driver);
+}

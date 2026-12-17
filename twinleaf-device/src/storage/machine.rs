@@ -351,7 +351,7 @@ impl<F: Firmware> Booted for Harness<F> {
     }
 
     fn deadline(&self) -> u64 {
-        self.device.deadline()
+        self.device.deadline(true)
     }
 
     fn signal(&mut self, value: u32) {

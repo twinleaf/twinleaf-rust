@@ -275,18 +275,14 @@ impl<P, const PORTS: usize, const SLOTS: usize> Hub<P, PORTS, SLOTS> {
         if !self.present(port) {
             return self.drop_down();
         }
-        let route = route_of(view.routing);
         let payload = view.header.payload_range();
-        let requested = (view.header.ptype == PacketType::RPC_REQ)
-            .then(|| Request::parse(view.payload))
-            .flatten()
-            .map(|request| request.id);
+        let requested = asked(&view);
         let Ok((_, len)) = pop_hop(buf) else {
             return self.drop_down();
         };
         match requested {
             None => {}
-            Some(id) => match self.calls.forward(port, id, route, now_ns) {
+            Some((route, id)) => match self.calls.forward(port, id, route, now_ns) {
                 Ok(minted) => {
                     rpc::set_req_id(&mut buf[payload], minted);
                 }
@@ -427,9 +423,13 @@ fn answer_up(up: &mut impl Sink, route: DeviceRoute, id: RpcRequestId, error: Rp
     up.send(&buf[..len]);
 }
 
-/// The route a packet's hops name. A header caps them at eight.
-fn route_of(routing: &[u8]) -> DeviceRoute {
-    DeviceRoute::from_wire(routing).expect("a packet's hops fit a route")
+/// The route `view` names and the id its answer carries, if it is a request a child answers: an
+/// RPC_REQ whose payload parses.
+pub fn asked(view: &PacketView<'_>) -> Option<(DeviceRoute, RpcRequestId)> {
+    let request =
+        (view.header.ptype == PacketType::RPC_REQ).then(|| Request::parse(view.payload))??;
+    let route = view.route().expect("a header caps hops at eight");
+    Some((route, request.id))
 }
 
 /// What an answer says, as the caller that asked reads it.
