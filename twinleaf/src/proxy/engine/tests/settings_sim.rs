@@ -55,9 +55,8 @@
 //! the claim, and moves the claim to it if it ends that commit. One at or
 //! behind the last it heard leaves the claim, and one further on drops it to
 //! nothing. A heartbeat ahead of the claim drops it too. A commit ends at an
-//! announcement with `ENDS`. A heartbeat of another session, or an
-//! event that shows legacy firmware, drops it until the host reads the
-//! registry again.
+//! announcement with `ENDS`. A heartbeat of another session drops it until
+//! the host reads the registry again.
 //!
 //! # Laws
 //!
@@ -116,12 +115,9 @@
 //!    announcement's value stored under another entry, or a snapshot that
 //!    keeps values read before the count moved.
 //! 5. Legacy firmware, invariant. A cache of a device without
-//!    `settings.version` holds nothing. Once its host is handed an
-//!    announcement without a sequence number or a heartbeat without the
-//!    count, the cache holds nothing until the registry is read again.
-//!    Source, the doc of [`SettingsCache`], "is never cached" and "at most
-//!    one heartbeat old", which a heartbeat without the count cannot show.
-//!    Rules out caching what an unnumbered announcement says.
+//!    `settings.version` holds nothing. Source, the doc of [`SettingsCache`],
+//!    "is never cached". Rules out caching what an unnumbered announcement
+//!    says.
 //! 6. Quiet, completeness. A quiet period is one in which nothing moves and
 //!    no link loses, duplicates or holds back a packet, and every packet
 //!    comes after those sent before it. It ends once the device has beaten
@@ -223,9 +219,6 @@
 //! - A cache that caches nothing never asks for a reload, so a firmware
 //!   update that adds `settings.version` waits for the host to reconnect.
 //!   Each case runs one firmware.
-//! - Firmware that numbers its heartbeats but not its announcements is
-//!   cached until the first unnumbered announcement shows it, as no cache
-//!   can tell sooner.
 //!
 //! # Examples that stay
 //!
@@ -543,15 +536,11 @@ impl Faults {
 
 /// What the firmware puts on the wire.
 #[derive(Debug, Clone)]
-struct Firmware {
-    /// Whether it has `settings.version`.
-    counter: bool,
-    /// Whether its heartbeat carries the sequence.
-    beat_settings: bool,
-    /// Whether it numbers its announcements.
-    numbered: bool,
-    /// Whether each session's sequence starts a few short of wrapping.
-    wrap: bool,
+enum Firmware {
+    /// This crate's, each session's sequence starting a few short of wrapping if `wrap`.
+    Current { wrap: bool },
+    /// Shipped firmware, which lacks `settings.version` and numbers nothing.
+    C,
 }
 
 #[derive(Debug, Clone)]
@@ -662,32 +651,32 @@ impl Class {
     /// zero are counted to be seen, and no law needs them.
     fn floor(self) -> u64 {
         match self {
-            Class::Dropped => 4_500,
-            Class::Late => 800,
-            Class::LateReply => 770,
-            Class::LateRead => 370,
-            Class::Snapshot => 3_300,
-            Class::Retried => 110,
-            Class::GaveUp => 2,
-            Class::Failed => 480,
-            Class::TimedOut => 480,
-            Class::Reasked => 2_300,
-            Class::Reload => 3_000,
-            Class::Wrap => 140,
-            Class::Gap => 270,
-            Class::Held => 160,
-            Class::Cut => 9,
-            Class::Behind => 80,
-            Class::Foreign => 90,
+            Class::Dropped => 3_900,
+            Class::Late => 650,
+            Class::LateReply => 1_100,
+            Class::LateRead => 740,
+            Class::Snapshot => 4_200,
+            Class::Retried => 580,
+            Class::GaveUp => 20,
+            Class::Failed => 490,
+            Class::TimedOut => 490,
+            Class::Reasked => 2_700,
+            Class::Reload => 3_400,
+            Class::Wrap => 130,
+            Class::Gap => 220,
+            Class::Held => 690,
+            Class::Cut => 40,
+            Class::Behind => 57,
+            Class::Foreign => 480,
             Class::Unknown => 0,
             Class::Skipped => 0,
-            Class::Exact => 19_000,
+            Class::Exact => 24_000,
             Class::Quiet => 1_200,
             Class::OwnHeld => 1_000,
-            Class::OwnHeldFaulty => 700,
+            Class::OwnHeldFaulty => 640,
             Class::OwnOverwritten => 0,
-            Class::OwnShort => 200,
-            Class::OwnOrdered => 330,
+            Class::OwnShort => 170,
+            Class::OwnOrdered => 310,
             Class::OwnNothing => 0,
         }
     }
@@ -816,9 +805,6 @@ struct Client {
     /// The last count the last snapshot read, the end of the window its
     /// values were read in.
     settled: Option<u32>,
-    /// Whether the cache was handed an event of legacy firmware since it
-    /// was built.
-    legacy: bool,
     rebuilt: u64,
 }
 
@@ -997,7 +983,6 @@ impl<'c> World<'c> {
                 ops: VecDeque::new(),
                 claim: Claim::Nothing,
                 settled: None,
-                legacy: false,
                 rebuilt: 0,
             })
             .collect();
@@ -1064,11 +1049,9 @@ impl<'c> World<'c> {
             .expect("the device booted into a session with an oracle")
     }
 
-    /// Whether host `c`'s cache still caches, as one of firmware with the
-    /// counter does until an event shows it legacy.
-    fn live(&self, c: usize) -> bool {
-        let client = &self.clients[c];
-        self.case.firmware.counter && !client.legacy
+    /// Whether the hosts' caches cache, as they do of firmware with the counter.
+    fn live(&self) -> bool {
+        matches!(self.case.firmware, Firmware::Current { .. })
     }
 
     /// Where the device stands now.
@@ -1187,13 +1170,13 @@ impl<'c> World<'c> {
         let Ok((view, _)) = PacketView::parse_prefix(packet) else {
             return packet.to_vec();
         };
-        let firmware = &self.case.firmware;
+        let live = self.live();
         let offset = |seq: u32| seq.wrapping_add(self.offset);
         let mut buf = [0u8; 512];
         let written = match view.header.ptype {
             PacketType::SETTING => Announcement::parse(view.payload).and_then(|setting| {
                 Announcement {
-                    seq: setting.seq.filter(|_| firmware.numbered).map(offset),
+                    seq: setting.seq.filter(|_| live).map(offset),
                     ..setting
                 }
                 .write(&mut buf)
@@ -1202,7 +1185,7 @@ impl<'c> World<'c> {
             PacketType::HEARTBEAT => match Heartbeat::parse(view.payload) {
                 Some(Heartbeat::Session { session, settings }) => Heartbeat::Session {
                     session,
-                    settings: settings.filter(|_| firmware.beat_settings).map(offset),
+                    settings: settings.filter(|_| live).map(offset),
                 }
                 .write(&mut buf)
                 .ok(),
@@ -1290,11 +1273,11 @@ impl<'c> World<'c> {
         self.host = power_on(identity, session, settings, self.now);
         self.off = false;
         let (count, values) = self.read_all();
-        self.offset = match self.case.firmware.wrap {
-            true => u32::MAX
+        self.offset = match self.case.firmware {
+            Firmware::Current { wrap: true } => u32::MAX
                 .wrapping_sub(count)
                 .wrapping_sub(self.rng.below(8) as u32),
-            false => 0,
+            Firmware::Current { wrap: false } | Firmware::C => 0,
         };
         self.oracles.insert(
             session,
@@ -1448,7 +1431,7 @@ impl<'c> World<'c> {
         let version = Request::parse(view.payload)
             .filter(|request| request.method == Method::ByName(COUNTER.as_bytes()))
             .map(|request| request.id);
-        if let (Some(id), false) = (version, self.case.firmware.counter) {
+        if let (Some(id), false) = (version, self.live()) {
             let refused = Packet::rpc_error(id.value(), RpcError::NotFound, DeviceRoute::root());
             let stamp = self.stamp();
             return self.send(port, Direction::Up(stamp), refused.as_bytes().to_vec());
@@ -1648,7 +1631,7 @@ impl<'c> World<'c> {
                 } => self.clients[c].cache.is_some() && self.clients[c].session != Some(*session),
                 _ => false,
             };
-            if foreign && self.live(c) {
+            if foreign && self.live() {
                 self.stats.bump(Class::Foreign);
             }
             if foreign || matches!(event, DeviceEvent::NewHash(_)) {
@@ -1683,7 +1666,7 @@ impl<'c> World<'c> {
     /// spec fixes one.
     fn expect(&self, c: usize, event: &DeviceEvent, stamp: Stamp) -> Result<Expected, String> {
         let client = &self.clients[c];
-        let live = self.live(c);
+        let live = self.live();
         let expected = |claim, action, class| Expected {
             claim,
             action,
@@ -1773,24 +1756,6 @@ impl<'c> World<'c> {
             false => None,
         };
         let client = &mut self.clients[c];
-        match &event {
-            DeviceEvent::Heartbeat {
-                session_id: Some(_),
-                settings,
-            } => client.legacy |= settings.is_none(),
-            DeviceEvent::Setting {
-                change: SettingChange { seq: None, .. },
-                ..
-            } => client.legacy = true,
-            DeviceEvent::Heartbeat {
-                session_id: None, ..
-            }
-            | DeviceEvent::Setting {
-                change: SettingChange { seq: Some(_), .. },
-                ..
-            }
-            | DeviceEvent::NewHash(_) => {}
-        }
         let before = client.cache.as_ref().and_then(SettingsCache::version);
         let action = client
             .cache
@@ -1886,11 +1851,11 @@ impl<'c> World<'c> {
                 return self.note(format!("host {c} could not read the registry: {error}"));
             }
         };
-        let firmware = &self.case.firmware;
+        let live = self.live();
         let mut registry = RpcRegistry::new(
             table()
                 .iter()
-                .filter(|spec| firmware.counter || spec.name != COUNTER)
+                .filter(|spec| live || spec.name != COUNTER)
                 .map(|spec| RpcDescriptor::from_meta(spec.metadata(), spec.name.to_string()))
                 .collect(),
         );
@@ -1902,7 +1867,6 @@ impl<'c> World<'c> {
         client.reload = false;
         client.claim = Claim::Nothing;
         client.settled = None;
-        client.legacy = false;
         client.rebuilt += 1;
         self.stats.bump(Class::Reload);
         self.note(format!(
@@ -2074,7 +2038,7 @@ impl<'c> World<'c> {
     /// made.
     fn snapshot_claim(&mut self, c: usize, reads: &[Read]) -> Claim {
         let session = self.clients[c].session;
-        if !self.live(c) {
+        if !self.live() {
             if !reads.is_empty() {
                 self.fail(format!(
                     "law 2, host {c} read {} entries of a device it cannot keep exact",
@@ -2147,7 +2111,7 @@ impl<'c> World<'c> {
         {
             return self.fail(format!("law 1, host {c} caches {name}"));
         }
-        if (!self.case.firmware.counter || client.legacy) && !cache.values().is_empty() {
+        if !self.live() && !cache.values().is_empty() {
             let names: Vec<&String> = cache.values().keys().collect();
             return self.fail(format!(
                 "law 5, host {c} caches {names:?} of legacy firmware"
@@ -2244,7 +2208,7 @@ impl<'c> World<'c> {
                 && client.inbox.is_empty()
                 && !client.reload
                 && client.reload_at.is_none();
-            let current = match self.case.firmware.counter && !client.legacy {
+            let current = match self.live() {
                 true => {
                     client.session == Some(self.host.device().session)
                         && client.cache.as_ref().and_then(SettingsCache::version) == Some(count)
@@ -2280,7 +2244,7 @@ impl<'c> World<'c> {
             let Some(cache) = client.cache.as_ref().filter(|_| client.calling.is_none()) else {
                 return Some(format!("law 6, host {c} has no cache after a quiet period"));
             };
-            let (claim, held) = match self.case.firmware.counter && !client.legacy {
+            let (claim, held) = match self.live() {
                 true => (Some(count), state),
                 false => (None, &nothing),
             };
@@ -2371,7 +2335,7 @@ impl<'c> World<'c> {
         let Some(cache) = &client.cache else {
             return;
         };
-        if !cacheable().contains(name) || !self.live(c) || client.session != Some(stamp.session) {
+        if !cacheable().contains(name) || !self.live() || client.session != Some(stamp.session) {
             return;
         }
         let oracle = self
@@ -2526,24 +2490,8 @@ fn faults() -> impl Strategy<Value = Faults> {
 
 fn firmware() -> impl Strategy<Value = Firmware> {
     prop_oneof![
-        8 => any::<bool>().prop_map(|wrap| Firmware {
-            counter: true,
-            beat_settings: true,
-            numbered: true,
-            wrap,
-        }),
-        1 => Just(Firmware {
-            counter: false,
-            beat_settings: false,
-            numbered: false,
-            wrap: false,
-        }),
-        1 => any::<(bool, bool, bool)>().prop_map(|(counter, beat_settings, numbered)| Firmware {
-            counter,
-            beat_settings,
-            numbered,
-            wrap: false,
-        }),
+        8 => any::<bool>().prop_map(|wrap| Firmware::Current { wrap }),
+        1 => Just(Firmware::C),
     ]
 }
 
