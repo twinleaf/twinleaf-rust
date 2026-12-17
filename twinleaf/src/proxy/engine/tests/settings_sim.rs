@@ -234,7 +234,7 @@
 //! a device that is never read.
 
 use crate::proto::heartbeat::Heartbeat;
-use crate::proto::packet::{PacketType, PacketView};
+use crate::proto::packet::{Lane, Packet as WirePacket, PacketType, PacketView};
 use crate::proto::rpc::{self as wire, Method, Request, RpcError};
 use crate::proto::settings::Setting as Announcement;
 use crate::proto::{DeviceRoute, RpcRequestId, SessionId};
@@ -251,14 +251,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
 use twinleaf_device::declare::{Board as _, Counted, Probe, Readout, Value};
-use twinleaf_device::device::{
-    self, Actions, Deferred, Entries, FlashOp, FlashWork, Identity, Input, Lanes,
-};
+use twinleaf_device::device::{Entries, FlashOp, Identity};
+use twinleaf_device::egress;
+use twinleaf_device::host::{Holder, Host, Input, Outgoing, Output, Owned};
 use twinleaf_device::rpc::{
-    self as table, finite, Access, Channel, Reply, RpcSpec, Scalar, Std, STANDARD,
+    self as table, finite, Access, Channel, RpcSpec, Scalar, Std, STANDARD,
 };
+use twinleaf_device::sim::DEPTH;
 use twinleaf_device::storage::conf;
-use twinleaf_device::{Device, Sink};
 
 const MS: u64 = 1_000_000;
 
@@ -285,6 +285,12 @@ const CLASSES: &str = "TWINLEAF_SETTINGS_CLASSES";
 /// Values a float setting is written with, a negative zero, a NaN and an
 /// infinity among them.
 const FLOATS: [f32; 7] = [0.0, -0.0, 1.5, -2.25, f32::NAN, f32::INFINITY, 1e-40];
+
+/// The port the model reads the device through, which no link carries.
+const TAP: usize = 2;
+
+/// The device on its host, with a port for each link and the tap.
+type Hosted = Host<Sim, Owned<Box<[u8]>, { TAP + 1 }, DEPTH>, { TAP + 1 }>;
 
 twinleaf_device::plan! {
     /// The board's own settings, with a clamp, a check and a privilege, and an action that moves them.
@@ -368,6 +374,29 @@ fn table() -> &'static [RpcSpec] {
         Sim::new().specs(&mut |spec| specs.push(spec));
         specs
     })
+}
+
+/// A device powered on at `now` in `session`, on rings of a board's sizes, the tap held.
+fn power_on(identity: Identity, session: SessionId, settings: Sim, now: u64) -> Hosted {
+    let ring = |capacity| vec![0; capacity].into_boxed_slice();
+    let buffers = Owned::new(
+        ring(egress::CONTROL_CAPACITY),
+        ring(egress::LOG_CAPACITY),
+        ring(egress::DATA_FLOOR),
+    );
+    let mut host = Host::new(
+        identity,
+        session,
+        table(),
+        settings,
+        PASSWORD,
+        now,
+        &(),
+        buffers,
+    );
+    let (port, listening) = (TAP, false);
+    host.handle(Input::Connected { port, listening }, now, &());
+    host
 }
 
 /// The entries a host caches. They are the standard table's settings and
@@ -492,8 +521,7 @@ struct Faults {
     jitter_ms: u64,
     /// Packets held back past the timeout, per mille.
     late: u32,
-    /// Whether heartbeats interleave freely with replies and announcements,
-    /// as [`Lanes`] allows.
+    /// Whether logs interleave freely with the rest of what a port sends.
     free_events: bool,
 }
 
@@ -698,60 +726,13 @@ impl Rng {
     }
 }
 
-/// Which of the device's lanes a packet went out on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lane {
-    Reply,
-    Announce,
-    Event,
-}
-
-/// What one input to the device wrote.
-#[derive(Default)]
-struct Out(Vec<(Lane, Vec<u8>)>);
-
-impl Lanes for Out {
-    fn reply(&mut self, packet: &[u8]) {
-        self.0.push((Lane::Reply, packet.to_vec()));
-    }
-
-    fn announce(&mut self, packet: &[u8]) {
-        self.0.push((Lane::Announce, packet.to_vec()));
-    }
-
-    fn event(&mut self, packet: &[u8]) {
-        self.0.push((Lane::Event, packet.to_vec()));
-    }
-}
-
-impl Sink for Out {
-    fn send(&mut self, packet: &[u8]) {
-        self.reply(packet);
-    }
-}
-
-impl Out {
-    /// The setting announcements written, without the heartbeats and device record that share
-    /// their lane.
-    fn announced(&self) -> impl Iterator<Item = &[u8]> {
-        self.0
-            .iter()
-            .filter(|(lane, packet)| {
-                *lane == Lane::Announce
-                    && PacketView::parse_prefix(packet)
-                        .is_ok_and(|(view, _)| view.header.ptype == PacketType::SETTING)
-            })
-            .map(|(_, packet)| packet.as_slice())
-    }
-}
-
 /// Every value a session's cacheable entries held, by position.
 struct Oracle {
     /// The count the session booted at, as it goes on the wire.
     first: u32,
     /// The first position whose values are known, where the first read
-    /// after the boot found them. The reports that read refreshed were
-    /// announced before it.
+    /// after the boot found them. The load's announcements and the reports
+    /// that read refreshed came before it.
     known: usize,
     /// The values at each position from `known` on.
     states: Vec<BTreeMap<String, Vec<u8>>>,
@@ -967,7 +948,7 @@ struct World<'c> {
     rng: Rng,
     queue: BTreeMap<(u64, u64), Wake>,
     order: u64,
-    device: Device<Sim>,
+    host: Hosted,
     boots: u32,
     offset: u32,
     stored: Option<Entries>,
@@ -1001,16 +982,6 @@ impl<'c> World<'c> {
     fn new(case: &'c Case) -> World<'c> {
         let identity = Identity::new("sim", "Simulated device", "SIM0001", "sim-fw")
             .expect("the identity fits");
-        let device = Device::new(
-            identity,
-            SessionId::new(0),
-            table(),
-            Sim::new(),
-            PASSWORD,
-            0,
-            &(),
-            &mut Out::default(),
-        );
         let clients = case
             .clients
             .iter()
@@ -1036,7 +1007,7 @@ impl<'c> World<'c> {
             rng: Rng(case.seed),
             queue: BTreeMap::new(),
             order: 0,
-            device,
+            host: power_on(identity, SessionId::new(0), Sim::new(), 0),
             boots: 0,
             offset: 0,
             stored: None,
@@ -1089,7 +1060,7 @@ impl<'c> World<'c> {
 
     /// The oracle of the session the device runs.
     fn current(&self) -> &Oracle {
-        self.oracle(self.device.session)
+        self.oracle(self.host.device().session)
             .expect("the device booted into a session with an oracle")
     }
 
@@ -1103,7 +1074,7 @@ impl<'c> World<'c> {
     /// Where the device stands now.
     fn stamp(&self) -> Stamp {
         Stamp {
-            session: self.device.session,
+            session: self.host.device().session,
             position: self.current().latest(),
         }
     }
@@ -1139,7 +1110,9 @@ impl<'c> World<'c> {
                 };
                 self.read_answered(c, id, answer);
             }
-            Wake::Tick => self.tick(),
+            Wake::Tick => {
+                self.drive(None);
+            }
             Wake::Boot => self.boot(),
             Wake::ToDevice(port, packet) => self.device_receives(port, &packet),
             Wake::ToHost(port, packet, stamp) => self.proxy_receives(port, &packet, stamp),
@@ -1184,32 +1157,27 @@ impl<'c> World<'c> {
         }
     }
 
-    /// Puts what the device wrote on the wire as the firmware would, a reply
-    /// to the port that asked and the rest to every port, in the order it was
-    /// written unless events fall freely between the rest.
-    fn distribute(&mut self, out: Out, asking: Option<usize>, version: Option<RpcRequestId>) {
+    /// Puts what the device sent `port` on its link as the firmware would, in
+    /// the order sent unless logs fall freely between the rest.
+    fn distribute(
+        &mut self,
+        port: usize,
+        sent: Vec<(Lane, Vec<u8>)>,
+        version: Option<RpcRequestId>,
+    ) {
         let stamp = self.stamp();
-        let wired: Vec<(Lane, Vec<u8>)> = out
-            .0
-            .into_iter()
-            .map(|(lane, packet)| (lane, self.wire(&packet, version)))
-            .collect();
-        for port in 0..self.case.ports {
-            let lane = wired
-                .iter()
-                .filter(|(lane, _)| *lane != Lane::Reply || asking == Some(port));
-            let (mut events, mut ordered): (VecDeque<_>, VecDeque<_>) =
-                match self.case.faults.free_events {
-                    true => lane.partition(|(lane, _)| *lane == Lane::Event),
-                    false => (VecDeque::new(), lane.collect()),
-                };
-            while let Some((_, packet)) = match (events.is_empty(), ordered.is_empty()) {
-                (false, false) if self.rng.chance(500) => events.pop_front(),
-                (false, true) => events.pop_front(),
-                (true, _) | (false, false) => ordered.pop_front(),
-            } {
-                self.send(port, Direction::Up(stamp), packet.clone());
-            }
+        let (mut events, mut ordered): (VecDeque<_>, VecDeque<_>) =
+            match self.case.faults.free_events {
+                true => sent.into_iter().partition(|(lane, _)| *lane == Lane::Event),
+                false => (VecDeque::new(), sent.into_iter().collect()),
+            };
+        while let Some((_, packet)) = match (events.is_empty(), ordered.is_empty()) {
+            (false, false) if self.rng.chance(500) => events.pop_front(),
+            (false, true) => events.pop_front(),
+            (true, _) | (false, false) => ordered.pop_front(),
+        } {
+            let wired = self.wire(&packet, version);
+            self.send(port, Direction::Up(stamp), wired);
         }
     }
 
@@ -1251,81 +1219,61 @@ impl<'c> World<'c> {
         written.map_or_else(|| packet.to_vec(), |len| buf[..len].to_vec())
     }
 
-    /// Counts each announcement into the oracle of the device's session,
-    /// which must see them numbered one after another.
-    fn record(&mut self, out: &Out) {
-        for packet in out.announced() {
-            let Some(setting) = PacketView::parse_prefix(packet)
-                .ok()
-                .and_then(|(view, _)| Announcement::parse(view.payload))
-            else {
-                return self.fail("(model) an announcement does not parse".into());
-            };
-            let name = setting.name_str().unwrap_or_default().to_string();
-            let seq = setting.seq.map(|seq| seq.wrapping_add(self.offset));
-            let oracle = self
-                .oracles
-                .get_mut(&self.device.session)
-                .expect("the device booted into a session with an oracle");
-            let expected = oracle.count(oracle.latest() + 1);
-            if seq != Some(expected) {
-                return self.fail(format!(
-                    "(model) {name} was announced as {seq:?}, not {expected}"
-                ));
-            }
-            let mut next = oracle.state(oracle.latest()).clone();
-            if cacheable().contains(name.as_str()) {
-                next.insert(name.clone(), setting.reply.to_vec());
-            }
-            oracle.states.push(next);
-            oracle.ended.push(setting.ends);
-            self.note(format!(
-                "device announces #{expected} {name} = {:?}",
-                setting.reply
+    /// Counts an announcement the tap heard into the oracle of the device's
+    /// session, which must see them numbered one after another from the
+    /// boot's read on.
+    fn record(&mut self, packet: &[u8]) {
+        let Some(setting) = PacketView::parse_prefix(packet)
+            .ok()
+            .and_then(|(view, _)| Announcement::parse(view.payload))
+        else {
+            return self.fail("(model) an announcement does not parse".into());
+        };
+        let name = setting.name_str().unwrap_or_default().to_string();
+        let seq = setting.seq.map(|seq| seq.wrapping_add(self.offset));
+        let Some(oracle) = self.oracles.get_mut(&self.host.device().session) else {
+            return;
+        };
+        let expected = oracle.count(oracle.latest() + 1);
+        if seq != Some(expected) {
+            return self.fail(format!(
+                "(model) {name} was announced as {seq:?}, not {expected}"
             ));
         }
+        let mut next = oracle.state(oracle.latest()).clone();
+        if cacheable().contains(name.as_str()) {
+            next.insert(name.clone(), setting.reply.to_vec());
+        }
+        oracle.states.push(next);
+        oracle.ended.push(setting.ends);
+        self.note(format!(
+            "device announces #{expected} {name} = {:?}",
+            setting.reply
+        ));
     }
 
-    /// Reads every cacheable entry and `settings.version` past the ports, as
-    /// a request from nowhere, returning the raw count and every value read.
-    fn read_all(&mut self, out: &mut Out) -> (u32, BTreeMap<String, Vec<u8>>) {
-        let names: Vec<&str> = cacheable().iter().copied().chain([COUNTER]).collect();
-        let replies: Vec<(String, Result<Vec<u8>, ()>)> = names
-            .iter()
-            .map(|name| {
+    /// Reads every cacheable entry and `settings.version` through the tap,
+    /// returning the raw count and every value read.
+    fn read_all(&mut self) -> (u32, BTreeMap<String, Vec<u8>>) {
+        let mut values: BTreeMap<String, Vec<u8>> = (cacheable().iter().copied())
+            .chain([COUNTER])
+            .filter_map(|name| {
                 let request = Packet::rpc_request(name, &[], 0, DeviceRoute::root())
                     .expect("a read fits a packet");
-                let (view, _) = PacketView::parse_prefix(request.as_bytes()).expect("it parses");
-                let mut lanes = Out::default();
-                let _ = self
-                    .device
-                    .handle(&(), Input::Packet(view), self.now, &mut lanes);
-                let (replies, rest): (Vec<_>, Vec<_>) = lanes
-                    .0
-                    .into_iter()
-                    .partition(|(lane, _)| *lane == Lane::Reply);
-                out.0.extend(rest);
-                let reply = replies
-                    .first()
-                    .and_then(|(_, packet)| Packet::from_slice_prefix(packet).ok())
-                    .and_then(|(packet, _)| match packet.payload() {
-                        Payload::RpcReply(reply) => Some(reply.value.to_vec()),
-                        _ => None,
-                    })
-                    .ok_or(());
-                (name.to_string(), reply)
+                let packet = request.as_bytes();
+                self.host
+                    .handle(Input::Received { port: TAP, packet }, self.now, &());
+                let reply = self.drive(None)?;
+                match Packet::from_slice_prefix(&reply).ok()?.0.payload() {
+                    Payload::RpcReply(reply) => Some((name.to_string(), reply.value.to_vec())),
+                    _ => None,
+                }
             })
             .collect();
-        let version = replies
-            .last()
-            .and_then(|(_, reply)| reply.as_deref().ok())
-            .and_then(|reply| u32::decode_reply(reply).ok())
-            .unwrap_or_default();
-        let values = replies[..replies.len() - 1]
-            .iter()
-            .filter_map(|(name, reply)| Some((name.clone(), reply.clone().ok()?)))
-            .collect();
-        (version, values)
+        let count = values
+            .remove(COUNTER)
+            .and_then(|reply| u32::decode_reply(&reply).ok());
+        (count.unwrap_or_default(), values)
     }
 
     /// Brings the device up in a new session, back at its defaults and then
@@ -1334,66 +1282,45 @@ impl<'c> World<'c> {
     fn boot(&mut self) {
         self.boots += 1;
         let session = SessionId::new(self.boots.wrapping_mul(0x9E37_79B9) ^ self.case.seed as u32);
-        let mut early = Out::default();
         let settings = Sim {
-            measured: core::mem::take(&mut self.device.settings_mut().measured),
+            measured: core::mem::take(&mut self.host.device_mut().settings_mut().measured),
             ..Sim::new()
         };
-        let identity = self.device.identity.clone();
-        let now = self.now;
-        self.device = Device::new(
-            identity,
-            session,
-            table(),
-            settings,
-            PASSWORD,
-            now,
-            &(),
-            &mut early,
-        );
-        let (booted, values) = self.read_all(&mut early);
-        let known = early.announced().count();
-        let mut out = Out::default();
-        if let Some(stored) = self.stored.clone() {
-            let _ = self
-                .device
-                .handle(&(), Input::Loaded(None, Ok(&stored)), self.now, &mut out);
-        }
-        let (loaded, _) = self.read_all(&mut out);
+        let identity = self.host.device().identity.clone();
+        self.host = power_on(identity, session, settings, self.now);
+        self.off = false;
+        let (count, values) = self.read_all();
         self.offset = match self.case.firmware.wrap {
             true => u32::MAX
-                .wrapping_sub(loaded)
+                .wrapping_sub(count)
                 .wrapping_sub(self.rng.below(8) as u32),
             false => 0,
         };
-        let first = booted.wrapping_sub(known as u32).wrapping_add(self.offset);
         self.oracles.insert(
             session,
             Oracle {
-                first,
-                known,
+                first: self.offset,
+                known: count as usize,
                 states: vec![values],
                 ended: vec![true],
             },
         );
-        self.off = false;
         self.note(format!(
-            "device boots session {:#x} at #{first}, read at #{}",
+            "device boots session {:#x} at #{}, read at #{}",
             session.value(),
-            booted.wrapping_add(self.offset)
+            self.offset,
+            count.wrapping_add(self.offset)
         ));
-        let stamp = self.stamp();
+        let (stamp, listening) = (self.stamp(), true);
         for port in 0..self.case.ports {
+            self.host
+                .handle(Input::Connected { port, listening }, self.now, &());
             let clear = &mut self.clear[port][1];
             let at = self.now.max(*clear);
             *clear = at;
             self.schedule(at, Wake::Reconnect(port, stamp));
         }
-        self.distribute(early, None, None);
-        self.record(&out);
-        self.distribute(out, None, None);
-        self.tick_at = self.now;
-        self.schedule(self.now, Wake::Tick);
+        self.drive(None);
     }
 
     /// Turns the device off, for longer than any packet takes on links that
@@ -1414,23 +1341,100 @@ impl<'c> World<'c> {
         conf::merge(self.stored.get_or_insert_default(), image).expect("the board's settings fit");
     }
 
-    fn tick(&mut self) {
-        if self.off || self.now != self.tick_at {
-            return;
+    /// Runs the host until it waits, counting the tap's announcements into
+    /// the oracle and putting what the other ports sent on their links, and
+    /// returns the last reply the tap heard.
+    fn drive(&mut self, version: Option<RpcRequestId>) -> Option<Vec<u8>> {
+        let mut reply = None;
+        while !self.off && self.run_host() {
+            let held: Vec<usize> = (0..self.case.ports)
+                .filter(|&port| self.host.port(port).holder() != Holder::Absent)
+                .collect();
+            let tapped = self.transmit(TAP);
+            let sent: Vec<_> = held
+                .into_iter()
+                .map(|port| (port, self.transmit(port)))
+                .collect();
+            if tapped.is_empty() && sent.iter().all(|(_, sent)| sent.is_empty()) {
+                break;
+            }
+            for (_, packet) in tapped {
+                match PacketView::parse_prefix(&packet).map(|(view, _)| view.header.ptype) {
+                    Ok(PacketType::SETTING) => self.record(&packet),
+                    Ok(PacketType::HEARTBEAT) => self.refreshed = true,
+                    Ok(PacketType::RPC_REP | PacketType::RPC_ERROR) => reply = Some(packet),
+                    Ok(_) | Err(_) => {}
+                }
+            }
+            sent.into_iter()
+                .for_each(|(port, sent)| self.distribute(port, sent, version));
         }
-        let mut out = Out::default();
-        if let Some(image) = self.device.tick(self.now, &(), &mut out) {
-            self.store(&image);
-            self.device.saved();
+        let due = self.host.deadline_ns().filter(|&at| at != self.tick_at);
+        if let Some(at) = due {
+            self.tick_at = at;
+            self.schedule(at, Wake::Tick);
         }
-        self.refreshed |= out.0.iter().any(|(_, packet)| {
-            PacketView::parse_prefix(packet)
-                .is_ok_and(|(view, _)| view.header.ptype == PacketType::HEARTBEAT)
-        });
-        self.record(&out);
-        self.distribute(out, None, None);
-        self.tick_at = self.device.deadline(true);
-        self.schedule(self.tick_at, Wake::Tick);
+        reply
+    }
+
+    /// Does what the host asks of its platform, the flash and the acquisition
+    /// at once, until it waits, or returns false once it resets.
+    fn run_host(&mut self) -> bool {
+        let mut buf = [0u8; WirePacket::MAX_SIZE];
+        loop {
+            let input = match self.host.poll(self.now, &(), &mut buf) {
+                Output::Load => Input::Loaded {
+                    image: self.stored.as_deref().ok_or(RpcError::State),
+                    hours: Ok(0),
+                },
+                Output::Confirm | Output::Lifetime(_) => Input::Flashed(Ok(&[])),
+                Output::Flash(FlashOp::ConfSave(image)) => {
+                    self.store(&image);
+                    Input::Flashed(Ok(&[]))
+                }
+                Output::Flash(FlashOp::ConfLoad) => {
+                    Input::Flashed(self.stored.as_deref().ok_or(RpcError::State))
+                }
+                Output::Flash(FlashOp::ConfReset) => {
+                    self.stored = None;
+                    Input::Flashed(Ok(&[]))
+                }
+                Output::Flash(FlashOp::Upload(_) | FlashOp::Upgrade | FlashOp::Abort) => {
+                    Input::Flashed(Err(RpcError::State))
+                }
+                Output::Acquire(_) => Input::Acquired(Ok(())),
+                Output::Withdraw => Input::Withdrawn { unserved: false },
+                Output::Call { port, id, .. } => {
+                    let result = Err(RpcError::NotFound);
+                    Input::Answered { port, id, result }
+                }
+                Output::Route { port, .. } => Input::Refund(port),
+                Output::LogLevel(_) => continue,
+                Output::Reset => {
+                    self.power_off();
+                    return false;
+                }
+                Output::Idle => return true,
+            };
+            self.host.handle(input, self.now, &());
+        }
+    }
+
+    /// What `port` hands its link until it waits, each flush done at once.
+    fn transmit(&mut self, port: usize) -> Vec<(Lane, Vec<u8>)> {
+        let mut buf = [0u8; WirePacket::MAX_SIZE];
+        let mut sent = Vec::new();
+        loop {
+            let input = match self.host.poll_port(port, &mut buf) {
+                Outgoing::Transmit { lane, len } => {
+                    sent.push((lane, buf[..len].to_vec()));
+                    Input::Room(port)
+                }
+                Outgoing::Flush => Input::Flushed(port),
+                Outgoing::Idle => return sent,
+            };
+            self.host.handle(input, self.now, &());
+        }
     }
 
     fn device_receives(&mut self, port: usize, packet: &[u8]) {
@@ -1444,71 +1448,16 @@ impl<'c> World<'c> {
         let version = Request::parse(view.payload)
             .filter(|request| request.method == Method::ByName(COUNTER.as_bytes()))
             .map(|request| request.id);
-        let mut out = Out::default();
         if let (Some(id), false) = (version, self.case.firmware.counter) {
-            device::answer(
-                twinleaf_device::device::Pending::local(id),
-                Err::<&[u8], _>(RpcError::NotFound),
-                &mut out,
-            );
-            return self.distribute(out, Some(port), None);
+            let refused = Packet::rpc_error(id.value(), RpcError::NotFound, DeviceRoute::root());
+            let stamp = self.stamp();
+            return self.send(port, Direction::Up(stamp), refused.as_bytes().to_vec());
         }
-        let actions = self
-            .device
-            .handle(&(), Input::Packet(view), self.now, &mut out);
-        let reboot = self.carry_out(actions, &mut out);
-        self.record(&out);
-        self.distribute(out, Some(port), version);
-        if reboot {
-            self.power_off();
+        let received = Input::Received { port, packet };
+        if !self.host.handle(received, self.now, &()) {
+            return self.fail("(model) the device had no room for a request".into());
         }
-    }
-
-    /// Does what the device left to its platform, saying whether it reboots.
-    fn carry_out(&mut self, actions: Actions<'_>, out: &mut Out) -> bool {
-        let Actions {
-            call,
-            deferred,
-            reboot,
-            ..
-        } = actions;
-        let done = Ok::<&[u8], RpcError>(&[]);
-        if let Some((pending, _, _)) = call {
-            device::answer(pending, Err::<&[u8], _>(RpcError::NotFound), out);
-        }
-        match deferred {
-            None => {}
-            Some((pending, Deferred::Flash(FlashWork::ConfSave), _)) => {
-                let saved = self.device.op(FlashWork::ConfSave, Reply::new());
-                let stored = saved.map(|op| match op {
-                    FlashOp::ConfSave(image) => self.store(&image),
-                    FlashOp::Upload(_)
-                    | FlashOp::Upgrade
-                    | FlashOp::Abort
-                    | FlashOp::ConfLoad
-                    | FlashOp::ConfReset => unreachable!("a save is served as a save"),
-                });
-                device::answer(pending, stored.map(|()| &[][..]), out);
-            }
-            Some((pending, Deferred::Flash(FlashWork::ConfLoad), _)) => {
-                let stored = self.stored.clone();
-                let image = stored.as_deref().ok_or(RpcError::State);
-                let _ = self
-                    .device
-                    .handle(&(), Input::Loaded(Some(pending), image), self.now, out);
-            }
-            Some((pending, Deferred::Flash(FlashWork::ConfReset), _)) => {
-                self.stored = None;
-                device::answer(pending, done, out);
-            }
-            Some((
-                pending,
-                Deferred::Flash(FlashWork::Upload | FlashWork::Upgrade | FlashWork::Abort),
-                _,
-            )) => device::answer(pending, Err::<&[u8], _>(RpcError::State), out),
-            Some((pending, Deferred::Acquire(_), _)) => device::answer(pending, done, out),
-        }
-        reboot
+        self.drive(version);
     }
 
     /// The proxy end of a port, which hands a reply to the host that asked
@@ -2297,7 +2246,7 @@ impl<'c> World<'c> {
                 && client.reload_at.is_none();
             let current = match self.case.firmware.counter && !client.legacy {
                 true => {
-                    client.session == Some(self.device.session)
+                    client.session == Some(self.host.device().session)
                         && client.cache.as_ref().and_then(SettingsCache::version) == Some(count)
                 }
                 false => client.cache.is_some(),
@@ -2313,9 +2262,9 @@ impl<'c> World<'c> {
         if self.off {
             return self.fail("(model) the device is off at the end of a quiet period".into());
         }
-        let mut out = Out::default();
-        let (raw, values) = self.read_all(&mut out);
-        if out.announced().next().is_some() {
+        let latest = self.current().latest();
+        let (raw, values) = self.read_all();
+        if self.current().latest() != latest {
             return self.fail("(model) the device still had a change to announce".into());
         }
         let oracle = self.current();
@@ -2373,7 +2322,7 @@ impl<'c> World<'c> {
                 self.serve(second);
             }
             Op::Measure { level, temp } => {
-                self.device.settings_mut().measured.measured = (level, temp)
+                self.host.device_mut().settings_mut().measured.measured = (level, temp)
             }
             Op::PowerCycle => {
                 if !self.off {
