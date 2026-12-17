@@ -1836,6 +1836,14 @@ pub(crate) mod tests {
         }
         proxy.send(Packet::proxy_reply(7, b"state").unwrap());
         proxy.send(Packet::dropped(1, 5));
+        let deadline = Instant::now() + WAIT;
+        while inlet.len() < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "the pump queued nothing within {WAIT:?}"
+            );
+            std::thread::yield_now();
+        }
         let after = call(b"after");
 
         let taken: Vec<_> = std::iter::from_fn(|| inlet.recv_timeout(WAIT).ok())
