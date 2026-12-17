@@ -777,6 +777,7 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
         now_ns: u64,
         streams: &(impl Streams + ?Sized),
     ) -> Option<(Asker<usize>, &'static str, &'p [u8])> {
+        self.control.device.set_losses(self.losses());
         let seen = Seen {
             time_status: self.time_status,
         };

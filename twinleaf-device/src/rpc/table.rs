@@ -375,6 +375,11 @@ standard! {
     BroadcastPeriod "dev.metadata.broadcast.period" Setting
         prop(Kind::Uint(2), Access::RW.union(Access::PERSISTENT)).announced() [&BROADCAST_PERIOD],
     Description "rpc.description" Protocol std(Access::READ),
+    EventDrops "dev.egress.event.drops" Report prop(Kind::Uint(4), Access::READ).announced(),
+    DataLag "dev.egress.data.lag" Report prop(Kind::Uint(4), Access::READ).announced(),
+    AnnounceDrops "dev.egress.announce.drops" Report
+        prop(Kind::Uint(4), Access::READ).announced(),
+    ReplyDrops "dev.egress.reply.drops" Report prop(Kind::Uint(4), Access::READ).announced(),
 }
 
 /// The entries a session sees, numbered by their wire id: the public ones in
@@ -569,7 +574,7 @@ mod tests {
     use super::*;
 
     /// What [`STANDARD`] hashes to unlocked, its privileged entries last.
-    const HASH: u32 = 0x4743_63df;
+    const HASH: u32 = 0xe8d5_9022;
 
     fn table() -> [RpcSpec; 3] {
         [
@@ -620,9 +625,9 @@ mod tests {
 
     #[test]
     fn the_standard_table_order_is_pinned() {
-        assert_eq!(STANDARD.len(), 40);
+        assert_eq!(STANDARD.len(), 44);
         assert_eq!(STANDARD.first().unwrap().name, "dev.metadata");
-        assert_eq!(STANDARD.last().unwrap().name, "rpc.description");
+        assert_eq!(STANDARD.last().unwrap().name, "dev.egress.reply.drops");
         assert_eq!(hash(STANDARD, true), HASH);
     }
 
@@ -678,7 +683,7 @@ mod tests {
     #[test]
     fn every_position_of_the_standard_table_names_an_entry() {
         assert_eq!(Std::at(0), Some(Std::Metadata));
-        assert_eq!(Std::at(STANDARD.len() - 1), Some(Std::Description));
+        assert_eq!(Std::at(STANDARD.len() - 1), Some(Std::ReplyDrops));
         assert_eq!(Std::at(STANDARD.len()), None);
     }
 

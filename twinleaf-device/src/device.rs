@@ -27,6 +27,7 @@ use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::metadata::{self, Streams};
 use crate::declare::{entry, update, Board, Found, Place, Reached};
+use crate::host::Losses;
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
 use crate::rpc::{describe, finite, hash_with, GroupFacts, Relation};
 use crate::rpc::{Scalar, Text, REPLY_MAX, UID_SIZE};
@@ -372,6 +373,10 @@ pub struct Device<S: Board> {
     time_status: u8,
     /// `sync.status`, moved to what the platform published at each refresh.
     sync_status: u8,
+    /// What its host last counted its ports lost.
+    lost: Losses,
+    /// `dev.egress.*`, moved to what the host counted at each refresh.
+    egress: Losses,
 }
 
 impl<S: Board> Device<S> {
@@ -420,6 +425,8 @@ impl<S: Board> Device<S> {
             stores: [0; TABLE_MAX / 32],
             time_status: 0,
             sync_status: 0,
+            lost: Losses::default(),
+            egress: Losses::default(),
         };
         let mut control = announcements(lanes);
         device.beat(now_ns, &mut control);
@@ -523,6 +530,12 @@ impl<S: Board> Device<S> {
     /// to announce at the next refresh.
     pub fn set_time_status(&mut self, code: u8) {
         self.time_status = code;
+    }
+
+    /// Records what the host counts its ports lost, which `dev.egress.*` reports at the next
+    /// refresh.
+    pub fn set_losses(&mut self, lost: Losses) {
+        self.lost = lost;
     }
 
     /// The device record: identity, session, and how many streams.
@@ -683,6 +696,12 @@ impl<S: Board> Device<S> {
                     .to_le_bytes(),
             ),
             Some(Std::Lifetime) => read(&mut reply, args, &self.lifetime.to_le_bytes()),
+            Some(Std::AnnounceDrops) => {
+                read(&mut reply, args, &self.egress.announcements.to_le_bytes())
+            }
+            Some(Std::EventDrops) => read(&mut reply, args, &self.egress.events.to_le_bytes()),
+            Some(Std::DataLag) => read(&mut reply, args, &self.egress.data.to_le_bytes()),
+            Some(Std::ReplyDrops) => read(&mut reply, args, &self.egress.replies.to_le_bytes()),
             Some(Std::Upload) => match Reply::from_slice(args) {
                 Ok(_) => return actions.defer(pending, Deferred::Flash(FlashWork::Upload), args),
                 Err(_) => Err(RpcError::ArgsSize),
@@ -993,6 +1012,19 @@ impl<S: Board> Device<S> {
         if core::mem::replace(&mut self.sync_status, self.time_status) != self.time_status {
             flag(&mut commit.dirty, Std::SyncStatus as usize);
         }
+        let was = core::mem::replace(&mut self.egress, self.lost);
+        [
+            (
+                Std::AnnounceDrops,
+                was.announcements != self.lost.announcements,
+            ),
+            (Std::EventDrops, was.events != self.lost.events),
+            (Std::DataLag, was.data != self.lost.data),
+            (Std::ReplyDrops, was.replies != self.lost.replies),
+        ]
+        .into_iter()
+        .filter(|&(_, moved)| moved)
+        .for_each(|(std, _)| flag(&mut commit.dirty, std as usize));
         (S::READOUTS.iter())
             .for_each(|at| at(&mut self.settings).refresh(&mut |name| commit.mark(name)));
         let taken = self.pass(Ask::Take, &mut commit).blocked;
@@ -1072,6 +1104,10 @@ impl<S: Board> Device<S> {
             Some(Std::RpcHash) => return put(out, &self.hash().to_le_bytes()),
             Some(Std::Lifetime) => return self.lifetime.encode(out),
             Some(Std::SyncStatus) => return self.sync_status.encode(out),
+            Some(Std::AnnounceDrops) => return self.egress.announcements.encode(out),
+            Some(Std::EventDrops) => return self.egress.events.encode(out),
+            Some(Std::DataLag) => return self.egress.data.encode(out),
+            Some(Std::ReplyDrops) => return self.egress.replies.encode(out),
             Some(_) | None => (self.place(at).into_iter())
                 .for_each(|place| entry(&mut self.settings, place, &mut found)),
         }
@@ -2741,7 +2777,7 @@ pub(crate) mod tests {
         let device = harness();
         let names: Vec<&str> = device.table().iter().map(|spec| spec.name).collect();
         assert_eq!(names[0], "dev.metadata", "the standard table comes first");
-        assert_eq!(names[STANDARD.len() - 1], "rpc.description");
+        assert_eq!(names[STANDARD.len() - 1], "dev.egress.reply.drops");
         assert_eq!(&names[STANDARD.len()..], BOARD_NAMES);
     }
 
@@ -3064,6 +3100,11 @@ pub(crate) mod tests {
     fn a_moving_standard_report_is_announced_at_the_next_refresh() {
         let mut device = harness();
         device.device.set_time_status(3);
+        device.device.set_losses(Losses {
+            events: 2,
+            replies: 1,
+            ..Losses::default()
+        });
         let mut sent = Sent::default();
         device.device.tick(
             BOOT + NANOS_PER_HOUR,
@@ -3075,12 +3116,24 @@ pub(crate) mod tests {
             [
                 ("sync.status".to_owned(), vec![3]),
                 ("dev.lifetime".to_owned(), 1u32.to_le_bytes().to_vec()),
+                (
+                    "dev.egress.event.drops".to_owned(),
+                    2u32.to_le_bytes().to_vec()
+                ),
+                (
+                    "dev.egress.reply.drops".to_owned(),
+                    1u32.to_le_bytes().to_vec()
+                ),
             ]
         );
         assert_eq!(
-            Heartbeat::parse(sent.views()[2].payload).and_then(|beat| beat.settings()),
-            Some(2),
+            Heartbeat::parse(sent.views()[4].payload).and_then(|beat| beat.settings()),
+            Some(4),
             "the heartbeat after them counts them"
+        );
+        assert_eq!(
+            device.ask("dev.egress.event.drops", &[]).value(),
+            2u32.to_le_bytes()
         );
     }
 

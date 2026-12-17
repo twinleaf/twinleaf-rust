@@ -15,7 +15,7 @@ use super::*;
 use crate::control::ANSWER_TIMEOUT_NS;
 use crate::declare::tests::{cell, Follow};
 use crate::device::tests::{identity, image, table, Alone, Board, PASSWORD};
-use crate::device::Entries;
+use crate::device::{Entries, HEARTBEAT_INTERVAL};
 use crate::egress::FENCE_NS;
 use crate::storage::conf;
 use crate::Sink;
@@ -46,6 +46,8 @@ enum Ask {
     Reboot,
     Child,
     Garbled,
+    Lagged,
+    Dropped,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,8 +110,8 @@ impl ReferenceStateMachine for Steps {
     }
 }
 
-/// A request a port took and has not answered: what it asks, the value a write sets, whether its
-/// port announced that write, and the announcements it had lost when taken.
+/// A request a port took and has not answered: what it asks, the value a write sets or a report
+/// reads, whether its port announced that write, and the announcements it had lost when taken.
 #[derive(Clone, Copy, Debug)]
 struct Asked {
     id: RpcRequestId,
@@ -128,8 +130,8 @@ enum Work {
     Flash(FlashOp),
 }
 
-/// One boot as the driver follows it: its load, its worker, its acquisition and its withdrawal, a
-/// reboot its load holds back, its image's confirmation, and its lifetime checkpoints.
+/// One boot as the driver follows it: its load, worker, acquisition and withdrawal, a reboot its
+/// load holds back, its image's confirmation, its lifetime checkpoints and its unasked replies.
 #[derive(Default)]
 struct Boot {
     at: u64,
@@ -143,6 +145,7 @@ struct Boot {
     restored: u32,
     loaded_ms: u32,
     checkpoint: Option<u64>,
+    unasked: u32,
 }
 
 /// The last numbered sample and log a port's host heard, each with the port's losses then.
@@ -443,6 +446,8 @@ impl Driver {
                 packet[Header::SIZE + 2..][..2].fill(u8::MAX);
                 packet
             }
+            Ask::Lagged => request(id, "dev.egress.data.lag", &[], None),
+            Ask::Dropped => request(id, "dev.egress.reply.drops", &[], None),
         };
         self.values += u32::from(ask == Ask::Write);
         self.inbound[port].push_back((ask, packet));
@@ -522,10 +527,23 @@ impl Driver {
                 Some(Work::Confirm | Work::Lifetime(_) | Work::Flash(_)) | None => self.fence(),
             }
         }
+        let lost = (0..PORTS).map(|at| self.host.port(at).losses());
         self.asked[port].push(Asked {
             id: taken.id,
             ask,
-            value: (taken.args.first_chunk()).map_or(0, |value| u32::from_le_bytes(*value)),
+            value: match ask {
+                Ask::Lagged => lost.map(|losses| losses.data).sum(),
+                Ask::Dropped => lost.map(|losses| losses.replies).sum::<u32>() + self.boot.unasked,
+                Ask::Read
+                | Ask::Write
+                | Ask::Save
+                | Ask::Start
+                | Ask::Reboot
+                | Ask::Child
+                | Ask::Garbled => {
+                    (taken.args.first_chunk()).map_or(0, |value| u32::from_le_bytes(*value))
+                }
+            },
             announced: false,
             lost: self.host.port(port).losses().announcements,
         });
@@ -612,6 +630,14 @@ impl Driver {
         assert!(
             asked.ask != Ask::Write || asked.announced || losses.announcements > asked.lost,
             "port {port} answers the write {id:?} ahead of its announcement"
+        );
+        let reported = match answer {
+            Answer::Reply(reply) => reply.value == asked.value.to_le_bytes(),
+            Answer::Error(_) => false,
+        };
+        assert!(
+            !matches!(asked.ask, Ask::Lagged | Ask::Dropped) || reported,
+            "dev.egress reports what the ports lost by the last heartbeat"
         );
     }
 
@@ -701,6 +727,7 @@ impl Driver {
             self.host.handle(Input::Refund(port), self.now, &());
             self.asked[port].retain(|asked| asked.id != id);
             self.excused[port].remove(&id);
+            self.boot.unasked += 1;
         }
         let forwarded = Input::Forward {
             packet: &buf[..len],
@@ -740,10 +767,13 @@ impl Driver {
         }
     }
 
-    /// Once nothing is left to do each request was answered, every port hears the last sample and
-    /// log, and each takes a request per reply.
+    /// Once nothing is left to do each request was answered, the egress reports hold what the
+    /// ports lost, every port hears the last sample and log, and each takes a request per reply.
     fn settle(&mut self) {
         self.quiesce();
+        self.wait(HEARTBEAT_INTERVAL);
+        self.ask(0, Ask::Lagged);
+        self.ask(0, Ask::Dropped);
         self.sample();
         self.log();
         self.run();
