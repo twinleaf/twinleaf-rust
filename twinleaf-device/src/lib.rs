@@ -26,6 +26,8 @@
 //!   firmware upload cursor.
 //! - [`egress`] — what a device keeps for the hosts on its ports and the
 //!   order each port sends it in.
+//! - [`host`] — the ports as one sans-IO host a driver feeds with what its
+//!   links did.
 //! - `sim`, with the `sim` feature — a host platform that runs a device to
 //!   the lane rules on a clock it is handed, for tools and tests.
 //!
@@ -62,6 +64,7 @@ pub mod sync;
 pub mod timeline;
 
 pub mod egress;
+pub mod host;
 pub mod hub;
 pub mod storage;
 

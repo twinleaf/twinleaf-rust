@@ -585,13 +585,13 @@ mod ports {
                         &mut out,
                     );
                     let got = match next {
-                        Next::Packet(len) => {
+                        Next::Packet { lane, len } => {
                             let ptype = Header::parse_prefix(&out[..len]).unwrap().ptype;
-                            match ptype {
-                                PacketType::HEARTBEAT => Sent::Control(id(&out[..len])),
-                                PacketType::RPC_REP => Sent::Reply(id(&out[..len])),
-                                PacketType::LOG => Sent::Log(id(&out[..len])),
-                                _ => Sent::Sample(id(&out[..len])),
+                            match (lane, ptype == PacketType::RPC_REP) {
+                                (Lane::Control, false) => Sent::Control(id(&out[..len])),
+                                (Lane::Control, true) => Sent::Reply(id(&out[..len])),
+                                (Lane::Event, true | false) => Sent::Log(id(&out[..len])),
+                                (Lane::Data, true | false) => Sent::Sample(id(&out[..len])),
                             }
                         }
                         Next::Lagged { len, behind } => Sent::Lagged(id(&out[..len]), behind),
@@ -599,8 +599,8 @@ mod ports {
                         Next::Idle => Sent::Idle,
                     };
                     match (next, *open) {
-                        (Next::Packet(_) | Next::Lagged { .. }, true) => egress.sent(collected),
-                        (Next::Packet(_) | Next::Lagged { .. }, false)
+                        (Next::Packet { .. } | Next::Lagged { .. }, true) => egress.sent(collected),
+                        (Next::Packet { .. } | Next::Lagged { .. }, false)
                         | (Next::Flush | Next::Idle, true | false) => {}
                     }
                     assert_eq!(

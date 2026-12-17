@@ -445,8 +445,13 @@ pub trait Outbound {
 /// What a port sends next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
-    /// A packet of this many bytes.
-    Packet(usize),
+    /// A packet of `len` bytes on `lane`, a reply's being control.
+    Packet {
+        /// The lane it was read from.
+        lane: Lane,
+        /// Its length.
+        len: usize,
+    },
     /// A sample of `len` bytes, the data ring having overtaken the port `behind` samples in all,
     /// a power of two, which it warns of with [`LAGGED`].
     Lagged {
@@ -503,11 +508,13 @@ impl Egress {
         let replied = lanes.replied();
         if replied.is_none_or(|control| !self.control.reached(control)) {
             if let (_, Some(len)) = lanes.read(Lane::Control, &mut self.control, out) {
-                return Next::Packet(len);
+                let lane = Lane::Control;
+                return Next::Packet { lane, len };
             }
         }
         if let Some(len) = replied.and_then(|_| lanes.reply(out)) {
-            return Next::Packet(len);
+            let lane = Lane::Control;
+            return Next::Packet { lane, len };
         }
         if let Some(at) = lanes.fenced() {
             self.fence = Some(at);
@@ -519,7 +526,8 @@ impl Egress {
         if open && !self.stalled {
             if let (_, Some(len)) = lanes.read(Lane::Event, &mut self.logs, out) {
                 self.replaying = true;
-                return Next::Packet(len);
+                let lane = Lane::Event;
+                return Next::Packet { lane, len };
             }
         }
         let (missed, sample) = lanes.read(Lane::Data, &mut self.data, out);
@@ -529,7 +537,10 @@ impl Egress {
                 len,
                 behind: self.behind,
             },
-            (Some(len), false) => Next::Packet(len),
+            (Some(len), false) => Next::Packet {
+                lane: Lane::Data,
+                len,
+            },
             (None, true | false) => Next::Idle,
         }
     }
