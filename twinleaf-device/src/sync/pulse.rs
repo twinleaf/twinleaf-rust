@@ -47,6 +47,8 @@ pub struct PulseConfig {
     /// Factor a rejected edge grows the edge-noise estimate by, so a train
     /// noisier than assumed is still acquired.
     pub rejected_noise_growth: f64,
+    /// The wrap of a monotonic clock that loses whole wraps in a stall, as a 16-bit time driver does.
+    pub monotonic_wrap_ns: Option<u32>,
 }
 
 impl PulseConfig {
@@ -64,6 +66,7 @@ impl PulseConfig {
         bias_sigmas: 3.0,
         noise_memory_seconds: 32.0,
         rejected_noise_growth: 2.0,
+        monotonic_wrap_ns: None,
     };
 }
 

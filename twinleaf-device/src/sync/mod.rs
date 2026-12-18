@@ -1050,6 +1050,56 @@ struct Logged {
     adopted: bool,
 }
 
+/// The monotonic clock with the whole wraps a stall lost of it put back, each reading taken
+/// with the counter held to the counter's own count since the last.
+#[derive(Debug, Clone, Copy)]
+struct Monotonic {
+    wrap_ns: Option<u32>,
+    lost_ns: u64,
+    last: Option<(u32, u64)>,
+}
+
+impl Monotonic {
+    const fn new(wrap_ns: Option<u32>) -> Self {
+        Self {
+            wrap_ns,
+            lost_ns: 0,
+            last: None,
+        }
+    }
+
+    /// `ns` with what was lost put back.
+    const fn repaired(&self, ns: u64) -> u64 {
+        ns.saturating_add(self.lost_ns)
+    }
+
+    /// Take `ns`, read with the counter at `counter`, putting back the fewest wraps that bring
+    /// the time since the last reading onto the counter's, which wraps each second.
+    fn read(&mut self, domain: CounterDomain, counter: u32, ns: u64) {
+        let counter = domain.normalize(u64::from(counter));
+        if let (Some(wrap), Some((last_counter, last_ns))) = (self.wrap_ns, self.last) {
+            let second = NANOS_PER_SECOND as i64;
+            let fold = |ns: i64| (ns + second / 2).rem_euclid(second) - second / 2;
+            let drift_ns = self.repaired(ns) as i64
+                - last_ns as i64
+                - domain.ticks_to_ns(domain.signed_delta(counter, last_counter)) as i64;
+            let wraps = (0..NANOS_PER_SECOND as u32 / gcd(wrap, NANOS_PER_SECOND as u32))
+                .min_by_key(|&wraps| fold(drift_ns + i64::from(wraps) * i64::from(wrap)).abs())
+                .expect("a monotonic wrap is longer than zero");
+            self.lost_ns += u64::from(wraps) * u64::from(wrap);
+        }
+        self.last = Some((counter, self.repaired(ns)));
+    }
+}
+
+/// Greatest common divisor, by Euclid.
+const fn gcd(a: u32, b: u32) -> u32 {
+    match b {
+        0 => a,
+        _ => gcd(b, a % b),
+    }
+}
+
 /// Everything a device needs to follow a PPS input and schedule acquisitions.
 ///
 /// A runtime translates its events into these calls and performs the
@@ -1080,6 +1130,8 @@ pub struct Synchronizer {
     last_second_ns: Option<u64>,
     /// When the time source last labelled a second; its clock lapses [`LABEL_TIMEOUT_NS`] later.
     labelled_ns: Option<u64>,
+    /// The runtime's monotonic clock, which every time here is repaired from.
+    monotonic: Monotonic,
 }
 
 impl Synchronizer {
@@ -1114,6 +1166,7 @@ impl Synchronizer {
             seconds: 0,
             last_second_ns: None,
             labelled_ns: None,
+            monotonic: Monotonic::new(pulses.monotonic_wrap_ns),
         }
     }
 
@@ -1163,6 +1216,7 @@ impl Synchronizer {
             return monotonic_ns;
         }
         self.next_poll_deadline_ns()
+            .map(|deadline| deadline.saturating_sub(self.monotonic.lost_ns))
             .unwrap_or_else(|| monotonic_ns.saturating_add(NANOS_PER_SECOND))
     }
 
@@ -1171,6 +1225,8 @@ impl Synchronizer {
         if self.anchor.is_none() {
             self.bootstrap(counter_now, monotonic_ns)
         } else {
+            self.monotonic
+                .read(self.domain(), counter_now, monotonic_ns);
             self.poll(monotonic_ns)
         }
     }
@@ -1180,6 +1236,7 @@ impl Synchronizer {
     /// this device's own time or too distant a root, is dropped and counted; a sequence that skipped is a divergence, and discards whatever
     /// the source had qualified so far.
     pub fn observe_parent(&mut self, timeref: Timeref<'_>, pad: u8, arrival_ns: u64) {
+        let arrival_ns = self.monotonic.repaired(arrival_ns);
         let status = TimeStatus::from_pad(pad);
         let holding = match self.pulses.state() {
             PulseState::Holdover { missed_pulses } => {
@@ -1219,7 +1276,7 @@ impl Synchronizer {
         clock: Clock,
         monotonic_ns: u64,
     ) {
-        self.labelled_ns = Some(monotonic_ns);
+        self.labelled_ns = Some(self.monotonic.repaired(monotonic_ns));
         self.references.set_own(clock);
         match self.pulses.state().is_locked() {
             true => self.references.observe_time_source(second, epoch),
@@ -1227,10 +1284,12 @@ impl Synchronizer {
         }
     }
 
-    /// Capture an electrical PPS rising edge.
+    /// Capture an electrical PPS rising edge, `monotonic_ns` being when it rose.
     ///
     /// Spurs return [`Actions::NONE`]: they never reach the timeline.
     pub fn capture(&mut self, pulse_edge: u32, monotonic_ns: u64) -> Actions {
+        self.monotonic.read(self.domain(), pulse_edge, monotonic_ns);
+        let monotonic_ns = self.monotonic.repaired(monotonic_ns);
         match self.pulses.capture(pulse_edge, monotonic_ns) {
             Some(event) => self.second(event, monotonic_ns),
             None => Actions::NONE,
@@ -1240,6 +1299,7 @@ impl Synchronizer {
     /// Account for PPS edges that have not arrived and advance a free-running
     /// timebase. Calling this before the deadline is safe and does nothing.
     pub fn poll(&mut self, monotonic_ns: u64) -> Actions {
+        let monotonic_ns = self.monotonic.repaired(monotonic_ns);
         let mut actions = Actions::NONE;
         while let Some(event) = self.pulses.poll(monotonic_ns) {
             let next = self.second(event, monotonic_ns);
@@ -1258,6 +1318,9 @@ impl Synchronizer {
         if self.anchor.is_some() {
             return Actions::NONE;
         }
+        self.monotonic
+            .read(self.domain(), counter_now, monotonic_ns);
+        let monotonic_ns = self.monotonic.repaired(monotonic_ns);
 
         let edge = self.pulses.domain().normalize(counter_now as u64);
         let label = ((monotonic_ns + NANOS_PER_SECOND / 2) / NANOS_PER_SECOND) as u32;
@@ -1334,6 +1397,8 @@ impl Synchronizer {
     /// What the board is to do next with its counter at `counter_now` at `now_ns`, until `None`;
     /// taking an effect is the board's word that it performs it before it asks again.
     pub fn effect(&mut self, counter_now: u32, now_ns: u64) -> Option<Effect> {
+        self.monotonic.read(self.domain(), counter_now, now_ns);
+        let now_ns = self.monotonic.repaired(now_ns);
         let status = self.status();
         let summary = Summary {
             pulse: discriminant(&status.pulse),
@@ -1946,6 +2011,121 @@ mod synchronizer_tests {
             "{announced:?}"
         );
         assert_eq!(sync.status().counter_edge, Some(295_000));
+    }
+
+    /// A board's sync task, as the firmware runs it, frozen at 20.4 s for `freeze_ns` and asked to
+    /// start as it thaws, its monotonic clock thawing `lost_ns` behind: its second, what it
+    /// announces, its divergences and how far its start's label is from the edge that started it.
+    fn frozen(
+        pulses: core::ops::Range<u64>,
+        parent: bool,
+        freeze_ns: u64,
+        lost_ns: u64,
+    ) -> (u32, TimeStatus, u32, Option<i64>) {
+        const FREEZE_NS: u64 = 20_400_000_000;
+        let thaw = FREEZE_NS + freeze_ns;
+        let mono = |t: u64| if t < FREEZE_NS { t } else { t - lost_ns };
+        let due = |deadline: u64| match deadline < FREEZE_NS {
+            true => deadline,
+            false => (deadline + lost_ns).max(thaw),
+        };
+        let edge_ns = |second: u64| second * NANOS_PER_SECOND + u64::from(EDGE) * 1_000;
+        let base = 500 * u32::from(parent);
+        let config = PulseConfig {
+            monotonic_wrap_ns: Some(64_000_000),
+            ..PulseConfig::DEFAULT
+        };
+        let mut sync = Synchronizer::new(CounterDomain::new(PERIOD), config, local(), None, 0);
+        let (mut t, mut next, mut asked, mut fires, mut started) =
+            (14_000_000, pulses.start, false, 0, None);
+        while t < thaw + 12 * NANOS_PER_SECOND {
+            let rose = (next..pulses.end)
+                .take_while(|&second| edge_ns(second) <= t)
+                .last();
+            if let Some(second) = rose {
+                next = second + 1;
+                sync.capture(EDGE, mono(edge_ns(second)));
+                if parent {
+                    let timeref = packet(base + second as u32);
+                    sync.observe_parent(timeref, TimeStatus::Legacy.bits(), mono(t));
+                }
+            } else if due(sync.next_wake_deadline_ns(mono(t))) <= t {
+                sync.wake(counter_at(t), mono(t));
+            } else if !asked && t >= thaw {
+                asked = true;
+                sync.request(SyncRequest::Start).unwrap();
+            } else {
+                t = [
+                    (next < pulses.end).then(|| edge_ns(next)),
+                    Some(due(sync.next_wake_deadline_ns(mono(t)))),
+                    (!asked).then_some(thaw),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|at| {
+                    if (FREEZE_NS..thaw).contains(&at) {
+                        thaw
+                    } else {
+                        at
+                    }
+                })
+                .min()
+                .expect("the wake is always due");
+                continue;
+            }
+            for effect in core::iter::from_fn(|| sync.effect(counter_at(t), mono(t))) {
+                match effect {
+                    Effect::Arm(edge) => {
+                        fires = t
+                            + (u64::from(edge + PERIOD - counter_at(t) - 1) % u64::from(PERIOD)
+                                + 1)
+                                * 1_000;
+                    }
+                    Effect::Start(timeref) => {
+                        started.get_or_insert(
+                            i64::from(timeref.start_time - base)
+                                - (fires / NANOS_PER_SECOND) as i64,
+                        );
+                    }
+                    Effect::Disarm
+                    | Effect::Stop
+                    | Effect::Relabel { .. }
+                    | Effect::Status(_)
+                    | Effect::Holdover(_)
+                    | Effect::Log(..) => {}
+                }
+            }
+        }
+        let status = sync.status();
+        (
+            status.active.second,
+            status.announced,
+            status.divergences,
+            started,
+        )
+    }
+
+    /// A freeze that loses the monotonic clock whole wraps, as a 16-bit time driver's does,
+    /// leaves a board free-running, following a parent's pulses or holding over after them as
+    /// the same freeze losing none: the same second and status, and a start labelled as truly.
+    #[test]
+    fn a_freeze_that_loses_whole_wraps_costs_every_time_path_nothing() {
+        let wrong: Vec<(&str, u64)> = [
+            ("free run", 0..0, false),
+            ("following", 0..40, true),
+            ("holdover", 0..15, false),
+        ]
+        .into_iter()
+        .flat_map(|(path, pulses, parent)| {
+            (1..125u64).map(move |wraps| (path, pulses.clone(), parent, wraps * 64_000_000))
+        })
+        .filter(|(_, pulses, parent, lost)| {
+            let kept = frozen(pulses.clone(), *parent, *lost, 0);
+            kept.3 != Some(0) || frozen(pulses.clone(), *parent, *lost, *lost) != kept
+        })
+        .map(|(path, _, _, lost)| (path, lost / 64_000_000))
+        .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
