@@ -599,6 +599,11 @@ impl PulseTracker {
             .min()
     }
 
+    /// When the second just closed was due.
+    pub(crate) const fn closed_at_ns(&self) -> u64 {
+        self.main.closed_at_ns(self.config)
+    }
+
     /// Replace any unqualified startup edge with a synthetic local boundary:
     /// keeping one would make missed-pulse deadlines disagree with the free-run
     /// phase established here. A real train still qualifies through a capture.

@@ -21,6 +21,8 @@ pub(crate) struct ScheduledEdge {
     pub reference: Reference,
     /// Counter value of the edge.
     pub counter_edge: u32,
+    /// Monotonic nanosecond the edge was due.
+    pub at_ns: u64,
 }
 
 /// What a board programs for a legacy-compatible start: the compare one
@@ -36,12 +38,12 @@ struct StartPlan {
 }
 
 impl StartPlan {
-    /// A plan staged at `staging`, at monotonic nanosecond `staging_ns`.
-    const fn staged_at(staging: ScheduledEdge, staging_ns: u64) -> Self {
+    /// A plan staged at `staging`.
+    const fn staged_at(staging: ScheduledEdge) -> Self {
         Self {
             target: staging.reference.advance(1),
             counter_edge: staging.counter_edge,
-            staging_ns,
+            staging_ns: staging.at_ns,
         }
     }
 
@@ -180,17 +182,15 @@ impl AcquisitionMachine {
     }
 
     /// Feed one qualified second edge to the scheduler.
-    pub fn on_edge(&mut self, edge: ScheduledEdge, staging_ns: u64) {
+    pub fn on_edge(&mut self, edge: ScheduledEdge) {
         match self.phase {
-            Phase::WaitingForEdge => {
-                self.phase = Phase::Armed(StartPlan::staged_at(edge, staging_ns))
-            }
+            Phase::WaitingForEdge => self.phase = Phase::Armed(StartPlan::staged_at(edge)),
             Phase::Armed(plan) if plan.target == edge.reference => {
                 self.phase = Phase::Starting(edge)
             }
             Phase::Armed(_) => {
                 self.superseded_plans = self.superseded_plans.saturating_add(1);
-                self.phase = Phase::Armed(StartPlan::staged_at(edge, staging_ns));
+                self.phase = Phase::Armed(StartPlan::staged_at(edge));
             }
             Phase::Autostart
             | Phase::Idle
@@ -301,7 +301,7 @@ impl AcquisitionMachine {
                 Some(Effect::Start(edge.reference.into()))
             }
             Phase::Starting(edge) => {
-                self.phase = Phase::Armed(StartPlan::staged_at(edge, now_ns));
+                self.phase = Phase::Armed(StartPlan::staged_at(edge));
                 self.effect(counter_now, now_ns, domain)
             }
             Phase::Running => self.relabel.take().map(Effect::relabel),
@@ -343,6 +343,7 @@ mod tests {
                 clock: Clock::root(TimeSource::InternalOscillator),
             },
             counter_edge,
+            at_ns: 0,
         }
     }
 
@@ -359,9 +360,9 @@ mod tests {
     fn an_anchor_moving_by_a_tick_still_starts_on_time() {
         let mut machine = AcquisitionMachine::new(0);
         machine.request_start().unwrap();
-        machine.on_edge(at(100, 1234), 0);
+        machine.on_edge(at(100, 1234));
         assert_eq!(drain(&mut machine), [Effect::Arm(1234)]);
-        machine.on_edge(at(101, 1235), 0);
+        machine.on_edge(at(101, 1235));
         assert_eq!(
             drain(&mut machine)[0],
             Effect::Start(at(101, 1235).reference.into())
@@ -372,9 +373,9 @@ mod tests {
     fn a_skipped_target_second_arms_its_replacement() {
         let mut machine = AcquisitionMachine::new(0);
         machine.request_start().unwrap();
-        machine.on_edge(edge(10), 0);
+        machine.on_edge(edge(10));
         drain(&mut machine);
-        machine.on_edge(at(50, 4321), 0);
+        machine.on_edge(at(50, 4321));
         assert_eq!(machine.effect(4321, 0, DOMAIN), Some(Effect::Arm(4321)));
         assert_eq!(machine.superseded_plans(), 1);
     }
@@ -401,9 +402,9 @@ mod tests {
 
         machine.request_restart();
         assert_eq!(machine.state(), AcquisitionState::WaitingForEdge);
-        machine.on_edge(edge(10), 0);
+        machine.on_edge(edge(10));
         drain(&mut machine);
-        machine.on_edge(edge(11), 0);
+        machine.on_edge(edge(11));
         drain(&mut machine);
 
         machine.request_stop().unwrap();
@@ -429,7 +430,7 @@ mod tests {
         for leave in leaving {
             let mut machine = AcquisitionMachine::new(0);
             machine.request_start().unwrap();
-            machine.on_edge(edge(10), 0);
+            machine.on_edge(edge(10));
             drain(&mut machine);
             leave(&mut machine);
             assert_eq!(drain(&mut machine), [Effect::Disarm]);
@@ -442,7 +443,7 @@ mod tests {
     fn a_plan_too_late_to_program_is_staged_again_on_the_next_edge() {
         let mut machine = AcquisitionMachine::new(0);
         machine.request_start().unwrap();
-        machine.on_edge(edge(10), 0);
+        machine.on_edge(edge(10));
         assert_eq!(
             machine.effect(1234 + PERIOD / 2, 0, DOMAIN),
             Some(Effect::Log(
@@ -452,7 +453,7 @@ mod tests {
             ))
         );
         assert_eq!(drain(&mut machine), []);
-        machine.on_edge(edge(11), 0);
+        machine.on_edge(edge(11));
         assert_eq!(drain(&mut machine), [Effect::Arm(1234)]);
     }
 
@@ -482,9 +483,9 @@ mod tests {
             let running = || {
                 let mut machine = AcquisitionMachine::new(0);
                 machine.request_start().unwrap();
-                machine.on_edge(edge(10), 0);
+                machine.on_edge(edge(10));
                 drain(&mut machine);
-                machine.on_edge(edge(11), 0);
+                machine.on_edge(edge(11));
                 drain(&mut machine);
                 machine
             };

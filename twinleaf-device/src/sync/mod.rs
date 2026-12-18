@@ -1437,13 +1437,11 @@ impl Synchronizer {
             self.acquisition
                 .reference_changed(displaced.second, self.references.active());
         } else if let Some(counter_edge) = self.anchor {
-            self.acquisition.on_edge(
-                ScheduledEdge {
-                    reference: self.references.active(),
-                    counter_edge,
-                },
-                monotonic_ns,
-            );
+            self.acquisition.on_edge(ScheduledEdge {
+                reference: self.references.active(),
+                counter_edge,
+                at_ns: self.pulses.closed_at_ns(),
+            });
         }
 
         self.acquisition.advance_autostart(self.seconds);
