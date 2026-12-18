@@ -18,7 +18,7 @@ use crate::device::tests::{identity, image, table, Alone, Board, PASSWORD};
 use crate::device::{Entries, HEARTBEAT_INTERVAL};
 use crate::egress::FENCE_NS;
 use crate::storage::conf;
-use crate::Sink;
+use crate::{hub, Sink};
 
 /// Its ports: a TCP host that a reset lets go, and a UART parent that falls silent and speaks.
 const PORTS: usize = 2;
@@ -45,7 +45,6 @@ enum Ask {
     Start,
     Reboot,
     Child,
-    Garbled,
     Lagged,
     Dropped,
 }
@@ -81,7 +80,6 @@ impl ReferenceStateMachine for Steps {
             1 => Just(Ask::Start),
             1 => Just(Ask::Reboot),
             2 => Just(Ask::Child),
-            1 => Just(Ask::Garbled),
         ];
         let wait = prop_oneof![
             8 => 1..100_000_000u64,
@@ -441,11 +439,6 @@ impl Driver {
             Ask::Start => request(id, "dev.start", &[], None),
             Ask::Reboot => request(id, "dev.reboot", &[], None),
             Ask::Child => request(id, "dev.name", &[], Some(CHILD)),
-            Ask::Garbled => {
-                let mut packet = request(id, "dev.name", &[], Some(CHILD));
-                packet[Header::SIZE + 2..][..2].fill(u8::MAX);
-                packet
-            }
             Ask::Lagged => request(id, "dev.egress.data.lag", &[], None),
             Ask::Dropped => request(id, "dev.egress.reply.drops", &[], None),
         };
@@ -518,7 +511,7 @@ impl Driver {
     fn took(&mut self, port: usize, ask: Ask, packet: &[u8]) {
         let (view, _) = PacketView::parse_prefix(packet).unwrap();
         let Ok(Payload::RpcRequest(taken)) = view.payload() else {
-            return assert_eq!(ask, Ask::Garbled, "a host sends requests");
+            panic!("a host sends requests");
         };
         self.boot.vouched |= ask != Ask::Child;
         if ask == Ask::Reboot {
@@ -534,13 +527,7 @@ impl Driver {
             value: match ask {
                 Ask::Lagged => lost.map(|losses| losses.data).sum(),
                 Ask::Dropped => lost.map(|losses| losses.replies).sum::<u32>() + self.boot.unasked,
-                Ask::Read
-                | Ask::Write
-                | Ask::Save
-                | Ask::Start
-                | Ask::Reboot
-                | Ask::Child
-                | Ask::Garbled => {
+                Ask::Read | Ask::Write | Ask::Save | Ask::Start | Ask::Reboot | Ask::Child => {
                     (taken.args.first_chunk()).map_or(0, |value| u32::from_le_bytes(*value))
                 }
             },
@@ -853,6 +840,57 @@ impl StateMachineTest for Driver {
     fn teardown(mut driver: Self, _: u64) {
         driver.settle();
     }
+}
+
+/// Each RPC_REQ a port sends toward a child holds one of its credits to the hub's one answer,
+/// parseable or not: garbled requests past its depth leave the port every credit, still serving.
+#[test]
+fn garbled_requests_toward_a_child_leave_their_port_every_credit() {
+    struct Asking<'h>(&'h mut Tested);
+    impl Sink for Asking<'_> {
+        fn send(&mut self, packet: &[u8]) {
+            let asking = Some(0);
+            self.0.handle(Input::Forward { packet, asking }, 0, &());
+        }
+    }
+    struct Nowhere;
+    impl hub::PortSink for Nowhere {
+        fn send(&mut self, port: u8, _: &[u8]) {
+            panic!("a garbled request reached port {port}");
+        }
+    }
+    impl hub::Events<()> for Nowhere {
+        fn event(&mut self, _: hub::Event<'_, ()>) {}
+    }
+    let (mut host, mut hub) = (powered(1, 0), hub::Hub::<(), 2>::new());
+    let mut out = [0; Packet::MAX_SIZE];
+    assert!(matches!(host.poll(0, &(), &mut out), Output::Load));
+    let (image, hours) = (Err(RpcError::State), Err(RpcError::State));
+    host.handle(Input::Loaded { image, hours }, 0, &());
+    let listening = false;
+    host.handle(Input::Connected { port: 0, listening }, 0, &());
+    let ask = |id| request(RpcRequestId::new(id), "dev.name", &[], Some(CHILD));
+    for id in 1..=3 * DEPTH as u16 {
+        let packet = &mut ask(id);
+        packet[Header::SIZE + 2..][..2].fill(u8::MAX);
+        assert!(host.handle(Input::Received { port: 0, packet }, 0, &()));
+        let Output::Route { port: 0, len } = host.poll(0, &(), &mut out) else {
+            panic!("a request toward a child goes to the hub");
+        };
+        let routed = hub::Input::FromHost(&mut out[..len]);
+        let up = &mut Asking(&mut host);
+        hub.handle(routed, 0, up, &mut Nowhere, &mut Nowhere);
+        while let Outgoing::Transmit { .. } = host.poll_port(0, &mut out) {
+            host.handle(Input::Room(0), 0, &());
+        }
+    }
+    assert_eq!(host.credits(0), DEPTH);
+    let packet = &ask(0);
+    assert!(host.handle(Input::Received { port: 0, packet }, 0, &()));
+    assert!(matches!(
+        host.poll(0, &(), &mut out),
+        Output::Route { port: 0, .. }
+    ));
 }
 
 /// The host keeps its reply slots and rings in the buffers it was handed, so moving it copies

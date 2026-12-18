@@ -13,7 +13,7 @@ use crate::declare::Board;
 use crate::device::{self, FlashOp, Identity, Pending, SyncRequest, DEFAULT_LOGLEVEL};
 use crate::egress::{self, Cursor, Egress, Next, Outbound, Place, Refused, Replies, Ring, Route};
 use crate::rpc::RpcSpec;
-use crate::{hub, Device, Sink};
+use crate::{Device, Sink};
 
 #[cfg(test)]
 mod tests;
@@ -115,8 +115,8 @@ pub enum Output {
         /// The length of its arguments.
         len: usize,
     },
-    /// Hand the hub the buffer's first `len` bytes, which `port`'s host sent toward a child; one
-    /// [`hub::asked`] names holds a credit of `port` until its answer or a refund.
+    /// Hand the hub the buffer's first `len` bytes, which `port`'s host sent toward a child; an
+    /// RPC_REQ, parseable or not, holds a credit of `port` until its one answer or a refund.
     Route {
         /// The port it came in on.
         port: usize,
@@ -705,24 +705,18 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
     }
 
     /// Takes a packet `port`'s host sent: a request to the inbox, one toward a child to the hub,
-    /// a credit held per answer due ([`hub::asked`]), the rest dropped; whether there was room.
+    /// the rest dropped, each RPC_REQ holding a credit to its one answer or refund; whether room.
     fn receive(&mut self, port: usize, packet: &[u8]) -> bool {
         let (Ok((view, _)), Some(whole)) =
             (PacketView::parse_prefix(packet), Packet::from_slice(packet))
         else {
             return true;
         };
-        let own = view.routing.is_empty();
-        let request = match own {
-            true => view.header.ptype == PacketType::RPC_REQ,
-            false => hub::asked(&view).is_some(),
-        };
-        if own && !request {
-            return true;
-        }
-        let held = match own {
-            true => &mut self.inbox,
-            false => &mut self.routed,
+        let request = view.header.ptype == PacketType::RPC_REQ;
+        let held = match (view.routing.is_empty(), request) {
+            (true, false) => return true,
+            (true, true) => &mut self.inbox,
+            (false, true | false) => &mut self.routed,
         };
         if held.is_some() || (request && !self.wires.buffers.replies(port).credit()) {
             return false;

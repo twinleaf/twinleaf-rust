@@ -272,11 +272,15 @@ impl<P, const PORTS: usize, const SLOTS: usize> Hub<P, PORTS, SLOTS> {
         let Some(&port) = view.routing.last() else {
             return self.drop_down();
         };
-        if !self.present(port) {
-            return self.drop_down();
-        }
+        let requested = match (asked(&view), self.present(port)) {
+            (Asked::Malformed(route), true | false) => {
+                return answer_up(up, route, RpcRequestId::new(0), RpcError::Malformed)
+            }
+            (Asked::Nothing | Asked::Request(..), false) => return self.drop_down(),
+            (Asked::Nothing, true) => None,
+            (Asked::Request(route, id), true) => Some((route, id)),
+        };
         let payload = view.header.payload_range();
-        let requested = asked(&view);
         let Ok((_, len)) = pop_hop(buf) else {
             return self.drop_down();
         };
@@ -423,13 +427,27 @@ fn answer_up(up: &mut impl Sink, route: DeviceRoute, id: RpcRequestId, error: Rp
     up.send(&buf[..len]);
 }
 
-/// The route `view` names and the id its answer carries, if it is a request a child answers: an
-/// RPC_REQ whose payload parses.
-pub fn asked(view: &PacketView<'_>) -> Option<(DeviceRoute, RpcRequestId)> {
-    let request =
-        (view.header.ptype == PacketType::RPC_REQ).then(|| Request::parse(view.payload))??;
+/// What a packet from the host asks along the route it names, each RPC_REQ owed one answer there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// No RPC_REQ, which nothing answers.
+    Nothing,
+    /// An RPC_REQ whose payload does not parse, which the hub answers `Malformed` itself.
+    Malformed(DeviceRoute),
+    /// A request a child answers, under its id.
+    Request(DeviceRoute, RpcRequestId),
+}
+
+/// What `view` asks.
+pub fn asked(view: &PacketView<'_>) -> Asked {
+    if view.header.ptype != PacketType::RPC_REQ {
+        return Asked::Nothing;
+    }
     let route = view.route().expect("a header caps hops at eight");
-    Some((route, request.id))
+    match Request::parse(view.payload) {
+        None => Asked::Malformed(route),
+        Some(request) => Asked::Request(route, request.id),
+    }
 }
 
 /// What an answer says, as the caller that asked reads it.
@@ -802,6 +820,24 @@ mod tests {
             [(RpcRequestId::new(8), RpcError::Timeout, vec![3])],
             "only port 3's is left to expire"
         );
+    }
+
+    /// A request whose payload does not parse goes nowhere, so the hub answers it as a device
+    /// would, `Malformed` under id 0 along its route, whatever port that names.
+    #[test]
+    fn a_garbled_request_is_answered_malformed_and_reaches_no_child() {
+        let mut hub = hub();
+        for hops in [[3, 1], [3, 2], [3, 9]] {
+            let mut packet = request(7, b"dev.name", &hops);
+            packet[Header::SIZE + 2..][..2].fill(u8::MAX);
+            let out = deliver(&mut hub, Input::FromHost(&mut packet), NOW);
+            assert!(out.down.0.is_empty());
+            assert_eq!(
+                refusals(&out.up),
+                [(RpcRequestId::new(0), RpcError::Malformed, hops.to_vec())]
+            );
+        }
+        assert_eq!(hub.counters().dropped_down, 0, "answered, not dropped");
     }
 
     #[test]

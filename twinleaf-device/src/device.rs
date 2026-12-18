@@ -3608,14 +3608,17 @@ pub(crate) mod tests {
                     }
                     routed.into_iter().for_each(|(port, mut packet)| {
                         let (view, _) = PacketView::parse_prefix(&packet).expect("a routed packet");
-                        let asked = hub::asked(&view);
+                        let request = match hub::asked(&view) {
+                            hub::Asked::Request(_, request) => request,
+                            hub::Asked::Nothing | hub::Asked::Malformed(_) => {
+                                unreachable!("a host here routes only requests that parse")
+                            }
+                        };
                         let (hop, len) =
                             route::pop_hop(&mut packet).expect("a routed packet's hop");
                         packet.truncate(len);
                         let child = usize::from(hop);
-                        if let Some((_, request)) = asked {
-                            self.askers[child].push((request, port));
-                        }
+                        self.askers[child].push((request, port));
                         self.devices[child].send(0, &packet);
                     });
                 }

@@ -166,7 +166,7 @@ impl Node {
                 false
             }
             (Some(_), Ports::C(waiting)) => match request {
-                Some((route, id)) if waiting.len() == REMAPS => {
+                hub::Asked::Request(route, id) if waiting.len() == REMAPS => {
                     let mut refused = [0u8; Packet::MAX_SIZE];
                     let len = rpc::write_error(&mut refused, id, RpcError::NoBufs)
                         .expect("an error fits a packet");
@@ -175,11 +175,11 @@ impl Node {
                     up.send(&refused[..len]);
                     false
                 }
-                Some((_, id)) => {
+                hub::Asked::Request(_, id) => {
                     waiting.push((port, id, now_ns + DEADLINE_NS));
                     true
                 }
-                None => true,
+                hub::Asked::Nothing | hub::Asked::Malformed(_) => true,
             },
             (None, Ports::Current(_) | Ports::C(_)) => true,
         };
