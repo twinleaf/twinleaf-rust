@@ -399,6 +399,66 @@ fn power_on(identity: Identity, session: SessionId, settings: Sim, now: u64) -> 
     host
 }
 
+/// Does what the host asks of its platform, the flash and the acquisition
+/// at once, until it waits, or returns false once it resets.
+fn run_host(host: &mut Hosted, now: u64, stored: &mut Option<Entries>) -> bool {
+    let mut buf = [0u8; WirePacket::MAX_SIZE];
+    loop {
+        let input = match host.poll(now, &(), &mut buf) {
+            Output::Load => Input::Loaded {
+                image: stored.as_deref().ok_or(RpcError::State),
+                hours: Ok(0),
+                restart: Restart::Power,
+            },
+            Output::Confirm | Output::Lifetime(_) => Input::Flashed(Ok(&[])),
+            Output::Flash(FlashOp::ConfSave(image)) => {
+                conf::merge(stored.get_or_insert_default(), &image)
+                    .expect("the board's settings fit");
+                Input::Flashed(Ok(&[]))
+            }
+            Output::Flash(FlashOp::ConfLoad) => {
+                Input::Flashed(stored.as_deref().ok_or(RpcError::State))
+            }
+            Output::Flash(FlashOp::ConfReset) => {
+                *stored = None;
+                Input::Flashed(Ok(&[]))
+            }
+            Output::Flash(FlashOp::Upload(_) | FlashOp::Upgrade | FlashOp::Abort) => {
+                Input::Flashed(Err(RpcError::State))
+            }
+            Output::Acquire(_) => Input::Acquired(Ok(())),
+            Output::Withdraw => Input::Withdrawn { unserved: false },
+            Output::Call { port, id, .. } => {
+                let result = Err(RpcError::NotFound);
+                Input::Answered { port, id, result }
+            }
+            Output::Route { port, .. } => Input::Refund(port),
+            Output::LogLevel(_) => continue,
+            Output::Reset => return false,
+            Output::Idle => return true,
+        };
+        host.handle(input, now, &());
+    }
+}
+
+/// What `port` hands its link until it waits, each flush done at once.
+fn transmit(host: &mut Hosted, now: u64, port: usize) -> Vec<Vec<u8>> {
+    let mut buf = [0u8; WirePacket::MAX_SIZE];
+    let mut sent = Vec::new();
+    loop {
+        let input = match host.poll_port(port, &mut buf) {
+            Outgoing::Transmit { len, .. } => {
+                sent.push(buf[..len].to_vec());
+                Input::Room(port)
+            }
+            Outgoing::Flush => Input::Flushed(port),
+            Outgoing::Discontinuity => panic!("a leaf's ring marks every loss of its own"),
+            Outgoing::Idle => return sent,
+        };
+        host.handle(input, now, &());
+    }
+}
+
 /// The entries a host caches. They are the standard table's settings and
 /// reports, which [`Channel`] says a host caches, and the board's settings
 /// and reports that a session without privilege may read.
@@ -1300,24 +1360,23 @@ impl<'c> World<'c> {
         self.schedule(self.now + downtime, Wake::Boot);
     }
 
-    /// Merge what a save hands the flash into what it stores.
-    fn store(&mut self, image: &[u8]) {
-        conf::merge(self.stored.get_or_insert_default(), image).expect("the board's settings fit");
-    }
-
     /// Runs the host until it waits, counting the tap's announcements into
     /// the oracle and putting what the other ports sent on their links, and
     /// returns the last reply the tap heard.
     fn drive(&mut self, version: Option<RpcRequestId>) -> Option<Vec<u8>> {
         let mut reply = None;
-        while !self.off && self.run_host() {
+        while !self.off {
+            if !run_host(&mut self.host, self.now, &mut self.stored) {
+                self.power_off();
+                break;
+            }
             let held: Vec<usize> = (0..self.case.ports)
                 .filter(|&port| self.host.port(port).holder() != Holder::Absent)
                 .collect();
-            let tapped = self.transmit(TAP);
+            let tapped = transmit(&mut self.host, self.now, TAP);
             let sent: Vec<_> = held
                 .into_iter()
-                .map(|port| (port, self.transmit(port)))
+                .map(|port| (port, transmit(&mut self.host, self.now, port)))
                 .collect();
             if tapped.is_empty() && sent.iter().all(|(_, sent)| sent.is_empty()) {
                 break;
@@ -1343,68 +1402,6 @@ impl<'c> World<'c> {
             self.schedule(at, Wake::Tick);
         }
         reply
-    }
-
-    /// Does what the host asks of its platform, the flash and the acquisition
-    /// at once, until it waits, or returns false once it resets.
-    fn run_host(&mut self) -> bool {
-        let mut buf = [0u8; WirePacket::MAX_SIZE];
-        loop {
-            let input = match self.host.poll(self.now, &(), &mut buf) {
-                Output::Load => Input::Loaded {
-                    image: self.stored.as_deref().ok_or(RpcError::State),
-                    hours: Ok(0),
-                    restart: Restart::Power,
-                },
-                Output::Confirm | Output::Lifetime(_) => Input::Flashed(Ok(&[])),
-                Output::Flash(FlashOp::ConfSave(image)) => {
-                    self.store(&image);
-                    Input::Flashed(Ok(&[]))
-                }
-                Output::Flash(FlashOp::ConfLoad) => {
-                    Input::Flashed(self.stored.as_deref().ok_or(RpcError::State))
-                }
-                Output::Flash(FlashOp::ConfReset) => {
-                    self.stored = None;
-                    Input::Flashed(Ok(&[]))
-                }
-                Output::Flash(FlashOp::Upload(_) | FlashOp::Upgrade | FlashOp::Abort) => {
-                    Input::Flashed(Err(RpcError::State))
-                }
-                Output::Acquire(_) => Input::Acquired(Ok(())),
-                Output::Withdraw => Input::Withdrawn { unserved: false },
-                Output::Call { port, id, .. } => {
-                    let result = Err(RpcError::NotFound);
-                    Input::Answered { port, id, result }
-                }
-                Output::Route { port, .. } => Input::Refund(port),
-                Output::LogLevel(_) => continue,
-                Output::Reset => {
-                    self.power_off();
-                    return false;
-                }
-                Output::Idle => return true,
-            };
-            self.host.handle(input, self.now, &());
-        }
-    }
-
-    /// What `port` hands its link until it waits, each flush done at once.
-    fn transmit(&mut self, port: usize) -> Vec<Vec<u8>> {
-        let mut buf = [0u8; WirePacket::MAX_SIZE];
-        let mut sent = Vec::new();
-        loop {
-            let input = match self.host.poll_port(port, &mut buf) {
-                Outgoing::Transmit { len, .. } => {
-                    sent.push(buf[..len].to_vec());
-                    Input::Room(port)
-                }
-                Outgoing::Flush => Input::Flushed(port),
-                Outgoing::Discontinuity => panic!("a leaf's ring marks every loss of its own"),
-                Outgoing::Idle => return sent,
-            };
-            self.host.handle(input, self.now, &());
-        }
     }
 
     fn device_receives(&mut self, port: usize, packet: &[u8]) {
@@ -2586,4 +2583,123 @@ fn every_cache_keeps_to_the_spec_at_length() {
         .ok()
         .and_then(|cases| cases.parse().ok());
     exercise(cases.unwrap_or(100_000), None);
+}
+
+/// A burst of writes whose announcements an overtaken port lost, and that another host's writes
+/// then moved, reaches its client keeping the contract, each reply carrying the value its mirror
+/// shows by then, never the one written.
+#[tokio::test(start_paused = true)]
+async fn a_burst_an_overtaken_port_lost_reaches_its_client_keeping_the_contract_and_its_mirror() {
+    use super::{following, joined, Engine, Heard, Update};
+    use std::sync::Arc;
+    use twinleaf_proto::contract::{self, Observed, Sender};
+
+    const CLIENT: u16 = 0xC0DE;
+    let burst = CLIENT..CLIENT + DEPTH as u16;
+    let (root, identity) = (
+        DeviceRoute::root(),
+        Identity::new("sim", "", "", "").expect("fits"),
+    );
+    let mut device = power_on(identity, SessionId::new(1), Sim::new(), 0);
+    let listed = [("test.gain", 0xA310), (COUNTER, 0x8140)];
+    let (mut engine, mount, outbox, mut asked) = following(&listed, None);
+    let ask = |device: &mut Hosted, port, name: &str, value: &[u8], id| {
+        let request = Packet::rpc_request(name, value, id, root).expect("fits");
+        let packet = request.as_bytes();
+        assert!(device.handle(Input::Received { port, packet }, 0, &()));
+        assert!(run_host(device, 0, &mut None));
+        transmit(device, 0, 1);
+        (Sender::Host, packet.to_vec())
+    };
+    let (mut trace, mut taken) = (Vec::new(), Vec::<Packet>::new());
+    let mut pump = |device: &mut Hosted, engine: &mut Engine, trace: &mut Vec<_>| loop {
+        let asks: Vec<Packet> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
+        for request in &asks {
+            let Payload::RpcRequest(read) = request.payload() else {
+                panic!("the engine reads, got {:?}", request.payload());
+            };
+            let Method::ByName(name) = read.method else {
+                panic!("the engine reads by name");
+            };
+            let name = std::str::from_utf8(name).expect("a name");
+            ask(device, 0, name, read.args, read.id.value());
+        }
+        let sent = transmit(device, 0, 0);
+        if asks.is_empty() && sent.is_empty() {
+            return;
+        }
+        for packet in sent
+            .iter()
+            .map(|raw| Packet::from_slice_prefix(raw).expect("a packet").0)
+        {
+            engine.take_heard(match packet.payload() {
+                Payload::RpcReply(reply) if burst.contains(&reply.req_id.value()) => {
+                    Heard::Answer(Arc::clone(&mount), packet, Some("test.gain".into()))
+                }
+                _ => Heard::Packet(packet),
+            });
+            let step: Vec<Packet> = outbox.take().packets.into();
+            let answer = |packet: &&Packet| {
+                matches!(
+                    packet.payload(),
+                    Payload::RpcReply(_) | Payload::RpcError(_)
+                )
+            };
+            let device =
+                (step.iter()).filter(|packet| !matches!(packet.payload(), Payload::ProxyRx(_)));
+            let (answers, stream): (Vec<_>, Vec<_>) = device.partition(answer);
+            let heard = stream.into_iter().chain(answers);
+            trace.extend(heard.map(|packet| (Sender::Device, packet.as_bytes().to_vec())));
+            taken.extend(step);
+        }
+    };
+
+    let listening = true;
+    for port in [0, 1] {
+        device.handle(Input::Connected { port, listening }, 0, &());
+    }
+    pump(&mut device, &mut engine, &mut trace);
+    for (id, gain) in burst.clone().zip(1..) {
+        trace.push(ask(&mut device, 0, "test.gain", &[gain], id));
+    }
+    ask(&mut device, 1, "test.gain", &[50], 1);
+    for at in 1..=300u16 {
+        let offset = f32::from(at).to_le_bytes();
+        ask(&mut device, 1, "test.offset", &offset, 1);
+    }
+    ask(&mut device, 1, "test.gain", &[60], 1);
+    pump(&mut device, &mut engine, &mut trace);
+    assert!(
+        device.port(0).losses().announcements > 0,
+        "the port was overtaken"
+    );
+
+    let observed: Vec<Observed<'_>> = (trace.iter())
+        .map(|(sender, packet)| Observed {
+            arrival_ns: 0,
+            route: root,
+            sender: *sender,
+            packet: PacketView::parse_prefix(packet).expect("a packet").0,
+        })
+        .collect();
+    assert_eq!(contract::check(&observed), []);
+    let updates = joined(&taken);
+    let replies: Vec<_> = (taken.iter().enumerate())
+        .filter_map(|(at, packet)| match packet.payload() {
+            Payload::RpcReply(reply) if burst.contains(&reply.req_id.value()) => {
+                let shown = (updates.iter().rev())
+                    .filter(|(place, _)| *place < at)
+                    .find_map(|(_, update)| match update {
+                        Update::Settings(_, _, values) => Some(values.get("test.gain").cloned()),
+                        _ => None,
+                    });
+                Some((
+                    reply.value.to_vec(),
+                    shown.flatten().map(|gain| gain.to_vec()),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, vec![(vec![60], Some(vec![60])); DEPTH]);
 }

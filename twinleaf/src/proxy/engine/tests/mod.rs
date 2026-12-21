@@ -8,7 +8,7 @@ use crate::proto::rpc as wire_rpc;
 use crate::proto::rpc::RpcError;
 use crate::proto::SessionId;
 use crate::rt::Supervisor;
-use crate::session::rpc::{CallError, RpcRegistryError, RpcValue};
+use crate::session::rpc::{CallError, RpcDescriptor, RpcRegistryError, RpcValue};
 use crate::session::tests::packets::{announcement, broadcast, commit_part, description};
 use crate::session::tests::packets::{device_reply, samples};
 use crate::session::tests::wait_for;
@@ -1898,4 +1898,230 @@ fn the_receivers_end_with_the_engine() {
         }
     };
     assert_eq!(ended, RecvError::Disconnected);
+}
+
+/// The table that lists `listed`, by name and meta.
+fn registry(listed: &[(&str, u16)]) -> RpcRegistry {
+    let listed = (listed.iter()).map(|&(name, meta)| RpcDescriptor::from_meta(meta, name.into()));
+    RpcRegistry::new(listed.collect())
+}
+
+/// An engine following the settings of the device at the root, whose table lists `listed`, shown
+/// at `settled` if given, with the mount and outbox of a client watching it and the engine's asks.
+fn following(
+    listed: &[(&str, u16)],
+    settled: Option<settings::Settled>,
+) -> (Engine, Arc<Mount>, Arc<Outbox>, mpsc::Receiver<Packet>) {
+    let route = DeviceRoute::root();
+    let (_, heard) = mpsc::unbounded_channel();
+    let (sent, asked) = mpsc::channel(crate::proxy::worker::client_tx_channel_size());
+    let store = Arc::new(Mutex::new(Store::new(true)));
+    let mounts = Mounts::new("tcp://device");
+    let mut engine = Engine::new(&store, &mounts, Port { heard, sent });
+    let outbox = Arc::<Outbox>::default();
+    let mount = Mount::new(route, route, &outbox, &store);
+    mount.watch(1, Watch { route, table: true });
+    mounts.add(Arc::clone(&mount));
+    let registry = Arc::new(registry(listed));
+    let epoch = lock(&store).epoch(route);
+    lock(&store).set_loaded(route, Ok(Arc::clone(&registry)), epoch);
+    let mut cache = SettingsCache::new(&registry);
+    let shown = settled.map(|settled| cache.settle(settled)).is_some();
+    let state = Tracking::Loaded {
+        registry,
+        cache,
+        snapshot: None,
+    };
+    let tracker = Tracker {
+        unwatched: None,
+        state,
+        held: VecDeque::new(),
+        newest: None,
+        shown: false,
+        replies: VecDeque::new(),
+    };
+    engine.trackers.insert(route, tracker);
+    if shown {
+        engine.publish(route);
+    }
+    (engine, mount, outbox, asked)
+}
+
+/// A cached entry, another and the count, the table [`following`] lists for the held reply tests.
+const LISTED: [(&str, u16); 3] = [
+    ("test.amplitude", 0xA310),
+    ("test.status", 0xA110),
+    ("settings.version", 0x8140),
+];
+
+/// The heartbeat of session 1 once the settings reach `settings`.
+fn beat(settings: u32) -> Heard {
+    let (session, mut raw) = (crate::proto::SessionId::new(1), [0; 16]);
+    let len = (crate::proto::heartbeat::Heartbeat::Session {
+        session,
+        settings: Some(settings),
+    })
+    .write(&mut raw)
+    .unwrap();
+    Heard::Packet(Packet::from_slice_prefix(&raw[..len]).unwrap().0)
+}
+
+/// The reply `value` to the call `id` of `mount`'s client by `test.amplitude`.
+fn answered(mount: &Arc<Mount>, id: u16, value: u8) -> Heard {
+    let answer = Packet::rpc_reply(id, &[value], DeviceRoute::root()).unwrap();
+    let name = Some("test.amplitude".to_string());
+    Heard::Answer(Arc::clone(mount), answer, name)
+}
+
+/// The settings updates and answers `outbox` holds, in the order its client takes them.
+fn heard(outbox: &Outbox) -> Vec<String> {
+    let taken: Vec<Packet> = outbox.take().packets.into();
+    let updates = joined(&taken)
+        .into_iter()
+        .filter_map(|(place, update)| match update {
+            Update::Settings(_, version, _) => Some((place, format!("settings {version:?}"))),
+            _ => None,
+        });
+    let answers = (taken.iter().enumerate()).filter_map(|(place, packet)| match packet.payload() {
+        Payload::RpcReply(reply) => Some((
+            place,
+            format!("reply {} {:?}", reply.req_id.value(), reply.value),
+        )),
+        Payload::RpcError(error) => Some((
+            place,
+            format!("error {} {}", error.req_id.value(), error.code),
+        )),
+        _ => None,
+    });
+    let mut heard: Vec<_> = updates.chain(answers).collect();
+    heard.sort();
+    heard.into_iter().map(|(_, heard)| heard).collect()
+}
+
+/// What [`heard`] says of the call `id` failing as an unknown outcome.
+fn timeout(id: u16) -> String {
+    format!("error {id} {}", RpcError::Timeout.value())
+}
+
+/// Answers each read of the snapshot under way until it ends, the count at `counter` or refused,
+/// `test.amplitude` at `amplitude` and anything else at 6.
+fn resync(
+    engine: &mut Engine,
+    asked: &mut mpsc::Receiver<Packet>,
+    counter: Option<u32>,
+    amplitude: u8,
+) {
+    let root = DeviceRoute::root();
+    while engine.snapshot_of(root).is_some() {
+        let asked = asked.try_recv().expect("a resync read");
+        let Payload::RpcRequest(request) = asked.payload() else {
+            panic!("the resync reads, got {:?}", asked.payload());
+        };
+        let wire_rpc::Method::ByName(name) = request.method else {
+            panic!("the resync reads by name");
+        };
+        let id = request.id.value();
+        let answer = match (name, counter) {
+            (b"settings.version", Some(counter)) => {
+                Packet::rpc_reply(id, &counter.to_le_bytes(), root)
+            }
+            (b"settings.version", None) => Ok(Packet::rpc_error(id, RpcError::NotFound, root)),
+            (b"test.amplitude", Some(_) | None) => Packet::rpc_reply(id, &[amplitude], root),
+            (_, Some(_) | None) => Packet::rpc_reply(id, &[6], root),
+        };
+        engine.take_heard(Heard::Packet(answer.unwrap()));
+    }
+}
+
+/// A reply that comes while its device's settings do not cover the device's latest number goes
+/// once they do, a commit's end included, after them and carrying their value of the entry it
+/// called, or fails at its deadline on the engine's clock as an unknown outcome. The reads that
+/// resync and an error are not held.
+#[tokio::test(start_paused = true)]
+async fn a_held_reply_goes_once_the_settings_cover_it_with_their_value_or_fails_at_its_deadline() {
+    let root = DeviceRoute::root();
+    let settled = (5, BTreeMap::from([("test.amplitude".to_string(), vec![1])]));
+    let (mut engine, mount, outbox, mut asked) = following(&LISTED, Some(settled));
+
+    engine.take_heard(beat(5));
+    engine.take_heard(answered(&mount, 40, 1));
+    assert_eq!(heard(&outbox), ["settings Some(5)", "reply 40 [1]"]);
+    engine.take_heard(beat(7));
+    engine.take_heard(answered(&mount, 41, 3));
+    let refused = Packet::rpc_error(42, RpcError::NotFound, root);
+    engine.take_heard(Heard::Answer(Arc::clone(&mount), refused, None));
+    let error = format!("error 42 {}", RpcError::NotFound.value());
+    assert_eq!(heard(&outbox), [error]);
+    resync(&mut engine, &mut asked, Some(7), 2);
+    assert_eq!(heard(&outbox), ["settings Some(7)", "reply 41 [2]"]);
+
+    engine.take_heard(Heard::Packet(commit_part("test.amplitude", 8, 4, false)));
+    engine.take_heard(answered(&mount, 43, 9));
+    assert_eq!(heard(&outbox), Vec::<String>::new());
+    engine.take_heard(Heard::Packet(commit_part("test.status", 9, 6, true)));
+    assert_eq!(heard(&outbox), ["settings Some(9)", "reply 43 [4]"]);
+
+    engine.take_heard(Heard::Packet(commit_part("test.amplitude", 10, 5, false)));
+    engine.take_heard(answered(&mount, 44, 5));
+    let late = Duration::from_secs(1);
+    tokio::time::advance(late).await;
+    engine.take_heard(Heard::Packet(Packet::heartbeat(root)));
+    let (_inlet, inlet) = mpsc::unbounded_channel();
+    engine.inlet = inlet;
+    crate::chan::spawn(engine.run());
+    let tick = Duration::from_millis(1);
+    tokio::time::sleep(DEFAULT_RPC_TIMEOUT - late - tick).await;
+    assert_eq!(heard(&outbox), Vec::<String>::new());
+    tokio::time::sleep(2 * tick).await;
+    assert_eq!(heard(&outbox), [timeout(44)]);
+}
+
+/// A reply held as its device reconnects fails, and one that comes while the table loads again
+/// waits for the settings read since, or goes as it came once the load fails or the cache stops
+/// caching, and fails once no watch has followed the table for its linger. A reply before any
+/// settings are shown goes at once.
+#[tokio::test(start_paused = true)]
+async fn a_held_reply_waits_for_the_settings_of_its_link_and_fails_with_its_tracker() {
+    let root = DeviceRoute::root();
+    let (mut engine, mount, outbox, mut asked) = following(&LISTED, None);
+    let relinked = |engine: &mut Engine| {
+        engine.take_heard(Heard::Packet(Packet::link(LinkStatus::SensorDisconnected)));
+        engine.take_heard(Heard::Packet(Packet::heartbeat(root)));
+    };
+
+    engine.take_heard(beat(5));
+    engine.take_heard(answered(&mount, 40, 1));
+    assert_eq!(heard(&outbox), ["reply 40 [1]"]);
+    resync(&mut engine, &mut asked, Some(5), 1);
+    assert_eq!(heard(&outbox), ["settings Some(5)"]);
+
+    engine.take_heard(Heard::Packet(commit_part("test.amplitude", 6, 3, false)));
+    engine.take_heard(answered(&mount, 41, 3));
+    relinked(&mut engine);
+    engine.take_heard(answered(&mount, 42, 3));
+    assert_eq!(heard(&outbox), [timeout(41)]);
+    engine.loaded(root, Ok(registry(&LISTED)));
+    resync(&mut engine, &mut asked, Some(1), 7);
+    assert_eq!(heard(&outbox), ["settings Some(1)", "reply 42 [7]"]);
+
+    engine.take_heard(beat(3));
+    engine.take_heard(answered(&mount, 43, 2));
+    resync(&mut engine, &mut asked, None, 2);
+    assert_eq!(heard(&outbox), ["settings None"]);
+    engine.take_heard(Heard::Packet(Packet::heartbeat_session(1, root)));
+    assert_eq!(heard(&outbox), ["reply 43 [2]"]);
+
+    relinked(&mut engine);
+    engine.take_heard(answered(&mount, 44, 4));
+    engine.loaded(root, Err(RpcRegistryError::TableChanged));
+    assert_eq!(heard(&outbox), ["reply 44 [4]"]);
+
+    let hash = announcement("rpc.hash", Some(4), &7u32.to_le_bytes(), root);
+    engine.take_heard(Heard::Packet(hash));
+    engine.take_heard(answered(&mount, 45, 5));
+    mount.unwatch(1);
+    engine.follow_demand();
+    tokio::time::advance(LINGER).await;
+    engine.expire();
+    assert_eq!(heard(&outbox), [timeout(45)]);
 }

@@ -176,6 +176,12 @@ impl SettingsCache {
         &self.values
     }
 
+    /// Whether the values held are as of announcement `seq` or later, as a cache that caches
+    /// nothing always is.
+    pub(crate) fn covers(&self, seq: u32) -> bool {
+        self.cached.is_empty() || self.applied.is_some_and(|applied| !ahead(seq, applied))
+    }
+
     /// Returns a snapshot of every cached value to take, or `None` for a
     /// cache that caches nothing, which takes none.
     pub(crate) fn snapshot(&self) -> Option<Snapshot> {
@@ -620,6 +626,31 @@ mod tests {
             cache.observe(&heartbeat(SESSION, Some(1))),
             CacheAction::Snapshot
         );
+    }
+
+    /// A marker standing for the lost middle of a commit drops what the commit heard, and the
+    /// announcement that ends it applies nothing.
+    #[test]
+    fn a_marker_inside_a_commit_leaves_no_orphaned_suffix() {
+        let mut cache = snapshotted(4);
+        let part = |name: &str, seq, ends| {
+            let change = SettingChange::new(name.to_string(), Some(seq), vec![9], None);
+            DeviceEvent::Setting { change, ends }
+        };
+        assert_eq!(
+            cache.observe(&part("test.amplitude", 5, false)),
+            CacheAction::Keep
+        );
+        assert_eq!(
+            cache.observe(&heartbeat(SESSION, Some(6))),
+            CacheAction::Snapshot
+        );
+        assert_eq!(
+            cache.observe(&part("test.status", 7, true)),
+            CacheAction::Snapshot
+        );
+        let held = (cache.get("test.amplitude"), cache.get("test.status"));
+        assert_eq!((held, cache.version()), ((None, None), None));
     }
 
     /// Firmware without the counter, or that does not number what it

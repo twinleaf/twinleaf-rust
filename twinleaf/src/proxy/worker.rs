@@ -50,7 +50,7 @@ use super::DumpFlags;
 use crate::chan::StreamMap;
 use crate::proto::heartbeat::{self, Heartbeat};
 use crate::proto::log::LogLevel;
-use crate::proto::rpc::RpcError;
+use crate::proto::rpc::{Method, RpcError};
 use crate::proto::{DeviceRoute, PacketType};
 use crate::rt::{finish, sleep_until_some, BoxFuture, Supervisor};
 use crate::session::{
@@ -638,7 +638,11 @@ impl Device {
 }
 
 enum RpcTarget {
-    Port { port: u64, original_id: u16 },
+    Port {
+        port: u64,
+        original_id: u16,
+        name: Option<String>,
+    },
     Internal(u16),
 }
 
@@ -860,9 +864,9 @@ impl Worker {
     /// takes it in order with every packet of the device. It queues the
     /// answer to a client's request ahead of the client's stream, as the
     /// client matches an answer by its id.
-    fn answer(&self, port: u64, pkt: Packet) {
+    fn answer(&self, port: u64, pkt: Packet, name: Option<String>) {
         match self.mounts.get(&port) {
-            Some(mount) => self.to_engine(Heard::Answer(Arc::clone(mount), pkt)),
+            Some(mount) => self.to_engine(Heard::Answer(Arc::clone(mount), pkt, name)),
             None if port == ENGINE => self.to_engine(Heard::Packet(pkt)),
             None => log::trace!(target: &self.log_target, "Port {port} left before its answer"),
         }
@@ -913,7 +917,7 @@ impl Worker {
         };
         if let Err(error) = self.forward_to_device(pkt, RpcOrigin::Port(port)).await {
             let (route, id) = reply_target.expect("only RPC requests produce forwarding errors");
-            self.answer(port, Packet::rpc_error(id, error, route));
+            self.answer(port, Packet::rpc_error(id, error, route), None);
         }
     }
 
@@ -930,17 +934,25 @@ impl Worker {
         };
         // Decide from the borrowed view before rewriting the packet's bytes.
         let request = match pkt.payload() {
-            packet::Payload::RpcRequest(req) => Some(req.id.value()),
+            packet::Payload::RpcRequest(req) => Some((req.id.value(), req.method)),
             _ => None,
         };
-        if let Some(original_id) = request {
+        if let Some((original_id, method)) = request {
+            let name = match method {
+                Method::ByName(name) => String::from_utf8(name.to_vec()).ok(),
+                Method::ById(_) => None,
+            };
             let Some(wire_id) = free_id(&mut self.next_rpc_id, |id| self.rpc_map.contains_key(&id))
             else {
                 return Err(RpcError::NoBufs);
             };
             let (target, timeout) = match origin {
                 RpcOrigin::Port(port) => (
-                    RpcTarget::Port { port, original_id },
+                    RpcTarget::Port {
+                        port,
+                        original_id,
+                        name,
+                    },
                     // The port's own deadline comes first. This one only
                     // frees the wire id of a request never answered.
                     Instant::now() + MAX_RPC_TIMEOUT,
@@ -1078,12 +1090,16 @@ impl Worker {
                 }
                 _ => unreachable!(),
             },
-            RpcTarget::Port { port, original_id } => {
+            RpcTarget::Port {
+                port,
+                original_id,
+                name,
+            } => {
                 log::trace!(
                     target: &self.log_target,
                     "Reply {wire_id} goes to port {port} as {original_id}"
                 );
-                self.answer(port, pkt.with_rpc_id(original_id));
+                self.answer(port, pkt.with_rpc_id(original_id), name);
             }
         }
     }
@@ -1117,9 +1133,11 @@ impl Worker {
         }
         for remap in failed {
             match remap.target {
-                RpcTarget::Port { port, original_id } => {
+                RpcTarget::Port {
+                    port, original_id, ..
+                } => {
                     let error = Packet::rpc_error(original_id, RpcError::Timeout, remap.route);
-                    self.answer(port, error);
+                    self.answer(port, error, None);
                 }
                 RpcTarget::Internal(_) => {
                     self.internal_rpc_error(failure.wire_error());
@@ -1686,7 +1704,7 @@ mod tests {
     fn relay(heard: &mut mpsc::UnboundedReceiver<Heard>) -> Option<Packet> {
         loop {
             match heard.try_recv() {
-                Ok(Heard::Answer(mount, pkt)) => mount.urgent(&pkt),
+                Ok(Heard::Answer(mount, pkt, _)) => mount.urgent(&pkt),
                 Ok(Heard::Packet(pkt)) => return Some(pkt),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
             }
@@ -1704,7 +1722,11 @@ mod tests {
         worker.rpc_map.insert(
             wire_id,
             RpcMapEntry {
-                target: RpcTarget::Port { port, original_id },
+                target: RpcTarget::Port {
+                    port,
+                    original_id,
+                    name: None,
+                },
                 route,
                 timeout,
             },
@@ -1849,7 +1871,8 @@ mod tests {
             remap.target,
             RpcTarget::Port {
                 port: 4,
-                original_id: 101
+                original_id: 101,
+                ..
             }
         ));
         let remap = worker.rpc_restore(20, &first_route).unwrap();
@@ -1857,7 +1880,8 @@ mod tests {
             remap.target,
             RpcTarget::Port {
                 port: 3,
-                original_id: 100
+                original_id: 100,
+                ..
             }
         ));
         assert!(worker.rpc_map.is_empty());
@@ -1880,7 +1904,8 @@ mod tests {
             remap.target,
             RpcTarget::Port {
                 port: 3,
-                original_id: 100
+                original_id: 100,
+                ..
             }
         ));
     }

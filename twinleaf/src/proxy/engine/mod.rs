@@ -53,6 +53,7 @@ use super::outbox::{ClientError, Outbox};
 use crate::chan::lock;
 use crate::data::{MetadataQuery, PacketParser};
 use crate::proto::data::METADATA_RPC_METHOD;
+use crate::proto::rpc::RpcError;
 use crate::proto::{DeviceRoute, RouteError, SessionId};
 use crate::rt::{sleep_until_some, BoxFuture};
 use crate::session::rpc::{CallError, PendingReply, RpcRegistry, RpcRegistryError};
@@ -91,7 +92,7 @@ pub(super) enum Heard {
     /// A packet of the device, or the answer to one of the engine's calls.
     Packet(Packet),
     /// The answer to a request of the client of the mount.
-    Answer(Arc<Mount>, Packet),
+    Answer(Arc<Mount>, Packet, Option<String>),
 }
 
 /// The engine's port on its link, what the link's worker hands it and where
@@ -438,6 +439,32 @@ struct Tracker {
     unwatched: Option<Instant>,
     state: Tracking,
     held: VecDeque<DeviceEvent>,
+    /// The number of the device's latest numbered announcement or heartbeat.
+    newest: Option<u32>,
+    /// Whether it has published settings, which a client may show until it publishes the next.
+    shown: bool,
+    /// The replies to clients that wait for the settings to cover what came before them.
+    replies: VecDeque<Reply>,
+}
+
+/// A reply to a client's call by `name`, which waits until the settings cover announcement `need`
+/// or fails at `deadline`.
+struct Reply {
+    mount: Arc<Mount>,
+    answer: Packet,
+    id: u16,
+    name: Option<String>,
+    need: Option<u32>,
+    deadline: Instant,
+}
+
+impl Reply {
+    /// Fails the call, whose outcome is unknown.
+    fn fail(self) {
+        let route = self.answer.route();
+        self.mount
+            .urgent(&Packet::rpc_error(self.id, RpcError::Timeout, route));
+    }
 }
 
 /// Where a [`Tracker`] is.
@@ -469,6 +496,23 @@ impl Tracker {
                 snapshot: Some(_), ..
             } => true,
             Tracking::Loaded { snapshot: None, .. } | Tracking::Failed { .. } => false,
+        }
+    }
+
+    /// Whether the settings it publishes are settled, as of announcement `need` or later if one is
+    /// named, or its table failed to load.
+    fn covers(&self, need: Option<u32>) -> bool {
+        match &self.state {
+            Tracking::Loaded {
+                cache,
+                snapshot: None,
+                ..
+            } => need.is_none_or(|need| cache.covers(need)),
+            Tracking::Loaded {
+                snapshot: Some(_), ..
+            }
+            | Tracking::Loading { .. } => false,
+            Tracking::Failed { .. } => true,
         }
     }
 }
@@ -545,13 +589,7 @@ impl Engine {
                     let Some(first) = heard else { return };
                     self.take_inlet(first);
                 }
-                () = sleep_until_some(wake) => {
-                    for asker in self.calls.expire(Instant::now()) {
-                        self.complete(asker, Err(CallError::Timeout));
-                    }
-                    self.lose_quiet();
-                    self.stop_unwatched();
-                }
+                () = sleep_until_some(wake) => self.expire(),
             }
             self.discover();
         }
@@ -563,7 +601,13 @@ impl Engine {
     /// retry of a route the engine does not ask is never due, so it sets no
     /// wake.
     fn next_wake(&self) -> Option<Instant> {
-        let deadline = self.calls.next_deadline();
+        let replies = self
+            .trackers
+            .values()
+            .filter_map(|tracker| tracker.replies.front());
+        let deadline = (self.calls.next_deadline().into_iter())
+            .chain(replies.map(|reply| reply.deadline))
+            .min();
         let retry = self.schedule.next_retry(asked(&self.heard, &self.demand));
         let quiet = self.heard.values().map(|at| *at + QUIET).min();
         let unwatched = self
@@ -572,6 +616,22 @@ impl Engine {
             .filter_map(|tracker| tracker.unwatched);
         let linger = unwatched.min().map(|since| since + LINGER);
         [deadline, retry, quiet, linger].into_iter().flatten().min()
+    }
+
+    /// Fails each call and held reply whose deadline has come, loses each device gone quiet, and
+    /// stops each tracker whose linger ended.
+    fn expire(&mut self) {
+        let now = Instant::now();
+        for asker in self.calls.expire(now) {
+            self.complete(asker, Err(CallError::Timeout));
+        }
+        for tracker in self.trackers.values_mut() {
+            let due = (tracker.replies.iter()).take_while(|reply| reply.deadline <= now);
+            let due = due.count();
+            tracker.replies.drain(..due).for_each(Reply::fail);
+        }
+        self.lose_quiet();
+        self.stop_unwatched();
     }
 
     /// Takes `first` and what else the inlet holds now, in order.
@@ -591,7 +651,7 @@ impl Engine {
     /// store and then feeds it to the mounts.
     fn take_heard(&mut self, heard: Heard) {
         let packet = match heard {
-            Heard::Answer(mount, answer) => return mount.urgent(&answer),
+            Heard::Answer(mount, answer, name) => return self.answer(mount, answer, name),
             Heard::Packet(packet) => packet,
         };
         let Some((id, outcome)) = call_outcome(&packet) else {
@@ -602,6 +662,30 @@ impl Engine {
             Some(asker) => self.complete(asker, outcome),
             None => log::debug!("dropping a reply to {id}, which no call of the engine waits for"),
         }
+    }
+
+    /// Puts `answer`, to the client of `mount`'s call by `name`, on the client's urgent queue, or
+    /// holds a reply while the settings its client sees of the device do not cover what came
+    /// before it.
+    fn answer(&mut self, mount: Arc<Mount>, answer: Packet, name: Option<String>) {
+        let packet::Payload::RpcReply(reply) = answer.payload() else {
+            return mount.urgent(&answer);
+        };
+        let (id, route) = (reply.req_id.value(), answer.route());
+        let tracker = (self.trackers.get_mut(&route))
+            .filter(|tracker| tracker.shown && !tracker.covers(tracker.newest));
+        let Some(tracker) = tracker else {
+            return mount.urgent(&answer);
+        };
+        let (need, deadline) = (tracker.newest, Instant::now() + DEFAULT_RPC_TIMEOUT);
+        tracker.replies.push_back(Reply {
+            mount,
+            answer,
+            id,
+            name,
+            need,
+            deadline,
+        });
     }
 
     /// Sends the call of `name` with `args` at `route` that `asker` asks, or
@@ -672,13 +756,16 @@ impl Engine {
         drop(store);
         for route in wanted {
             let state = self.loading(route);
-            let held = VecDeque::new();
+            let (held, replies) = (VecDeque::new(), VecDeque::new());
             self.trackers.insert(
                 route,
                 Tracker {
                     unwatched: None,
                     state,
                     held,
+                    newest: None,
+                    shown: false,
+                    replies,
                 },
             );
         }
@@ -696,7 +783,8 @@ impl Engine {
             .partition(|(_, tracker)| lingered(tracker));
         self.trackers = kept;
         let mut store = lock(&self.store);
-        for route in stopped.into_keys() {
+        for (route, tracker) in stopped {
+            tracker.replies.into_iter().for_each(Reply::fail);
             self.calls.forget_snapshot(route);
             store.clear(Watch { route, table: true });
         }
@@ -778,6 +866,7 @@ impl Engine {
                 log::warn!("could not load the RPC table of {route}: {error}");
                 let until = Instant::now() + RELOAD_DELAY;
                 tracker.state = Tracking::Failed { until };
+                self.deliver(route);
                 self.release(route);
             }
         }
@@ -818,7 +907,7 @@ impl Engine {
         }
         let before = cache.version();
         match cache.observe(&event) {
-            CacheAction::Keep if cache.version() == before => {}
+            CacheAction::Keep if cache.version() == before => self.deliver(route),
             CacheAction::Keep => self.publish(route),
             CacheAction::Snapshot => self.start_snapshot(route),
         }
@@ -906,16 +995,39 @@ impl Engine {
             state: Tracking::Loaded {
                 registry, cache, ..
             },
+            shown,
             ..
-        }) = self.trackers.get(&route)
+        }) = self.trackers.get_mut(&route)
         else {
             return;
         };
+        *shown = true;
         let values = cache.values().clone();
         let settings = Arc::new(Settings::new(Arc::clone(registry), cache.version(), values));
         lock(&self.store).set_settings(route, Arc::clone(&settings));
         self.mounts
             .update(Watch { route, table: true }, &Update::settings(&settings));
+        self.deliver(route);
+    }
+
+    /// Puts each reply held for the device at `route` that its settings now cover on its client's
+    /// urgent queue, in order, carrying the settings' value of the entry it called.
+    fn deliver(&mut self, route: DeviceRoute) {
+        let Some(tracker) = self.trackers.get_mut(&route) else {
+            return;
+        };
+        let covered = (tracker.replies.iter())
+            .take_while(|reply| tracker.covers(reply.need))
+            .count();
+        let values = match &tracker.state {
+            Tracking::Loaded { cache, .. } => Some(cache.values()),
+            Tracking::Loading { .. } | Tracking::Failed { .. } => None,
+        };
+        for reply in tracker.replies.drain(..covered) {
+            let value = (reply.name.as_ref()).and_then(|name| values?.get(name));
+            let held = value.and_then(|value| Packet::rpc_reply(reply.id, value, route).ok());
+            reply.mount.urgent(held.as_ref().unwrap_or(&reply.answer));
+        }
     }
 
     /// Takes one packet the link delivered into the store.
@@ -955,6 +1067,17 @@ impl Engine {
         drop(store);
         if new {
             self.follow_demand();
+        }
+        if let Some(tracker) = self.trackers.get_mut(&route) {
+            if reconnected {
+                tracker.replies.drain(..).for_each(Reply::fail);
+            }
+            let numbered = match packet.payload() {
+                packet::Payload::Heartbeat(beat) => beat.settings(),
+                packet::Payload::Setting(setting) => setting.seq,
+                _ => None,
+            };
+            tracker.newest = numbered.or(tracker.newest.filter(|_| !reconnected));
         }
         if reconnected {
             self.tell(route, DeviceEvent::NewHash(None));
