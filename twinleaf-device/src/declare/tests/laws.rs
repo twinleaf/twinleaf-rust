@@ -10,9 +10,9 @@ use twinleaf_proto::rpc::Method;
 
 use super::commits::{handed, Kept};
 use super::{cell, read, serving, taken, Drawn, Pool};
-use crate::declare::{Board, Readout, Sample, Value};
-use crate::device::tests::{asking, image, Harness, BOOT};
-use crate::device::Input;
+use crate::declare::{Board, Process, Readout, Sample, Value};
+use crate::device::tests::{asking, image, Harness, Heard, BOOT};
+use crate::device::{Input, Refusal, PRIVILEGED};
 use crate::rpc::{Access, Kind, Publish, Reply, RpcSpec};
 use twinleaf_proto::rpc::RpcError;
 
@@ -25,6 +25,8 @@ thread_local! {
     static TICKS: Cell<u32> = const { Cell::new(0) };
     /// What [`Applying`] last applied.
     static APPLIED: Cell<u32> = const { Cell::new(0) };
+    /// The level [`Pegging`] holds, and the most it takes.
+    static PEGGED: Cell<(u32, u32)> = const { Cell::new((0, 10)) };
 }
 
 /// A task that counts each plan it is handed, by the type it runs.
@@ -131,7 +133,7 @@ crate::plan! {
 }
 
 crate::settings! {
-    /// The three groups listed against the order their values flow.
+    /// The three groups listed against the order their values flow, and a level a host sets.
     pub struct Against {
         /// The reader of both.
         tail: Tail = Tail::new(),
@@ -139,6 +141,8 @@ crate::settings! {
         link: Link = Link::new(),
         /// The source.
         head: Head = Head::new(),
+        /// A level a host sets by hand.
+        pegged: Pegged = Pegged::new(),
         /// What counts the samples of a commit's consequences.
         paced: Paced = Paced,
     }
@@ -189,8 +193,14 @@ fn committed<S: Board>(device: &mut Harness<S>, name: &str, value: &[u8]) -> (Na
     (numbers, SNAPSHOTS.get())
 }
 
-/// Writes that move the values at their source, in the middle and at the end.
-const WRITES: [(&str, u32); 3] = [("head.level", 3), ("link.gain", 3), ("tail.offset", 1)];
+/// Writes that move the values at their source, in the middle and at the end, and one a process
+/// takes.
+const WRITES: [(&str, u32); 4] = [
+    ("head.level", 3),
+    ("link.gain", 3),
+    ("tail.offset", 1),
+    ("pegged.level", 6),
+];
 
 /// Each of [`WRITES`] in turn on [`Against`]: what it announced, the samples of its consequences
 /// it took, and what each entry it announced reads once it settled.
@@ -391,6 +401,12 @@ fn still() -> u32 {
     7
 }
 
+/// Set the count [`ticking`] steps from.
+fn tick(count: u32) -> Result<(), Refusal> {
+    TICKS.set(count);
+    Ok(())
+}
+
 crate::report! {
     /// A count that moves at every sample, beside a value that never does.
     pub struct Ticking as "ticking" {
@@ -401,13 +417,29 @@ crate::report! {
     }
 }
 
+crate::report! {
+    /// The count a host sets, twice it and three times it, which move between any two reads.
+    pub struct Drifted as "drift" {
+        let count = ticking();
+        /// The count.
+        once: u32 = count => tick,
+        /// Twice it.
+        twice: u32 = 2 * count => |twice: u32| tick(twice / 2),
+        /// Three times it.
+        thrice: u32 [derived] = 3 * count,
+    }
+}
+
 crate::settings! {
-    /// A request beside a count that moves at every sample and a value that never does.
+    /// A request beside a count that moves at every sample, a value that never does, and
+    /// multiples of the count a host sets.
     pub struct Sampled {
         /// The request.
         asked: Asked = Asked::new(),
         /// The count and the value.
         ticking: Ticking = Ticking::new(),
+        /// The multiples.
+        drift: Drifted = Drifted::new(),
     }
 }
 
@@ -439,6 +471,25 @@ fn a_read_announces_only_its_own_moved_entry_as_the_clock_runs() {
         .collect();
     let once = [vec![], vec![], vec!["ticking.count".to_owned()]];
     assert_eq!(heard, [once.clone(), once.clone(), once].concat());
+}
+
+#[test]
+fn each_commit_announces_a_report_at_one_read_of_its_source() {
+    let mut device = serving(Sampled::new);
+    let drifted: Vec<Vec<u32>> = [("drift.once", 4), ("drift.twice", 10), ("echoed.asked", 1)]
+        .into_iter()
+        .map(|(name, value)| {
+            let (announced, _) = committed(&mut device, name, &u32::to_le_bytes(value));
+            (announced.into_iter())
+                .filter(|(name, _)| name.starts_with("drift."))
+                .map(|(_, value)| value)
+                .collect()
+        })
+        .collect();
+    let coherent = drifted
+        .iter()
+        .map(|drift| [1, 2, 3].map(|times| times * drift[0]));
+    assert_eq!(drifted, coherent.map(Vec::from).collect::<Vec<_>>());
 }
 
 /// A task that applies twice the value it is handed.
@@ -545,4 +596,120 @@ fn a_restore_one_group_refuses_publishes_its_defaults_once() {
     let refused = image(&[("ceiling.most", &0u32.to_le_bytes())]);
     device.drive(Input::Loaded(None, Ok(&refused)), BOOT);
     assert_eq!(handed::<Ceiled>(), [Ceiled { room: 4 }]);
+}
+
+/// What [`Bounding`]'s task runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bound {
+    /// The most the level takes.
+    most: u32,
+}
+
+/// A level a host sets by hand, at two or more and no more than the most, a developer's, which a
+/// lower most pegs at itself.
+struct Pegging;
+
+impl Process<u32> for Pegging {
+    fn set(&self, level: u32) -> Result<(), Refusal> {
+        let (_, most) = PEGGED.get();
+        let passes = Refusal {
+            privileged: true,
+            ..Refusal::new(RpcError::Range, "bound.most")
+        };
+        let applied = (level <= most).then_some(level.max(2)).ok_or(passes)?;
+        PEGGED.set((applied, most));
+        Ok(())
+    }
+}
+
+impl Publish<Bound> for Pegging {
+    fn publish(&self, Bound { most }: Bound) {
+        PEGGED.set((PEGGED.get().0.min(most), most));
+    }
+}
+
+crate::plan! {
+    /// The most of a level a host sets by hand.
+    pub struct Bounding as "bound" refuse {
+        /// The most.
+        request most: u32 = 10, privileged;
+        /// What its task runs.
+        output run: Bound { most } => &Pegging;
+    }
+}
+
+crate::report! {
+    /// A level a host sets by hand, and twice it.
+    pub struct Pegged as "pegged" {
+        let pegged = PEGGED.get();
+        /// The level.
+        level: u32 = pegged.0 => Pegging,
+        /// Twice it.
+        doubled: u32 [derived] = 2 * pegged.0,
+    }
+}
+
+crate::settings! {
+    /// A most, and the level under it.
+    pub struct Hand {
+        /// The most.
+        bound: Bounding = Bounding::new(),
+        /// The level.
+        pegged: Pegged = Pegged::new(),
+    }
+}
+
+/// What a host hears of writing `value` to `name`, each announcement numbered zero.
+fn heard(device: &mut Harness<Hand>, name: &str, value: u32) -> Vec<Heard> {
+    (device.ask(name, &value.to_le_bytes()).heard().into_iter())
+        .map(|heard| match heard {
+            Heard::Announced(name, value, _) => Heard::Announced(name, value, 0),
+            Heard::Logged(_) | Heard::Answered(_) => heard,
+        })
+        .collect()
+}
+
+#[test]
+fn a_refused_process_write_answers_its_reason_as_the_session_reads_it_and_moves_nothing() {
+    let mut device = serving(Hand::new);
+    heard(&mut device, "pegged.level", 6);
+    let unlocked = heard(&mut device, "pegged.level", 11);
+    device.ask("dev.priv.lock", &[]);
+    let locked = heard(&mut device, "pegged.level", 11);
+    let refused = |why: &str| vec![Heard::Answered(Err((RpcError::Range, why.into())))];
+    assert_eq!(
+        (locked, unlocked),
+        (refused(PRIVILEGED), refused("bound.most"))
+    );
+    assert_eq!(PEGGED.get(), (6, 10));
+    assert_eq!(read(&mut device, "pegged.level"), 6u32.to_le_bytes());
+}
+
+#[test]
+fn an_accepted_process_write_is_announced_with_what_it_applied_before_its_reply() {
+    let mut device = serving(Hand::new);
+    assert_eq!(
+        heard(&mut device, "pegged.level", 1),
+        [
+            Heard::Announced("pegged.level".to_owned(), 2u32.to_le_bytes().to_vec(), 0),
+            Heard::Announced("pegged.doubled".to_owned(), 4u32.to_le_bytes().to_vec(), 0),
+            Heard::Answered(Ok(2u32.to_le_bytes().to_vec())),
+        ]
+    );
+}
+
+#[test]
+fn a_most_lowered_under_a_level_set_by_hand_announces_where_its_source_pegs_it() {
+    let mut device = serving(Hand::new);
+    heard(&mut device, "pegged.level", 8);
+    let (announced, _) = committed(&mut device, "bound.most", &5u32.to_le_bytes());
+    assert_eq!(
+        announced,
+        [
+            ("bound.most".to_owned(), 5),
+            ("pegged.level".to_owned(), 5),
+            ("pegged.doubled".to_owned(), 10),
+        ]
+    );
+    assert_eq!(PEGGED.get(), (5, 5));
 }

@@ -656,7 +656,7 @@ impl<S: Board> Device<S> {
         let mut reply = Reply::new();
         let result = match Std::at(index) {
             None | Some(Std::Loglevel | Std::Autostart | Std::SyncDelay | Std::BroadcastPeriod) => {
-                return match self.entry(index, args, &mut reply, commit) {
+                return match self.entry(index, args, now_ns, &mut reply, commit) {
                     Some(result) => Some((pending, reply, result)),
                     None => {
                         actions.call = Some((pending, spec.name, args));
@@ -807,16 +807,13 @@ impl<S: Board> Device<S> {
         args: &[u8],
         staged: &mut Reply,
     ) -> Option<Result<Reached, RpcError>> {
-        let mut reached = None;
-        let place = self.place(at)?;
-        entry(&mut self.settings, place, &mut |_, found| {
-            reached = Some(match (found, args) {
-                (Found::Field(parts, field), _) => parts.reach(field, args, staged),
-                (Found::Value(_), []) => Ok(Reached::Read),
-                (Found::Value(_), _) => Err(RpcError::ReadOnly),
-            })
-        });
-        reached
+        Some(match (self.place(at)?, args) {
+            (Place::Group(plan, field), _) => S::PLANS[usize::from(plan)](&mut self.settings)
+                .parts()
+                .reach(usize::from(field), args, staged),
+            (Place::Readout(..), []) => Ok(Reached::Read),
+            (Place::Readout(readout, _), [_, ..]) => Ok(Reached::Set(readout)),
+        })
     }
 
     /// The entry that owns `request` when that entry is true: the device moves it then, and
@@ -847,6 +844,7 @@ impl<S: Board> Device<S> {
         &mut self,
         at: usize,
         args: &[u8],
+        now_ns: u64,
         out: &mut Reply,
         commit: &mut Announcer<'_>,
     ) -> Option<Result<(), Refusal>> {
@@ -859,6 +857,16 @@ impl<S: Board> Device<S> {
             }
             Ok(Reached::Written(request)) => (Ask::Write(request, &staged), Some(request)),
             Ok(Reached::Run(action, request)) => (Ask::Run(action), request),
+            Ok(Reached::Set(readout)) => {
+                let name = self.table[at].name;
+                let readout = S::READOUTS[usize::from(readout)](&mut self.settings);
+                if let Err(refusal) = readout.write(name, args) {
+                    let why = commit.shown(refusal);
+                    return Some(Err(Refusal { why, ..refusal }));
+                }
+                self.sample(Sample::Consequences, now_ns, commit);
+                return Some(self.value(at, out).map_err(Refusal::from));
+            }
         };
         if let Some(owner) = request.and_then(|request| self.owner(request)) {
             let why = named(self.table, self.privileged, owner);

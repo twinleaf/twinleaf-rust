@@ -126,6 +126,10 @@ pub enum ByAtomic {}
 #[doc(hidden)]
 pub enum ByCall {}
 
+/// [`Source`] through a value its report's source holds.
+#[doc(hidden)]
+pub enum ByValue {}
+
 impl<T, A: Atomic<T> + ?Sized> Source<T, ByAtomic> for &A {
     fn read(&self) -> T {
         A::load(self)
@@ -135,6 +139,30 @@ impl<T, A: Atomic<T> + ?Sized> Source<T, ByAtomic> for &A {
 impl<T, F: Fn() -> T> Source<T, ByCall> for F {
     fn read(&self) -> T {
         self()
+    }
+}
+
+impl<T: Copy> Source<T, ByValue> for T {
+    fn read(&self) -> T {
+        *self
+    }
+}
+
+impl<T: Copy> Source<T, ByValue> for &T {
+    fn read(&self) -> T {
+        **self
+    }
+}
+
+/// Where a host's write of a report's entry goes, which its report reads back from its source.
+pub trait Process<T> {
+    /// Take `value`, or refuse it, saying why.
+    fn set(&self, value: T) -> Result<(), Refusal>;
+}
+
+impl<T, U, E: Into<Refusal>, F: Fn(T) -> Result<U, E>> Process<T> for F {
+    fn set(&self, value: T) -> Result<(), Refusal> {
+        self(value).map(drop).map_err(Into::into)
     }
 }
 
@@ -193,6 +221,12 @@ pub trait Readout {
     /// Take what the tasks behind the entries `which` picks now say, naming each that moved.
     fn sample(&mut self, which: Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
         let _ = (which, moved);
+    }
+
+    /// Hand a host's write of `value` to the [`Process`] of the entry called `name`.
+    fn write(&self, name: &str, value: &[u8]) -> Result<(), Refusal> {
+        let _ = (name, value);
+        Err(RpcError::ReadOnly.into())
     }
 }
 
@@ -814,6 +848,8 @@ pub(crate) enum Reached {
     Run(&'static str, Option<&'static str>),
     /// Reads it.
     Read,
+    /// Writes it through the source behind it, of the readout at this place in its board's.
+    Set(u8),
 }
 
 /// Run `pass` through the plans of `board` in order, each from what runs: take what it asks into
@@ -1270,17 +1306,51 @@ pub use twinleaf_device_macros::plan;
 /// Declares a subsystem's state as a [`Readout`] its device announces as it moves; see
 /// [the module](crate::declare).
 ///
-/// `as "prefix" [0, 1]` declares the fields once for each of those ports, `prefix0.field` first,
-/// each source a function of the port. A field's type may be followed by its facts, `[…]`, a unit
-/// such as `"Hz"` and `choice("first", …)`, as [`plan!`](crate::plan) writes them.
+/// `pub struct Name as "prefix" { field as "rpc": ty [facts] = value, … }` names each entry
+/// `prefix.rpc`, or `prefix.field` without its `as`, and by its `as` alone without a prefix. Each
+/// `value` reads an atomic, a function or what a leading `let now = source;` holds, which each
+/// sample reads once for every field, so the fields of a sample come from one read of the source.
+/// A field's type may be followed by its facts, `[…]`, a unit such as `"Hz"`, a range `lo..=hi`
+/// and `choice("first", …)` as [`plan!`](crate::plan) writes them, and `owned by "entry"` for one
+/// its source moves itself while that entry is true.
 ///
 /// A `derived` field is sampled as each commit that publishes outputs ends, as well as when read.
+/// A field followed by `=> process` is sampled so too, and is a request a host writes through that
+/// [`Process`], such as a closure of the value written, which answers with what its source then reads.
 ///
 /// `pub struct Name(cell: Type, …) as …` takes each `cell` in `new` and keeps it, a source its
-/// fields name, for a platform that runs several devices.
+/// fields name, for a platform that runs several devices. `as "prefix" [0, 1]` declares the fields
+/// once for each of those ports, `prefix0.field` first, each source a function of the port.
 ///
 /// ```
-/// use twinleaf_device::declare::Readout;
+/// use std::sync::Mutex;
+/// use twinleaf_device::{declare::Readout, device::Refusal, rpc::RpcError};
+///
+/// /// Two channels a loop drives while it runs.
+/// static DRIVES: Mutex<([f32; 2], bool)> = Mutex::new(([0.0; 2], false));
+///
+/// /// Drive `channel` at `value` by hand, which the loop refuses while it runs.
+/// fn drive(channel: usize, value: f32) -> Result<f32, Refusal> {
+///     let mut drives = DRIVES.lock().unwrap();
+///     if drives.1 {
+///         return Err(Refusal::new(RpcError::ReadOnly, "loop.enable"));
+///     }
+///     drives.0[channel] = value.clamp(0.0, 100.0);
+///     Ok(drives.0[channel])
+/// }
+///
+/// twinleaf_device::report! {
+///     /// Each channel's drive and their total.
+///     pub struct Drives {
+///         let now = DRIVES.lock().unwrap().0;
+///         /// The first channel's drive.
+///         first as "first.drive": f32 ["mW", 0.0..=100.0] = now[0] => |value| drive(0, value),
+///         /// The second channel's drive.
+///         second as "second.drive": f32 ["mW", 0.0..=100.0] = now[1] => |value| drive(1, value),
+///         /// What the two draw together.
+///         total as "drive.total": f32 ["mW", derived] = now[0] + now[1],
+///     }
+/// }
 ///
 /// twinleaf_device::report! {
 ///     /// Each port's link.
@@ -1293,39 +1363,65 @@ pub use twinleaf_device_macros::plan;
 /// }
 ///
 /// let mut names = Vec::new();
+/// Drives::new().read(&mut |spec, _| names.push(spec.name));
 /// Links::new().read(&mut |spec, _| names.push(spec.name));
-/// assert_eq!(names, ["port0.up", "port0.rate", "port1.up", "port1.rate"]);
+/// assert_eq!(
+///     names,
+///     ["first.drive", "second.drive", "drive.total", "port0.up", "port0.rate", "port1.up", "port1.rate"]
+/// );
+/// assert!(Drives::new().write("second.drive", &250f32.to_le_bytes()).is_ok());
+/// assert_eq!(DRIVES.lock().unwrap().0, [0.0, 100.0]);
 /// ```
 #[macro_export]
 macro_rules! report {
-    (@name $prefix:literal $field:ident) => {
+    (@name [$prefix:literal] $field:ident []) => {
         concat!($prefix, ".", stringify!($field))
     };
-    (@name $prefix:literal $field:ident $rpc:literal) => {
+    (@name [$prefix:literal] $field:ident [$rpc:literal]) => {
         concat!($prefix, ".", $rpc)
     };
-    (@spec [$($fact:tt)*] $name:expr, $ty:ty) => {
-        $crate::rpc::RpcSpec::prop($name, <$ty as $crate::rpc::Scalar>::KIND, $crate::rpc::Access::READ)
+    (@name [] $field:ident []) => {
+        stringify!($field)
+    };
+    (@name [] $field:ident [$rpc:literal]) => {
+        $rpc
+    };
+    (@spec $facts:tt $process:tt $name:expr, $ty:ty) => {
+        $crate::rpc::RpcSpec::prop($name, <$ty as $crate::rpc::Scalar>::KIND, $crate::report!(@access $process))
             .announced()
             .described(&const {
-                $crate::report!(@facts [$crate::rpc::Facts::new($crate::rpc::Role::Report)] $($fact)*)
+                $crate::report!(@facts [$crate::rpc::Facts::new($crate::report!(@role $process))] $ty; $facts)
             })
     };
-    (@facts [$($facts:tt)*]) => { $($facts)* };
-    (@facts [$($facts:tt)*] derived $(, $($rest:tt)*)?) => {
-        $crate::report!(@facts [$($facts)*] $($($rest)*)?)
+    (@facts [$($facts:tt)*] $ty:ty; []) => { $($facts)* };
+    (@facts [$($facts:tt)*] $ty:ty; [derived $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*] $ty; [$($($rest)*)?])
     };
-    (@facts [$($facts:tt)*] $unit:literal $(, $($rest:tt)*)?) => {
-        $crate::report!(@facts [$($facts)*.unit($unit)] $($($rest)*)?)
+    (@facts [$($facts:tt)*] $ty:ty; [$unit:literal $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.unit($unit)] $ty; [$($($rest)*)?])
     };
-    (@facts [$($facts:tt)*] choice($($name:literal),* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::report!(@facts [$($facts)*.names($crate::rpc::Named::Choice(&[$($name),*]))] $($($rest)*)?)
+    (@facts [$($facts:tt)*] $ty:ty; [owned by $owner:literal $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.relation($crate::rpc::Relation::OwnedBy($owner))] $ty; [$($($rest)*)?])
     };
-    (@moves []) => { false };
-    (@moves [derived $($rest:tt)*]) => { true };
-    (@moves [$other:tt $($rest:tt)*]) => { $crate::report!(@moves [$($rest)*]) };
-    (@sample $which:ident $moved:ident $facts:tt $name:expr, $cached:expr, $next:expr) => {
-        if $which.picks($name, $crate::report!(@moves $facts)) {
+    (@facts [$($facts:tt)*] $ty:ty; [choice($($name:literal),* $(,)?) $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.names($crate::rpc::Named::Choice(&[$($name),*]))] $ty; [$($($rest)*)?])
+    };
+    (@facts [$($facts:tt)*] $ty:ty; [$range:expr $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.range(&const {
+            let range = $range;
+            $crate::rpc::Range::float(*range.start() as $ty as f64, *range.end() as $ty as f64)
+        })] $ty; [$($($rest)*)?])
+    };
+    (@access []) => { $crate::rpc::Access::READ };
+    (@access [$($process:tt)+]) => { $crate::rpc::Access::RW };
+    (@role []) => { $crate::rpc::Role::Report };
+    (@role [$($process:tt)+]) => { $crate::rpc::Role::Request };
+    (@moves [$($fact:tt)*] [$($process:tt)+]) => { true };
+    (@moves [] []) => { false };
+    (@moves [derived $($rest:tt)*] []) => { true };
+    (@moves [$other:tt $($rest:tt)*] []) => { $crate::report!(@moves [$($rest)*] []) };
+    (@sample $which:ident $moved:ident $facts:tt $process:tt $name:expr, $cached:expr, $next:expr) => {
+        if $which.picks($name, $crate::report!(@moves $facts $process)) {
             let now = $next;
             if !$crate::rpc::Scalar::same($cached, now) {
                 $moved($name);
@@ -1333,127 +1429,87 @@ macro_rules! report {
             $cached = now;
         }
     };
+    (@value $ty:ty, [$value:expr]) => { $crate::declare::Source::<$ty, _>::read(&$value) };
+    (@put $asked:ident $value:ident $name:expr, $ty:ty, []) => {};
+    (@put $asked:ident $value:ident $name:expr, $ty:ty, [$process:expr]) => {
+        if $asked == $name {
+            let value = <$ty as $crate::rpc::Scalar>::decode($value)?;
+            return $crate::declare::Process::<$ty>::set(&$process, value);
+        }
+    };
+    (@default $name:ident []) => {
+        impl ::core::default::Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+    };
+    (@default $name:ident [$($arg:ident)+]) => {};
     (@ports [$($port:literal),+]) => { [$($port),+].len() };
     (@each $prefix:literal [$($port:literal),+] $fields:tt $then:tt) => {
         $($crate::report!(@port $prefix $port $fields $then);)+
     };
     (@port $prefix:literal $port:literal [$($field:ident $ty:ty, $facts:tt)*] [$self:ident read $visit:ident]) => {
         $($visit(
-            $crate::report!(@spec $facts concat!($prefix, $port, ".", stringify!($field)), $ty),
+            $crate::report!(@spec $facts [] concat!($prefix, $port, ".", stringify!($field)), $ty),
             &$self.$field[$port],
         );)*
     };
     (@port $prefix:literal $port:literal [$($field:ident $ty:ty, $facts:tt)*]
         [$self:ident sample $which:ident $moved:ident $next:ident]
     ) => {
-        $($crate::report!(@sample $which $moved $facts concat!($prefix, $port, ".", stringify!($field)),
+        $($crate::report!(@sample $which $moved $facts [] concat!($prefix, $port, ".", stringify!($field)),
             $self.$field[$port], $next.get_or_insert_with(Self::new).$field[$port]);)*
     };
-    (@read $prefix:literal [$($field:ident $ty:ty, $facts:tt $($rpc:literal)?);*]) => {
-        fn read(&self, visit: &mut dyn FnMut($crate::rpc::RpcSpec, &dyn $crate::declare::Value)) {
-            $(visit(
-                $crate::report!(@spec $facts $crate::report!(@name $prefix $field $($rpc)?), $ty),
-                &self.$field,
-            );)*
-        }
-    };
-    (@group $name:ident $prefix:literal [$($field:ident $ty:ty, $facts:tt $($rpc:literal)?);*]) => {
-        impl ::core::default::Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl $crate::declare::Readout for $name {
-            $crate::report!(@read $prefix [$($field $ty, $facts $($rpc)?);*]);
-
-            fn sample(&mut self, which: $crate::declare::Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
-                let mut next = None::<Self>;
-                $($crate::report!(@sample which moved $facts $crate::report!(@name $prefix $field $($rpc)?),
-                    self.$field, next.get_or_insert_with(Self::new).$field);)*
-            }
-        }
-
-        impl $crate::declare::Counted for $name {
-            const ENTRIES: usize = [$(stringify!($field)),*].len();
-        }
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident as $prefix:literal from $from:path {
-            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?),* $(,)?
-        }
+    (@report [$($meta:tt)*] $vis:vis $name:ident [$($arg:ident: $arg_ty:ty),*] $prefix:tt [$now:ident = $source:expr]
+        [$($(#[$field_meta:meta])* $field:ident $ty:ty, $facts:tt $rpc:tt $value:tt $process:tt;)*]
     ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq)]
+        $($meta)*
         $vis struct $name {
+            $($arg: $arg_ty,)*
             $($(#[$field_meta])* $field: $ty,)*
         }
 
         impl $name {
-            /// What the function behind it now returns.
-            pub fn new() -> Self {
-                $from()
-            }
-        }
-
-        $crate::report!(@group $name $prefix [$($field $ty, [$($($fact)*)?] $($rpc)?);*]);
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident as $prefix:literal {
-            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
-                = $source:expr),* $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq)]
-        $vis struct $name {
-            $($(#[$field_meta])* $field: $ty,)*
-        }
-
-        impl $name {
-            /// What each field's source now holds.
-            pub fn new() -> Self {
-                Self {
-                    $($field: $crate::declare::Source::<$ty, _>::read(&$source),)*
-                }
-            }
-        }
-
-        $crate::report!(@group $name $prefix [$($field $ty, [$($($fact)*)?] $($rpc)?);*]);
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident ($($arg:ident: $arg_ty:ty),+ $(,)?) as $prefix:literal {
-            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
-                = $source:expr),* $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        $vis struct $name {
-            $($arg: $arg_ty,)+
-            $($(#[$field_meta])* $field: $ty,)*
-        }
-
-        impl $name {
-            /// What each field's source now holds, read from what the report is made with.
-            pub fn new($($arg: $arg_ty),+) -> Self {
+            /// What each field reads of its source now, from what the report is made with.
+            pub fn new($($arg: $arg_ty),*) -> Self {
                 let ($($field,)*) = {
-                    $(#[allow(unused_variables)] let $arg = &$arg;)+
-                    ($($crate::declare::Source::<$ty, _>::read(&$source),)*)
+                    $(#[allow(unused_variables)] let $arg = &$arg;)*
+                    let snapshot = $source;
+                    #[allow(unused_variables)]
+                    let $now = &snapshot;
+                    ($($crate::report!(@value $ty, $value),)*)
                 };
-                Self { $($arg,)+ $($field,)* }
+                Self { $($arg,)* $($field,)* }
             }
         }
 
+        $crate::report!(@default $name [$($arg)*]);
+
         impl $crate::declare::Readout for $name {
-            $crate::report!(@read $prefix [$($field $ty, [$($($fact)*)?] $($rpc)?);*]);
+            fn read(&self, visit: &mut dyn FnMut($crate::rpc::RpcSpec, &dyn $crate::declare::Value)) {
+                $(visit(
+                    $crate::report!(@spec $facts $process $crate::report!(@name $prefix $field $rpc), $ty),
+                    &self.$field,
+                );)*
+            }
 
             fn sample(&mut self, which: $crate::declare::Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
-                $(#[allow(unused_variables)] let $arg = &self.$arg;)+
-                $($crate::report!(@sample which moved [$($($fact)*)?] $crate::report!(@name $prefix $field $($rpc)?),
-                    self.$field, $crate::declare::Source::<$ty, _>::read(&$source));)*
+                $(#[allow(unused_variables)] let $arg = &self.$arg;)*
+                let mut snapshot = None;
+                $($crate::report!(@sample which moved $facts $process $crate::report!(@name $prefix $field $rpc),
+                    self.$field, {
+                        #[allow(unused_variables)]
+                        let $now = &*snapshot.get_or_insert_with(|| $source);
+                        $crate::report!(@value $ty, $value)
+                    });)*
+            }
+
+            #[allow(unused_variables)]
+            fn write(&self, asked: &str, value: &[u8]) -> Result<(), $crate::device::Refusal> {
+                $(let $arg = &self.$arg;)*
+                $($crate::report!(@put asked value $crate::report!(@name $prefix $field $rpc), $ty, $process);)*
+                Err($crate::rpc::RpcError::ReadOnly.into())
             }
         }
 
@@ -1482,11 +1538,7 @@ macro_rules! report {
             }
         }
 
-        impl ::core::default::Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
+        $crate::report!(@default $name []);
 
         impl $crate::declare::Readout for $name {
             fn read(&self, visit: &mut dyn FnMut($crate::rpc::RpcSpec, &dyn $crate::declare::Value)) {
@@ -1503,6 +1555,27 @@ macro_rules! report {
             const ENTRIES: usize =
                 $crate::report!(@ports $ports) * [$(stringify!($field)),*].len();
         }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident $(($($arg:ident: $arg_ty:ty),+ $(,)?))? $(as $prefix:literal)? {
+            let $now:ident = $source:expr;
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
+                = $value:expr $(=> $process:expr)?),* $(,)?
+        }
+    ) => {
+        $crate::report!(@report [$(#[$meta])*] $vis $name [$($($arg: $arg_ty),+)?] [$($prefix)?] [$now = $source]
+            [$($(#[$field_meta])* $field $ty, [$($($fact)*)?] [$($rpc)?] [$value] [$($process)?];)*]);
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident $(($($arg:ident: $arg_ty:ty),+ $(,)?))? $(as $prefix:literal)? {
+            $($(#[$field_meta:meta])* $field:ident $(as $rpc:literal)?: $ty:ty $([$($fact:tt)*])?
+                = $value:expr $(=> $process:expr)?),* $(,)?
+        }
+    ) => {
+        $crate::report!(@report [$(#[$meta])*] $vis $name [$($($arg: $arg_ty),+)?] [$($prefix)?] [unread = ()]
+            [$($(#[$field_meta])* $field $ty, [$($($fact)*)?] [$($rpc)?] [$value] [$($process)?];)*]);
     };
 }
 
