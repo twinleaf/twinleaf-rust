@@ -13,8 +13,7 @@ use twinleaf_proto::rpc::{self, Answer, Method};
 
 use super::*;
 use crate::control::ANSWER_TIMEOUT_NS;
-use crate::declare::tests::{cell, Follow};
-use crate::device::tests::{identity, image, table, Alone, Board, PASSWORD};
+use crate::device::tests::{identity, image, table, Board, PASSWORD};
 use crate::device::{Entries, HEARTBEAT_INTERVAL};
 use crate::egress::FENCE_NS;
 use crate::storage::conf;
@@ -941,18 +940,17 @@ impl Buffers for Logging {
 }
 
 /// Every log the device writes reaches `logged` once, in order, and the event lane carries those
-/// at or under the level the device held as each was written: a step's own at the level it began
-/// with, and the rest at the level a restore or a request last left, which the platform is told.
+/// at or under the level the device held as each was written, the level a restore or a request
+/// last left, which the platform is told.
 #[test]
 fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
     use LogLevel as L;
     let ring = || vec![0; 8192].into_boxed_slice();
-    let board = || Alone::new(Follow::new());
     let logs = Logging(Owned::new(ring(), ring(), ring()), Vec::new(), Vec::new());
-    let (id, table) = (SessionId::new(1), table(board()));
-    let mut host = Host::new(identity(), id, table, board(), PASSWORD, 0, &(), logs);
+    let (id, table) = (SessionId::new(1), table(Board::new()));
+    let mut host = Host::new(identity(), id, table, Board::new(), PASSWORD, 0, &(), logs);
     let (mut out, mut told) = ([0; Packet::MAX_SIZE], Vec::new());
-    let mut run = |host: &mut Host<Alone<Follow>, Logging, 1>| loop {
+    let mut run = |host: &mut Host<Board, Logging, 1>| loop {
         match host.poll(0, &(), &mut out) {
             Output::LogLevel(level) => told.push(level),
             Output::Idle => break,
@@ -966,14 +964,11 @@ fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
     run(&mut host);
     let mut written = vec![(L::WARNING, L::INFO, "restored the saved configuration")];
     let levels = [L::DEBUG, L::CRITICAL, L::ERROR, L::INFO, L::WARNING];
-    let steps = core::iter::once(L::WARNING).chain(levels).zip(levels);
-    for (id, (was, now)) in (1..).zip(steps) {
-        cell::<u32>().lock().unwrap().replace(11);
+    for (id, now) in (1..).zip(levels) {
         let packet = &request(RpcRequestId::new(id), "dev.loglevel", &[now.value()], None);
         assert!(host.handle(Input::Received { port: 0, packet }, 0, &()));
         run(&mut host);
         (0..=4).for_each(|at| host.log(L::new(at), 0, "said"));
-        written.push((was, L::WARNING, "follow.level"));
         written.extend((0..=4).map(|at| (now, L::new(at), "said")));
     }
     let heard = |&(_, level, text): &(L, L, &str)| (level, text.as_bytes().to_vec());

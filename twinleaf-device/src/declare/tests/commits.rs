@@ -14,7 +14,7 @@ use crate::declare::{entry, Board, Found, Reached};
 use crate::device::tests::{harnessed, identity, opened, table, Harness, Heard, BOOT, PASSWORD};
 use crate::device::{Reason, Refusal};
 use crate::device::{AUTOSAVE_INTERVAL, PRIVILEGED};
-use crate::rpc::{Access, Method, Publish, Relation, Reply, RpcSpec};
+use crate::rpc::{Access, Method, Publish, Reply, RpcSpec};
 
 /// A task that keeps, on this thread, each value it is handed.
 pub(super) struct Kept;
@@ -49,19 +49,18 @@ pub struct Nudge {
 }
 
 crate::plan! {
-    /// A part and a privileged margin a task moves inside a stored total a privileged lock owns,
-    /// leaving at most what [`Draw`] leaves.
+    /// A part and a privileged margin inside a stored total, beside a privileged flag, leaving
+    /// at most what [`Draw`] leaves.
     pub struct Guarded as "guarded" hold {
         const drawn = Draw::drawn;
-        /// Whether a task holds the total, for developers.
+        /// A flag, for developers.
         request lock: bool = false, privileged;
         /// The whole.
-        request total: u32 [owned by "guarded.lock"] = 10, 1..=100, persistent;
+        request total: u32 = 10, 1..=100, persistent;
         /// The part.
         request part: u32 = 4, 0..=8;
         /// What is held back, for developers.
         request margin: u32 = 2, 0..=8, privileged;
-        input cell::<u32>() => margin;
         room = total
             .checked_sub(part + margin)
             .ok_or("guarded.margin and the part exceed the total")?;
@@ -79,13 +78,12 @@ crate::plan! {
 }
 
 crate::plan! {
-    /// A stored part a task moves, refused past a privileged total, and their ratio.
+    /// A stored part, refused past a privileged total, and their ratio.
     pub struct Nudged as "nudged" refuse {
         /// The whole, for developers.
         request total: u16 = 10, privileged;
         /// The part.
         request part: u16 = 4, 0..=100, persistent;
-        input cell::<u16>() => part;
         room = total.checked_sub(part).ok_or("the part exceeds nudged.total")?;
         /// What the part leaves.
         view left as "room": u16 = room;
@@ -226,23 +224,6 @@ impl Name {
     }
 }
 
-/// A request a task moves.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Task {
-    Margin,
-    Part,
-}
-
-impl Task {
-    /// The request.
-    fn name(self) -> Name {
-        match self {
-            Self::Margin => Name::Margin,
-            Self::Part => Name::NudgedPart,
-        }
-    }
-}
-
 /// A request an action puts back at its default.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Reset {
@@ -269,15 +250,13 @@ impl Reset {
     }
 }
 
-/// What a host asks or a task signals next.
+/// What a host asks next.
 #[derive(Debug, Clone)]
 enum Step {
     /// A host writes this value to an entry.
     Write(Name, u32),
     /// A host reads an entry.
     Read(&'static str),
-    /// A task signals its request this value, which the next request takes.
-    Signal(Task, u32),
     /// A host puts a request back at its default.
     Reset(Reset),
     /// A host unlocks the session.
@@ -389,24 +368,13 @@ impl Chaining {
     }
 }
 
-/// Whether the session is unlocked, and whether a privileged value moved while it was locked.
-#[derive(Debug, Clone, Default)]
-struct Session {
-    unlocked: bool,
-    moved: bool,
-}
-
 /// A combination of group and session states at which a law of a commit is at risk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
     /// A write clears a hold.
     ClearedHold,
-    /// A task's input makes the guarded group hold.
-    HeldInput,
     /// A write the refusing rule breaks.
     RefusedWrite,
-    /// A task's input the refusing rule breaks.
-    RefusedInput,
     /// A refusal that names a privileged request, while locked.
     LockedRefusal,
     /// A write past a request's range.
@@ -415,24 +383,21 @@ enum Target {
     ReaderFirst,
     /// A write while locked holds the group whose conflict names a privileged request.
     LockedConflict,
-    /// An unlock after a privileged value moved while locked.
-    UnlockAfterMove,
-    /// A write of a request while its owner is on.
-    OwnedWrite,
     /// A view that is no number.
     NoNumber,
     /// A write of a share a refusing group reads, which its rule breaks.
     RefusedShare,
 }
 
-/// A bench as the steps leave it: each group's requests, the session, and the targets reached.
+/// A bench as the steps leave it: each group's requests, whether the session is unlocked, and
+/// the targets reached.
 #[derive(Debug, Clone, Default)]
 struct Bench {
     guarding: Guarding,
     drawing: Drawing,
     chain: Chaining,
     refusing: Refusing,
-    session: Session,
+    unlocked: bool,
     reached: Vec<Target>,
 }
 
@@ -466,7 +431,7 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
             guarding,
             drawing,
             refusing,
-            session,
+            unlocked,
             ..
         } = bench;
         let defaults = Guarding::default();
@@ -506,18 +471,17 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
         prop_oneof![
             8 => (names.clone(), 0..12u32).prop_map(|(name, value)| Step::Write(name, value)),
             near(!held, 3) => (1..6u32).prop_map(|value| Step::Write(Name::Total, value)),
-            near(held || guarding.lock, 6) => (6..=100u32).prop_map(|value| Step::Write(Name::Total, value)),
+            near(held, 6) => (6..=100u32).prop_map(|value| Step::Write(Name::Total, value)),
             near(drawing.held(), 6) => (4..=100u32).prop_map(|value| Step::Write(Name::Pool, value)),
-            near(session.unlocked, 3) => (0..2u32).prop_map(|value| Step::Write(Name::Lock, value)),
-            near(session.unlocked && refusing.part == 0, 4) => Just(Step::Write(Name::NudgedTotal, 0)),
-            near(session.unlocked, 2) => Just(Step::Write(Name::NudgedPart, 0)),
-            near(!held, 4) => (0..12u32).prop_map(|value| Step::Signal(Task::Margin, value)),
-            3 => (0..14u32).prop_map(|value| Step::Signal(Task::Part, value)),
-            near(session.unlocked && moved, 4) => Just(Step::Reset(Reset::Margin)),
-            near(guarding.lock || guarding.total != defaults.total, 3) => Just(Step::Reset(Reset::Total)),
-            near(session.unlocked && !moved, 4) => (3..=8u32).prop_map(|value| Step::Write(Name::Margin, value)),
-            near(!session.unlocked, 3 + 6 * u32::from(session.moved)) => Just(Step::Unlock),
-            near(session.unlocked && moved, 4) => Just(Step::Lock),
+            near(*unlocked, 3) => (0..2u32).prop_map(|value| Step::Write(Name::Lock, value)),
+            near(*unlocked && refusing.part == 0, 4) => Just(Step::Write(Name::NudgedTotal, 0)),
+            near(*unlocked, 2) => Just(Step::Write(Name::NudgedPart, 0)),
+            near(!unlocked, 3) => (11..=14u32).prop_map(|value| Step::Write(Name::NudgedPart, value)),
+            near(*unlocked && moved, 4) => Just(Step::Reset(Reset::Margin)),
+            near(guarding.total != defaults.total, 3) => Just(Step::Reset(Reset::Total)),
+            near(*unlocked && !moved, 4) => (3..=8u32).prop_map(|value| Step::Write(Name::Margin, value)),
+            near(!unlocked, 3) => Just(Step::Unlock),
+            near(*unlocked && moved, 4) => Just(Step::Lock),
             2 => read.prop_map(Step::Read),
             3 => (0..6u32).prop_map(|value| Step::Write(Name::Supply, value)),
         ]
@@ -526,22 +490,17 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
 
     fn apply(mut bench: Bench, step: &Step) -> Bench {
         let held = bench.held();
-        let unlocked = bench.session.unlocked;
+        let unlocked = bench.unlocked;
         match *step {
             Step::Write(Name::Lock, value) => {
                 if unlocked {
                     bench.guarding.lock = value == 1;
                 }
             }
-            Step::Write(Name::Total, value) => {
-                let lock = bench.guarding.lock;
-                bench.reach(Target::OwnedWrite, lock);
-                match (lock, (1..=100).contains(&value)) {
-                    (false, true) => bench.guarding.total = value,
-                    (false, false) => bench.reach(Target::PastRange, true),
-                    (true, true) | (true, false) => {}
-                }
-            }
+            Step::Write(Name::Total, value) => match (1..=100).contains(&value) {
+                true => bench.guarding.total = value,
+                false => bench.reach(Target::PastRange, true),
+            },
             Step::Write(Name::Part, value) => match value <= 8 {
                 true => bench.guarding.part = value,
                 false => bench.reach(Target::PastRange, true),
@@ -599,58 +558,21 @@ impl<B: Table> ReferenceStateMachine for Benches<B> {
                 (false, true) | (false, false) => bench.reach(Target::PastRange, true),
             },
             Step::Read(_) => {}
-            Step::Signal(Task::Margin, value) => {
-                if value <= 8 {
-                    bench.session.moved |= !unlocked && bench.guarding.margin != value;
-                    bench.guarding.margin = value;
-                }
-            }
-            Step::Signal(Task::Part, value) => {
-                let mut asked = bench.refusing;
-                asked.part = value as u16;
-                match (value <= 100, asked.room().is_ok()) {
-                    (true, true) => bench.refusing = asked,
-                    (true, false) => {
-                        bench.reach(Target::RefusedInput, true);
-                        bench.reach(Target::LockedRefusal, !unlocked);
-                    }
-                    (false, true) | (false, false) => {}
-                }
-            }
             Step::Reset(Reset::Margin) => {
                 if unlocked {
                     bench.guarding.margin = Guarding::default().margin;
                 }
             }
-            Step::Reset(Reset::Total) => {
-                let lock = bench.guarding.lock;
-                bench.reach(Target::OwnedWrite, lock);
-                if !lock {
-                    bench.guarding.total = Guarding::default().total;
-                }
-            }
-            Step::Unlock => {
-                bench.reach(Target::UnlockAfterMove, !unlocked && bench.session.moved);
-                bench.session = Session {
-                    unlocked: true,
-                    moved: false,
-                };
-            }
-            Step::Lock => bench.session.unlocked = false,
+            Step::Reset(Reset::Total) => bench.guarding.total = Guarding::default().total,
+            Step::Unlock => bench.unlocked = true,
+            Step::Lock => bench.unlocked = false,
         }
         let now = bench.held();
         let written = matches!(step, Step::Write(..));
         let guarded = matches!(step, Step::Write(Name::Total | Name::Part, _));
         let cleared = held.iter().zip(now).any(|(&was, now)| was && !now);
         bench.reach(Target::ClearedHold, written && cleared);
-        bench.reach(
-            Target::HeldInput,
-            matches!(step, Step::Signal(Task::Margin, _)) && !held[0] && now[0],
-        );
-        bench.reach(
-            Target::LockedConflict,
-            guarded && !bench.session.unlocked && now[0],
-        );
+        bench.reach(Target::LockedConflict, guarded && !bench.unlocked && now[0]);
         bench.reach(
             Target::NoNumber,
             bench.refusing.total == 0 && bench.refusing.part == 0,
@@ -817,8 +739,6 @@ enum Answer {
     Empty,
     /// What the entry holds after it.
     Reads(&'static str),
-    /// The number of the last announcement.
-    Version,
     /// This error, and this reason after it.
     Refused(RpcError, Vec<u8>),
 }
@@ -854,7 +774,6 @@ struct World<B: Table> {
 impl<B: Table> World<B> {
     /// A bench at its defaults, locked, on cells no earlier bench left anything in.
     fn new() -> Self {
-        let _ = (taken::<u32>(), taken::<u16>());
         let _ = (handed::<Guard>(), handed::<Nudge>());
         let mut device = harnessed(opened(
             identity(),
@@ -1058,18 +977,8 @@ impl<B: Table> World<B> {
     /// `answer` once it is taken.
     fn written(&mut self, before: &Reading, name: Name, value: u32, answer: Answer) -> Promise {
         let (request, staged, refusal) = self.staged(before, name, value);
-        let owner = match before.entry(request).spec.facts.relation {
-            Relation::OwnedBy(owner) => Some(before.entry(owner)),
-            Relation::None
-            | Relation::ViewOf(_)
-            | Relation::UpperLimitOf(_)
-            | Relation::LowerLimitOf(_) => None,
-        };
         if !heard(&before.entry(name.rpc()).spec, self.unlocked) {
             return Promise::refused(RpcError::NotFound, Reason::NONE);
-        }
-        if let Some(owner) = owner.filter(|owner| owner.bytes == [1]) {
-            return Promise::refused(RpcError::ReadOnly, owner.spec.name.into());
         }
         match refusal {
             Some(refusal) => Promise::refused(refusal.error, refusal.why),
@@ -1091,20 +1000,6 @@ impl<B: Table> World<B> {
             Step::Reset(reset) => {
                 let (name, value) = reset.request();
                 self.written(before, name, value, Answer::Empty)
-            }
-            Step::Signal(task, value) => {
-                let (request, staged, refusal) = self.staged(before, task.name(), value);
-                let entry = before.entry(request);
-                let (logged, kept) = match refusal.map(|refusal| refusal.why) {
-                    Some(Reason::NONE) => (vec![text(entry.spec.name.into())], &entry.bytes),
-                    Some(why) => (vec![text(why)], &entry.bytes),
-                    None => (Vec::new(), &staged),
-                };
-                Promise {
-                    answer: Answer::Version,
-                    logged,
-                    kept: Some((request, kept.clone())),
-                }
             }
             Step::Read(name) => match heard(&before.entry(name).spec, unlocked) {
                 true => Promise {
@@ -1128,14 +1023,6 @@ impl<B: Table> World<B> {
         let (name, args) = match *step {
             Step::Write(name, value) => (name.rpc(), name.args(value)),
             Step::Read(name) => (name, Vec::new()),
-            Step::Signal(Task::Margin, value) => {
-                cell::<u32>().lock().unwrap().replace(value);
-                ("settings.version", Vec::new())
-            }
-            Step::Signal(Task::Part, value) => {
-                cell::<u16>().lock().unwrap().replace(value as u16);
-                ("settings.version", Vec::new())
-            }
             Step::Reset(reset) => (reset.rpc(), Vec::new()),
             Step::Unlock => {
                 self.unlocked = true;
@@ -1267,7 +1154,6 @@ impl<B: Table> StateMachineTest for Commits<B> {
         let answer = match promise.answer {
             Answer::Empty => Ok(Vec::new()),
             Answer::Reads(name) => Ok(after.entry(name).bytes.clone()),
-            Answer::Version => Ok(world.version.to_le_bytes().to_vec()),
             Answer::Refused(error, why) => {
                 assert_eq!(
                     after.entries, before.entries,
@@ -1331,14 +1217,10 @@ fn reached<B: Table>(targets: &[Target]) -> Vec<(Target, usize)> {
 fn every_target_is_reached() {
     let every = [
         Target::ClearedHold,
-        Target::HeldInput,
         Target::RefusedWrite,
-        Target::RefusedInput,
         Target::LockedRefusal,
         Target::PastRange,
         Target::LockedConflict,
-        Target::UnlockAfterMove,
-        Target::OwnedWrite,
         Target::NoNumber,
         Target::RefusedShare,
     ];

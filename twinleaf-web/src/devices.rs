@@ -853,10 +853,10 @@ pub(crate) mod tests {
                 .collect()
         };
         assert_eq!(names(0), ["current", "resistance", "power"]);
-        assert_eq!(names(1), ["enable", "level", "most", "least", "pace"]);
+        assert_eq!(names(1), ["enable", "most", "least", "pace"]);
         let level = serde_json::json!({
-            "role": "request", "unit": "V", "min": "0", "max": "10", "ranged": true, "group": 1,
-            "label": "level", "owned_by": { "entry": "ramp.enable" },
+            "role": "request", "unit": "V", "min": "0", "max": "10", "ranged": true,
+            "access": ["read", "write"], "owned_by": { "entry": "ramp.enable" },
             "floored_by": [{ "entry": "ramp.least" }], "capped_by": [{ "entry": "ramp.most" }],
         });
         let held = level.as_object().unwrap();

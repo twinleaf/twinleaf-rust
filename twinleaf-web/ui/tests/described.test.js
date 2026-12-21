@@ -78,9 +78,9 @@ describe('the Properties panels of a device that states its entries', () => {
       const shot = panel('Settings').querySelector('tr[data-group=shot]').textContent;
       expect(shot).toContain(`⚠ ${CONFLICT}`);
       expect(panel('Settings').querySelector('tr[data-group=ramp]').textContent).not.toContain('⚠');
-      expect(rowOf('Settings', 'level'), 'a row names its entry within its group').toBeTruthy();
+      expect(rowOf('Settings', 'most'), 'a row names its entry within its group').toBeTruthy();
       expect(rowOf('Settings', 'dev.autostart'), 'an entry in no group keeps its name').toBeTruthy();
-      expect(noteOf('Settings', 'level')).toBe('0 … 10 V · locked while ramp.enable is on');
+      expect(noteOf('Settings', 'ramp.level')).toBe('0 … 10 V · locked while ramp.enable is on');
       expect(noteOf('Settings', 'enable')).toBe('asks before turning on · → ramp.sweep');
       expect(noteOf('Settings', 'most')).toContain('caps ramp.level');
       expect(noteOf('Settings', 'least')).toContain('floors ramp.level');
@@ -88,17 +88,17 @@ describe('the Properties panels of a device that states its entries', () => {
       expect(noteOf('Reports', 'second.start')).toBe('read-only · ← shot.rate, shot.first, shot.second, hidden');
       expect(cellOf('Settings', 'pace').textContent.trim()).toBe('slow');
       expect(cellOf('Settings', 'most').textContent.trim()).toBe('8 V');
-      expect(cellOf('Settings', 'level').querySelector('.lock'), 'locked while its owner is on').toBeTruthy();
+      expect(cellOf('Settings', 'ramp.level').querySelector('.lock'), 'locked while its owner is on').toBeTruthy();
       expect(cellOf('Settings', 'most').querySelector('.lock')).toBe(null);
 
-      await clickOn(cellOf('Settings', 'level'));
+      await clickOn(cellOf('Settings', 'ramp.level'));
       await settle();
       expect(bar().textContent).toContain('Locked while ramp.enable is on');
       expect(bar().querySelectorAll('input, [role=slider]').length).toBe(0);
 
       announce({ 'ramp.enable': false });
       await settle();
-      expect(cellOf('Settings', 'level').querySelector('.lock')).toBe(null);
+      expect(cellOf('Settings', 'ramp.level').querySelector('.lock')).toBe(null);
       const slider = bar().querySelector('[role=slider]');
       expect([slider.getAttribute('aria-valuemin'), slider.getAttribute('aria-valuemax'), slider.getAttribute('aria-valuenow')]).toEqual(['2', '8', '4']);
       expect(bar().textContent).toContain('2 … 8 V');
@@ -211,7 +211,7 @@ describe('the edit bar over two devices that state their entries', () => {
       await pressKey('Enter');
       await settle();
       expect(hub.calls).toEqual([{ name: 'load.resistance', value: '50', routes }]);
-      await clickOn(cellOf('Settings', 'level'));
+      await clickOn(cellOf('Settings', 'ramp.level'));
       await settle();
       await typeInto(field(), '4.5');
       await settle();
@@ -239,9 +239,9 @@ describe('the edit bar over two devices that state their entries', () => {
       // Facts one device states otherwise offer no slider, choices or notes.
       table('/1', message('table').rpcs.map((r) => (r.name === 'ramp.level' ? { ...r, max: '8' } : r.name === 'ramp.pace' ? { ...r, choices: ['off', 'on', 'both'] } : r)));
       await settle();
-      expect(noteOf('Settings', 'level')).toBe('');
-      expect(rowOf('Settings', 'level').querySelector('.mark.warn'), 'marked as stated differently').toBeTruthy();
-      await clickOn(cellOf('Settings', 'level'));
+      expect(noteOf('Settings', 'ramp.level')).toBe('');
+      expect(rowOf('Settings', 'ramp.level').querySelector('.mark.warn'), 'marked as stated differently').toBeTruthy();
+      await clickOn(cellOf('Settings', 'ramp.level'));
       await settle();
       expect(slider()).toBe(null);
       await clickOn(cellOf('Settings', 'pace'));

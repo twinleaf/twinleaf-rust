@@ -194,13 +194,12 @@ pub struct Shifted {
 }
 
 crate::plan! {
-    /// A part a task moves inside its total, through cells each group is made with.
-    pub struct Held(moved: Mutex<Option<u32>>, runs: Mutex<Option<Shifted>>) as "held" hold {
+    /// A part inside its total, run through a cell each group is made with.
+    pub struct Held(runs: Mutex<Option<Shifted>>) as "held" hold {
         /// The whole.
         request total: u32 = 10;
         /// The part.
         request part: u32 = 4, 0..=8;
-        input moved => part;
         room = total.checked_sub(part).ok_or("the part exceeds the total")?;
         /// What the part's task runs.
         output shifted: Shifted { room } => runs;
@@ -298,26 +297,18 @@ fn a_restored_budget_that_plans_nothing_is_back_at_its_defaults() {
     assert_eq!(taken::<Split>().unwrap().rest, 42);
 }
 
-/// Of two devices of one plan, the one whose cell a task signals moves and is handed its plan,
-/// and the other neither moves nor is handed anything.
+/// Of two devices of one plan, the one a host writes hands its plan to its own cell, and the
+/// other hands nothing.
 #[test]
-fn a_group_takes_and_publishes_through_the_cells_it_was_made_with() {
-    let held = || Alone::new(Held::new(Mutex::new(None), Mutex::new(None)));
-    let (mut signalled, mut other) = (serving(held), serving(held));
+fn a_group_publishes_through_the_cell_it_was_made_with() {
+    let held = || Alone::new(Held::new(Mutex::new(None)));
+    let (mut written, mut other) = (serving(held), serving(held));
     let handed =
         |device: &Harness<Alone<Held>>| device.device.settings().0.runs.lock().unwrap().take();
-    signalled
-        .device
-        .settings()
-        .0
-        .moved
-        .lock()
-        .unwrap()
-        .replace(3);
+    written.ask("held.part", &3u32.to_le_bytes());
     assert_eq!(read(&mut other, "held.part"), 4u32.to_le_bytes());
-    assert_eq!(read(&mut signalled, "held.part"), 3u32.to_le_bytes());
     assert_eq!(
-        (handed(&signalled), handed(&other)),
+        (handed(&written), handed(&other)),
         (Some(Shifted { room: 7 }), None)
     );
 }
@@ -414,12 +405,12 @@ fn a_report_describes_the_unit_and_names_its_fields_state() {
 }
 
 crate::plan! {
-    /// A level a task moves while it is enabled, between two bounds a host sets.
+    /// A level between two bounds a host sets, beside the switch and pace of a task.
     pub struct Limits as "limits" refuse {
         /// Whether the task moves the level.
         request enable: bool [confirm always] = false;
         /// The level.
-        request level: u32 ["V", owned by "limits.enable"] = 0, 0..=10;
+        request level: u32 ["V"] = 0, 0..=10;
         /// The most the level takes.
         request most: u32 ["V", caps level] = 8, 0..=10;
         /// The least it takes.
@@ -428,7 +419,6 @@ crate::plan! {
         request pace: u8 [choice("still", "slow", "fast")] = 0, 0..=2;
         /// Whether its output is live.
         request live: bool [confirm true] = false;
-        input cell::<u32>() => level;
         /// Puts the level back.
         action rewind resets level;
     }
@@ -530,14 +520,11 @@ fn a_share_another_group_reads_joins_their_edges() {
     );
 }
 
-/// A request's marks, choice names and relations to the requests it bounds or that own it.
+/// A request's marks, choice names and relations to the requests it bounds.
 #[test]
 fn a_request_describes_its_marks_names_and_relations() {
     let mut device = serving(|| Alone::new(Limits::new()));
-    let (enable, level) = (
-        id_of(&mut device, "limits.enable"),
-        id_of(&mut device, "limits.level"),
-    );
+    let level = id_of(&mut device, "limits.level");
     let bytes = described(&mut device);
     let read = Description::parse(&bytes).unwrap();
     let listing = device.listing();
@@ -556,10 +543,7 @@ fn a_request_describes_its_marks_names_and_relations() {
         .names
         .iter()
         .eq(["still", "slow", "fast"]));
-    assert_eq!(
-        (entry("limits.level").unit, entry("limits.level").relation),
-        ("V", Relation::OwnedBy(Target::Entry(enable)))
-    );
+    assert_eq!(entry("limits.level").unit, "V");
     assert_eq!(
         entry("limits.most").relation,
         Relation::UpperLimitOf(Target::Entry(level))
@@ -640,16 +624,6 @@ proptest! {
         );
         prop_assert_eq!(read(&mut device, "limits.level"), moved.to_le_bytes());
     }
-}
-
-/// What a task signals the level is held within its cap as a host's write is, announced once.
-#[test]
-fn a_task_input_is_held_within_its_bounds() {
-    let mut device = serving(|| Alone::new(Limits::new()));
-    cell::<u32>().lock().unwrap().replace(9);
-    let read_back = device.ask("limits.level", &[]);
-    assert_eq!(read_back.value(), 8u32.to_le_bytes());
-    assert_eq!(read_back.announced(), [announced("limits.level", 8)]);
 }
 
 crate::plan! {
@@ -956,68 +930,6 @@ fn a_locked_session_logs_a_privileged_repair_without_its_names() {
     let image = image(&[("guarded.total", &1u32.to_le_bytes())]);
     device.drive(Input::Loaded(None, Ok(&image)), BOOT);
     assert_eq!(device.logged.pop().map(|(_, why)| why), Some(PRIVILEGED));
-}
-
-/// A total, shared with a task and with the group that refuses it past a most.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fed {
-    /// The whole.
-    total: u32,
-}
-
-crate::plan! {
-    /// A total the cap refuses past its most.
-    pub struct Feed as "feed" refuse {
-        /// The whole.
-        request total: u32 = 4, 0..=10;
-        /// The total, as the cap reads it.
-        share fed: Fed { total };
-    }
-}
-
-crate::plan! {
-    /// A level a task signals.
-    pub struct Follow as "follow" refuse {
-        /// The level.
-        request level: u32 = 0, 0..=10;
-        input cell::<u32>() => level;
-    }
-}
-
-crate::plan! {
-    /// A most the total is refused past.
-    pub struct Cap as "cap" refuse {
-        const fed = Feed::fed;
-        /// The most.
-        request most: u32 = 6, 0..=10;
-        room = most.checked_sub(fed.total).ok_or("the total passes the most")?;
-        /// What the total leaves.
-        view left as "room": u32 = room;
-    }
-}
-
-crate::settings! {
-    /// A total, a level its task signals, and the cap that refuses the total.
-    pub struct Midway {
-        /// The total.
-        feed: Feed = Feed::new(),
-        /// The level.
-        follow: Follow = Follow::new(),
-        /// The cap.
-        cap: Cap = Cap::new(),
-    }
-}
-
-/// A level a task signalled before a host's write the rule refuses is announced by that commit.
-#[test]
-fn a_signal_taken_before_a_refused_write_is_announced() {
-    let mut device = serving(Midway::new);
-    cell::<u32>().lock().unwrap().replace(7);
-    let refused = device.ask("feed.total", &8u32.to_le_bytes());
-    let (error, heard) = (refused.error(), refused.announced());
-    assert_eq!(error, RpcError::Range);
-    assert!(heard.contains(&announced("follow.level", 7)), "{heard:?}");
-    assert_eq!(read(&mut device, "follow.level"), 7u32.to_le_bytes());
 }
 
 /// A positive rate, refused otherwise.

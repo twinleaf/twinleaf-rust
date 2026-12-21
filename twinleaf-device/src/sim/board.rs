@@ -2,12 +2,12 @@
 //! declares its own, and the task that moves the ramp.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use twinleaf_proto::rpc::RpcError;
 
 use super::simulated::Config;
-use crate::declare::Take;
+use crate::device::Refusal;
 use crate::rpc::Publish;
 use crate::timeline::clock::{self, Clocks, Period};
 use crate::{diagnostics, plan, report, settings, timeline};
@@ -109,8 +109,8 @@ plan! {
     }
 }
 
-/// Whether the ramp's task runs, between which levels and how fast, as it is signalled.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Whether the ramp's task runs, between which levels and how fast.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Sweep {
     enable: bool,
     most: u32,
@@ -118,28 +118,66 @@ pub(super) struct Sweep {
     pace: u8,
 }
 
+impl Sweep {
+    /// `level` held between the least and the most, the least winning.
+    fn holds(self, level: u32) -> u32 {
+        level.min(self.most).max(self.least)
+    }
+}
+
+/// The ramp's sweep and its level, which the task steps while the sweep is enabled and a host
+/// sets while it stands, held within the sweep's limits either way.
+#[derive(Default)]
+pub(super) struct Sweeping(Mutex<(Sweep, u32)>);
+
+impl Sweeping {
+    /// The sweep and the level, held while the guard lives.
+    fn held(&self) -> MutexGuard<'_, (Sweep, u32)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Publish<Sweep> for Sweeping {
+    fn publish(&self, sweep: Sweep) {
+        let mut held = self.held();
+        *held = (sweep, sweep.holds(held.1));
+    }
+}
+
+impl Sweeping {
+    /// Set the level by hand within the limits, which the sweep refuses while it runs.
+    fn set(&self, level: u32) -> Result<(), Refusal> {
+        let mut held = self.held();
+        if held.0.enable {
+            return Err(Refusal::new(RpcError::ReadOnly, "ramp.enable"));
+        }
+        held.1 = held.0.holds(level);
+        Ok(())
+    }
+}
+
 plan! {
-    /// A level a task sweeps between two limits while it is enabled.
-    pub(super) struct Ramp(stepped: Mutex<Option<u32>>, swept: Mutex<Option<Sweep>>) as "ramp" refuse {
+    /// The limits and pace of a level a task sweeps while it is enabled.
+    pub(super) struct Ramp(sweeping: Arc<Sweeping>) as "ramp" refuse {
         /// Whether the task sweeps the level.
         request enable: bool [confirm true] = false;
-        /// The level, the task's while it is enabled.
-        request level: u32 ["V", owned by "ramp.enable"] = 2, 0..=10;
         /// The most the level takes.
-        request most: u32 ["V", caps level] = 8, 0..=10;
+        request most: u32 ["V", caps "ramp.level"] = 8, 0..=10;
         /// The least it takes.
-        request least: u32 ["V", floors level] = 2, 0..=10;
+        request least: u32 ["V", floors "ramp.level"] = 2, 0..=10;
         /// How fast the task steps it.
         request pace: u8 [choice("still", "slow", "fast")] = 1, 0..=2;
         /// The sweep the task runs.
-        output sweep: Sweep { enable, most, least, pace } => swept;
-        input stepped => level;
+        output sweep: Sweep { enable, most, least, pace } => sweeping;
     }
 }
 
 report! {
-    /// The ramp's task, as it reports itself.
-    pub(super) struct Swept(counted: AtomicU32) as "ramp" {
+    /// The level the ramp's task sweeps, and the task as it reports itself.
+    pub(super) struct Swept(sweeping: Arc<Sweeping>, counted: AtomicU32) as "ramp" {
+        let level = sweeping.held().1;
+        /// The level, the task's while the sweep is enabled.
+        level: u32 ["V", 0..=10, owned by "ramp.enable"] = level => |level| sweeping.set(level),
         /// Times the sweep it runs has turned round at a limit, none at rest.
         turns: u32 = counted,
     }
@@ -192,13 +230,13 @@ diagnostics! {
 
 settings! {
     /// Every entry the board adds, in table order.
-    pub struct Board(config: &Config) {
+    pub struct Board(config: &Config, sweeping: Arc<Sweeping>) {
         test: Test = Test::new(config.samplerate, config.aux_rate, config.amplitude, config.frequency, config.noise),
         go: Go = Go::new(),
         fid: Fid = Fid::new(config.fid_frequency, config.fid_t2, config.fid_amplitude, config.fid_noise),
         load: Load = Load::new(),
-        ramp: Ramp = Ramp::new(Mutex::new(None), Mutex::new(None)),
-        swept: Swept = Swept::new(AtomicU32::new(0)),
+        ramp: Ramp = Ramp::new(sweeping.clone()),
+        swept: Swept = Swept::new(sweeping, AtomicU32::new(0)),
         shot: Timed = Timed::new(),
         timer: Timer = Timer::new(),
         counters: Counters = Counters::new(),
@@ -254,21 +292,19 @@ impl Board {
 /// The task that sweeps `ramp.level` a step a period from the least to the most and back, counting its turns.
 #[derive(Default)]
 pub(super) struct Ramping {
-    sweep: Option<Sweep>,
+    enabled: bool,
     started_ns: u64,
-    level: Option<u32>,
 }
 
 impl Ramping {
-    /// Takes the sweep `board` last signalled, and signals the level and turns it is at by `now_ns`.
+    /// Steps the level of `board`'s sweep to where it is by `now_ns`, counting its turns from
+    /// when the sweep was enabled.
     pub(super) fn run(&mut self, board: &Board, now_ns: u64) {
-        if let Some(sweep) = board.ramp.swept.try_take() {
-            if !self.sweep.is_some_and(|was| was.enable) {
-                (self.started_ns, self.level) = (now_ns, None);
-            }
-            self.sweep = Some(sweep);
+        let (sweep, _) = *board.swept.sweeping.held();
+        if !core::mem::replace(&mut self.enabled, sweep.enable) && sweep.enable {
+            self.started_ns = now_ns;
         }
-        let swept = self.sweep.filter(|sweep| sweep.enable).and_then(|sweep| {
+        let swept = sweep.enable.then_some(sweep).and_then(|sweep| {
             let period = PACES.get(usize::from(sweep.pace)).copied().flatten()?;
             let span = u64::from(sweep.most.saturating_sub(sweep.least));
             let steps = (now_ns - self.started_ns) / period;
@@ -278,8 +314,8 @@ impl Ramping {
         });
         let (level, turns) = swept.unzip();
         (board.swept.counted).store(turns.unwrap_or(0), Ordering::Relaxed);
-        if let Some(level) = level.filter(|&level| self.level.replace(level) != Some(level)) {
-            board.ramp.stepped.publish(level);
+        if let Some(level) = level {
+            board.swept.sweeping.held().1 = level;
         }
     }
 }

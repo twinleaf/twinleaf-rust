@@ -3,15 +3,17 @@
 
 use core::any::TypeId;
 use core::cell::Cell;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use twinleaf_proto::rpc::Method;
 
-use super::commits::{handed, Kept};
+use super::commits::{handed, Forward, Kept};
 use super::{cell, read, serving, taken, Drawn, Pool};
 use crate::declare::{Board, Process, Readout, Sample, Value};
-use crate::device::tests::{asking, image, Harness, Heard, BOOT};
+use crate::device::tests::{asking, image, Harness, Heard, BOOT, PASSWORD};
 use crate::device::{Input, Refusal, PRIVILEGED};
 use crate::rpc::{Access, Kind, Publish, Reply, RpcSpec};
 use twinleaf_proto::rpc::RpcError;
@@ -169,11 +171,10 @@ crate::plan! {
 }
 
 crate::plan! {
-    /// A level a task moves.
+    /// A level no other group reads.
     pub struct Moved as "moved" hold {
         /// The level.
         request level: u32 = 0;
-        input cell::<u32>() => level;
     }
 }
 
@@ -712,4 +713,60 @@ fn a_most_lowered_under_a_level_set_by_hand_announces_where_its_source_pegs_it()
         ]
     );
     assert_eq!(PEGGED.get(), (5, 5));
+}
+
+#[test]
+fn unlocking_and_relocking_keep_a_held_conflict() {
+    let mut device = serving(Forward::new);
+    device.ask("guarded.margin", &8u32.to_le_bytes());
+    let turns = [
+        ("dev.priv.lock", &[][..]),
+        ("dev.priv", PASSWORD.as_bytes()),
+        ("dev.priv.lock", &[]),
+    ];
+    let conflicts: Vec<Vec<u8>> = core::iter::once(read(&mut device, "guarded.conflict"))
+        .chain(turns.map(|(name, args)| {
+            device.ask(name, args);
+            read(&mut device, "guarded.conflict")
+        }))
+        .collect();
+    let (why, hidden) = (
+        b"guarded.margin and the part exceed the total".to_vec(),
+        PRIVILEGED.as_bytes().to_vec(),
+    );
+    assert_eq!(conflicts, [why.clone(), hidden.clone(), why, hidden]);
+}
+
+/// A level its own task climbs.
+#[derive(Default)]
+pub struct Climbing(AtomicU32);
+
+crate::report! {
+    /// The level a task climbs.
+    pub struct Climbed(climbing: Arc<Climbing>) as "climbed" {
+        /// The level.
+        level: u32 = &climbing.0,
+    }
+}
+
+crate::settings! {
+    /// The level a task climbs, alone.
+    pub struct Climber {
+        /// The level.
+        climbed: Climbed = Climbed::new(Arc::default()),
+    }
+}
+
+#[test]
+fn a_source_its_own_task_writes_moves_with_the_device_never_polled() {
+    let mut device = serving(Climber::new);
+    let climbing = device.device.settings().climbed.climbing.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(|| (1..=1000).for_each(|level| climbing.0.store(level, Ordering::Relaxed)));
+    });
+    let reads: Vec<_> = (0..2)
+        .map(|_| device.ask("climbed.level", &[]).announced())
+        .collect();
+    let climbed = ("climbed.level".to_owned(), 1000u32.to_le_bytes().to_vec());
+    assert_eq!(reads, [vec![climbed], vec![]]);
 }

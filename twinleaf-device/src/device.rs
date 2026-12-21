@@ -29,7 +29,7 @@ use crate::data::metadata::{self, Streams};
 use crate::declare::{entry, update, Board, Found, Place, Reached, Sample};
 use crate::host::Losses;
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
-use crate::rpc::{describe, finite, hash_with, GroupFacts, Relation};
+use crate::rpc::{describe, finite, hash_with, GroupFacts};
 use crate::rpc::{Scalar, Text, REPLY_MAX, UID_SIZE};
 use crate::storage::conf::{self, Image};
 use crate::Sink;
@@ -367,7 +367,7 @@ pub struct Device<S: Board> {
     settings_version: u32,
     /// When a persistent cell last moved with no save since.
     dirty_since: Option<u64>,
-    /// The persistent entries a host or task moved since boot.
+    /// The persistent entries a host moved since boot.
     stores: Moved,
     /// What the platform last published for `sync.status`.
     time_status: u8,
@@ -437,7 +437,7 @@ impl<S: Board> Device<S> {
             metadata::Carousel::new(now_ns, device.pass_ns(), device.record(streams), streams);
         let mut nowhere = ();
         let mut quiet = device.announcer(&mut nowhere);
-        update(&mut device.settings, &mut Pass::new(Ask::Take, &mut quiet));
+        device.pass(Ask::Settle, &mut quiet);
         device
     }
 
@@ -568,7 +568,7 @@ impl<S: Board> Device<S> {
         match input {
             Input::Loaded(pending, image) => {
                 let mut lane = announcements(&mut *lanes);
-                let mut commit = self.begin(&mut lane);
+                let mut commit = self.announcer(&mut lane);
                 commit.owes = false;
                 let (outcome, repaired) = self.restore(image, &mut commit);
                 self.end(&mut commit, now_ns);
@@ -596,7 +596,7 @@ impl<S: Board> Device<S> {
             }
             Input::Packet(packet) if packet.header.ptype == PacketType::RPC_REQ => {
                 let mut lane = announcements(&mut *lanes);
-                let mut commit = self.begin(&mut lane);
+                let mut commit = self.announcer(&mut lane);
                 let answered = self.request(streams, packet, now_ns, &mut commit, &mut actions);
                 self.end(&mut commit, now_ns);
                 if actions.reboot {
@@ -784,7 +784,7 @@ impl<S: Board> Device<S> {
     fn privilege(&mut self, unlocked: bool, commit: &mut Announcer<'_>) {
         (self.privileged, commit.unlocked) = (unlocked, unlocked);
         flag(&mut commit.dirty, Std::RpcHash as usize);
-        self.pass(Ask::Take, commit);
+        self.pass(Ask::Settle, commit);
     }
 
     /// Where the entry at table position `at` lies among the board's parts, if one holds it.
@@ -816,30 +816,8 @@ impl<S: Board> Device<S> {
         })
     }
 
-    /// The entry that owns `request` when that entry is true: the device moves it then, and
-    /// refuses a host's write.
-    fn owner(&mut self, request: &str) -> Option<&'static str> {
-        let relation = self
-            .table
-            .iter()
-            .find(|spec| spec.name == request)
-            .map_or(Relation::None, |spec| spec.facts.relation);
-        let owner = match relation {
-            Relation::OwnedBy(owner) => owner,
-            Relation::None
-            | Relation::ViewOf(_)
-            | Relation::UpperLimitOf(_)
-            | Relation::LowerLimitOf(_) => return None,
-        };
-        let at = self.table.iter().position(|spec| spec.name == owner)?;
-        let mut value = Reply::new();
-        let _ = self.value(at, &mut value);
-        (value == [1]).then_some(owner)
-    }
-
-    /// Answer the board's entry at table position `at` in `commit`. `None` is a position it does not
-    /// reach. A write a group refuses moves nothing, and a write to a request its owner holds is
-    /// refused naming the owner, if the session hears it.
+    /// Answer the board's entry at table position `at` in `commit` at `now_ns`. `None` is a
+    /// position it does not reach. A write a group or a source refuses moves nothing.
     fn entry(
         &mut self,
         at: usize,
@@ -849,14 +827,14 @@ impl<S: Board> Device<S> {
         commit: &mut Announcer<'_>,
     ) -> Option<Result<(), Refusal>> {
         let mut staged = Reply::new();
-        let (ask, request) = match self.reach(at, args, &mut staged)? {
+        let ask = match self.reach(at, args, &mut staged)? {
             Err(error) => return Some(Err(error.into())),
             Ok(Reached::Read) => {
                 let read = self.value(at, out);
                 return Some(read.map_err(Refusal::from));
             }
-            Ok(Reached::Written(request)) => (Ask::Write(request, &staged), Some(request)),
-            Ok(Reached::Run(action, request)) => (Ask::Run(action), request),
+            Ok(Reached::Written(request)) => Ask::Write(request, &staged),
+            Ok(Reached::Run(action)) => Ask::Run(action),
             Ok(Reached::Set(readout)) => {
                 let name = self.table[at].name;
                 let readout = S::READOUTS[usize::from(readout)](&mut self.settings);
@@ -868,20 +846,16 @@ impl<S: Board> Device<S> {
                 return Some(self.value(at, out).map_err(Refusal::from));
             }
         };
-        if let Some(owner) = request.and_then(|request| self.owner(request)) {
-            let why = named(self.table, self.privileged, owner);
-            return Some(Err(Refusal::new(RpcError::ReadOnly, why)));
-        }
         let committed = self.pass(ask, commit).blocked.map_or(Ok(()), Err);
         let read = match ask {
             Ask::Write(..) => self.value(at, out),
-            Ask::Run(_) | Ask::Take | Ask::Restore(_) => Ok(()),
+            Ask::Run(_) | Ask::Settle | Ask::Restore(_) => Ok(()),
         };
         Some(committed.and(read.map_err(Refusal::from)))
     }
 
     /// What `dev.conf.save` hands the flash to merge into what it stores: the password if it moved,
-    /// the standard settings, and every persistent request of each group a host or task moved an
+    /// the standard settings, and every persistent request of each group a host moved an
     /// entry of since boot.
     fn save(&mut self) -> Result<Entries, RpcError> {
         let (table, stores) = (self.table, self.stores);
@@ -1008,7 +982,7 @@ impl<S: Board> Device<S> {
 
     /// Bring the reports up to date in a commit of their own, announcing into `out` what moved.
     pub(crate) fn refresh(&mut self, now_ns: u64, out: &mut dyn Sink) {
-        let mut commit = self.begin(out);
+        let mut commit = self.announcer(out);
         self.sample(Sample::Every, now_ns, &mut commit);
         self.end(&mut commit, now_ns);
     }
@@ -1058,17 +1032,7 @@ impl<S: Board> Device<S> {
             .for_each(|at| at(&mut self.settings).sample(which, &mut |name| commit.mark(name)));
     }
 
-    /// Begin a commit whose announcements go to `out`, with what each task signalled taken.
-    fn begin<'a>(&mut self, out: &'a mut dyn Sink) -> Announcer<'a> {
-        let mut commit = self.announcer(out);
-        let taken = self.pass(Ask::Take, &mut commit).blocked;
-        if let Some(Refusal { why, .. }) = taken {
-            commit.log(LogLevel::WARNING, why);
-        }
-        commit
-    }
-
-    /// A commit whose announcements and logs go to `events`, owing a save of what moves.
+    /// A commit whose announcements go to `events`, owing a save of what moves.
     fn announcer<'a>(&self, events: &'a mut dyn Sink) -> Announcer<'a> {
         Announcer {
             dirty: Moved::default(),
@@ -1195,18 +1159,6 @@ fn mark(bits: &mut Moved, table: &[RpcSpec], name: &str) {
     }
 }
 
-/// `name` as a session, `unlocked` or not, reads it: [`PRIVILEGED`] for a privileged entry of
-/// `table`, locked.
-fn named(table: &[RpcSpec], unlocked: bool, name: &'static str) -> Reason {
-    let privileged = table
-        .iter()
-        .any(|spec| spec.name == name && spec.access.is_privileged());
-    match unlocked || !privileged {
-        true => name.into(),
-        false => PRIVILEGED.into(),
-    }
-}
-
 /// Count a change and send it as a SETTING packet numbered with the count, carrying the value as
 /// the RPC of `name` replies it, and whether it `ends` its commit.
 fn announce(version: &mut u32, out: &mut impl Sink, name: &str, reply: &[u8], ends: bool) {
@@ -1259,8 +1211,8 @@ fn send(
 pub enum Ask<'a> {
     /// Carry out the action called this.
     Run(&'a str),
-    /// Take what each task signalled.
-    Take,
+    /// Settle every group on what its requests and the session now read.
+    Settle,
     /// Write these bytes to the request called this.
     Write(&'a str, &'a [u8]),
     /// Take what this image stores, a group whose plan refuses it back at its defaults.
@@ -1297,12 +1249,6 @@ impl<'p, 'a> Pass<'p, 'a> {
     pub fn block(&mut self, refusal: Refusal) {
         let why = self.commit.shown(refusal);
         self.blocked.get_or_insert(Refusal { why, ..refusal });
-    }
-
-    /// Log why a task's signal was refused, as this session reads it.
-    pub fn warn(&mut self, refusal: Refusal) {
-        let why = self.commit.shown(refusal);
-        self.commit.log(LogLevel::WARNING, why);
     }
 
     /// Note the entry called `name` as moved.
@@ -1440,7 +1386,7 @@ impl From<&'static str> for Refusal {
 }
 
 /// One commit: a bit for each table entry that moved in it, which its end announces and owes a
-/// save of, and the lane it logs to.
+/// save of, and the lane it announces to.
 pub struct Announcer<'a> {
     dirty: Moved,
     table: &'static [RpcSpec],
@@ -1473,14 +1419,6 @@ impl Announcer<'_> {
     /// Mark the entry called `name` as moved.
     fn mark(&mut self, name: &str) {
         mark(&mut self.dirty, self.table, name);
-    }
-
-    /// Send `why` as a LOG packet where every port hears it.
-    fn log(&mut self, level: LogLevel, why: Reason) {
-        let mut message = Reply::new();
-        let _ = why.encode(&mut message);
-        let message = core::str::from_utf8(&message).expect("a reason is text");
-        log(level, 0, message, &mut self.events);
     }
 }
 
@@ -1549,7 +1487,6 @@ pub(crate) mod tests {
     {
         const MEMBER: Member<S> = Member::Group(Step {
             state: |s| &mut A::at(s).state,
-            take: None,
             plan: |_, _| Ok(()),
             show: None,
             publish: Some(|s| {

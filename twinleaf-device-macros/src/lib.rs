@@ -46,14 +46,6 @@ fn assigned<T: Parse>(input: ParseStream) -> Result<T> {
     input.parse::<Token![=]>().and_then(|_| input.parse())
 }
 
-/// `source => target`.
-fn arrow<A: Parse, B: Parse>(input: ParseStream) -> Result<(A, B)> {
-    Ok((
-        input.parse()?,
-        input.parse::<Token![=>]>().and_then(|_| input.parse())?,
-    ))
-}
-
 /// `name: Type`.
 fn typed(input: ParseStream) -> Result<(Ident, Type)> {
     Ok((
@@ -253,11 +245,16 @@ impl<'a> Visit<'a> for Reads {
     }
 }
 
+/// What a `caps` or `floors` bounds: a request of the group, or an entry outside it by full name.
+enum Bounded {
+    Request(Ident),
+    Entry(LitStr),
+}
+
 /// A fact in a request's or a view's `[…]`.
 enum Fact {
     Unit(LitStr),
-    Bounds(bool, Ident),
-    Owned(LitStr),
+    Bounds(bool, Bounded),
     Confirm(Ident),
     Choice(Punctuated<LitStr, Token![,]>),
 }
@@ -269,8 +266,13 @@ impl Parse for Fact {
         }
         let kind = input.call(Ident::parse_any)?;
         match kind.to_string().as_str() {
-            "caps" | "floors" => Ok(Fact::Bounds(kind == "caps", input.parse()?)),
-            "owned" => word(input, "by").and_then(|_| input.parse().map(Fact::Owned)),
+            "caps" | "floors" => {
+                let bounded = match input.peek(LitStr) {
+                    true => Bounded::Entry(input.parse()?),
+                    false => Bounded::Request(input.parse()?),
+                };
+                Ok(Fact::Bounds(kind == "caps", bounded))
+            }
             "confirm" => {
                 let how = input.call(Ident::parse_any)?.to_string();
                 Ok(Fact::Confirm(format_ident!(
@@ -288,7 +290,7 @@ impl Parse for Fact {
             }
             _ => Err(Error::new_spanned(
                 kind,
-                "a fact is a unit, caps, floors, owned by, confirm or choice",
+                "a fact is a unit, caps, floors, confirm or choice",
             )),
         }
     }
@@ -364,7 +366,6 @@ struct Plan {
     views: Vec<View>,
     outputs: Vec<Output>,
     nodes: Vec<(Ident, Expr)>,
-    inputs: Vec<(Expr, Ident)>,
     actions: Vec<(String, Option<Ident>)>,
 }
 
@@ -410,7 +411,6 @@ impl Parse for Plan {
             views: Vec::new(),
             outputs: Vec::new(),
             nodes: Vec::new(),
-            inputs: Vec::new(),
             actions: Vec::new(),
         };
         while !body.is_empty() {
@@ -489,7 +489,6 @@ impl Parse for Plan {
                         share: lead == "share",
                     });
                 }
-                "input" => plan.inputs.push(arrow(&body)?),
                 "action" => {
                     let name: Ident = body.parse()?;
                     let rpc = after::<Token![as], LitStr>(&body)?
@@ -503,7 +502,7 @@ impl Parse for Plan {
                 _ => {
                     return Err(Error::new_spanned(
                         lead,
-                        "a plan holds consts, requests, nodes, views, outputs, shares, inputs and actions",
+                        "a plan holds consts, requests, nodes, views, outputs, shares and actions",
                     ));
                 }
             }
@@ -567,16 +566,20 @@ impl Plan {
         let group = (!plain).then(|| quote!(.group(&GROUP)));
         let calls = named.facts.iter().map(|fact| match fact {
             Fact::Unit(unit) => Ok(quote!(.unit(#unit))),
-            Fact::Bounds(_, of) if self.named.is_some() => {
+            Fact::Bounds(_, Bounded::Request(of)) if self.named.is_some() => {
                 Err(Error::new_spanned(of, "a named group bounds no request"))
             }
-            Fact::Bounds(true, of) => self
-                .request(of)
-                .map(|of| quote!(.relation(#root::rpc::Relation::UpperLimitOf(#of)))),
-            Fact::Bounds(false, of) => self
-                .request(of)
-                .map(|of| quote!(.relation(#root::rpc::Relation::LowerLimitOf(#of)))),
-            Fact::Owned(owner) => Ok(quote!(.relation(#root::rpc::Relation::OwnedBy(#owner)))),
+            Fact::Bounds(caps, bounded) => {
+                let limit = match caps {
+                    true => quote!(UpperLimitOf),
+                    false => quote!(LowerLimitOf),
+                };
+                let of = match bounded {
+                    Bounded::Request(of) => self.request(of)?.to_owned(),
+                    Bounded::Entry(of) => of.value(),
+                };
+                Ok(quote!(.relation(#root::rpc::Relation::#limit(#of))))
+            }
             Fact::Confirm(how) => Ok(quote!(.confirm(#root::rpc::Confirm::#how))),
             Fact::Choice(names) => Ok(quote!(.names(#root::rpc::Named::Choice(&[#names])))),
         });
@@ -760,13 +763,8 @@ impl Plan {
                 .ok_or_else(|| Error::new_spanned(name, format!("`{name}` is no request")))
         };
         let bounded = |name: &Ident| {
-            requests.iter().any(|request| {
-                request
-                    .named
-                    .facts
-                    .iter()
-                    .any(|fact| matches!(fact, Fact::Bounds(_, of) if of == name))
-            })
+            (requests.iter().flat_map(|request| &request.named.facts))
+                .any(|fact| matches!(fact, Fact::Bounds(_, Bounded::Request(of)) if of == name))
         };
         let checks = requests.iter().enumerate().filter_map(|(at, request)| {
             let (check, ty) = (request.flag("checked")??, &request.named.ty);
@@ -916,7 +914,6 @@ impl Plan {
                     .iter()
                     .flat_map(|output| [&output.value].into_iter().chain(&output.target)),
             )
-            .chain(self.inputs.iter().map(|(source, _)| source))
             .chain(
                 requests
                     .iter()
@@ -948,25 +945,6 @@ impl Plan {
             each(&shares, |(output, _)| &output.doc),
             each(&shares, |(_, full)| *full),
         );
-        let (source, moved) = (
-            each(&self.inputs, |(source, _)| source),
-            each(&self.inputs, |(_, moved)| moved),
-        );
-        let moved_at = moved
-            .iter()
-            .map(|moved| request_index(moved))
-            .collect::<Result<Vec<_>>>()?;
-        let moved_ty = moved
-            .iter()
-            .map(|moved| {
-                &requests[requests
-                    .iter()
-                    .position(|r| r.named.name == **moved)
-                    .expect("an input moves a request")]
-                .named
-                .ty
-            })
-            .collect::<Vec<_>>();
         let (read_group, read_field): (Vec<_>, Vec<_>) = read_split.into_iter().unzip();
         let (shown_group, shown_field): (Vec<_>, Vec<_>) = shown_split.into_iter().unzip();
         let shown_name = each(shown, |(name, _)| name);
@@ -1033,24 +1011,6 @@ impl Plan {
         });
         let show_step = match show {
             Some(_) => quote!(Some(show::<S, A>)),
-            None => quote!(None),
-        };
-        let take = (!self.inputs.is_empty()).then(|| {
-            quote! {
-                fn take<S, A: #at_trait<S, Group = #name>>(s: &mut S) -> Result<bool, #root::device::Refusal> {
-                    let me = A::at(s);
-                    #bind
-                    let mut taken = false;
-                    #(if let Some(value) = (#source).try_take() {
-                        #root::declare::Plan::parts(&mut me.state).input::<#moved_ty>(#moved_at, value)?;
-                        taken = true;
-                    })*
-                    Ok(taken)
-                }
-            }
-        });
-        let take_step = match take {
-            Some(_) => quote!(Some(take::<S, A>)),
             None => quote!(None),
         };
         let published: Vec<_> = (requests.iter().enumerate())
@@ -1155,7 +1115,7 @@ impl Plan {
             /// The group's plan, named only through it.
             const _: () = {
                 #[allow(unused_imports)]
-                use #root::{declare::Take as _, rpc::Publish as _, rpc::Scalar as _};
+                use #root::{rpc::Publish as _, rpc::Scalar as _};
 
                 #group_static
                 #fields_static
@@ -1195,13 +1155,11 @@ impl Plan {
                 }
 
                 #show
-                #take
                 #publish
 
                 impl<S, A> #root::declare::Part<S, A> for #name where #bounds {
                     const MEMBER: #root::declare::Member<S> = #root::declare::Member::Group(#root::declare::Step {
                         state: |s| &mut A::at(s).state,
-                        take: #take_step,
                         plan: plan::<S, A>,
                         show: #show_step,
                         publish: #publish_step,

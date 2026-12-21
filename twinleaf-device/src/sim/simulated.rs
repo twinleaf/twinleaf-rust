@@ -15,6 +15,7 @@ use std::format;
 use std::num::NonZeroU32;
 use std::string::{String, ToString};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::vec;
 use std::vec::Vec;
 
@@ -183,7 +184,9 @@ fn table(config: &Config, ports: u8) -> &'static [RpcSpec] {
             false => spec,
         })
         .collect();
-    crate::declare::Board::specs(&mut Board::new(config), &mut |spec| specs.push(spec));
+    crate::declare::Board::specs(&mut Board::new(config, Arc::default()), &mut |spec| {
+        specs.push(spec)
+    });
     for shape in &SHAPES {
         specs.push(
             RpcSpec::std(shape.rpc, Access::READ)
@@ -513,7 +516,7 @@ impl SimDevice {
             table(config, ports),
             {
                 let config = config.clone();
-                move || Board::new(&config)
+                move || Board::new(&config, Arc::default())
             },
             PASSWORD,
             now_ns,

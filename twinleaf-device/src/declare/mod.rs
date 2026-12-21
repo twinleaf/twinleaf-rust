@@ -2,8 +2,8 @@
 //! [`plan!`](crate::plan), [`report!`](crate::report) and [`diagnostics!`](crate::diagnostics)
 //! build its groups, so a firmware board and a simulated one declare theirs the same way.
 //!
-//! A plan's outputs and shares go to a [`Publish`](crate::rpc::Publish), and its inputs are
-//! taken from a [`Take`]; a platform implements both for the cells its tasks wait on.
+//! A plan's outputs and shares go to a [`Publish`](crate::rpc::Publish), and a report's writable
+//! entry to a [`Process`]; a platform implements both for the cells its tasks wait on.
 //!
 //! # Examples
 //!
@@ -87,28 +87,13 @@ pub trait Counted {
     const SHARES: &'static [&'static str] = &[];
 }
 
-/// Where a plan's `input` takes what a task last signalled the request it moves, once.
-pub trait Take<T>: Sync {
-    /// What was signalled since the last take, if anything.
-    fn try_take(&self) -> Option<T>;
-}
-
-/// A host's cell for a plan's outputs, shares and inputs: the last value until it is taken.
+/// A host's cell for a plan's outputs and shares: the last value until it is taken.
 #[cfg(any(test, feature = "sim"))]
 impl<T: Send> crate::rpc::Publish<T> for std::sync::Mutex<Option<T>> {
     fn publish(&self, value: T) {
         *self
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
-    }
-}
-
-#[cfg(any(test, feature = "sim"))]
-impl<T: Send> Take<T> for std::sync::Mutex<Option<T>> {
-    fn try_take(&self) -> Option<T> {
-        self.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
     }
 }
 
@@ -402,8 +387,6 @@ pub type Turn<S, T> = fn(&mut S) -> Result<T, Refusal>;
 pub struct Step<S> {
     /// What it holds.
     pub state: Reach<S, dyn Plan>,
-    /// Take what each task signalled into its next requests, saying whether one did.
-    pub take: Option<Turn<S, bool>>,
     /// Plan its next requests, or the ones that last ran, with what the plans before it share.
     pub plan: fn(&mut S, bool) -> Result<(), Refusal>,
     /// Show the views that read what the plans after it share.
@@ -632,19 +615,6 @@ pub struct Parts<'a> {
 }
 
 impl Parts<'_> {
-    /// Take `value`, which a task signalled, into the request at `field`.
-    pub fn input<V: Scalar>(&mut self, field: usize, value: V) -> Result<(), Refusal> {
-        let mut encoded = Reply::new();
-        let spec = &self.fields[field].spec;
-        let refusal = |error| Refusal {
-            error,
-            why: spec.name.into(),
-            privileged: spec.access.is_privileged(),
-        };
-        value.encode(&mut encoded).map_err(refusal)?;
-        self.admit(field, &encoded).map_err(refusal)
-    }
-
     /// Take `args` into the request at `field` of the next requests.
     fn admit(&mut self, field: usize, args: &[u8]) -> Result<(), RpcError> {
         let Field { spec, at, holds } = &self.fields[field];
@@ -692,11 +662,9 @@ impl Parts<'_> {
         })
     }
 
-    /// Put the next requests back at the defaults, or at what runs.
-    fn back(&mut self, defaults: bool) {
-        let requests = self.defaults.len();
-        let back = [&self.live[..requests], self.defaults][usize::from(defaults)];
-        self.next[..requests].copy_from_slice(back);
+    /// Put the next requests back at the defaults.
+    fn back(&mut self) {
+        self.next[..self.defaults.len()].copy_from_slice(self.defaults);
     }
 
     /// Hold each next request within the floors and then the caps the others set, the cap winning.
@@ -808,7 +776,7 @@ impl Parts<'_> {
         let Field { spec, holds, .. } = &self.fields[field];
         let name = |field: usize| self.fields[field].spec.name;
         match (holds, args) {
-            (Holds::Reset(request), _) => Ok(Reached::Run(spec.name, request.map(name))),
+            (Holds::Reset(_), _) => Ok(Reached::Run(spec.name)),
             (Holds::Request(..) | Holds::View(_) | Holds::Conflict, []) => Ok(Reached::Read),
             (Holds::Request(..), _) => put(staged, args).map(|()| Reached::Written(spec.name)),
             (Holds::View(Some((request, put))), _) => {
@@ -844,8 +812,8 @@ impl Parts<'_> {
 pub(crate) enum Reached {
     /// Writes the request called this, then reads the entry.
     Written(&'static str),
-    /// Runs the action called this, which writes the request called the other if it names one.
-    Run(&'static str, Option<&'static str>),
+    /// Runs the action called this.
+    Run(&'static str),
     /// Reads it.
     Read,
     /// Writes it through the source behind it, of the readout at this place in its board's.
@@ -858,7 +826,7 @@ pub(crate) enum Reached {
 pub fn update<S: Board>(board: &mut S, pass: &mut Pass<'_, '_>) {
     let restoring = match pass.ask {
         Ask::Restore(_) => true,
-        Ask::Run(_) | Ask::Take | Ask::Write(..) => false,
+        Ask::Run(_) | Ask::Settle | Ask::Write(..) => false,
     };
     let steps = || {
         S::ORDER
@@ -869,30 +837,21 @@ pub fn update<S: Board>(board: &mut S, pass: &mut Pass<'_, '_>) {
     let mut moved = 0u64;
     for (at, step) in steps() {
         (step.state)(board).stage(false);
-        let target = match pass.ask {
+        match pass.ask {
             Ask::Restore(image) => {
                 let restored = (step.state)(board).parts().restore(image);
                 pass.outcome = pass.outcome.and(restored);
-                true
             }
-            Ask::Take => step
-                .take
-                .map_or(Ok(false), |take| take(board))
-                .unwrap_or_else(|refusal| {
-                    pass.warn(refusal);
-                    false
-                }),
-            Ask::Run(name) => (step.state)(board).parts().reset(name).is_some(),
-            Ask::Write(name, args) => match (step.state)(board).parts().write(name, args) {
-                None => false,
-                Some(written) => {
-                    if let Err(error) = written {
-                        pass.block(error.into());
-                    }
-                    true
+            Ask::Settle => {}
+            Ask::Run(name) => {
+                (step.state)(board).parts().reset(name);
+            }
+            Ask::Write(name, args) => {
+                if let Some(Err(error)) = (step.state)(board).parts().write(name, args) {
+                    pass.block(error.into());
                 }
-            },
-        };
+            }
+        }
         let refused = match settle(board, &step) {
             Ok(None) => None,
             Ok(Some(conflict)) => restoring.then_some(conflict),
@@ -903,15 +862,10 @@ pub fn update<S: Board>(board: &mut S, pass: &mut Pass<'_, '_>) {
                 Ask::Restore(_) => {
                     let why = pass.commit.shown(refusal);
                     pass.repaired.get_or_insert(Refusal { why, ..refusal });
-                    (step.state)(board).parts().back(true);
+                    (step.state)(board).parts().back();
                     settle(board, &step).err()
                 }
-                Ask::Take if target => {
-                    pass.warn(refusal);
-                    (step.state)(board).parts().back(false);
-                    settle(board, &step).err()
-                }
-                Ask::Take | Ask::Run(_) | Ask::Write(..) => Some(refusal),
+                Ask::Settle | Ask::Run(_) | Ask::Write(..) => Some(refusal),
             };
             if let Some(refusal) = retried {
                 pass.block(refusal);
@@ -1211,8 +1165,7 @@ pub use twinleaf_device_macros::settings;
 /// makes when a commit moves it, or `output name: Type = expr => &TARGET;`; a `share` in its place,
 /// its target optional, is handed along the commit to the groups after it that read it as `const
 /// name = Group::share;`, which describe the edge; `view const name = Group::share;` is read by the
-/// group's views only, so a group may show what another planned on its share. An `input &SOURCE
-/// => request;` moves the request to what a task last signalled into `SOURCE`, announced. An
+/// group's views only, so a group may show what another planned on its share. An
 /// `action name as "rpc" resets request;` puts the request back at its default as a host's write of
 /// it would, and `resets;` alone every one. What an expression reads is what it names, and it may
 /// fail with `?` on a reason. The policy, `refuse` or `hold`, what a write does when it fails:
@@ -1226,14 +1179,14 @@ pub use twinleaf_device_macros::settings;
 ///
 /// A request's or view's type may be followed by its facts, `[…]`, comma separated: a unit such as
 /// `"mW"`, `caps request` or `floors request` for a request that bounds another, clamping each
-/// write of it by a host or a task and moving it along when the bound moves past it, `owned by
-/// "entry"` for one a task moves while that entry is true, `confirm true`, `confirm false` or
+/// write of it by a host and moving it along when the bound moves past it, or `caps "entry"` for an
+/// entry outside the group, which only the description states, `confirm true`, `confirm false` or
 /// `confirm always`, and `choice("first", …)` for the names of its values. The group describes
-/// itself: each entry's facts, and the edges its declared inputs make.
+/// itself: each entry's facts, and an edge from each request to each view and output that reads it.
 ///
 /// `pub struct Name(cell: Type, …) as …` takes each `cell` in `new` and keeps it unless only
-/// `named(…)` reads it, a source or target its inputs, outputs and shares name and a default may
-/// read, for a platform that runs several devices. Each request reads as it runs through a method of its name.
+/// `named(…)` reads it, a target its outputs and shares name and a default may read, for a
+/// platform that runs several devices. Each request reads as it runs through a method of its name.
 ///
 /// ```
 /// use std::sync::Mutex;

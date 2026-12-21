@@ -2,7 +2,7 @@
 //! firmwares: what the flash holds and what each boot restores is what the device's laws say.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -22,15 +22,14 @@ use crate::device::{AUTOSAVE_INTERVAL, IMAGE_MAX};
 use crate::rpc::{put, Access, Kind, Reply, RpcSpec, Scalar};
 
 crate::plan! {
-    /// A part inside a stored total, which a task moves, and a gain no boot keeps.
-    pub struct Pair(moved: Mutex<Option<u32>>) as "pair" hold {
+    /// A part inside a stored total, and a gain no boot keeps.
+    pub struct Pair as "pair" hold {
         /// The whole.
         request total: u32 = 10, 0..=100, persistent;
         /// The part.
         request part: u32 = 4, 0..=100, persistent;
         /// A gain no boot keeps.
         request gain: u32 = 1, 0..=100;
-        input moved => part;
         room = total.checked_sub(part).ok_or(PAIR)?;
         /// What the part leaves.
         view left as "room": u32 = room;
@@ -43,14 +42,13 @@ crate::plan! {
 
 crate::plan! {
     /// [`Pair`] under a stricter rule.
-    pub struct Tight(moved: Mutex<Option<u32>>) as "pair" hold {
+    pub struct Tight as "pair" hold {
         /// The whole.
         request total: u32 = 10, 0..=100, persistent;
         /// The part.
         request part: u32 = 4, 0..=100, persistent;
         /// A gain no boot keeps.
         request gain: u32 = 1, 0..=100;
-        input moved => part;
         room = total.checked_sub(2 * part).ok_or(TIGHT)?;
         /// What twice the part leaves.
         view left as "room": u32 = room;
@@ -133,7 +131,7 @@ crate::settings! {
     /// The firmware that knows `extra.level`, under the looser rules.
     pub struct Loose {
         /// The pair.
-        pair: Pair = Pair::new(Mutex::new(None)),
+        pair: Pair = Pair::new(),
         /// The offset.
         trim: Trim = Trim::new(),
         /// A level only this firmware knows.
@@ -147,7 +145,7 @@ crate::settings! {
     /// The firmware that lacks `extra.level`, under the stricter rules.
     pub struct Strict {
         /// The pair.
-        pair: Tight = Tight::new(Mutex::new(None)),
+        pair: Tight = Tight::new(),
         /// The offset.
         trim: Narrow = Narrow::new(),
         /// The blobs.
@@ -246,12 +244,10 @@ fn number(values: &Values, name: &str) -> u32 {
     )
 }
 
-/// A firmware a device boots: its table, the cell a task signals the pair's part through, and
-/// what each group's rule refuses of `values`.
+/// A firmware a device boots: its table, and what each group's rule refuses of `values`.
 trait Firmware: Board {
     fn new() -> Self;
     fn table() -> &'static [RpcSpec];
-    fn signalled(&self) -> &Mutex<Option<u32>>;
     fn refusals(values: &Values) -> [(&'static str, Option<&'static str>); 2];
 }
 
@@ -263,10 +259,6 @@ impl Firmware for Loose {
     fn table() -> &'static [RpcSpec] {
         static TABLE: OnceLock<&'static [RpcSpec]> = OnceLock::new();
         TABLE.get_or_init(|| table(Loose::new()))
-    }
-
-    fn signalled(&self) -> &Mutex<Option<u32>> {
-        &self.pair.moved
     }
 
     fn refusals(values: &Values) -> [(&'static str, Option<&'static str>); 2] {
@@ -289,10 +281,6 @@ impl Firmware for Strict {
     fn table() -> &'static [RpcSpec] {
         static TABLE: OnceLock<&'static [RpcSpec]> = OnceLock::new();
         TABLE.get_or_init(|| table(Strict::new()))
-    }
-
-    fn signalled(&self) -> &Mutex<Option<u32>> {
-        &self.pair.moved
     }
 
     fn refusals(values: &Values) -> [(&'static str, Option<&'static str>); 2] {
@@ -319,8 +307,6 @@ trait Booted {
     fn tick(&mut self, now: u64) -> Option<Entries>;
     fn saved(&mut self);
     fn deadline(&self) -> u64;
-    /// A task signals the pair's part `value`.
-    fn signal(&mut self, value: u32);
     /// Every request and stored standard setting, as a host reads it.
     fn requests(&mut self) -> Values;
     /// What it told its platform to log since last asked.
@@ -352,15 +338,6 @@ impl<F: Firmware> Booted for Harness<F> {
 
     fn deadline(&self) -> u64 {
         self.device.deadline(true)
-    }
-
-    fn signal(&mut self, value: u32) {
-        self.device
-            .settings()
-            .signalled()
-            .lock()
-            .unwrap()
-            .replace(value);
     }
 
     fn requests(&mut self) -> Values {
@@ -493,15 +470,13 @@ impl Name {
     }
 }
 
-/// What a host, a task, the flash or the clock does next.
+/// What a host, the flash or the clock does next.
 #[derive(Debug, Clone)]
 enum Step {
     /// A host writes this value to an entry.
     Write(Name, u32),
     /// A host fills every blob with this byte.
     Bulk(u8),
-    /// A task signals the pair's part this value, which the next request takes.
-    Signal(u32),
     /// A host puts the pair's part back.
     Rewind,
     /// `dev.conf.save`.
@@ -531,8 +506,6 @@ enum Target {
     RefusedAgain,
     /// A boot after a reset forgot what was stored.
     BootAfterReset,
-    /// A boot before the autosave a task's input owes.
-    BootBeforeInput,
     /// A write to a group the boot's restore repaired.
     RepairedWrite,
     /// A load whose rule refuses what it restores.
@@ -554,8 +527,6 @@ struct Bench {
     refusing: bool,
     /// A save the flash refused is owed.
     retrying: bool,
-    /// The save owed is a task input's.
-    signalled: bool,
     /// A reset forgot what was stored, since the last save or boot.
     forgot: bool,
     /// A save by the firmware that lacks a name the flash stores, since the last boot of the other.
@@ -572,15 +543,15 @@ impl Bench {
         }
     }
 
-    /// A host or task writes `value` to `name`, which moves it unless the firmware lacks it, it
-    /// holds it already, or a refusing rule breaks; a persistent move owes a save a period on.
-    fn write(&mut self, name: &str, value: Vec<u8>) -> bool {
+    /// A host writes `value` to `name`, which moves it unless the firmware lacks it, it holds it
+    /// already, or a refusing rule breaks; a persistent move owes a save a period on.
+    fn write(&mut self, name: &str, value: Vec<u8>) {
         let mut asked = self.running.clone();
         if asked
             .insert(name.to_owned(), value.clone())
             .is_none_or(|held| held == value)
         {
-            return false;
+            return;
         }
         let refusals = match self.firm {
             Firm::Loose => Loose::refusals(&asked),
@@ -590,15 +561,14 @@ impl Bench {
             .iter()
             .any(|(group, refusal)| *group == "trim" && *group == leaf(name) && refusal.is_some());
         if refused {
-            return false;
+            return;
         }
         self.running = asked;
         self.reach(Target::RepairedWrite, self.repaired.contains(leaf(name)));
         if persistent(self.firm.table(), name) {
             self.moved.insert(leaf(name).to_owned());
-            (self.due, self.signalled) = (Some(self.clock + AUTOSAVE_INTERVAL), false);
+            self.due = Some(self.clock + AUTOSAVE_INTERVAL);
         }
-        true
     }
 
     fn image(&self) -> Values {
@@ -612,7 +582,7 @@ impl Bench {
         self.lacked |= self.firm == Firm::Strict && stored.contains_key("extra.level");
         self.stored = Some(stored);
         (self.due, self.retrying) = (None, false);
-        (self.signalled, self.forgot) = (false, false);
+        self.forgot = false;
     }
 }
 
@@ -633,7 +603,6 @@ impl ReferenceStateMachine for Benches {
             clock: 0,
             refusing: false,
             retrying: false,
-            signalled: false,
             forgot: false,
             lacked: false,
             repaired: BTreeSet::new(),
@@ -671,7 +640,6 @@ impl ReferenceStateMachine for Benches {
             near(loose && !breaks, 3) => (21..=50u32).prop_map(|value| Step::Write(Name::Offset, value)),
             near(loose && !breaks, 3) => (6..=12u32).prop_map(|value| Step::Write(Name::Part, value)),
             near(!bench.repaired.is_empty(), 6) => (repaired, 0..=12u32).prop_map(|(name, value)| Step::Write(name, value)),
-            3 => (0..=12u32).prop_map(Step::Signal),
             2 => Just(Step::Rewind),
             near(loose && !level, 3) => (1..=12u32).prop_map(|value| Step::Write(Name::Level, value)),
             near(!wide, 3) => (1..=3u8).prop_map(Step::Bulk),
@@ -689,7 +657,7 @@ impl ReferenceStateMachine for Benches {
             1 => firms().prop_map(Step::Reboot),
             near(loose && breaks, 6) => Just(Step::Reboot(Firm::Strict)),
             near(bench.lacked, 10) => Just(Step::Reboot(Firm::Loose)),
-            near(bench.forgot || bench.signalled && due.is_some(), 6) => firms().prop_map(Step::Reboot),
+            near(bench.forgot, 6) => firms().prop_map(Step::Reboot),
         ]
         .boxed()
     }
@@ -703,10 +671,6 @@ impl ReferenceStateMachine for Benches {
             Step::Bulk(byte) => BULK.iter().for_each(|name| {
                 bench.write(name, vec![byte; 250]);
             }),
-            Step::Signal(value) => {
-                let moved = bench.write("pair.part", value.to_le_bytes().to_vec());
-                bench.signalled |= moved && bench.due.is_some();
-            }
             Step::Rewind => {
                 let default = Firm::Loose.defaults()["pair.part"].clone();
                 bench.write("pair.part", default);
@@ -756,14 +720,10 @@ impl ReferenceStateMachine for Benches {
                 );
                 bench.reach(Target::NameSurvives, firm == Firm::Loose && bench.lacked);
                 bench.reach(Target::BootAfterReset, bench.forgot);
-                bench.reach(
-                    Target::BootBeforeInput,
-                    bench.signalled && bench.due.is_some(),
-                );
                 bench.repaired = broken.iter().map(|&(group, _)| group.to_owned()).collect();
                 (bench.firm, bench.running, bench.moved) = (firm, running, BTreeSet::new());
                 (bench.due, bench.retrying) = (None, false);
-                (bench.signalled, bench.forgot) = (false, false);
+                bench.forgot = false;
                 bench.lacked &= firm == Firm::Strict;
             }
         }
@@ -881,11 +841,6 @@ impl World {
                 BULK.iter().for_each(|name| {
                     self.device.request(name, &[byte; 250], self.now);
                 });
-                self.owe(&before);
-            }
-            Step::Signal(value) => {
-                self.device.signal(value);
-                self.device.request("settings.version", &[], self.now);
                 self.owe(&before);
             }
             Step::Rewind => {
@@ -1017,7 +972,6 @@ fn every_target_is_reached() {
         Target::SaveWhileRefused,
         Target::RefusedAgain,
         Target::BootAfterReset,
-        Target::BootBeforeInput,
         Target::RepairedWrite,
         Target::RepairedLoad,
         Target::TooLarge,
