@@ -282,7 +282,8 @@ const FLOATS: [f32; 7] = [0.0, -0.0, 1.5, -2.25, f32::NAN, f32::INFINITY, 1e-40]
 const TAP: usize = 2;
 
 /// The device on its host, with a port for each link and the tap.
-type Hosted = Host<Sim, Owned<Box<[u8]>, { TAP + 1 }, DEPTH>, { TAP + 1 }>;
+type Hosted =
+    Host<Sim, Owned<Box<[u8]>, { TAP + 1 }, DEPTH, { egress::LEAF_ORIGINS }>, { TAP + 1 }>;
 
 twinleaf_device::plan! {
     /// The board's own settings, with a clamp, a check and a privilege, and an action that moves them.
@@ -1399,6 +1400,7 @@ impl<'c> World<'c> {
                     Input::Room(port)
                 }
                 Outgoing::Flush => Input::Flushed(port),
+                Outgoing::Discontinuity => panic!("a leaf's ring marks every loss of its own"),
                 Outgoing::Idle => return sent,
             };
             self.host.handle(input, self.now, &());

@@ -11,7 +11,9 @@ use crate::control::{self, Asker, Asking, Control, Effects, Event, Seen};
 use crate::data::Streams;
 use crate::declare::Board;
 use crate::device::{self, FlashOp, Identity, Pending, Restart, SyncRequest, DEFAULT_LOGLEVEL};
-use crate::egress::{self, Cursor, Egress, Next, Outbound, Place, Refused, Replies, Ring, Route};
+use crate::egress::{
+    self, Cursor, Egress, Next, Outbound, Overwritten, Owed, Place, Refused, Replies, Ring, Route,
+};
 use crate::rpc::RpcSpec;
 use crate::{Device, Sink};
 
@@ -146,6 +148,9 @@ pub enum Outgoing {
     },
     /// Flush the link, then hand in [`Input::Flushed`].
     Flush,
+    /// The port lost control no marker stands for: reset the link, closing it, detaching it or
+    /// falling silent past its parent's unplug time, then hand in [`Input::Disconnected`].
+    Discontinuity,
     /// Nothing until a ring is written or an input.
     Idle,
 }
@@ -157,6 +162,8 @@ pub trait Buffers {
     fn push(&mut self, lane: Lane, packet: &[u8]) -> Result<(), Refused>;
     /// Where `lane`'s next packet goes.
     fn head(&self, lane: Lane) -> Cursor;
+    /// Steps `place` past what `lane`'s ring overwrote, as [`Ring::skip`] does.
+    fn skip(&self, lane: Lane, place: &mut Place) -> u32;
     /// Reads `lane`'s ring at `place`, as [`Ring::read`] does.
     fn read(
         &self,
@@ -164,6 +171,9 @@ pub trait Buffers {
         place: &mut Place,
         out: &mut [u8; Packet::MAX_SIZE],
     ) -> (u32, Option<usize>);
+    /// What a port owes whose unmarked loss of control starts at `lost`, as
+    /// [`Overwritten::owed`] writes it.
+    fn owed(&self, lost: Cursor, out: &mut [u8; Packet::MAX_SIZE]) -> Owed;
     /// `port`'s replies and their credits.
     fn replies(&mut self, port: usize) -> &mut Replies;
     /// Every log the device writes, before `dev.loglevel` decides which reach a host.
@@ -171,18 +181,22 @@ pub trait Buffers {
 }
 
 /// Buffers a host owns outright, for a platform whose every writer runs where the host does.
-pub struct Owned<B, const PORTS: usize, const DEPTH: usize> {
+pub struct Owned<B, const PORTS: usize, const DEPTH: usize, const ORIGINS: usize> {
     control: Ring<B>,
+    overwritten: Overwritten<ORIGINS>,
     logs: Ring<B>,
     data: Ring<B>,
     replies: [Replies<[egress::Slot; DEPTH]>; PORTS],
 }
 
-impl<B, const PORTS: usize, const DEPTH: usize> Owned<B, PORTS, DEPTH> {
+impl<B, const PORTS: usize, const DEPTH: usize, const ORIGINS: usize>
+    Owned<B, PORTS, DEPTH, ORIGINS>
+{
     /// Empty rings in `control`, `logs` and `data`, and `DEPTH` free reply slots for each port.
     pub const fn new(control: B, logs: B, data: B) -> Self {
         Self {
             control: Ring::new(control),
+            overwritten: Overwritten::new(),
             logs: Ring::new(logs),
             data: Ring::new(data),
             replies: [const { Replies::new() }; PORTS],
@@ -198,12 +212,16 @@ impl<B, const PORTS: usize, const DEPTH: usize> Owned<B, PORTS, DEPTH> {
     }
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>, const PORTS: usize, const DEPTH: usize> Buffers
-    for Owned<B, PORTS, DEPTH>
+impl<
+        B: AsRef<[u8]> + AsMut<[u8]>,
+        const PORTS: usize,
+        const DEPTH: usize,
+        const ORIGINS: usize,
+    > Buffers for Owned<B, PORTS, DEPTH, ORIGINS>
 {
     fn push(&mut self, lane: Lane, packet: &[u8]) -> Result<(), Refused> {
         match lane {
-            Lane::Control => self.control.push(packet),
+            Lane::Control => self.overwritten.push(&mut self.control, packet),
             Lane::Event => self.logs.push(packet),
             Lane::Data => self.data.push(packet),
         }
@@ -213,6 +231,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const PORTS: usize, const DEPTH: usize> Buffe
         self.ring(lane).head()
     }
 
+    fn skip(&self, lane: Lane, place: &mut Place) -> u32 {
+        self.ring(lane).skip(place)
+    }
+
     fn read(
         &self,
         lane: Lane,
@@ -220,6 +242,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const PORTS: usize, const DEPTH: usize> Buffe
         out: &mut [u8; Packet::MAX_SIZE],
     ) -> (u32, Option<usize>) {
         self.ring(lane).read(place, out)
+    }
+
+    fn owed(&self, lost: Cursor, out: &mut [u8; Packet::MAX_SIZE]) -> Owed {
+        self.overwritten.owed(lost, out)
     }
 
     fn replies(&mut self, port: usize) -> &mut Replies {
@@ -273,6 +299,8 @@ enum Link {
     Sending,
     /// It flushes what came before a fence.
     Flushing,
+    /// It resets after a loss no marker stands for, until its host lets the port go.
+    Resetting,
 }
 
 /// One port: its places in the rings, the fence a shutdown set it and whether it still drains for
@@ -322,8 +350,15 @@ impl Port {
                     self.link = Link::Sending
                 }
                 (Next::Flush, Holder::Silent | Holder::Listening) => self.link = Link::Flushing,
-                (Next::Packet { .. } | Next::Lagged { .. } | Next::Flush, Holder::Absent) => {
-                    continue
+                (Next::Discontinuity, Holder::Silent | Holder::Listening) => {
+                    self.link = Link::Resetting
+                }
+                (
+                    Next::Packet { .. } | Next::Lagged { .. } | Next::Flush | Next::Discontinuity,
+                    Holder::Absent,
+                ) => {
+                    self.egress.sent(true);
+                    continue;
                 }
                 (Next::Idle, Holder::Absent | Holder::Silent | Holder::Listening) => {}
             }
@@ -646,6 +681,7 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
                 Outgoing::Transmit { lane, len }
             }
             Next::Flush => Outgoing::Flush,
+            Next::Discontinuity => Outgoing::Discontinuity,
             Next::Idle => Outgoing::Idle,
         }
     }
@@ -896,6 +932,11 @@ impl<B: Buffers> Outbound for Reading<'_, B> {
         Some(reply.len())
     }
 
+    fn skip(&mut self, lane: Lane, place: &mut Place) -> u32 {
+        let skipped = self.buffers.skip(lane, place);
+        self.lost(lane, skipped)
+    }
+
     fn read(
         &mut self,
         lane: Lane,
@@ -903,8 +944,24 @@ impl<B: Buffers> Outbound for Reading<'_, B> {
         out: &mut [u8; Packet::MAX_SIZE],
     ) -> (u32, Option<usize>) {
         let (skipped, read) = self.buffers.read(lane, place, out);
+        (self.lost(lane, skipped), read)
+    }
+
+    fn owed(&mut self, lost: Cursor, out: &mut [u8; Packet::MAX_SIZE]) -> Owed {
+        self.buffers.owed(lost, out)
+    }
+
+    fn fenced(&mut self) -> Option<Cursor> {
+        self.fence.take()
+    }
+}
+
+impl<B> Reading<'_, B> {
+    /// Counts `skipped` packets of `lane` lost while a host holds the port, and returns what it
+    /// counts.
+    fn lost(&mut self, lane: Lane, skipped: u32) -> u32 {
         let Some(losses) = &mut self.losses else {
-            return (0, read);
+            return 0;
         };
         let lost = match lane {
             Lane::Control => &mut losses.announcements,
@@ -912,10 +969,6 @@ impl<B: Buffers> Outbound for Reading<'_, B> {
             Lane::Data => &mut losses.data,
         };
         *lost = lost.saturating_add(skipped);
-        (skipped, read)
-    }
-
-    fn fenced(&mut self) -> Option<Cursor> {
-        self.fence.take()
+        skipped
     }
 }

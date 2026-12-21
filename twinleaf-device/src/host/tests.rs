@@ -10,6 +10,7 @@ use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMac
 use twinleaf_proto::packet::{Header, Payload};
 use twinleaf_proto::route;
 use twinleaf_proto::rpc::{self, Answer, Method};
+use twinleaf_proto::settings::Setting;
 
 use super::*;
 use crate::control::ANSWER_TIMEOUT_NS;
@@ -33,7 +34,7 @@ const RESTORED: [&str; 2] = [
     "no saved configuration; using compiled defaults",
 ];
 
-type Tested = Host<Board, Owned<Box<[u8]>, PORTS, DEPTH>, PORTS>;
+type Tested = Host<Board, Owned<Box<[u8]>, PORTS, DEPTH, { egress::HUB_ORIGINS }>, PORTS>;
 
 /// A request a host sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +501,7 @@ impl Driver {
                 self.host.handle(sent, self.now, &());
             }
             Outgoing::Flush => self.flushing[port] = true,
+            Outgoing::Discontinuity => self.hold(port, Holder::Absent),
             Outgoing::Idle => {}
         }
         self.run();
@@ -906,11 +908,44 @@ fn garbled_requests_toward_a_child_leave_their_port_every_credit() {
     ));
 }
 
+/// A port that lost control no marker stands for sends nothing more until its host lets it go.
+#[test]
+fn a_port_past_marking_resets_its_link_until_its_host_lets_it_go() {
+    let (mut host, mut out) = (powered(1, 0), [0; Packet::MAX_SIZE]);
+    let listening = true;
+    host.handle(Input::Connected { port: 0, listening }, 0, &());
+    while let Outgoing::Transmit { .. } = host.poll_port(0, &mut out) {
+        host.handle(Input::Room(0), 0, &());
+    }
+    let (name, seq, reply, ends) = (&b"x"[..], Some(1), &[][..], true);
+    Setting {
+        name,
+        seq,
+        reply,
+        ends,
+    }
+    .write(&mut out)
+    .unwrap();
+    let len = route::push_hop(&mut out, CHILD).unwrap();
+    let unknown = out[..len].to_vec();
+    (0..=egress::CONTROL_CAPACITY / len)
+        .for_each(|_| host.wires.buffers.push(Lane::Control, &unknown).unwrap());
+    assert_eq!(host.poll_port(0, &mut out), Outgoing::Discontinuity);
+    assert_eq!(host.poll_port(0, &mut out), Outgoing::Idle);
+    host.handle(Input::Disconnected(0), 0, &());
+    host.handle(Input::Connected { port: 0, listening }, 0, &());
+    let lane = Lane::Control;
+    assert_eq!(
+        host.poll_port(0, &mut out),
+        Outgoing::Transmit { lane, len }
+    );
+}
+
 /// The host keeps its reply slots and rings in the buffers it was handed, so moving it copies
 /// neither.
 #[test]
 fn a_host_holds_no_buffer_that_grows_with_its_depth_or_rings() {
-    type Buffered = Owned<Box<[u8]>, 2, 8>;
+    type Buffered = Owned<Box<[u8]>, 2, 8, { egress::LEAF_ORIGINS }>;
     let own = size_of::<Host<Board, Buffered, 2>>() - size_of::<Buffered>();
     let slots = size_of::<Replies<[egress::Slot; 8]>>();
     assert!(own < slots, "host {own} bytes, a port's slots {slots}");
@@ -920,7 +955,7 @@ fn a_host_holds_no_buffer_that_grows_with_its_depth_or_rings() {
 type Said = Vec<(LogLevel, Vec<u8>)>;
 
 /// One port's buffers, which keep every log the device wrote and every log its event lane took.
-struct Logging(Owned<Box<[u8]>, 1, 8>, Said, Said);
+struct Logging(Owned<Box<[u8]>, 1, 8, { egress::LEAF_ORIGINS }>, Said, Said);
 
 impl Buffers for Logging {
     fn push(&mut self, lane: Lane, packet: &[u8]) -> Result<(), Refused> {
@@ -935,6 +970,10 @@ impl Buffers for Logging {
         self.0.head(lane)
     }
 
+    fn skip(&self, lane: Lane, place: &mut Place) -> u32 {
+        self.0.skip(lane, place)
+    }
+
     fn read(
         &self,
         lane: Lane,
@@ -942,6 +981,10 @@ impl Buffers for Logging {
         out: &mut [u8; Packet::MAX_SIZE],
     ) -> (u32, Option<usize>) {
         self.0.read(lane, place, out)
+    }
+
+    fn owed(&self, lost: Cursor, out: &mut [u8; Packet::MAX_SIZE]) -> Owed {
+        self.0.owed(lost, out)
     }
 
     fn replies(&mut self, port: usize) -> &mut Replies {

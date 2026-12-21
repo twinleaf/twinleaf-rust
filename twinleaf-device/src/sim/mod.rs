@@ -212,7 +212,7 @@ pub struct Call {
 pub const PORTS: usize = 4;
 
 /// The host a simulated device runs on.
-type Simulated<B> = Host<B, Owned<Box<[u8]>, PORTS, DEPTH>, PORTS>;
+type Simulated<B> = Host<B, Owned<Box<[u8]>, PORTS, DEPTH, { egress::HUB_ORIGINS }>, PORTS>;
 
 /// A device on its host, its streams and its ports' links, with the storage and acquisition a
 /// board would own.
@@ -442,6 +442,11 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             }
             Outgoing::Flush => {
                 self.ports[port].flushing = true;
+                true
+            }
+            Outgoing::Discontinuity => {
+                self.disconnect(port, now_ns);
+                self.open(port, now_ns);
                 true
             }
             Outgoing::Idle => false,

@@ -76,8 +76,8 @@ pub enum Law {
     /// A reply to a request by name carries the value of that entry's latest announcement before
     /// it, a write's included, unless the settings sequence heard since skips a number.
     A3,
-    /// A commit's numbered announcements run back to back, the last with
-    /// [`ENDS`](crate::settings::ENDS), so nothing else on control comes between two of them.
+    /// A commit's numbered announcements run back to back up to [`ENDS`](crate::settings::ENDS),
+    /// unless a heartbeat amid them shows a settings sequence past the last heard, which ends it.
     A4,
     /// A segment's first row comes while its stream's latest record is that
     /// segment's.
@@ -208,15 +208,20 @@ fn a1(answered: Option<u32>, seq: u32) -> bool {
 }
 
 fn a2(numbered: Option<u32>, seq: u32) -> bool {
-    numbered.is_none_or(|last| (seq.wrapping_sub(last) as i32) > 0)
+    numbered.is_none_or(|last| past(seq, last))
 }
 
 fn a3(announced: Option<&Vec<u8>>, value: &[u8]) -> bool {
     announced.is_none_or(|announced| announced == value)
 }
 
-fn a4(unended: bool, numbered: bool) -> bool {
-    !unended || numbered
+fn a4(unended: bool, numbered: bool, skipped: bool) -> bool {
+    !unended || numbered || skipped
+}
+
+/// Whether `seq` numbers past `last`, across a wrap.
+fn past(seq: u32, last: u32) -> bool {
+    (seq.wrapping_sub(last) as i32) > 0
 }
 
 fn s1(stream: &Stream, row: Row) -> bool {
@@ -590,11 +595,18 @@ impl Control {
         self.shown = self.shown.max(Some(seq));
     }
 
-    /// Whether `packet`, sent on control, breaks [`Law::A4`].
-    fn interleaved(&self, packet: PacketView<'_>) -> Option<(Law, String)> {
+    /// Whether `packet`, sent on control, breaks [`Law::A4`], ending the commit at a heartbeat
+    /// that shows its remainder lost.
+    fn interleaved(&mut self, packet: PacketView<'_>) -> Option<(Law, String)> {
         let numbered = packet.header.ptype == PacketType::SETTING
             && Setting::parse(packet.payload).is_some_and(|setting| setting.seq.is_some());
-        (!a4(self.unended, numbered)).then(|| {
+        let skipped = packet.header.ptype == PacketType::HEARTBEAT
+            && (Heartbeat::parse(packet.payload).and_then(|beat| beat.settings()))
+                .zip(self.shown)
+                .is_some_and(|(seq, shown)| past(seq, shown));
+        let broken = !a4(self.unended, numbered, skipped);
+        self.unended &= !skipped;
+        broken.then(|| {
             let ptype = packet.header.ptype;
             (Law::A4, format!("{ptype:?} amid a commit's announcements"))
         })
@@ -1077,8 +1089,11 @@ mod tests {
                     session(1, 0),
                     declare(2),
                     unended(announce("dev.name", 1, b"a")),
-                    announce("dev.desc", 2, b"d"),
-                    session(1, 2),
+                    session(1, 3),
+                    session(1, 3),
+                    unended(announce("dev.name", 4, b"b")),
+                    announce("dev.desc", 5, b"d"),
+                    session(1, 5),
                 ],
                 vec![
                     session(1, 0),
