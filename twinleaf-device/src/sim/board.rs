@@ -8,7 +8,7 @@ use twinleaf_proto::rpc::RpcError;
 
 use super::simulated::Config;
 use crate::device::Refusal;
-use crate::rpc::Publish;
+use crate::rpc::{finite, Publish};
 use crate::timeline::clock::{self, Clocks, Period};
 use crate::{diagnostics, plan, report, settings, timeline};
 
@@ -16,6 +16,18 @@ use crate::{diagnostics, plan, report, settings, timeline};
 const CLOCK: Clocks = Clocks(10_000);
 /// Nanoseconds between the ramp's steps at each `ramp.pace`, none where it stands still.
 const PACES: [Option<u64>; 3] = [None, Some(1_000_000_000), Some(250_000_000)];
+/// Nanoseconds between the thermostat's steps.
+const HEAT_STEP_NS: u64 = 100_000_000;
+/// Seconds in each of its steps.
+const HEAT_STEP_S: f32 = 0.1;
+/// The most steps it catches up at once, an hour's.
+const HEAT_STEPS: u64 = 36_000;
+/// The plant's temperature unheated, in °C.
+const AMBIENT: f32 = 20.0;
+/// Degrees each mW holds the plant above ambient.
+const HEAT_GAIN: f32 = 0.05;
+/// Seconds the plant takes to come within 1/e of where its drive holds it.
+const HEAT_LAG_S: f32 = 30.0;
 /// Timer clocks in a second, as the board reports them.
 fn clock_rate() -> u32 {
     CLOCK.0 as u32
@@ -183,6 +195,157 @@ report! {
     }
 }
 
+/// How the thermostat drives the heater.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Mode {
+    /// Off, at no drive.
+    #[default]
+    Off,
+    /// Its loop drives the heater toward the setpoint.
+    Auto,
+    /// A host drives the heater by hand.
+    Manual,
+}
+
+/// The loop the thermostat runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Control {
+    mode: Mode,
+    setpoint: f32,
+    kp: f32,
+    ki: f32,
+    max: f32,
+}
+
+/// The heater's drive under its loop, its integrator, and how far it holds the plant above
+/// ambient, as of its last step.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Heater {
+    control: Control,
+    power: f32,
+    integral: f32,
+    rise: f32,
+    stepped_ns: Option<u64>,
+}
+
+impl Heater {
+    /// The plant's temperature, in °C.
+    fn temperature(&self) -> f32 {
+        AMBIENT + self.rise
+    }
+
+    /// One step of the loop, the drive within its most and the integrator tracking it, and of
+    /// the plant the drive warms.
+    fn stepped(self) -> Self {
+        let Control {
+            mode,
+            setpoint,
+            kp,
+            ki,
+            max,
+        } = self.control;
+        let error = setpoint - self.temperature();
+        let (power, integral) = match mode {
+            Mode::Off => (0.0, self.integral),
+            Mode::Manual => (self.power, self.integral),
+            Mode::Auto => {
+                let power = (kp * error + self.integral + ki * error * HEAT_STEP_S).clamp(0.0, max);
+                (power, power - kp * error)
+            }
+        };
+        let rise = self.rise + HEAT_STEP_S * (HEAT_GAIN * power - self.rise) / HEAT_LAG_S;
+        Self {
+            power,
+            integral,
+            rise,
+            ..self
+        }
+    }
+}
+
+/// The heater, which a host drives by hand in manual, its loop in auto, and nothing while off,
+/// pegged at its most either way.
+#[derive(Default)]
+pub(super) struct Heating(Mutex<Heater>);
+
+impl Heating {
+    /// The heater, held while the guard lives.
+    fn held(&self) -> MutexGuard<'_, Heater> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Publish<Control> for Heating {
+    fn publish(&self, control: Control) {
+        let mut heater = self.held();
+        let power = match control.mode {
+            Mode::Off => 0.0,
+            Mode::Auto | Mode::Manual => heater.power.min(control.max),
+        };
+        let integral = match control.mode == heater.control.mode {
+            true => heater.integral,
+            false => power - control.kp * (control.setpoint - heater.temperature()),
+        };
+        *heater = Heater {
+            control,
+            power,
+            integral,
+            ..*heater
+        };
+    }
+}
+
+impl Heating {
+    /// Drive the heater by hand within its most, which only manual takes.
+    fn set(&self, power: f32) -> Result<(), Refusal> {
+        let power = finite(power)?;
+        let mut heater = self.held();
+        match heater.control.mode {
+            Mode::Manual => {
+                heater.power = power.max(0.0).min(heater.control.max);
+                Ok(())
+            }
+            Mode::Off | Mode::Auto => Err(Refusal::new(RpcError::ReadOnly, "therm.control.manual")),
+        }
+    }
+}
+
+plan! {
+    /// The loop that holds the heater's plant at a setpoint, by its controls' familiar names.
+    pub(super) struct Thermostat(heating: Arc<Heating>) as "therm" refuse {
+        /// Whether its loop runs.
+        request enable as "control.enable": bool = false;
+        /// Whether a host drives the heater by hand, loop or no loop.
+        request manual as "control.manual": bool = false;
+        /// The temperature its loop holds.
+        request setpoint as "control.setpoint": f32 ["°C"] = 40.0, checked(finite), persistent;
+        /// The drive each degree short of the setpoint adds.
+        request kp as "control.Kp": f32 ["mW/°C"] = 20.0, checked(finite), persistent;
+        /// The drive each degree short adds each second.
+        request ki as "control.Ki": f32 ["mW/°C/s"] = 2.0, checked(finite), persistent;
+        /// The most the heater is driven.
+        request max as "heater.power.max": f32 ["mW", caps "therm.heater.power"] = 1000.0, 0.0..=1000.0, persistent;
+        mode = match (manual, enable) {
+            (true, true) | (true, false) => Mode::Manual,
+            (false, true) => Mode::Auto,
+            (false, false) => Mode::Off,
+        };
+        /// The loop its task runs.
+        output control: Control { mode, setpoint, kp, ki, max } => heating;
+    }
+}
+
+report! {
+    /// The heater's drive and the temperature it warms its plant to.
+    pub(super) struct Heated(heating: Arc<Heating>) as "therm" {
+        let heater = *heating.held();
+        /// The drive, a host's in manual and the loop's in auto.
+        power as "heater.power": f32 ["mW", 0.0..=1000.0] = heater.power => |power| heating.set(power),
+        /// The plant's temperature.
+        temperature: f32 ["°C", derived] = heater.temperature(),
+    }
+}
+
 timeline! {
     /// Two pulses a gap apart, and what the shot leaves after them.
     pub(super) struct Shot (first: Clocks, gap: Clocks, second: Clocks) {
@@ -230,7 +393,7 @@ diagnostics! {
 
 settings! {
     /// Every entry the board adds, in table order.
-    pub struct Board(config: &Config, sweeping: Arc<Sweeping>) {
+    pub struct Board(config: &Config, sweeping: Arc<Sweeping>, heating: Arc<Heating>) {
         test: Test = Test::new(config.samplerate, config.aux_rate, config.amplitude, config.frequency, config.noise),
         go: Go = Go::new(),
         fid: Fid = Fid::new(config.fid_frequency, config.fid_t2, config.fid_amplitude, config.fid_noise),
@@ -238,6 +401,8 @@ settings! {
         ramp: Ramp = Ramp::new(sweeping.clone()),
         swept: Swept = Swept::new(sweeping, AtomicU32::new(0)),
         shot: Timed = Timed::new(),
+        therm: Thermostat = Thermostat::new(heating.clone()),
+        heated: Heated = Heated::new(heating),
         timer: Timer = Timer::new(),
         counters: Counters = Counters::new(),
     }
@@ -286,6 +451,16 @@ impl Board {
             t2: self.fid.t2(),
             noise: self.fid.noise(),
         }
+    }
+
+    /// Steps the thermostat's loop and the plant it warms to `now_ns`, a step a period from its
+    /// first, catching up at most [`HEAT_STEPS`] at once.
+    pub(super) fn warm(&self, now_ns: u64) {
+        let mut heater = self.heated.heating.held();
+        let since = heater.stepped_ns.unwrap_or(now_ns);
+        let steps = ((now_ns - since) / HEAT_STEP_NS).min(HEAT_STEPS);
+        *heater = (0..steps).fold(*heater, |heater, _| heater.stepped());
+        heater.stepped_ns = Some(now_ns - (now_ns - since) % HEAT_STEP_NS);
     }
 }
 

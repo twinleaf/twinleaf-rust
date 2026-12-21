@@ -184,9 +184,10 @@ fn table(config: &Config, ports: u8) -> &'static [RpcSpec] {
             false => spec,
         })
         .collect();
-    crate::declare::Board::specs(&mut Board::new(config, Arc::default()), &mut |spec| {
-        specs.push(spec)
-    });
+    crate::declare::Board::specs(
+        &mut Board::new(config, Arc::default(), Arc::default()),
+        &mut |spec| specs.push(spec),
+    );
     for shape in &SHAPES {
         specs.push(
             RpcSpec::std(shape.rpc, Access::READ)
@@ -516,7 +517,7 @@ impl SimDevice {
             table(config, ports),
             {
                 let config = config.clone();
-                move || Board::new(&config, Arc::default())
+                move || Board::new(&config, Arc::default(), Arc::default())
             },
             PASSWORD,
             now_ns,
@@ -845,6 +846,7 @@ impl SimDevice {
     /// enough is stored, as firmware's autosave does.
     pub fn tick(&mut self, now_ns: u64, out: &mut impl Sink) {
         self.ramping.run(self.sim.device().settings(), now_ns);
+        self.sim.device().settings().warm(now_ns);
         self.sim.tick(now_ns);
         self.follow();
         self.update_captures(now_ns);

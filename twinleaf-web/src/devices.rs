@@ -845,7 +845,7 @@ pub(crate) mod tests {
             .chunk_by(|a, b| a == b)
             .map(|run| run[0])
             .collect();
-        assert_eq!(groups, [None, Some(0), Some(1), Some(2)]);
+        assert_eq!(groups, [None, Some(0), Some(1), Some(2), Some(3)]);
         let names = |group: u64| -> Vec<&str> {
             (rpcs.iter())
                 .filter(|rpc| rpc["group"] == group)

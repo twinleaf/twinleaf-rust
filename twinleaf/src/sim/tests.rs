@@ -14,6 +14,7 @@ use crate::tio::packet::{Packet, Payload};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use twinleaf_device::device::PRIVILEGED;
+use twinleaf_device::rpc::{Access, Kind};
 use twinleaf_device::sim::simulated::*;
 use twinleaf_device::sim::tree::missing_parent;
 
@@ -455,6 +456,66 @@ fn an_enabled_ramp_sweeps_the_level_of_its_own_device() {
     swept.tell("dev.reboot");
     swept.run(3);
     assert_eq!((level(&mut swept), turns(&mut swept)), (2, 0));
+}
+
+/// The heater takes a host's drive only in manual, pegged at its most, and a lower most pegs it
+/// again in the commit that lowers it. From manual the loop goes on from the drive held, with no
+/// step, and warms the plant toward its setpoint.
+#[test]
+fn a_heater_driven_by_hand_is_pegged_and_its_loop_takes_over_without_a_step() {
+    let mut bench = bench(slow());
+    let number = |bench: &mut Bench, name| {
+        f32::from_le_bytes(bench.call(root(), name, &[]).unwrap().try_into().unwrap())
+    };
+    let set = |bench: &mut Bench, name, value: f32| bench.call(root(), name, &value.to_le_bytes());
+    bench.call(root(), "therm.control.enable", &[1]).unwrap();
+    let refused = set(&mut bench, "therm.heater.power", 100.0);
+    assert_eq!(refused, Err(RpcError::ReadOnly));
+    bench.call(root(), "therm.control.manual", &[1]).unwrap();
+    let pegged = set(&mut bench, "therm.heater.power", 5000.0);
+    assert_eq!(pegged, Ok(1000f32.to_le_bytes().to_vec()));
+    let from = bench.up.len();
+    set(&mut bench, "therm.heater.power.max", 300.0).unwrap();
+    let announced = (bench.up[from..].iter())
+        .take_while(|packet| !matches!(packet.payload(), Payload::RpcReply(_)))
+        .filter_map(|packet| {
+            let Payload::Setting(setting) = packet.payload() else {
+                return None;
+            };
+            Some((setting.name_str()?, setting.reply.to_vec()))
+        })
+        .collect::<Vec<_>>();
+    assert!(announced.contains(&("therm.heater.power", 300f32.to_le_bytes().to_vec())));
+    set(&mut bench, "therm.heater.power", 200.0).unwrap();
+    bench.call(root(), "therm.control.manual", &[0]).unwrap();
+    bench.advance(1);
+    assert!((number(&mut bench, "therm.heater.power") - 200.0).abs() < 10.0);
+    let short = |bench: &mut Bench| 40.0 - number(bench, "therm.temperature");
+    let before = short(&mut bench);
+    bench.run(60);
+    assert!(short(&mut bench) < before / 2.0);
+}
+
+/// Each number a host may write to the board is refused unless it is finite, with the heater
+/// driven by hand so that its write has no other reason to be refused.
+#[test]
+fn the_board_refuses_every_number_that_is_not_finite() {
+    let mut bench = bench(slow());
+    bench.call(root(), "therm.control.manual", &[1]).unwrap();
+    let table = bench.devices()[0].sim.device().table();
+    let accepted: Vec<_> = (table.iter())
+        .filter(|spec| spec.access.contains(Access::WRITE))
+        .flat_map(|spec| [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(|value| (spec, value)))
+        .filter_map(|(spec, value)| match spec.kind {
+            Kind::Float(4) => Some((spec.name, (value as f32).to_le_bytes().to_vec())),
+            Kind::Float(8) => Some((spec.name, value.to_le_bytes().to_vec())),
+            Kind::Float(_) | Kind::Any | Kind::Void | Kind::Uint(_) | Kind::Int(_) => None,
+            Kind::String | Kind::Bool | Kind::Bytes(_) => None,
+        })
+        .map(|(name, value)| (name, bench.call(root(), name, &value)))
+        .filter(|(_, answer)| !matches!(answer, Err(RpcError::Invalid | RpcError::Range)))
+        .collect();
+    assert_eq!(accepted, []);
 }
 
 /// A first pulse too long for its shot is kept and held, the last plan still read, and the

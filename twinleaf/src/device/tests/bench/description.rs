@@ -32,7 +32,7 @@ fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
         let groups = table.groups();
         assert_eq!(
             groups.iter().map(|group| &group.name).collect::<Vec<_>>(),
-            ["load", "ramp", "shot"]
+            ["load", "ramp", "shot", "therm"]
         );
         assert_eq!(groups[2].reason, Some(entry("shot.conflict")));
         assert_eq!(
@@ -99,7 +99,7 @@ fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
             (find("ramp.turns").kind, rate.kind, rate.unit.as_str()),
             (RpcKind::Report, RpcKind::Report, "Hz")
         );
-        assert_eq!(table.outputs(), ["ramp.sweep"]);
+        assert_eq!(table.outputs(), ["ramp.sweep", "therm.control"]);
         assert!(table.columns().is_empty());
         let sweep = RpcEnd::Output("ramp.sweep".to_string());
         assert!(table.edges().contains(&(end("ramp.pace"), sweep)));

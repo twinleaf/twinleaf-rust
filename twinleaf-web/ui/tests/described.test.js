@@ -74,7 +74,7 @@ describe('the Properties panels of a device that states its entries', () => {
       await settle();
 
       const heads = [...panel('Settings').querySelectorAll('tr.device-group')].map((tr) => tr.dataset.group);
-      expect(heads).toEqual(['load', 'ramp', 'shot']);
+      expect(heads).toEqual(['load', 'ramp', 'shot', 'therm']);
       const shot = panel('Settings').querySelector('tr[data-group=shot]').textContent;
       expect(shot).toContain(`⚠ ${CONFLICT}`);
       expect(panel('Settings').querySelector('tr[data-group=ramp]').textContent).not.toContain('⚠');
