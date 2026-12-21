@@ -14,7 +14,7 @@ use twinleaf_proto::description::{Description, End, Range, Relation, Target};
 
 use super::{Board, Counted};
 use crate::device::tests::{described, harnessed, id_of, identity, image, opened, table};
-use crate::device::tests::{Alone, Harness, BOOT, PASSWORD};
+use crate::device::tests::{Alone, Harness, BOOT, PASSWORD, POWERED};
 use crate::device::{Input, Reason, PRIVILEGED};
 use crate::rpc::Role;
 use crate::timeline::clock::{self, Clocks, Period};
@@ -129,9 +129,9 @@ crate::plan! {
     /// A part that must fit its total, refused when it does not.
     pub struct Capped as "capped" refuse {
         /// The whole.
-        request total: u32 = 10;
+        request total: u32 = 10, persistent;
         /// The part.
-        request part: u32 = 4;
+        request part: u32 = 4, persistent;
         room = total.checked_sub(part).ok_or("the part exceeds the total")?;
         /// What the part leaves.
         view left as "room": u32 = room;
@@ -156,7 +156,7 @@ crate::plan! {
     /// A total, shared with the group that draws a part from it.
     pub struct Pool as "pool" hold {
         /// The whole.
-        request total: u32 = 10, 1..=100;
+        request total: u32 = 10, 1..=100, persistent;
         /// The total, as the other group reads it.
         share pooled: Pooled { total };
     }
@@ -226,7 +226,7 @@ fn wrote<S: Board>(device: &mut Harness<S>, name: &str, value: &[u8]) -> Vec<(St
 #[test]
 fn the_default_budget_plans_its_parts_and_what_they_leave() {
     let mut device = serving(|| Alone::new(Budget::new()));
-    device.drive(Input::Loaded(None, Err(RpcError::State)), BOOT);
+    device.drive(Input::Loaded(POWERED, Err(RpcError::State)), BOOT);
     assert_eq!(
         taken::<Split>(),
         Some(Split {
@@ -290,7 +290,7 @@ fn a_restored_budget_that_plans_nothing_is_back_at_its_defaults() {
     ]);
     let mut device = serving(|| Alone::new(Budget::new()));
     taken::<Split>();
-    device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+    device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
     assert_eq!(read(&mut device, "budget.total"), 100u32.to_le_bytes());
     assert_eq!(read(&mut device, "budget.second"), 30u32.to_le_bytes());
     assert_eq!(read(&mut device, "budget.conflict"), b"");
@@ -928,7 +928,7 @@ fn a_locked_session_logs_a_privileged_repair_without_its_names() {
         PASSWORD,
     ));
     let image = image(&[("guarded.total", &1u32.to_le_bytes())]);
-    device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+    device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
     assert_eq!(device.logged.pop().map(|(_, why)| why), Some(PRIVILEGED));
 }
 
@@ -1001,7 +1001,7 @@ fn a_check_refuses_or_rounds_a_write_and_a_restore_it_refuses() {
         (&0.0f32.to_le_bytes()[..], vec![])
     );
     let refused = image(&[("checked.rate", &(-1.0f32).to_le_bytes())]);
-    device.drive(Input::Loaded(None, Ok(&refused)), BOOT);
+    device.drive(Input::Loaded(POWERED, Ok(&refused)), BOOT);
     assert_eq!(read(&mut device, "checked.rate"), 1.0f32.to_le_bytes());
 }
 
@@ -1024,7 +1024,7 @@ fn a_restore_one_group_refuses_puts_back_only_that_group() {
         ("capped.part", &5u32.to_le_bytes()),
         ("pool.total", &42u32.to_le_bytes()),
     ]);
-    device.drive(Input::Loaded(None, Ok(&stored)), BOOT);
+    device.drive(Input::Loaded(POWERED, Ok(&stored)), BOOT);
     assert_eq!(read(&mut device, "capped.total"), 10u32.to_le_bytes());
     assert_eq!(read(&mut device, "capped.part"), 4u32.to_le_bytes());
     assert_eq!(read(&mut device, "pool.total"), 42u32.to_le_bytes());

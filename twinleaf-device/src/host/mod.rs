@@ -10,7 +10,7 @@ use twinleaf_proto::{RpcRequestId, SessionId};
 use crate::control::{self, Asker, Asking, Control, Effects, Event, Seen};
 use crate::data::Streams;
 use crate::declare::Board;
-use crate::device::{self, FlashOp, Identity, Pending, SyncRequest, DEFAULT_LOGLEVEL};
+use crate::device::{self, FlashOp, Identity, Pending, Restart, SyncRequest, DEFAULT_LOGLEVEL};
 use crate::egress::{self, Cursor, Egress, Next, Outbound, Place, Refused, Replies, Ring, Route};
 use crate::rpc::RpcSpec;
 use crate::{Device, Sink};
@@ -33,6 +33,8 @@ pub enum Input<'p> {
         image: Result<&'p [u8], RpcError>,
         /// The lifetime hours stored.
         hours: Result<u32, RpcError>,
+        /// Why the device last restarted.
+        restart: Restart,
     },
     /// The storage operation under way finished: what a flash operation answers, the
     /// configuration a `dev.conf.load` read, or nothing.
@@ -500,7 +502,11 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
         streams: &(impl Streams + ?Sized),
     ) -> bool {
         match input {
-            Input::Loaded { image, hours } => match self.storage {
+            Input::Loaded {
+                image,
+                hours,
+                restart,
+            } => match self.storage {
                 Storage::Loading => {
                     self.storage = Storage::Idle;
                     if let Ok(saved) = hours {
@@ -508,7 +514,7 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
                         let due = self.booted_ns + CHECKPOINT_NS;
                         self.checkpoint = Some(Checkpoint { saved, due });
                     }
-                    self.step(Event::Loaded(image), now_ns, streams);
+                    self.step(Event::Loaded(Some(restart), image), now_ns, streams);
                     self.step(Event::Tick, now_ns, streams);
                 }
                 Storage::Unloaded
@@ -519,7 +525,7 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
             },
             Input::Flashed(result) => match core::mem::replace(&mut self.storage, Storage::Idle) {
                 Storage::Flashing(Outcome::Loaded) => {
-                    self.step(Event::Loaded(result), now_ns, streams);
+                    self.step(Event::Loaded(None, result), now_ns, streams);
                 }
                 Storage::Flashing(Outcome::Upgraded) => {
                     self.step(Event::Upgraded(result.map(|_| ())), now_ns, streams);

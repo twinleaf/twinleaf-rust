@@ -9,7 +9,7 @@ use twinleaf_proto::RpcRequestId;
 use crate::data::Streams;
 use crate::declare::Board;
 use crate::device::{
-    self, Actions, Deferred, FlashOp, FlashWork, Input, Lanes, Pending, SyncRequest,
+    self, Actions, Deferred, FlashOp, FlashWork, Input, Lanes, Load, Pending, Restart, SyncRequest,
 };
 use crate::egress::{Cursor, Kept, Replies};
 use crate::{Device, Sink};
@@ -30,9 +30,9 @@ pub struct Asker<P> {
 pub enum Event<'p, P> {
     /// A packet a port framed, addressed to this device.
     Packet(P, PacketView<'p>),
-    /// The stored configuration, read for the `dev.conf.load` the flash serves, or for the boot's
-    /// restore while it serves none.
-    Loaded(Result<&'p [u8], RpcError>),
+    /// The stored configuration, read for the boot's restore after a restart for this cause, or for
+    /// the `dev.conf.load` the flash serves when there is none.
+    Loaded(Option<Restart>, Result<&'p [u8], RpcError>),
     /// The outcome and reply of the operation the flash serves.
     Flashed(Result<&'p [u8], RpcError>),
     /// A firmware commit's outcome; a committed one reboots once it is answered.
@@ -285,10 +285,14 @@ impl<S: Board> Control<S> {
                 }
                 (effects.confirm, effects.reboot, effects.log) = (true, reboot, log);
             }
-            Event::Loaded(image) => {
+            Event::Loaded(restart, image) => {
                 let rider = oldest(wires, true, Worker::Flash);
                 let to = rider.map_or(To::Port(None), |kept| To::Slot(kept.seq));
-                let loaded = Input::Loaded(rider.map(|kept| Pending::local(kept.id)), image);
+                let load = match restart {
+                    Some(restart) => Load::Boot(restart),
+                    None => Load::Asked(rider.map(|kept| Pending::local(kept.id))),
+                };
+                let loaded = Input::Loaded(load, image);
                 let mut lanes = Writing::new(wires, to);
                 let Actions { log, .. } = self.device.handle(streams, loaded, now_ns, &mut lanes);
                 match self.flash {
@@ -582,7 +586,7 @@ mod tests {
             );
             let outcome = match (flashed, name) {
                 (true, "dev.firmware.upgrade") => Event::Upgraded(Err(RpcError::State)),
-                (true, "dev.conf.load") => Event::Loaded(Err(RpcError::State)),
+                (true, "dev.conf.load") => Event::Loaded(None, Err(RpcError::State)),
                 (true, _) => Event::Flashed(Ok(&[])),
                 (false, _) => Event::Acquired(Ok(())),
             };
@@ -700,7 +704,7 @@ mod tests {
     #[test]
     fn a_restores_line_is_said_at_the_first_tick() {
         let mut bench = bench();
-        let corrupt = Event::Loaded(Ok(&[0xFF; 16][..]));
+        let corrupt = Event::Loaded(Some(Restart::Power), Ok(&[0xFF; 16][..]));
         assert_eq!(bench.step(corrupt, BOOT).log, None);
         assert_eq!(
             bench.step(Event::Tick, BOOT).log,
@@ -721,7 +725,7 @@ mod tests {
             .as_slice()
             .to_vec()
             .leak();
-        bench.step(Event::Loaded(Ok(loaded)), BOOT);
+        bench.step(Event::Loaded(None, Ok(loaded)), BOOT);
         let kinds: Vec<PacketType> = (bench.written.lanes.iter())
             .map(|(_, packet)| Header::parse_prefix(packet).unwrap().ptype)
             .collect();

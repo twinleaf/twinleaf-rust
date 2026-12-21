@@ -133,9 +133,32 @@ impl Identity {
 pub enum Input<'p> {
     /// A packet a control port framed, addressed to this device.
     Packet(PacketView<'p>),
-    /// The stored configuration, with the `dev.conf.load` waiting for it, or
-    /// `None` for the restore a boot does unasked.
-    Loaded(Option<Pending<'p>>, Result<&'p [u8], RpcError>),
+    /// The stored configuration, and what it was read for.
+    Loaded(Load<'p>, Result<&'p [u8], RpcError>),
+}
+
+/// What the stored configuration was read for.
+#[derive(Clone, Copy)]
+pub enum Load<'p> {
+    /// The restore a boot does unasked, after the device restarted for this cause.
+    Boot(Restart),
+    /// A `dev.conf.load`, answered to the request waiting for it, if one still is.
+    Asked(Option<Pending<'p>>),
+}
+
+/// Why the device last restarted, as its platform reads it at boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    /// Power came up.
+    Power,
+    /// Software asked for it, as `dev.reboot` does.
+    Software,
+    /// A watchdog fired.
+    Watchdog,
+    /// A panic or fault handler reset it.
+    Fault,
+    /// Another cause, or one the platform cannot tell.
+    Other,
 }
 
 /// An RPC whose answer comes from somewhere else, and where that answer goes.
@@ -333,7 +356,7 @@ crate::plan! {
     }
 }
 
-/// Where every board keeps its [`Standard`] settings among its plans, which a save stores whole.
+/// Where every board keeps its [`Standard`] settings among its plans, which every save stores.
 const STANDARD_PLAN: u8 = 0;
 
 crate::settings! {
@@ -566,11 +589,15 @@ impl<S: Board> Device<S> {
             log: None,
         };
         match input {
-            Input::Loaded(pending, image) => {
+            Input::Loaded(load, image) => {
+                let (restart, pending) = match load {
+                    Load::Boot(restart) => (Some(restart), None),
+                    Load::Asked(pending) => (None, pending),
+                };
                 let mut lane = announcements(&mut *lanes);
                 let mut commit = self.announcer(&mut lane);
                 commit.owes = false;
-                let (outcome, repaired) = self.restore(image, &mut commit);
+                let (outcome, repaired) = self.restore(image, restart, &mut commit);
                 self.end(&mut commit, now_ns);
                 actions.log = Some(match (outcome, repaired) {
                     (Ok(()), Some(Refusal { why, .. })) => match why.pieces().next() {
@@ -849,13 +876,13 @@ impl<S: Board> Device<S> {
         let committed = self.pass(ask, commit).blocked.map_or(Ok(()), Err);
         let read = match ask {
             Ask::Write(..) => self.value(at, out),
-            Ask::Run(_) | Ask::Settle | Ask::Restore(_) => Ok(()),
+            Ask::Run(_) | Ask::Settle | Ask::Restore(..) => Ok(()),
         };
         Some(committed.and(read.map_err(Refusal::from)))
     }
 
     /// What `dev.conf.save` hands the flash to merge into what it stores: the password if it moved,
-    /// the standard settings, and every persistent request of each group a host moved an
+    /// and every persistent request of the standard settings and of each group a host moved an
     /// entry of since boot.
     fn save(&mut self) -> Result<Entries, RpcError> {
         let (table, stores) = (self.table, self.stores);
@@ -870,10 +897,10 @@ impl<S: Board> Device<S> {
             false => Ok(()),
         };
         let plans = S::PLANS.iter().enumerate().try_for_each(|(at, plan)| {
-            let every = at == usize::from(STANDARD_PLAN);
+            let always = at == usize::from(STANDARD_PLAN);
             plan(&mut self.settings)
                 .parts()
-                .save(every, stored, &mut image)
+                .save(always, stored, &mut image)
         });
         outcome.and(plans).map(|()| image)
     }
@@ -895,11 +922,12 @@ impl<S: Board> Device<S> {
         })
     }
 
-    /// Give every setting the value `image` stores under its name in `commit`, a group whose plan
-    /// refuses it back at its defaults, saying why.
+    /// Give each persistent setting what `image` stores under its name in `commit`, then each boot
+    /// rule at a boot's `restart`, a group whose plan refuses it back at its defaults, saying why.
     fn restore(
         &mut self,
         image: Result<&[u8], RpcError>,
+        restart: Option<Restart>,
         commit: &mut Announcer<'_>,
     ) -> (Result<(), RpcError>, Option<Refusal>) {
         let read = image.and_then(|image| {
@@ -914,7 +942,7 @@ impl<S: Board> Device<S> {
             }
             Ok(())
         });
-        let pass = self.pass(Ask::Restore(stored), commit);
+        let pass = self.pass(Ask::Restore(stored, restart), commit);
         (read.and(password).and(pass.outcome), pass.repaired)
     }
 
@@ -1215,8 +1243,9 @@ pub enum Ask<'a> {
     Settle,
     /// Write these bytes to the request called this.
     Write(&'a str, &'a [u8]),
-    /// Take what this image stores, a group whose plan refuses it back at its defaults.
-    Restore(&'a [u8]),
+    /// Take what this image stores, then each boot rule at a boot's restart, a group whose plan
+    /// refuses it back at its defaults.
+    Restore(&'a [u8], Option<Restart>),
 }
 
 /// One pass over the groups in `commit`: what it asks, whether a group took it, and how it ended.
@@ -1443,6 +1472,8 @@ pub(crate) mod tests {
     const SESSION: SessionId = SessionId::new(0xBAE5_B410);
     /// A round second, so `dev.systime` counts from something visible.
     pub(crate) const BOOT: u64 = 1_800_000_000_000_000_000;
+    /// The restore of a boot after power came up.
+    pub(crate) const POWERED: Load<'static> = Load::Boot(Restart::Power);
 
     static AUX: StreamDef = StreamDef {
         name: "aux",
@@ -1487,6 +1518,7 @@ pub(crate) mod tests {
     {
         const MEMBER: Member<S> = Member::Group(Step {
             state: |s| &mut A::at(s).state,
+            boot: None,
             plan: |_, _| Ok(()),
             show: None,
             publish: Some(|s| {
@@ -1523,7 +1555,7 @@ pub(crate) mod tests {
 
     static FIRST_CELL: [Field; 1] = [cell("board.first", STORED, &FIRST)];
     static SECOND_CELL: [Field; 1] = [cell("board.second", STORED, &Facts::UNSTATED)];
-    static SECRET_CELL: [Field; 1] = [cell("board.secret", Access::RW.privileged(), &SECRET)];
+    static SECRET_CELL: [Field; 1] = [cell("board.secret", STORED.privileged(), &SECRET)];
     /// The count, which takes only a hundred or less, then the action that puts it back.
     static COUNT_CELLS: [Field; 2] = [
         Field {
@@ -2228,7 +2260,7 @@ pub(crate) mod tests {
         let info = device.ask("rpc.info", b"board.secret").value().to_vec();
         assert_eq!(
             u16::from_le_bytes(info.try_into().unwrap()),
-            0x8000 | (4 << 4) | 0x0100 | 0x0200 | 0x2000 | 0x4000,
+            0x8000 | (4 << 4) | 0x0100 | 0x0200 | 0x0400 | 0x2000 | 0x4000,
             "a board's privileged setting says so and is announced"
         );
         assert_ne!(device.ask("rpc.hash", &[]).value(), locked.as_slice());
@@ -2449,7 +2481,7 @@ pub(crate) mod tests {
     fn a_locked_session_hears_a_privileged_value_only_once_unlocked() {
         let mut device = harness();
         let image = image(&[("board.secret", &12u32.to_le_bytes()[..])]);
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
         assert_eq!(device.lanes.events.announced(), []);
         assert_eq!(
             device.ask("settings.version", &[]).value(),
@@ -2508,7 +2540,7 @@ pub(crate) mod tests {
         let image = saved(&mut device);
 
         let mut device = harness();
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
         assert_eq!(
             device.ask("dev.priv", PASSWORD.as_bytes()).error(),
             RpcError::Invalid,
@@ -3166,7 +3198,7 @@ pub(crate) mod tests {
         ]
         .concat();
         let mut device = harness();
-        device.drive(Input::Loaded(None, Ok(&flash)), BOOT);
+        device.drive(Input::Loaded(POWERED, Ok(&flash)), BOOT);
         let read = ["board.first", "board.count", "board.second"]
             .map(|name| device.ask(name, &[]).value().to_vec());
         assert_eq!(
@@ -3187,7 +3219,7 @@ pub(crate) mod tests {
         let mut image = image(&[("board.first", &9u32.to_le_bytes()[..])]);
         image.push(3).unwrap();
         let mut device = harness();
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
         assert_eq!(device.ask("board.first", &[]).value(), &7u32.to_le_bytes());
     }
 
@@ -3198,7 +3230,7 @@ pub(crate) mod tests {
         let mut device = harness();
         let image = image(&[("board.second", &42u32.to_le_bytes()[..])]);
 
-        device.drive(Input::Loaded(None, Ok(&image)), BOOT);
+        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
         assert_eq!(
             device.lanes.events.announced(),
             [("board.second".to_owned(), 42u32.to_le_bytes().to_vec())]
@@ -3227,7 +3259,7 @@ pub(crate) mod tests {
         let image = image(&[("board.first", &99u32.to_le_bytes()[..])]);
 
         let pending = Pending::local(RpcRequestId::new(7));
-        device.drive(Input::Loaded(Some(pending), Ok(&image)), BOOT);
+        device.drive(Input::Loaded(Load::Asked(Some(pending)), Ok(&image)), BOOT);
         assert!(
             device.lanes.to.answer().expect("a reply").is_empty(),
             "an action RPC returns no value"
@@ -3246,7 +3278,10 @@ pub(crate) mod tests {
         let mut device = harness();
         let refused = [&[11u8, 1][..], b"board.second", &[3]].concat();
         device.drive(
-            Input::Loaded(Some(Pending::local(RpcRequestId::new(7))), Ok(&refused)),
+            Input::Loaded(
+                Load::Asked(Some(Pending::local(RpcRequestId::new(7)))),
+                Ok(&refused),
+            ),
             BOOT,
         );
         assert_eq!(device.lanes.to.error(), RpcError::Load);
@@ -3259,7 +3294,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A save stores `dev.loglevel` with whatever else it writes, but writing it owes none.
+    /// Writing `dev.loglevel` owes no save, which never stores it.
     #[test]
     fn a_write_to_dev_loglevel_owes_no_save() {
         let mut device = harness();
@@ -3520,7 +3555,7 @@ pub(crate) mod tests {
             fn reboot(&mut self, at: usize) {
                 let device = &mut self.devices[at];
                 let session = SessionId::new(device.device().session.value().wrapping_add(1));
-                device.reboot(session, self.now);
+                device.reboot(session, Restart::Power, self.now);
                 match at {
                     0 => {
                         self.askers.iter_mut().for_each(Vec::clear);

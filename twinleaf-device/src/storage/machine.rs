@@ -16,8 +16,10 @@ use super::conf;
 use crate::data::DataStream;
 use crate::declare::{Board, Holds};
 use crate::device::tests::PASSWORD;
-use crate::device::tests::{asking, harnessed, identity, opened, table, Harness, Sent, BOOT};
-use crate::device::{Deferred, Entries, FlashOp, Input, OneLane, Pending};
+use crate::device::tests::{
+    asking, harnessed, identity, opened, table, Harness, Sent, BOOT, POWERED,
+};
+use crate::device::{Deferred, Entries, FlashOp, Input, Load, OneLane, Pending};
 use crate::device::{AUTOSAVE_INTERVAL, IMAGE_MAX};
 use crate::rpc::{put, Access, Kind, Reply, RpcSpec, Scalar};
 
@@ -157,9 +159,8 @@ crate::settings! {
 type Values = BTreeMap<String, Vec<u8>>;
 
 /// The standard settings every save stores.
-const STANDARD_STORED: [&str; 4] = [
+const STANDARD_STORED: [&str; 3] = [
     "dev.autostart",
-    "dev.loglevel",
     "sync.delay",
     "dev.metadata.broadcast.period",
 ];
@@ -302,8 +303,8 @@ impl Firmware for Strict {
 trait Booted {
     /// Ask `name` with `args` at `now`, handing back the work it left the flash.
     fn request(&mut self, name: &str, args: &[u8], now: u64) -> Option<(RpcRequestId, FlashOp)>;
-    /// Hand it what the flash read back for `pending`, or for its boot.
-    fn loaded(&mut self, pending: Option<Pending<'static>>, image: Option<&[u8]>, now: u64);
+    /// Hand it what the flash read back for `load`.
+    fn loaded(&mut self, load: Load<'static>, image: Option<&[u8]>, now: u64);
     fn tick(&mut self, now: u64) -> Option<Entries>;
     fn saved(&mut self);
     fn deadline(&self) -> u64;
@@ -323,8 +324,8 @@ impl<F: Firmware> Booted for Harness<F> {
         }
     }
 
-    fn loaded(&mut self, pending: Option<Pending<'static>>, image: Option<&[u8]>, now: u64) {
-        self.drive(Input::Loaded(pending, image.ok_or(RpcError::State)), now);
+    fn loaded(&mut self, load: Load<'static>, image: Option<&[u8]>, now: u64) {
+        self.drive(Input::Loaded(load, image.ok_or(RpcError::State)), now);
     }
 
     fn tick(&mut self, now: u64) -> Option<Entries> {
@@ -777,10 +778,9 @@ impl World {
     fn handed(&self, bytes: &[u8], values: &Values) {
         let handed = stored(bytes);
         let requests = |name: &String| {
-            STANDARD_STORED.contains(&name.as_str())
-                || [Firm::Loose, Firm::Strict]
-                    .into_iter()
-                    .any(|firm| persistent(firm.table(), name))
+            [Firm::Loose, Firm::Strict]
+                .into_iter()
+                .any(|firm| persistent(firm.table(), name))
         };
         assert!(
             handed.keys().all(requests),
@@ -881,8 +881,11 @@ impl World {
                     panic!("a load reaches the flash");
                 };
                 let flash = self.flash.clone();
-                self.device
-                    .loaded(Some(Pending::local(id)), flash.as_deref(), self.now);
+                self.device.loaded(
+                    Load::Asked(Some(Pending::local(id))),
+                    flash.as_deref(),
+                    self.now,
+                );
                 self.restores(before);
             }
             Step::Wait(ns) => {
@@ -917,7 +920,7 @@ impl World {
                 (self.firm, self.device) = (firm, firm.boot());
                 (self.moved, self.due) = (BTreeSet::new(), None);
                 let flash = self.flash.clone();
-                self.device.loaded(None, flash.as_deref(), self.now);
+                self.device.loaded(POWERED, flash.as_deref(), self.now);
                 self.restores(firm.defaults());
             }
         }
@@ -1009,7 +1012,7 @@ fn a_load_with_nothing_stored_says_why_it_reset_a_group() {
     let Some((id, FlashOp::ConfLoad)) = device.request("dev.conf.load", &[], BOOT) else {
         panic!("a load reaches the flash");
     };
-    device.loaded(Some(Pending::local(id)), None, BOOT);
+    device.loaded(Load::Asked(Some(Pending::local(id))), None, BOOT);
     assert_eq!(
         device.logged(),
         [(LogLevel::WARNING, "the part exceeds the total")]

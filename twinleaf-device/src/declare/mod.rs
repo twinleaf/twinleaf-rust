@@ -68,7 +68,7 @@
 //! assert_eq!(Settings::ENTRIES, 4);
 //! ```
 
-use crate::device::{Ask, Pass, Reason, Refusal, Standard, PRIVILEGED};
+use crate::device::{Ask, Pass, Reason, Refusal, Restart, Standard, PRIVILEGED};
 use crate::rpc::{put, Access, Atomic, GroupFacts, Kind, Range, Relation, Reply, RpcSpec, Scalar};
 use crate::storage::conf;
 use twinleaf_proto::rpc::RpcError;
@@ -383,10 +383,15 @@ pub(crate) fn entry<B: Board>(
 /// A step's turn over a board's struct `S`, refused or done.
 pub type Turn<S, T> = fn(&mut S) -> Result<T, Refusal>;
 
+/// A step's boot rules over a board's struct `S`, moving its next requests after a restart.
+pub type Boot<S> = fn(&mut S, Restart) -> Result<(), RpcError>;
+
 /// One plan of a board's struct `S`, as a commit runs it.
 pub struct Step<S> {
     /// What it holds.
     pub state: Reach<S, dyn Plan>,
+    /// Move its next requests as its boot rules ask.
+    pub boot: Option<Boot<S>>,
     /// Plan its next requests, or the ones that last ran, with what the plans before it share.
     pub plan: fn(&mut S, bool) -> Result<(), Refusal>,
     /// Show the views that read what the plans after it share.
@@ -615,6 +620,13 @@ pub struct Parts<'a> {
 }
 
 impl Parts<'_> {
+    /// Take `value` into the request at `field` of the next requests.
+    pub fn set<V: Scalar>(&mut self, field: usize, value: V) -> Result<(), RpcError> {
+        let mut encoded = Reply::new();
+        value.encode(&mut encoded)?;
+        self.admit(field, &encoded)
+    }
+
     /// Take `args` into the request at `field` of the next requests.
     fn admit(&mut self, field: usize, args: &[u8]) -> Result<(), RpcError> {
         let Field { spec, at, holds } = &self.fields[field];
@@ -652,14 +664,15 @@ impl Parts<'_> {
         Some(())
     }
 
-    /// Take what `image` stores for each request.
+    /// Take what `image` stores for each persistent request.
     fn restore(&mut self, image: &[u8]) -> Result<(), RpcError> {
-        (0..self.fields.len()).try_for_each(|field| {
-            match conf::stored(image, self.fields[field].spec.name) {
+        let fields = self.fields;
+        (0..fields.len())
+            .filter(|&field| fields[field].spec.access.contains(Access::PERSISTENT))
+            .try_for_each(|field| match conf::stored(image, fields[field].spec.name) {
                 Some(stored) => self.admit(field, stored).map_err(|_| RpcError::Load),
                 None => Ok(()),
-            }
-        })
+            })
     }
 
     /// Put the next requests back at the defaults.
@@ -787,20 +800,19 @@ impl Parts<'_> {
         }
     }
 
-    /// Store in `image` each persistent request as it runs, or every one, if `stored` says an
-    /// entry of it moved since boot or it stores `every` one.
+    /// Store in `image` each persistent request as it runs, if `always` or `stored` says an entry
+    /// of it moved since boot.
     pub(crate) fn save<const M: usize>(
         &self,
-        every: bool,
+        always: bool,
         stored: impl Fn(&str) -> bool,
         image: &mut conf::Image<M>,
     ) -> Result<(), RpcError> {
-        if !every && !self.fields.iter().any(|field| stored(field.spec.name)) {
+        if !always && !self.fields.iter().any(|field| stored(field.spec.name)) {
             return Ok(());
         }
         (self.fields.iter())
-            .filter(|field| every || field.spec.access.contains(Access::PERSISTENT))
-            .filter(|field| matches!(field.holds, Holds::Request(..)))
+            .filter(|field| field.spec.access.contains(Access::PERSISTENT))
             .try_for_each(|Field { spec, at, .. }| {
                 let value = &self.live[*at..*at + width(spec.kind)];
                 conf::put(image, spec.name.as_bytes(), value)
@@ -825,7 +837,7 @@ pub(crate) enum Reached {
 /// noting what moved and signalling each plan whose requests, or a plan's before it, moved.
 pub fn update<S: Board>(board: &mut S, pass: &mut Pass<'_, '_>) {
     let restoring = match pass.ask {
-        Ask::Restore(_) => true,
+        Ask::Restore(..) => true,
         Ask::Run(_) | Ask::Settle | Ask::Write(..) => false,
     };
     let steps = || {
@@ -838,9 +850,12 @@ pub fn update<S: Board>(board: &mut S, pass: &mut Pass<'_, '_>) {
     for (at, step) in steps() {
         (step.state)(board).stage(false);
         match pass.ask {
-            Ask::Restore(image) => {
+            Ask::Restore(image, restart) => {
                 let restored = (step.state)(board).parts().restore(image);
-                pass.outcome = pass.outcome.and(restored);
+                let booted = restart
+                    .zip(step.boot)
+                    .map_or(Ok(()), |(restart, boot)| boot(board, restart));
+                pass.outcome = pass.outcome.and(restored).and(booted);
             }
             Ask::Settle => {}
             Ask::Run(name) => {
@@ -859,7 +874,7 @@ pub fn update<S: Board>(board: &mut S, pass: &mut Pass<'_, '_>) {
         };
         if let Some(refusal) = refused {
             let retried = match pass.ask {
-                Ask::Restore(_) => {
+                Ask::Restore(..) => {
                     let why = pass.commit.shown(refusal);
                     pass.repaired.get_or_insert(Refusal { why, ..refusal });
                     (step.state)(board).parts().back();
@@ -1167,8 +1182,10 @@ pub use twinleaf_device_macros::settings;
 /// name = Group::share;`, which describe the edge; `view const name = Group::share;` is read by the
 /// group's views only, so a group may show what another planned on its share. An
 /// `action name as "rpc" resets request;` puts the request back at its default as a host's write of
-/// it would, and `resets;` alone every one. What an expression reads is what it names, and it may
-/// fail with `?` on a reason. The policy, `refuse` or `hold`, what a write does when it fails:
+/// it would, and `resets;` alone every one. A `boot request = |restart| expr;` moves the request
+/// once a boot has restored the settings, before anything publishes, from the requests restored and
+/// the [`Restart`]; a `dev.conf.load` runs none. What an expression reads is what it names, and it
+/// may fail with `?` on a reason. The policy, `refuse` or `hold`, what a write does when it fails:
 /// hold keeps the write and the last plan, reported as `prefix.conflict`. A locked session reads
 /// the reason of an item that reads a privileged request as [`PRIVILEGED`].
 ///

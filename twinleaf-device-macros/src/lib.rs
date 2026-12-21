@@ -367,6 +367,7 @@ struct Plan {
     outputs: Vec<Output>,
     nodes: Vec<(Ident, Expr)>,
     actions: Vec<(String, Option<Ident>)>,
+    boots: Vec<(Ident, ExprClosure)>,
 }
 
 impl Parse for Plan {
@@ -412,6 +413,7 @@ impl Parse for Plan {
             outputs: Vec::new(),
             nodes: Vec::new(),
             actions: Vec::new(),
+            boots: Vec::new(),
         };
         while !body.is_empty() {
             let doc = body.call(Attribute::parse_outer)?;
@@ -499,10 +501,11 @@ impl Parse for Plan {
                         .map_or(rpc.clone(), |prefix| format!("{prefix}.{rpc}"));
                     plan.actions.push((full, body.parse()?));
                 }
+                "boot" => plan.boots.push((body.parse()?, assigned(&body)?)),
                 _ => {
                     return Err(Error::new_spanned(
                         lead,
-                        "a plan holds consts, requests, nodes, views, outputs, shares and actions",
+                        "a plan holds consts, requests, nodes, views, outputs, shares, actions and boot rules",
                     ));
                 }
             }
@@ -755,11 +758,10 @@ impl Plan {
         let index = |at: usize| proc_macro2::Literal::usize_unsuffixed(at);
         let (count, view_count) = (index(requests.len()), index(views.len()));
         let (count_end, view_end) = (index(requests.len() + 1), index(views.len() + 1));
-        let request_index = |name: &Ident| {
+        let request_at = |name: &Ident| {
             requests
                 .iter()
                 .position(|request| request.named.name == *name)
-                .map(index)
                 .ok_or_else(|| Error::new_spanned(name, format!("`{name}` is no request")))
         };
         let bounded = |name: &Ident| {
@@ -837,7 +839,7 @@ impl Plan {
             let ([written], body) = (&put.inputs.iter().collect::<Vec<_>>()[..], &put.body) else {
                 return Err(Error::new_spanned(put, "a put is a closure of the value written"));
             };
-            let target = &requests[requests.iter().position(|r| r.named.name == *request).ok_or_else(|| Error::new_spanned(request, format!("`{request}` is no request")))?];
+            let target = &requests[request_at(request)?];
             let (fname, vty, tty) = (format_ident!("put_{at}"), &view.ty, &target.named.ty);
             Ok(quote! {
                 #[allow(unused_variables)]
@@ -851,6 +853,33 @@ impl Plan {
             })
         });
         let put_fns = put_fns.collect::<Result<Vec<_>>>()?;
+        let boots = self.boots.iter().map(|(request, rule)| {
+            self.reads(&Expr::Closure(rule.clone()), &put_scope)?;
+            let ([restart], body) = (&rule.inputs.iter().collect::<Vec<_>>()[..], &rule.body) else {
+                return Err(Error::new_spanned(rule, "a boot rule is a closure of the restart"));
+            };
+            let at = request_at(request)?;
+            let (ty, at) = (&requests[at].named.ty, index(at));
+            Ok(quote!(#root::declare::Plan::parts(&mut me.state).set::<#ty>(#at, { let #restart: #root::device::Restart = restart; #body })?;))
+        });
+        let boots = boots.collect::<Result<Vec<_>>>()?;
+        let boot = (!boots.is_empty()).then(|| {
+            quote! {
+                #[allow(unused_variables)]
+                fn boot<S, A: #root::declare::At<S, Group = #name>>(s: &mut S, restart: #root::device::Restart) -> Result<(), #root::rpc::RpcError> {
+                    let me = A::at(s);
+                    let requests = me.state.requests(false);
+                    #decode
+                    #typed_bind
+                    #(#boots)*
+                    Ok(())
+                }
+            }
+        });
+        let boot_step = match boot {
+            Some(_) => quote!(Some(boot::<S, A>)),
+            None => quote!(None),
+        };
         let view_fields = views.iter().enumerate().map(|(at, (view, _, put))| {
             let (ty, full) = (&view.ty, &view.full);
             let written = put.iter().map(|(request, _)| self.request(request)).collect::<Result<Vec<_>>>()?;
@@ -859,9 +888,8 @@ impl Plan {
             let named = entry_name(requests.len() + at, full);
             let (access, holds, privileged) = match put {
                 Some((request, _)) => {
-                    let target = request_index(request)?;
-                    let put = format_ident!("put_{at}");
-                    let privileged = requests.iter().any(|r| r.named.name == *request && privileged(r));
+                    let target = request_at(request)?;
+                    let (put, privileged, target) = (format_ident!("put_{at}"), privileged(&requests[target]), index(target));
                     (quote!(RW), quote!(Some((#target, #put))), privileged)
                 }
                 None => (quote!(READ), quote!(None), false),
@@ -879,8 +907,9 @@ impl Plan {
         let action_fields = self.actions.iter().enumerate().map(|(at, (full, reset))| {
             let (target, privileged) = match reset {
                 Some(reset) => {
-                    let target = request_index(reset)?;
-                    (quote!(Some(#target)), requests.iter().any(|r| r.named.name == *reset && privileged(r)))
+                    let target = request_at(reset)?;
+                    let (privileged, target) = (privileged(&requests[target]), index(target));
+                    (quote!(Some(#target)), privileged)
                 }
                 None => (quote!(None), !requests.is_empty() && requests.iter().all(privileged)),
             };
@@ -1155,11 +1184,13 @@ impl Plan {
                 }
 
                 #show
+                #boot
                 #publish
 
                 impl<S, A> #root::declare::Part<S, A> for #name where #bounds {
                     const MEMBER: #root::declare::Member<S> = #root::declare::Member::Group(#root::declare::Step {
                         state: |s| &mut A::at(s).state,
+                        boot: #boot_step,
                         plan: plan::<S, A>,
                         show: #show_step,
                         publish: #publish_step,

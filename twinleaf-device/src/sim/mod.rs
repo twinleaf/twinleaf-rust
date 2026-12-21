@@ -27,7 +27,7 @@ use twinleaf_proto::sync::{self as wire, Clock, Epoch, TimeSource};
 use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::{DataStream, Params, Timeref};
-use crate::device::{Entries, FlashOp, Identity, SyncRequest};
+use crate::device::{Entries, FlashOp, Identity, Restart, SyncRequest};
 use crate::egress;
 use crate::host::{Host, Input, Losses, Outgoing, Output, Owned};
 use crate::rpc::RpcSpec;
@@ -240,6 +240,8 @@ pub struct Sim<B: Board<N>, const N: usize> {
     ports: Vec<Port>,
     routed: VecDeque<(usize, Vec<u8>)>,
     hours: u32,
+    /// Why it last came up, which its boot's load passes on.
+    restart: Restart,
     flashing: Option<(FlashOp, u64)>,
     acquiring: Option<(Result<(), RpcError>, u64)>,
     sync: Synchronizer,
@@ -271,6 +273,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             ports: links.into_iter().map(Port::new).collect(),
             routed: VecDeque::new(),
             hours: 0,
+            restart: Restart::Power,
             flashing: None,
             acquiring: None,
             streams,
@@ -345,6 +348,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                     let loaded = Input::Loaded {
                         image,
                         hours: Ok(self.hours),
+                        restart: self.restart,
                     };
                     self.host.handle(loaded, now_ns, &self.streams[..]);
                 }
@@ -381,7 +385,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                 Output::LogLevel(_) => {}
                 Output::Reset => {
                     let session = self.device().session.value().wrapping_add(1);
-                    self.reboot(SessionId::new(session), now_ns);
+                    self.reboot(SessionId::new(session), Restart::Software, now_ns);
                 }
                 Output::Idle => return None,
             }
@@ -536,10 +540,10 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         self.started
     }
 
-    /// Power-cycles into `session`: every lane empties and a TCP host loses its link, the board
-    /// comes up at its defaults and loads what is stored, and the streams are built anew. What a
-    /// task signalled before it is lost.
-    pub fn reboot(&mut self, session: SessionId, now_ns: u64) {
+    /// Restarts into `session` for `restart`: every lane empties and a TCP host loses its link, the
+    /// board comes up at its defaults and loads what is stored, and the streams are built anew.
+    /// What a task signalled before it is lost.
+    pub fn reboot(&mut self, session: SessionId, restart: Restart, now_ns: u64) {
         let identity = (self.upgraded.take()).unwrap_or_else(|| self.device().identity.clone());
         let board = (self.fresh)();
         self.streams = board.streams();
@@ -556,7 +560,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         self.ports = links.iter().copied().map(Port::new).collect();
         self.routed.clear();
         self.described.clear();
-        (self.flashing, self.acquiring) = (None, None);
+        (self.flashing, self.acquiring, self.restart) = (None, None, restart);
         if let Some(slot) = &mut self.slot {
             slot.emptied();
         }

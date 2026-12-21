@@ -13,8 +13,8 @@ use twinleaf_proto::rpc::{self, Answer, Method};
 
 use super::*;
 use crate::control::ANSWER_TIMEOUT_NS;
-use crate::device::tests::{identity, image, table, Board, PASSWORD};
-use crate::device::{Entries, HEARTBEAT_INTERVAL};
+use crate::device::tests::{identity, table, Board, PASSWORD};
+use crate::device::{Entries, Restart, HEARTBEAT_INTERVAL};
 use crate::egress::FENCE_NS;
 use crate::storage::conf;
 use crate::{hub, Sink};
@@ -660,8 +660,13 @@ impl Driver {
                 self.boot.loaded_ms = u32::try_from(since_ms).unwrap();
                 self.boot.restored = self.hours;
                 self.boot.checkpoint = (!failed).then_some(self.boot.at + CHECKPOINT_NS);
-                self.host
-                    .handle(Input::Loaded { image, hours }, self.now, &());
+                let restart = Restart::Power;
+                let loaded = Input::Loaded {
+                    image,
+                    hours,
+                    restart,
+                };
+                self.host.handle(loaded, self.now, &());
                 if core::mem::take(&mut self.boot.held) {
                     self.fence();
                 }
@@ -865,7 +870,16 @@ fn garbled_requests_toward_a_child_leave_their_port_every_credit() {
     let mut out = [0; Packet::MAX_SIZE];
     assert!(matches!(host.poll(0, &(), &mut out), Output::Load));
     let (image, hours) = (Err(RpcError::State), Err(RpcError::State));
-    host.handle(Input::Loaded { image, hours }, 0, &());
+    let restart = Restart::Power;
+    host.handle(
+        Input::Loaded {
+            image,
+            hours,
+            restart,
+        },
+        0,
+        &(),
+    );
     let listening = false;
     host.handle(Input::Connected { port: 0, listening }, 0, &());
     let ask = |id| request(RpcRequestId::new(id), "dev.name", &[], Some(CHILD));
@@ -940,8 +954,8 @@ impl Buffers for Logging {
 }
 
 /// Every log the device writes reaches `logged` once, in order, and the event lane carries those
-/// at or under the level the device held as each was written, the level a restore or a request
-/// last left, which the platform is told.
+/// at or under the level the device held as each was written, the level a request last left,
+/// which the platform is told.
 #[test]
 fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
     use LogLevel as L;
@@ -958,11 +972,19 @@ fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
         }
     };
     run(&mut host);
-    let saved = image(&[("dev.loglevel", &[L::WARNING.value()])]);
-    let (image, hours) = (Ok(&saved[..]), Err(RpcError::State));
-    host.handle(Input::Loaded { image, hours }, 0, &());
+    let (image, hours, restart) = (Err(RpcError::State), Err(RpcError::State), Restart::Power);
+    host.handle(
+        Input::Loaded {
+            image,
+            hours,
+            restart,
+        },
+        0,
+        &(),
+    );
     run(&mut host);
-    let mut written = vec![(L::WARNING, L::INFO, "restored the saved configuration")];
+    let unsaved = "no saved configuration; using compiled defaults";
+    let mut written = vec![(L::INFO, L::INFO, unsaved)];
     let levels = [L::DEBUG, L::CRITICAL, L::ERROR, L::INFO, L::WARNING];
     for (id, now) in (1..).zip(levels) {
         let packet = &request(RpcRequestId::new(id), "dev.loglevel", &[now.value()], None);
@@ -976,7 +998,7 @@ fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
     let Logging(_, logged, events) = &host.wires.buffers;
     assert_eq!(*logged, written.iter().map(heard).collect::<Vec<_>>());
     assert_eq!(*events, reached.map(heard).collect::<Vec<_>>());
-    assert_eq!(told, [[L::WARNING].as_slice(), &levels].concat());
+    assert_eq!(told, levels);
 }
 
 prop_state_machine! {

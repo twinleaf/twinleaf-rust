@@ -32,7 +32,7 @@ use twinleaf_proto::{
 use super::board::{Board, Decay, Ramping, DEVICES};
 use super::{Call, Link, Profile, Sim, Slot};
 use crate::data::{filter, ColumnDef, DataStream, Params, StreamDef};
-use crate::device::{Identity, SyncRequest};
+use crate::device::{Identity, Restart, SyncRequest};
 use crate::rpc::{Access, Capture, Kind, Reply, RpcSpec, STANDARD};
 use crate::storage::update::{Package, Upload};
 use crate::Sink;
@@ -797,7 +797,7 @@ impl SimDevice {
     /// defaults and then to what is stored, and the acquisition starts afresh.
     pub fn reboot(&mut self, now_ns: u64, out: &mut impl Sink) {
         let session = SessionId::new(self.sim.device().session.value().wrapping_add(1));
-        self.sim.reboot(session, now_ns);
+        self.sim.reboot(session, Restart::Power, now_ns);
         self.booted(now_ns);
         self.follow();
         self.drain(now_ns, out);

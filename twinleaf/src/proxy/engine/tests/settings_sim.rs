@@ -243,7 +243,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
 use twinleaf_device::declare::{Board as _, Counted, Probe, Readout, Sample, Value};
-use twinleaf_device::device::{Entries, FlashOp, Identity};
+use twinleaf_device::device::{Entries, FlashOp, Identity, Restart};
 use twinleaf_device::egress;
 use twinleaf_device::host::{Holder, Host, Input, Outgoing, Output, Owned};
 use twinleaf_device::rpc::{
@@ -1353,6 +1353,7 @@ impl<'c> World<'c> {
                 Output::Load => Input::Loaded {
                     image: self.stored.as_deref().ok_or(RpcError::State),
                     hours: Ok(0),
+                    restart: Restart::Power,
                 },
                 Output::Confirm | Output::Lifetime(_) => Input::Flashed(Ok(&[])),
                 Output::Flash(FlashOp::ConfSave(image)) => {

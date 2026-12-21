@@ -13,8 +13,8 @@ use twinleaf_proto::rpc::Method;
 use super::commits::{handed, Forward, Kept};
 use super::{cell, read, serving, taken, Drawn, Pool};
 use crate::declare::{Board, Process, Readout, Sample, Value};
-use crate::device::tests::{asking, image, Harness, Heard, BOOT, PASSWORD};
-use crate::device::{Input, Refusal, PRIVILEGED};
+use crate::device::tests::{asking, image, Harness, Heard, BOOT, PASSWORD, POWERED};
+use crate::device::{Input, Load, Refusal, Restart, PRIVILEGED};
 use crate::rpc::{Access, Kind, Publish, Reply, RpcSpec};
 use twinleaf_proto::rpc::RpcError;
 
@@ -561,7 +561,7 @@ crate::plan! {
     pub struct Ceiling as "ceiling" refuse {
         const head = Head::out;
         /// The most.
-        request most: u32 = 5;
+        request most: u32 = 5, persistent;
         room = most.checked_sub(head.value).ok_or("the head passes the most")?;
         /// What its task runs.
         output run: Ceiled { room } => &Kept;
@@ -595,8 +595,23 @@ fn a_restore_one_group_refuses_publishes_its_defaults_once() {
     let mut device = serving(Capped::new);
     handed::<Ceiled>();
     let refused = image(&[("ceiling.most", &0u32.to_le_bytes())]);
-    device.drive(Input::Loaded(None, Ok(&refused)), BOOT);
+    device.drive(Input::Loaded(POWERED, Ok(&refused)), BOOT);
     assert_eq!(handed::<Ceiled>(), [Ceiled { room: 4 }]);
+}
+
+#[test]
+fn a_boot_and_a_load_restore_only_the_persistent_requests_an_image_stores() {
+    let mut device = serving(Capped::new);
+    let (three, seven) = (3u32.to_le_bytes(), 7u32.to_le_bytes());
+    let stored = image(&[("head.level", &three), ("ceiling.most", &seven)]);
+    let restored = |device: &mut Harness<Capped>, load| {
+        device.drive(Input::Loaded(load, Ok(&stored)), BOOT);
+        ["head.level", "ceiling.most"].map(|name| read(device, name))
+    };
+    let held = |level: u32| [level, 7].map(|value| value.to_le_bytes().to_vec());
+    assert_eq!(restored(&mut device, POWERED), held(1));
+    device.ask("head.level", &2u32.to_le_bytes());
+    assert_eq!(restored(&mut device, Load::Asked(None)), held(2));
 }
 
 /// What [`Bounding`]'s task runs.
@@ -769,4 +784,113 @@ fn a_source_its_own_task_writes_moves_with_the_device_never_polled() {
         .collect();
     let climbed = ("climbed.level".to_owned(), 1000u32.to_le_bytes().to_vec());
     assert_eq!(reads, [vec![climbed], vec![]]);
+}
+
+/// What [`Starting`]'s task runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Started {
+    /// Whether it runs.
+    enable: bool,
+}
+
+crate::plan! {
+    /// A task a host enables, which a boot enables while `autostart` is set unless a watchdog or a
+    /// fault reset the device.
+    pub struct Starting as "start" refuse {
+        /// Whether a boot enables the task.
+        request autostart: bool = false, persistent;
+        /// Whether the task runs.
+        request enable: bool = false;
+        boot enable = |restart| autostart && !matches!(restart, Restart::Watchdog | Restart::Fault);
+        /// What its task runs.
+        output run: Started { enable } => &Kept;
+    }
+}
+
+crate::settings! {
+    /// A task a boot may enable.
+    pub struct Autostarting {
+        /// The task.
+        start: Starting = Starting::new(),
+    }
+}
+
+#[test]
+fn a_boot_rule_runs_once_at_boot_on_its_cause_and_never_on_a_load() {
+    let stored = image(&[("start.autostart", &[1])]);
+    let booted = |restart| {
+        let mut device = serving(Autostarting::new);
+        handed::<Started>();
+        device.drive(Input::Loaded(Load::Boot(restart), Ok(&stored)), BOOT);
+        (
+            handed::<Started>(),
+            read(&mut device, "start.enable"),
+            device,
+        )
+    };
+    let held: Vec<_> = [Restart::Watchdog, Restart::Fault]
+        .map(booted)
+        .map(|(handed, enable, _)| (handed, enable))
+        .into();
+    let (powered, after_power, mut device) = booted(Restart::Power);
+    let on = |enable| vec![Started { enable }];
+    assert_eq!((powered, after_power), (on(true), vec![1]));
+    assert_eq!(held, vec![(on(false), vec![0]); 2]);
+    device.ask("start.enable", &[0]);
+    device.drive(Input::Loaded(Load::Asked(None), Ok(&stored)), BOOT);
+    assert_eq!(read(&mut device, "start.enable"), [0]);
+}
+
+/// What [`Raising`]'s task runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Raised {
+    /// The level.
+    level: u32,
+}
+
+crate::plan! {
+    /// A level a boot raises past its least, which neither passes the most.
+    pub struct Raising as "raise" refuse {
+        /// The least.
+        request least: u32 = 2, persistent;
+        /// The most.
+        request most: u32 = 5, persistent;
+        /// The level.
+        request level: u32 = 0;
+        boot level = |restart| least + 1;
+        under = (least <= most && level <= most).then_some(level).ok_or("raise.most")?;
+        /// What its task runs.
+        output run: Raised { level: under } => &Kept;
+    }
+}
+
+crate::settings! {
+    /// A level a boot raises.
+    pub struct Raiser {
+        /// The level.
+        raise: Raising = Raising::new(),
+    }
+}
+
+#[test]
+fn a_boot_the_group_refuses_brings_up_its_defaults_which_its_rule_never_moves() {
+    let booted = |stored: &[(&str, &[u8])]| {
+        let mut device = serving(Raiser::new);
+        handed::<Raised>();
+        device.drive(Input::Loaded(POWERED, Ok(&image(stored))), BOOT);
+        let read = ["raise.least", "raise.most", "raise.level"].map(|name| read(&mut device, name));
+        (
+            handed::<Raised>(),
+            read.map(|value| u32::from_le_bytes(value.try_into().unwrap())),
+        )
+    };
+    let (three, five, seven) = (3u32.to_le_bytes(), 5u32.to_le_bytes(), 7u32.to_le_bytes());
+    let defaults = (vec![Raised { level: 0 }], [2, 5, 0]);
+    let raised = (vec![Raised { level: 4 }], [3, 5, 4]);
+    assert_eq!(booted(&[("raise.least", &three)]), raised);
+    assert_eq!(booted(&[("raise.least", &seven)]), defaults);
+    assert_eq!(
+        booted(&[("raise.least", &five), ("raise.most", &five)]),
+        defaults
+    );
 }
