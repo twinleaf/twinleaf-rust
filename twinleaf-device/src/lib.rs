@@ -38,7 +38,7 @@
 //! | Channel | Audience | What it is |
 //! |---|---|---|
 //! | Setting, a [`plan!`] request | users, apps | host-configured, read-write, announced on every change, may persist |
-//! | Report, a [`report!`] | users, apps | state with a latest value, announced on change as [`refresh`](declare::Readout::refresh) moves it, never periodic |
+//! | Report, a [`report!`] | users, apps | state with a latest value, announced on change as [`sample`](declare::Readout::sample) moves it, never periodic |
 //! | [Stream](data) | users, apps | anything sampled on the device clock |
 //! | Log | users, developers | one packet per occurrence, rate-limited |
 //! | Diagnostic, a [`diagnostics!`] probe | developers | read when asked, always privileged, never announced, not a stable interface |

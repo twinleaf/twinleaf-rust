@@ -242,7 +242,7 @@ use proptest::test_runner::{RngSeed, TestRunner};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
-use twinleaf_device::declare::{Board as _, Counted, Probe, Readout, Value};
+use twinleaf_device::declare::{Board as _, Counted, Probe, Readout, Sample, Value};
 use twinleaf_device::device::{Entries, FlashOp, Identity};
 use twinleaf_device::egress;
 use twinleaf_device::host::{Holder, Host, Input, Outgoing, Output, Owned};
@@ -318,14 +318,21 @@ impl Readout for Measured {
         visit(report::<i16>("test.temp"), &self.shown.1);
     }
 
-    fn refresh(&mut self, moved: &mut dyn FnMut(&'static str)) {
-        let (shown, measured) = (
-            core::mem::replace(&mut self.shown, self.measured),
-            self.measured,
-        );
+    fn sample(&mut self, which: Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
+        let (shown, picks) = (self.shown, |name| which.picks(name, false));
+        self.shown.0 = if picks("test.level") {
+            self.measured.0
+        } else {
+            shown.0
+        };
+        self.shown.1 = if picks("test.temp") {
+            self.measured.1
+        } else {
+            shown.1
+        };
         [
-            (shown.0 != measured.0, "test.level"),
-            (shown.1 != measured.1, "test.temp"),
+            (shown.0 != self.shown.0, "test.level"),
+            (shown.1 != self.shown.1, "test.temp"),
         ]
         .into_iter()
         .filter(|(changed, _)| *changed)

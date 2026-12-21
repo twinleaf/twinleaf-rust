@@ -26,7 +26,7 @@ use twinleaf_proto::settings::Setting as Announcement;
 use twinleaf_proto::{RpcRequestId, SessionId};
 
 use crate::data::metadata::{self, Streams};
-use crate::declare::{entry, update, Board, Found, Place, Reached};
+use crate::declare::{entry, update, Board, Found, Place, Reached, Sample};
 use crate::host::Losses;
 use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, STANDARD};
 use crate::rpc::{describe, finite, hash_with, GroupFacts, Relation};
@@ -568,7 +568,7 @@ impl<S: Board> Device<S> {
         match input {
             Input::Loaded(pending, image) => {
                 let mut lane = announcements(&mut *lanes);
-                let mut commit = self.begin(now_ns, &mut lane);
+                let mut commit = self.begin(&mut lane);
                 commit.owes = false;
                 let (outcome, repaired) = self.restore(image, &mut commit);
                 self.end(&mut commit, now_ns);
@@ -596,7 +596,7 @@ impl<S: Board> Device<S> {
             }
             Input::Packet(packet) if packet.header.ptype == PacketType::RPC_REQ => {
                 let mut lane = announcements(&mut *lanes);
-                let mut commit = self.begin(now_ns, &mut lane);
+                let mut commit = self.begin(&mut lane);
                 let answered = self.request(streams, packet, now_ns, &mut commit, &mut actions);
                 self.end(&mut commit, now_ns);
                 if actions.reboot {
@@ -647,6 +647,9 @@ impl<S: Board> Device<S> {
         let args = request.args;
         if spec.method == table::Method::Action && !args.is_empty() {
             return Some((pending, Reply::new(), Err(RpcError::ArgsSize.into())));
+        }
+        if args.is_empty() {
+            self.sample(Sample::Read(spec.name), now_ns, commit);
         }
         let since_boot_ns = now_ns.saturating_sub(self.booted_ns);
         let hw_rev = self.identity.hw_rev.map(u16::to_le_bytes);
@@ -997,36 +1000,59 @@ impl<S: Board> Device<S> {
 
     /// Bring the reports up to date in a commit of their own, announcing into `out` what moved.
     pub(crate) fn refresh(&mut self, now_ns: u64, out: &mut dyn Sink) {
-        let mut commit = self.begin(now_ns, out);
+        let mut commit = self.begin(out);
+        self.sample(Sample::Every, now_ns, &mut commit);
         self.end(&mut commit, now_ns);
     }
 
-    /// Begin a commit at `now_ns` whose announcements go to `out`, with the device's own reports,
-    /// the settings' and what each task signalled brought up to date.
-    fn begin<'a>(&mut self, now_ns: u64, out: &'a mut dyn Sink) -> Announcer<'a> {
-        let hours = self.lifetime(now_ns);
-        let mut commit = self.announcer(out);
-        if core::mem::replace(&mut self.lifetime, hours) != hours {
-            flag(&mut commit.dirty, Std::Lifetime as usize);
-        }
-        if core::mem::replace(&mut self.sync_status, self.time_status) != self.time_status {
-            flag(&mut commit.dirty, Std::SyncStatus as usize);
-        }
-        let was = core::mem::replace(&mut self.egress, self.lost);
+    /// Take into `commit` what `which` picks of the device's own reports at `now_ns` and of the
+    /// board's readouts, marking each that moved.
+    fn sample(&mut self, which: Sample<'_>, now_ns: u64, commit: &mut Announcer<'_>) {
+        let picked = |std: Std| which.picks(STANDARD[std as usize].name, false);
+        let (hours, status, lost) = (self.lifetime(now_ns), self.time_status, self.lost);
+        let egress = &mut self.egress;
         [
             (
-                Std::AnnounceDrops,
-                was.announcements != self.lost.announcements,
+                Std::Lifetime,
+                picked(Std::Lifetime) && core::mem::replace(&mut self.lifetime, hours) != hours,
             ),
-            (Std::EventDrops, was.events != self.lost.events),
-            (Std::DataLag, was.data != self.lost.data),
-            (Std::ReplyDrops, was.replies != self.lost.replies),
+            (
+                Std::SyncStatus,
+                picked(Std::SyncStatus)
+                    && core::mem::replace(&mut self.sync_status, status) != status,
+            ),
+            (
+                Std::AnnounceDrops,
+                picked(Std::AnnounceDrops)
+                    && core::mem::replace(&mut egress.announcements, lost.announcements)
+                        != lost.announcements,
+            ),
+            (
+                Std::EventDrops,
+                picked(Std::EventDrops)
+                    && core::mem::replace(&mut egress.events, lost.events) != lost.events,
+            ),
+            (
+                Std::DataLag,
+                picked(Std::DataLag)
+                    && core::mem::replace(&mut egress.data, lost.data) != lost.data,
+            ),
+            (
+                Std::ReplyDrops,
+                picked(Std::ReplyDrops)
+                    && core::mem::replace(&mut egress.replies, lost.replies) != lost.replies,
+            ),
         ]
         .into_iter()
         .filter(|&(_, moved)| moved)
         .for_each(|(std, _)| flag(&mut commit.dirty, std as usize));
         (S::READOUTS.iter())
-            .for_each(|at| at(&mut self.settings).refresh(&mut |name| commit.mark(name)));
+            .for_each(|at| at(&mut self.settings).sample(which, &mut |name| commit.mark(name)));
+    }
+
+    /// Begin a commit whose announcements go to `out`, with what each task signalled taken.
+    fn begin<'a>(&mut self, out: &'a mut dyn Sink) -> Announcer<'a> {
+        let mut commit = self.announcer(out);
         let taken = self.pass(Ask::Take, &mut commit).blocked;
         if let Some(Refusal { why, .. }) = taken {
             commit.log(LogLevel::WARNING, why);
@@ -1043,6 +1069,7 @@ impl<S: Board> Device<S> {
             was: self.privileged,
             events,
             owes: true,
+            consequences: false,
         }
     }
 
@@ -1057,6 +1084,9 @@ impl<S: Board> Device<S> {
     /// entry it moved that the session hears and each an unlock shows, the last ending the
     /// commit; and owe a save of each persistent one.
     fn end(&mut self, commit: &mut Announcer<'_>, now_ns: u64) {
+        if core::mem::take(&mut commit.consequences) {
+            self.sample(Sample::Consequences, now_ns, commit);
+        }
         let dirty = core::mem::take(&mut commit.dirty);
         let (table, privileged) = (self.table, self.privileged);
         let moved = |at: usize| dirty[at / 32] & 1 << (at % 32) != 0;
@@ -1413,6 +1443,8 @@ pub struct Announcer<'a> {
     events: &'a mut dyn Sink,
     /// Whether a persistent move owes a save, which the repair of a restore does not.
     owes: bool,
+    /// Whether it published outputs, so it ends sampling what they move.
+    pub(crate) consequences: bool,
 }
 
 impl Announcer<'_> {
@@ -2081,7 +2113,7 @@ pub(crate) mod tests {
         }
 
         /// Ask at `now_ns`.
-        fn ask_at(&mut self, name: &str, args: &[u8], now_ns: u64) -> &Sent {
+        pub(crate) fn ask_at(&mut self, name: &str, args: &[u8], now_ns: u64) -> &Sent {
             self.send(&asking(Method::ByName(name.as_bytes()), args, &[]), now_ns);
             &self.lanes.to
         }
@@ -4463,7 +4495,6 @@ pub(crate) mod tests {
                     PacketType::LOG,
                     PacketType::LOG,
                     PacketType::RPC_REQ,
-                    PacketType::SETTING,
                     PacketType::SETTING,
                     PacketType::RPC_REP
                 ]

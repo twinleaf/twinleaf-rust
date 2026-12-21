@@ -163,14 +163,36 @@ impl<T: Scalar> Value for T {
     }
 }
 
+/// Which of a readout's entries a sample takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sample<'a> {
+    /// Every one, as a heartbeat does.
+    Every,
+    /// The one a host reads, called this.
+    Read(&'a str),
+    /// The ones a commit's outputs move, as the commit that published them ends.
+    Consequences,
+}
+
+impl Sample<'_> {
+    /// Whether it takes the entry called `name`, which a commit's outputs move or not.
+    pub fn picks(self, name: &str, moves: bool) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Read(read) => read == name,
+            Self::Consequences => moves,
+        }
+    }
+}
+
 /// What a board reads out and never commits: a report's state, or a developer's diagnostics.
 pub trait Readout {
     /// Visit each entry's table entry and its value now, in table order.
     fn read(&self, visit: &mut dyn FnMut(RpcSpec, &dyn Value));
 
-    /// Move to what the tasks behind it now say, naming each entry that moved.
-    fn refresh(&mut self, moved: &mut dyn FnMut(&'static str)) {
-        let _ = moved;
+    /// Take what the tasks behind the entries `which` picks now say, naming each that moved.
+    fn sample(&mut self, which: Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
+        let _ = (which, moved);
     }
 }
 
@@ -879,6 +901,7 @@ pub fn update<S: Board>(board: &mut S, pass: &mut Pass<'_, '_>) {
     let owed = steps().filter(|&(at, _)| moved >> at & 1 == 1);
     for publish in owed.filter_map(|(_, step)| step.publish) {
         publish(board);
+        pass.commit.consequences = true;
     }
 }
 
@@ -1251,6 +1274,8 @@ pub use twinleaf_device_macros::plan;
 /// each source a function of the port. A field's type may be followed by its facts, `[…]`, a unit
 /// such as `"Hz"` and `choice("first", …)`, as [`plan!`](crate::plan) writes them.
 ///
+/// A `derived` field is sampled as each commit that publishes outputs ends, as well as when read.
+///
 /// `pub struct Name(cell: Type, …) as …` takes each `cell` in `new` and keeps it, a source its
 /// fields name, for a platform that runs several devices.
 ///
@@ -1287,11 +1312,26 @@ macro_rules! report {
             })
     };
     (@facts [$($facts:tt)*]) => { $($facts)* };
+    (@facts [$($facts:tt)*] derived $(, $($rest:tt)*)?) => {
+        $crate::report!(@facts [$($facts)*] $($($rest)*)?)
+    };
     (@facts [$($facts:tt)*] $unit:literal $(, $($rest:tt)*)?) => {
         $crate::report!(@facts [$($facts)*.unit($unit)] $($($rest)*)?)
     };
     (@facts [$($facts:tt)*] choice($($name:literal),* $(,)?) $(, $($rest:tt)*)?) => {
         $crate::report!(@facts [$($facts)*.names($crate::rpc::Named::Choice(&[$($name),*]))] $($($rest)*)?)
+    };
+    (@moves []) => { false };
+    (@moves [derived $($rest:tt)*]) => { true };
+    (@moves [$other:tt $($rest:tt)*]) => { $crate::report!(@moves [$($rest)*]) };
+    (@sample $which:ident $moved:ident $facts:tt $name:expr, $cached:expr, $next:expr) => {
+        if $which.picks($name, $crate::report!(@moves $facts)) {
+            let now = $next;
+            if !$crate::rpc::Scalar::same($cached, now) {
+                $moved($name);
+            }
+            $cached = now;
+        }
     };
     (@ports [$($port:literal),+]) => { [$($port),+].len() };
     (@each $prefix:literal [$($port:literal),+] $fields:tt $then:tt) => {
@@ -1304,11 +1344,10 @@ macro_rules! report {
         );)*
     };
     (@port $prefix:literal $port:literal [$($field:ident $ty:ty, $facts:tt)*]
-        [$self:ident refresh $moved:ident $next:ident]
+        [$self:ident sample $which:ident $moved:ident $next:ident]
     ) => {
-        $(if !$crate::rpc::Scalar::same($self.$field[$port], $next.$field[$port]) {
-            $moved(concat!($prefix, $port, ".", stringify!($field)));
-        })*
+        $($crate::report!(@sample $which $moved $facts concat!($prefix, $port, ".", stringify!($field)),
+            $self.$field[$port], $next.get_or_insert_with(Self::new).$field[$port]);)*
     };
     (@read $prefix:literal [$($field:ident $ty:ty, $facts:tt $($rpc:literal)?);*]) => {
         fn read(&self, visit: &mut dyn FnMut($crate::rpc::RpcSpec, &dyn $crate::declare::Value)) {
@@ -1328,12 +1367,10 @@ macro_rules! report {
         impl $crate::declare::Readout for $name {
             $crate::report!(@read $prefix [$($field $ty, $facts $($rpc)?);*]);
 
-            fn refresh(&mut self, moved: &mut dyn FnMut(&'static str)) {
-                let next = Self::new();
-                $(if !$crate::rpc::Scalar::same(self.$field, next.$field) {
-                    moved($crate::report!(@name $prefix $field $($rpc)?));
-                })*
-                *self = next;
+            fn sample(&mut self, which: $crate::declare::Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
+                let mut next = None::<Self>;
+                $($crate::report!(@sample which moved $facts $crate::report!(@name $prefix $field $($rpc)?),
+                    self.$field, next.get_or_insert_with(Self::new).$field);)*
             }
         }
 
@@ -1413,13 +1450,10 @@ macro_rules! report {
         impl $crate::declare::Readout for $name {
             $crate::report!(@read $prefix [$($field $ty, [$($($fact)*)?] $($rpc)?);*]);
 
-            fn refresh(&mut self, moved: &mut dyn FnMut(&'static str)) {
+            fn sample(&mut self, which: $crate::declare::Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
                 $(#[allow(unused_variables)] let $arg = &self.$arg;)+
-                $(let next = $crate::declare::Source::<$ty, _>::read(&$source);
-                if !$crate::rpc::Scalar::same(self.$field, next) {
-                    moved($crate::report!(@name $prefix $field $($rpc)?));
-                }
-                self.$field = next;)*
+                $($crate::report!(@sample which moved [$($($fact)*)?] $crate::report!(@name $prefix $field $($rpc)?),
+                    self.$field, $crate::declare::Source::<$ty, _>::read(&$source));)*
             }
         }
 
@@ -1459,10 +1493,9 @@ macro_rules! report {
                 $crate::report!(@each $prefix $ports [$($field $ty, [$($($fact)*)?])*] [self read visit]);
             }
 
-            fn refresh(&mut self, moved: &mut dyn FnMut(&'static str)) {
-                let next = Self::new();
-                $crate::report!(@each $prefix $ports [$($field $ty, [$($($fact)*)?])*] [self refresh moved next]);
-                *self = next;
+            fn sample(&mut self, which: $crate::declare::Sample<'_>, moved: &mut dyn FnMut(&'static str)) {
+                let mut next = None::<Self>;
+                $crate::report!(@each $prefix $ports [$($field $ty, [$($($fact)*)?])*] [self sample which moved next]);
             }
         }
 

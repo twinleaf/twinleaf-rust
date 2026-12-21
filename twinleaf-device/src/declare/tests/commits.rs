@@ -17,7 +17,7 @@ use crate::device::{AUTOSAVE_INTERVAL, PRIVILEGED};
 use crate::rpc::{Access, Method, Publish, Relation, Reply, RpcSpec};
 
 /// A task that keeps, on this thread, each value it is handed.
-struct Kept;
+pub(super) struct Kept;
 
 impl<T: Send + 'static> Publish<T> for Kept {
     fn publish(&self, value: T) {
@@ -30,7 +30,7 @@ impl<T: Send + 'static> Publish<T> for Kept {
 }
 
 /// Every value the task of `T` was handed since it was last asked.
-fn handed<T: Send + 'static>() -> Vec<T> {
+pub(super) fn handed<T: Send + 'static>() -> Vec<T> {
     taken::<Vec<T>>().unwrap_or_default()
 }
 
