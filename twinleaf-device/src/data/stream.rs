@@ -52,7 +52,30 @@ impl StreamDef {
     pub const fn float_columns(&self) -> usize {
         float_columns(self.columns)
     }
+
+    /// Columns that name their values, `None` past [`MAX_NAMED`] or if one is not an unsigned
+    /// integer of at most 64 bits, which a decimated stream could not reduce.
+    pub const fn named(&self) -> Option<usize> {
+        let (mut count, mut index) = (0, 0);
+        while index < self.columns.len() {
+            let column = &self.columns[index];
+            let named = !matches!(column.names, Named::None);
+            let reducible = column.data_type.value() & 0x0F == 0 && column.data_type.size() <= 8;
+            if named && !reducible {
+                return None;
+            }
+            count += named as usize;
+            index += 1;
+        }
+        if count > MAX_NAMED {
+            return None;
+        }
+        Some(count)
+    }
 }
+
+/// Columns of one stream that name their values, at most.
+pub const MAX_NAMED: usize = 4;
 
 /// Columns a filter holds state for, which is how a board sizes the one its
 /// stream declares.
@@ -68,26 +91,26 @@ pub const fn float_columns(columns: &[ColumnDef]) -> usize {
     count
 }
 
-/// Columns of `streams` whose values they name, as a board's description counts them. A board that
-/// names one not an unsigned integer of at most 64 bits fails to build, as this panics.
+/// Columns of `streams` whose values they name, as a board's description counts them. A board
+/// whose stream [`StreamDef::named`] refuses fails to build, as this panics.
 pub const fn named_columns(streams: &[&StreamDef]) -> usize {
     let (mut count, mut stream) = (0, 0);
     while stream < streams.len() {
-        let columns = streams[stream].columns;
-        let mut index = 0;
-        while index < columns.len() {
-            let data_type = columns[index].data_type;
-            let named = !matches!(columns[index].names, Named::None);
-            assert!(
-                !named || (data_type.value() & 0x0F == 0 && data_type.size() <= 8),
-                "a named column is an unsigned integer of at most 64 bits"
-            );
-            count += named as usize;
-            index += 1;
-        }
+        let Some(named) = streams[stream].named() else {
+            panic!("a stream names at most MAX_NAMED columns, each an unsigned integer of at most 64 bits");
+        };
+        count += named;
         stream += 1;
     }
     count
+}
+
+/// What a stream's named columns have held over the window so far, bits ORed and a choice at its
+/// least, from the first sample after it last ended.
+#[derive(Default)]
+struct Window {
+    kept: [u64; MAX_NAMED],
+    open: bool,
 }
 
 /// One data stream with `N` segments.
@@ -98,12 +121,13 @@ pub struct DataStream<const N: usize> {
     publisher: Publisher,
     filter: &'static mut dyn Filter,
     tuned: Option<SegmentId>,
+    window: Option<Window>,
 }
 
 impl<const N: usize> DataStream<N> {
     /// A stopped stream decimating through `filter`, `None` if its sample does
-    /// not fit a packet or it has more than [`MAX_COLUMNS`] float columns for
-    /// a filter to hold; an unfiltered stream has no such limit.
+    /// not fit a packet, [`StreamDef::named`] refuses it, or it has more than
+    /// [`MAX_COLUMNS`] float columns for a filter to hold; an unfiltered stream has no such limit.
     pub fn new(
         id: StreamId,
         def: &'static StreamDef,
@@ -112,6 +136,7 @@ impl<const N: usize> DataStream<N> {
     ) -> Option<Self> {
         let fits = (1..=MAX_SAMPLE_BYTES).contains(&def.sample_size());
         let filterable = def.float_columns() <= MAX_COLUMNS || filter.kind() == FilterType::NONE;
+        let named = def.named()?;
         (fits && filterable).then(|| Self {
             id,
             def,
@@ -119,6 +144,7 @@ impl<const N: usize> DataStream<N> {
             publisher: Publisher::new(),
             filter,
             tuned: None,
+            window: (named > 0).then(Window::default),
         })
     }
 
@@ -153,6 +179,9 @@ impl<const N: usize> DataStream<N> {
         self.segments.start(timeref)?;
         self.filter.prime();
         self.tuned = None;
+        if let Some(window) = &mut self.window {
+            window.open = false;
+        }
         self.opened(out);
         Ok(())
     }
@@ -192,8 +221,9 @@ impl<const N: usize> DataStream<N> {
 
     /// Publish one sample of [`StreamDef::sample_size`] bytes, packed in column
     /// order. A decimated segment of a filtered stream publishes the anti-alias
-    /// output for its [`DataType::F32`] columns; everything else goes out as it
-    /// came.
+    /// output for its [`DataType::F32`] columns, and of any stream each named
+    /// column held over its window, which a segment change carries on and a stop
+    /// drops. Everything else goes out as it came.
     pub fn push(&mut self, sample: &[u8], out: &mut impl Sink) {
         let Some(issued) = self.segments.issue() else {
             return;
@@ -209,12 +239,21 @@ impl<const N: usize> DataStream<N> {
             self.filter
                 .setup(cutoff / segment.params().rate.get() as f32);
         }
-        if cutoff <= 0.0 {
+        if cutoff <= 0.0 && self.window.is_none() {
             self.publisher.push(issued, self.id, sample, out);
             return;
         }
         let mut buf = [0u8; MAX_SAMPLE_BYTES];
-        let sample = filtered(self.filter, self.def, sample, &mut buf);
+        let filter = (cutoff > 0.0).then_some(&mut *self.filter as &mut dyn Filter);
+        let ends = issued.output.is_some();
+        let sample = filtered(
+            self.def,
+            sample,
+            filter,
+            self.window.as_mut(),
+            ends,
+            &mut buf,
+        );
         self.publisher.push(issued, self.id, sample, out);
     }
 
@@ -301,28 +340,55 @@ impl<const N: usize> Streams for [DataStream<N>] {
     }
 }
 
-/// Filter a sample's float columns into `buf`, and hand back what to publish.
-/// A sample not of its stream's size passes as it came.
+/// Hold a sample's named columns over the `window` that `ends` at a sample published and filter its
+/// float columns through `filter`, into `buf`, and hand back what to publish. A sample not of its
+/// stream's size passes as it came.
 fn filtered<'a>(
-    filter: &mut dyn Filter,
     def: &StreamDef,
     sample: &'a [u8],
+    filter: Option<&mut dyn Filter>,
+    window: Option<&mut Window>,
+    ends: bool,
     buf: &'a mut [u8; MAX_SAMPLE_BYTES],
 ) -> &'a [u8] {
     if sample.len() != def.sample_size() {
         return sample;
     }
-    buf[..sample.len()].copy_from_slice(sample);
+    let buf = &mut buf[..sample.len()];
+    buf.copy_from_slice(sample);
+    let columns = || {
+        def.columns.iter().scan(0, |offset, column| {
+            let at = *offset;
+            *offset += column.data_type.size();
+            Some((at..*offset, column))
+        })
+    };
+    if let Some(window) = window {
+        let open = window.open;
+        columns()
+            .filter(|(_, column)| column.names != Named::None)
+            .zip(&mut window.kept)
+            .for_each(|((at, column), kept)| {
+                let mut value = [0u8; 8];
+                value[..at.len()].copy_from_slice(&buf[at.clone()]);
+                let value = u64::from_le_bytes(value);
+                let held = match column.names {
+                    Named::Bits(_) => *kept | value,
+                    Named::Choice(_) => (*kept).min(value),
+                    Named::None => value,
+                };
+                *kept = if open { held } else { value };
+                buf[at.clone()].copy_from_slice(&kept.to_le_bytes()[..at.len()]);
+            });
+        window.open = !ends;
+    }
+    let Some(filter) = filter else {
+        return buf;
+    };
     let floats = || {
-        def.columns
-            .iter()
-            .scan(0, |offset, column| {
-                let at = *offset;
-                *offset += column.data_type.size();
-                Some((at, column.data_type))
-            })
-            .filter(|(_, data_type)| *data_type == DataType::F32)
-            .map(|(at, _)| at)
+        columns()
+            .filter(|(_, column)| column.data_type == DataType::F32)
+            .map(|(at, _)| at.start)
     };
     let mut columns = [0.0; MAX_COLUMNS];
     for (value, at) in columns.iter_mut().zip(floats()) {
@@ -332,7 +398,7 @@ fn filtered<'a>(
     for (value, at) in columns.iter().zip(floats()) {
         buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
-    &buf[..sample.len()]
+    buf
 }
 
 fn find<const N: usize>(streams: &[DataStream<N>], stream_id: u8) -> Option<&DataStream<N>> {
@@ -1248,5 +1314,134 @@ mod tests {
             ),
             (None, None, None)
         );
+    }
+
+    /// Unfiltered, as a board's status streams, a decimated row holds each named column over the
+    /// samples it stands for without running its filter, so a fault of one sample or two survives,
+    /// one in a window a rollover or retune cuts shows in the next row, and one a stop cuts is dropped.
+    #[test]
+    fn a_decimated_named_column_keeps_every_fault_but_a_stopped_window() {
+        const STATE: ColumnDef = ColumnDef {
+            name: "state",
+            data_type: DataType::U8,
+            names: Named::Choice(&["inactive", "heating", "locked"]),
+            ..INPUT
+        };
+        const FAULTS: ColumnDef = ColumnDef {
+            name: "faults",
+            data_type: DataType::U16,
+            names: Named::Bits(&["sensor", "held"]),
+            ..INPUT
+        };
+        static STATUS: StreamDef = StreamDef {
+            name: "status",
+            columns: &[STATE, FAULTS, INPUT],
+        };
+        let filter = Box::leak(Box::new(Spy {
+            kind: FilterType::NONE,
+            corner: 0.0,
+            primes: Rc::default(),
+        }));
+        let mut stream =
+            DataStream::<RING>::new(STREAM, &STATUS, filter, params(100, 30, true)).unwrap();
+        let mut sent = Sent::default();
+        let push = |stream: &mut DataStream<RING>, sent: &mut Sent, inputs: Range<u32>| {
+            inputs.for_each(|input| {
+                let (state, faults) = match input {
+                    3 | 4 | 195 => (1u8, 1u16),
+                    95 | 212 => (0, 2),
+                    _ => (2, 0),
+                };
+                let sample = [
+                    [state].as_slice(),
+                    &faults.to_le_bytes(),
+                    &input.to_le_bytes(),
+                ]
+                .concat();
+                stream.push(&sample, sent);
+            })
+        };
+        stream.start(Timeref::default(), &mut sent).unwrap();
+        push(&mut stream, &mut sent, 0..50);
+        stream.rollover(&mut sent);
+        push(&mut stream, &mut sent, 50..130);
+        stream.retune(params(100, 10, true), &mut sent);
+        push(&mut stream, &mut sent, 130..215);
+        stream.stop(&mut sent);
+        stream.start(Timeref::default(), &mut sent).unwrap();
+        push(&mut stream, &mut sent, 215..225);
+        stream.flush(&mut sent);
+        let rows: Vec<(u8, u16, u32)> = sent
+            .packets
+            .iter()
+            .flat_map(|(_, packet)| match heard(packet) {
+                Heard::Rows(samples) => samples.data.to_vec(),
+                Heard::Record(..) => Vec::new(),
+            })
+            .collect::<Vec<u8>>()
+            .chunks(STATUS.sample_size())
+            .map(|row| {
+                (
+                    row[0],
+                    u16::from_le_bytes([row[1], row[2]]),
+                    u32::from_le_bytes(row[3..].try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, 1, 29),
+                (2, 0, 59),
+                (2, 0, 89),
+                (0, 2, 129),
+                (2, 0, 159),
+                (2, 0, 189),
+                (1, 1, 209),
+                (2, 0, 224)
+            ]
+        );
+    }
+
+    /// A stream names at most [`MAX_NAMED`] columns, each an unsigned integer of at most eight
+    /// bytes, as a decimated row reduces no other, and a board counts those of all its streams.
+    #[test]
+    fn a_stream_names_only_columns_a_decimated_row_can_reduce() {
+        let column = |data_type, names| ColumnDef {
+            data_type,
+            names,
+            ..INPUT
+        };
+        let stream = |columns: Vec<ColumnDef>| -> &'static StreamDef {
+            let columns = Box::leak(columns.into_boxed_slice());
+            Box::leak(Box::new(StreamDef {
+                name: "status",
+                columns,
+            }))
+        };
+        let named = |data_type, count| {
+            stream(
+                (0..count)
+                    .map(|_| column(data_type, Named::Bits(&["fault"])))
+                    .collect(),
+            )
+        };
+        let streams = [
+            stream(vec![INPUT, LEVEL]),
+            named(DataType::U8, MAX_NAMED),
+            stream(vec![
+                column(DataType::U64, Named::Choice(&["off", "on"])),
+                LEVEL,
+            ]),
+            named(DataType::U8, MAX_NAMED + 1),
+            named(DataType::I16, 1),
+            named(DataType::F32, 1),
+            named(DataType::new(0x90), 1),
+        ];
+        assert_eq!(
+            streams.map(StreamDef::named),
+            [Some(0), Some(MAX_NAMED), Some(1), None, None, None, None]
+        );
+        assert_eq!(named_columns(&streams[..3]), MAX_NAMED + 1);
     }
 }
