@@ -1,11 +1,14 @@
 //! Writing a recording that [`LogFile`](crate::LogFile) replays.
 
 use crate::decode::parser::PacketParser;
+use crate::model::names::ColumnNames;
 use crate::model::sample::RowSource;
 use crate::model::schema::DeviceMetadataSnapshot;
 use crate::proto::packet::{Checked, Payload};
 use crate::proto::proxy::ProxyRx;
-use crate::proto::DeviceRoute;
+use crate::proto::{DeviceRoute, SessionId};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 /// What a recording holds.
@@ -26,7 +29,8 @@ pub enum RecordMode {
 /// for each revision of a device's metadata and never as the update packets
 /// that revised it. The file also holds the link markers replay resets on,
 /// the proxy's counts of the samples it dropped, and the heartbeats that name
-/// a session, which replay tells a reboot by.
+/// a session, which replay tells a reboot by. It holds once each session's
+/// names of a device's stream columns, after the metadata of that session.
 ///
 /// A raw file holds every packet the writer is handed, byte for byte.
 ///
@@ -70,6 +74,11 @@ pub struct LogWriter<W> {
     parser: PacketParser,
     bytes_written: u64,
     samples_lost: u64,
+    /// Each device's column names, of its session and the hash of its table, that wait for the
+    /// metadata of that session.
+    unnamed: BTreeMap<DeviceRoute, (SessionId, u32, Vec<ColumnNames>)>,
+    /// The sessions of each device whose names the file holds.
+    named: BTreeSet<(DeviceRoute, SessionId)>,
 }
 
 impl<W> std::fmt::Debug for LogWriter<W> {
@@ -91,6 +100,8 @@ impl<W: Write> LogWriter<W> {
             parser: PacketParser::new(false),
             bytes_written: 0,
             samples_lost: 0,
+            unnamed: BTreeMap::new(),
+            named: BTreeSet::new(),
         }
     }
 }
@@ -227,8 +238,31 @@ impl<W: Write> LogWriter<W> {
         Ok(())
     }
 
+    /// Takes the names the device at `route` gives its stream columns in
+    /// `session`, read with its table of `hash`. A described recording writes
+    /// them once the file describes the device in that session, unless it
+    /// holds them already. A raw recording writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the output if it refuses a write.
+    pub fn names(
+        &mut self,
+        route: DeviceRoute,
+        session: SessionId,
+        hash: u32,
+        columns: &[ColumnNames],
+    ) -> io::Result<()> {
+        if let RecordMode::Raw = self.mode {
+            return Ok(());
+        }
+        self.unnamed
+            .insert(route, (session, hash, columns.to_vec()));
+        self.name(route)
+    }
+
     /// Writes the parser's metadata for `route` if the file does not yet
-    /// describe that revision.
+    /// describe that revision, and then the names that wait for it.
     fn describe(&mut self, route: DeviceRoute) -> io::Result<()> {
         let Some((_, snapshot)) = self.parser.revised_metadata(route) else {
             return Ok(());
@@ -238,6 +272,32 @@ impl<W: Write> LogWriter<W> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         for packet in packets {
             self.write(&packet)?;
+        }
+        self.name(route)
+    }
+
+    /// Writes the names that wait for the metadata of `route` once the file
+    /// describes the device in their session, unless it holds them already.
+    fn name(&mut self, route: DeviceRoute) -> io::Result<()> {
+        let Some(snapshot) = self.parser.metadata(route) else {
+            return Ok(());
+        };
+        let device = snapshot.device();
+        let Entry::Occupied(waiting) = self.unnamed.entry(route) else {
+            return Ok(());
+        };
+        if waiting.get().0 != device.session() {
+            return Ok(());
+        }
+        let (session, hash, columns) = waiting.remove();
+        if !self.named.insert((route, session)) {
+            return Ok(());
+        }
+        for column in &columns {
+            match column.record(route, device, hash) {
+                Some(packet) => self.write(&packet)?,
+                None => log::warn!("the names of a column of {route} do not fit a packet"),
+            }
         }
         Ok(())
     }
@@ -256,8 +316,9 @@ mod tests {
     use crate::proto::data as wire;
     use crate::proto::packet::PacketType;
     use crate::proto::proxy::LinkStatus;
+    use crate::proto::ColumnId;
     use crate::proto::SegmentId;
-    use crate::{Change, LogFile, SampleBatch};
+    use crate::{Change, Dictionary, LogFile, SampleBatch};
 
     const STREAM: u8 = 1;
 
@@ -513,6 +574,67 @@ mod tests {
                 new_id: SegmentId::new(1),
             }),
             "the recorded start marks the restart on replay"
+        );
+    }
+
+    /// Each session's codes read back by the names that session gave with its own table, which wait
+    /// for the metadata of their session and are held once for it, and a file that holds none reads
+    /// them as numbers.
+    #[test]
+    fn each_session_reads_its_codes_by_its_own_names() {
+        let route = DeviceRoute::root();
+        let named = |names: &[&str]| {
+            let names = names.iter().map(|name| name.to_string()).collect();
+            [ColumnNames {
+                stream: STREAM,
+                column: 0,
+                choice: true,
+                names,
+            }]
+        };
+        let (mut file, mut bare) = (writer(), writer());
+        file.names(route, SessionId::new(1), 7, &named(&["off", "on"]))
+            .unwrap();
+        for session in [1, 2] {
+            for file in [&mut file, &mut bare] {
+                for record in metadata_records(session) {
+                    let record = match record {
+                        wire::Metadata::Column(column) => wire::Metadata::Column(wire::Column {
+                            data_type: wire::DataType::U32,
+                            ..column
+                        }),
+                        record => record,
+                    };
+                    file.packet(checked(&broadcast(record, route))).unwrap();
+                }
+                let one = packet::samples(STREAM, 0, session, &1u32.to_le_bytes(), route);
+                file.packet(checked(&one)).unwrap();
+            }
+        }
+        for names in [&["idle", "busy"][..], &["again"]] {
+            file.names(route, SessionId::new(2), 8, &named(names))
+                .unwrap();
+        }
+        let labels = |file: &LogWriter<Vec<u8>>| {
+            let mut dictionary = Dictionary::default();
+            let log = LogFile::from_bytes(file.writer.clone());
+            log.packets()
+                .for_each(|packet| dictionary.learn(&packet.unwrap().1));
+            (recorded(file).iter())
+                .map(|batch| {
+                    let value = batch.column(ColumnId::new(0)).unwrap().get(0);
+                    (dictionary.names(batch.metadata(), ColumnId::new(0)))
+                        .and_then(|names| names.label(value))
+                        .unwrap_or_else(|| value.to_string())
+                })
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(
+            (labels(&file), labels(&bare)),
+            (
+                ["on", "busy"].map(String::from).to_vec(),
+                ["1", "1"].map(String::from).to_vec()
+            )
         );
     }
 

@@ -4,5 +4,6 @@
 pub(super) mod carried;
 pub(super) mod continuity;
 pub(super) mod filter;
+pub(super) mod names;
 pub(super) mod sample;
 pub(super) mod schema;

@@ -22,7 +22,7 @@ pub struct LogCli {
     #[arg(short = 'u')]
     pub unbuffered: bool,
 
-    /// Raw mode, skipping the metadata request and dumping all packets
+    /// Raw mode, every packet byte for byte, with no metadata request and no column names
     #[arg(long)]
     pub raw: bool,
 

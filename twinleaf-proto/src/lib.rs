@@ -20,7 +20,9 @@ mod payload;
 pub mod route;
 pub mod serial;
 
-pub use payload::{capture, data, description, heartbeat, log, proxy, rpc, settings, sync, update};
+pub use payload::{
+    capture, data, description, heartbeat, log, names, proxy, rpc, settings, sync, update,
+};
 
 pub use identifiers::{
     BoardId, ColumnId, DeviceSerial, FirmwareMagic, FirmwareSerial, HwRev, RpcMethodId,

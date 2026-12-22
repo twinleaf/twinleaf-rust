@@ -65,6 +65,10 @@ impl PacketType {
     /// Proxy control reply or link status, from a proxy to its client. Host
     /// only, and not routed to devices.
     pub const PROXY_RX: Self = Self(67);
+    /// The names a device gives some of its stream columns in one session, as
+    /// a recording keeps them in a [`names`](crate::names) record. Host only,
+    /// and found only in recordings.
+    pub const NAMES: Self = Self(68);
     /// The type byte that stream numbers count from. Stream n from 1 to 127
     /// is `STREAM0 + n`. By itself it is legacy stream data, which this
     /// protocol does not read. It travels the data lane.

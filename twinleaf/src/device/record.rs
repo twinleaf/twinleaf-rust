@@ -44,7 +44,11 @@ pub enum Step {
 ///
 /// A recorder describes each device with the metadata its connection holds,
 /// which the connection collects once for every view, at its place among the
-/// device's packets. Each [`step`](Self::step) writes what has arrived.
+/// device's packets. It keeps the names each device's description gives its
+/// stream columns, from the table the proxy loads under the device's
+/// `rpc.hash`, which a walk of the table reads again after it, and warns of a
+/// device whose names it cannot keep. Each [`step`](Self::step) writes what
+/// has arrived.
 ///
 /// # Examples
 ///
@@ -152,6 +156,21 @@ impl<W: Write> Recorder<W> {
                     |writer, tapped| match tapped {
                         Tapped::Packet(packet) => writer.packet(&packet),
                         Tapped::Described(snapshot) => writer.metadata(&snapshot),
+                        Tapped::Named(route, Ok(table)) => match (table.session, table.hash) {
+                            (Some(session), Some(hash)) => {
+                                writer.names(route, session, hash, table.columns())
+                            }
+                            (Some(_), None) | (None, Some(_) | None) => {
+                                if !table.columns().is_empty() {
+                                    log::warn!("the recording keeps no names of {route}, whose table has no session or hash");
+                                }
+                                Ok(())
+                            }
+                        },
+                        Tapped::Named(route, Err(error)) => {
+                            log::warn!("the recording keeps no names of {route}: {error}");
+                            Ok(())
+                        }
                     },
                 )
             }
@@ -333,6 +352,66 @@ mod tests {
         );
     }
 
+    /// A recording through a proxy keeps the names its device gives its stream columns, whether
+    /// the table loads while it records or was loaded before it began, as the simulated device
+    /// declares them.
+    #[test]
+    fn a_recording_keeps_the_names_its_device_gives_its_columns() {
+        use crate::data::{ColumnNames, Dictionary, LogFile};
+        use crate::device::tests::fixtures::open_through;
+        use crate::proxy::tests::fixtures;
+        use crate::tio::tests::WAIT;
+
+        let (_device, proxy) = fixtures::proxied();
+        let connection = open_through(&proxy, "auto").unwrap();
+        let route = DeviceRoute::root();
+        let tree = connection.tree(route);
+        let named = |spy: &Spy| {
+            let mut dictionary = Dictionary::default();
+            let log = LogFile::from_bytes(spy.written());
+            (log.packets().flatten()).for_each(|(_, packet)| dictionary.learn(&packet));
+            let status = (log.scan(false).batches(1).flatten())
+                .find(|batch| batch.stream_key().stream_id.value() == 2);
+            status.map_or_else(Vec::new, |batch| {
+                (batch.schema().columns())
+                    .filter_map(|column| dictionary.names(batch.metadata(), column.index()))
+                    .cloned()
+                    .collect::<Vec<ColumnNames>>()
+            })
+        };
+        let (loading, loaded) = (Spy::default(), Spy::default());
+        let mut first = Recorder::new(&tree, loading.clone(), RecordMode::Described);
+        let deadline = Instant::now() + WAIT;
+        let wake = || Some(Instant::now() + std::time::Duration::from_millis(25));
+        while named(&loading).is_empty() {
+            assert!(Instant::now() < deadline, "the names were not recorded");
+            first.step(wake()).unwrap();
+        }
+        let mut second = Recorder::new(&tree, loaded.clone(), RecordMode::Described);
+        while named(&loaded).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the names held were not recorded"
+            );
+            first.step(wake()).unwrap();
+            second.step(wake()).unwrap();
+        }
+        let column = |column, choice, names: &[&str]| ColumnNames {
+            stream: 2,
+            column,
+            choice,
+            names: names.iter().map(|name| name.to_string()).collect(),
+        };
+        let simulated = vec![
+            column(3, true, &["inactive", "heating", "locked"]),
+            column(4, false, &["sensor"]),
+        ];
+        assert_eq!(
+            [named(&loading), named(&loaded)],
+            [simulated.clone(), simulated]
+        );
+    }
+
     /// A device that switches segment while samples of the old segment wait
     /// in the recorder's tap is recorded with every row of both segments,
     /// with no loss, and asks the device nothing itself. The proxy sends the snapshot of the new segment
@@ -491,6 +570,112 @@ mod tests {
         WARNINGS.with(|warnings| *warnings.borrow_mut() = Some(Vec::new()));
         run();
         WARNINGS.with(|warnings| warnings.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// A recorder warns of each device whose names it cannot keep, as its table timed out or was
+    /// refused, has no session, or names a column past what a packet holds.
+    #[test]
+    fn a_recording_warns_of_the_names_it_cannot_keep() {
+        use crate::device::Connection;
+        use crate::proto::description::{Column, Counts, Names, Sink, Writer};
+        use crate::proto::rpc::{Method, RpcError};
+        use crate::proto::SessionId;
+        use crate::session::rpc::{CallError, RpcErrorPayload, RpcRegistry, RpcRegistryError};
+        use crate::session::tests::packets::description;
+        use crate::session::{decode, parts, RegistryState, Session, Update, Watch, WATCH};
+        use crate::tio::tests::WAIT;
+
+        struct Bytes(Vec<u8>);
+        impl Sink for Bytes {
+            fn put(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+        let route = DeviceRoute::root();
+        let (session, proxy) = Session::test_pair();
+        let connection = Connection::over(session);
+        let mut recorder = Recorder::new(
+            &connection.tree(route),
+            Spy::default(),
+            RecordMode::Described,
+        );
+        let deadline = Instant::now() + WAIT;
+        let mut step = || {
+            assert!(Instant::now() < deadline, "the recorder never caught up");
+            let wake = Instant::now() + std::time::Duration::from_millis(20);
+            recorder.step(Some(wake)).unwrap();
+        };
+        let watch = loop {
+            step();
+            let Ok(packet) = proxy.sent.try_recv() else {
+                continue;
+            };
+            let packet::Payload::ProxyTx(request) = packet.payload() else {
+                continue;
+            };
+            let table = decode::<Watch>(request.args)
+                .is_ok_and(|watch| watch.route == route && watch.table);
+            if request.method == Method::ByName(WATCH.as_bytes()) && table {
+                break request.id.value();
+            }
+        };
+        let long: Vec<String> = (0..40)
+            .map(|at| format!("the name of value {at}"))
+            .collect();
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        let mut named = Bytes(Vec::new());
+        let mut writer = Writer::new(
+            &mut named,
+            Counts {
+                columns: 1,
+                ..Counts::default()
+            },
+        );
+        writer.column(&Column {
+            stream: 1,
+            column: 0,
+            choice: true,
+            names: Names::of(&long),
+        });
+        writer.finish();
+        let table = |session| -> RegistryState {
+            let table = RpcRegistry::from_entries(Vec::new(), named.0.clone(), Some(7), session);
+            Ok(Arc::new(table))
+        };
+        let refused = RpcErrorPayload {
+            error: RpcError::NotFound,
+            extra: Vec::new(),
+        };
+        let failed =
+            [CallError::Timeout, CallError::DeviceError(refused)].map(RpcRegistryError::from);
+        let tables =
+            (failed.iter().cloned().map(Err)).chain([table(None), table(Some(SessionId::new(1)))]);
+        for packet in description(route, 1) {
+            proxy.send(packet);
+        }
+        for update in tables.map(|table| Update::table(&table)) {
+            parts(watch, &update)
+                .into_iter()
+                .for_each(|part| proxy.send(part));
+        }
+        let warned = || WARNINGS.with(|warnings| warnings.borrow().as_ref().map_or(0, Vec::len));
+        let warnings = warnings_during(|| {
+            while warned() < 4 {
+                step()
+            }
+        });
+
+        assert_eq!(
+            warnings,
+            [
+                format!("the recording keeps no names of {route}: {}", failed[0]),
+                format!("the recording keeps no names of {route}: {}", failed[1]),
+                format!(
+                    "the recording keeps no names of {route}, whose table has no session or hash"
+                ),
+                format!("the names of a column of {route} do not fit a packet"),
+            ]
+        );
     }
 
     /// Samples the recorder's tap had no room for are counted as lost, and

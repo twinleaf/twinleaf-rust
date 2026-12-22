@@ -4,6 +4,7 @@
 use super::cache;
 use super::error::CallError;
 use super::reply::{PendingReply, ReadPipeline, READ_WINDOW};
+use crate::data::ColumnNames;
 use crate::proto::description::{self as wire, Description, Kind, Marks, Range};
 use crate::proto::rpc::{RpcAccess, RpcError, RpcMeta, RpcMetaFlags, RpcValueType};
 use crate::proto::SessionId;
@@ -84,20 +85,6 @@ pub struct RpcGroup {
     pub reason: Option<RpcTarget>,
     /// The names of its entries, in the order the device lists them.
     pub entries: Vec<String>,
-}
-
-/// The names of the values of one stream column.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RpcColumn {
-    /// The stream's id.
-    pub stream: u8,
-    /// The column's position in its stream.
-    pub column: u8,
-    /// Whether a value is the position of one name. Without it, each name
-    /// is that of one bit of the value, from bit zero.
-    pub choice: bool,
-    /// The names.
-    pub names: Vec<String>,
 }
 
 /// One RPC a device offers, and what the device states of it.
@@ -193,7 +180,7 @@ pub struct RpcRegistry {
     groups: Vec<RpcGroup>,
     edges: Vec<(RpcEnd, RpcEnd)>,
     outputs: Vec<String>,
-    columns: Vec<RpcColumn>,
+    columns: Vec<ColumnNames>,
     /// The device's `rpc.hash`, when the table came from a device.
     pub hash: Option<u32>,
     /// The session the table was read in, `None` where the firmware has no
@@ -390,16 +377,7 @@ impl RpcRegistry {
             .flat_map(|stated| stated.edges())
             .map(|edge| (end(edge.from), end(edge.to)))
             .collect();
-        let columns = stated
-            .iter()
-            .flat_map(|stated| stated.columns())
-            .map(|column| RpcColumn {
-                stream: column.stream,
-                column: column.column,
-                choice: column.choice,
-                names: column.names.iter().map(str::to_string).collect(),
-            })
-            .collect();
+        let columns = stated.iter().flat_map(ColumnNames::of).collect();
         Self {
             groups,
             edges,
@@ -444,7 +422,7 @@ impl RpcRegistry {
     }
 
     /// Returns the stream columns whose values the device names.
-    pub fn columns(&self) -> &[RpcColumn] {
+    pub fn columns(&self) -> &[ColumnNames] {
         &self.columns
     }
 
@@ -709,7 +687,7 @@ mod tests {
         assert_eq!(table.outputs(), ["part.drive"]);
         assert_eq!(
             table.columns(),
-            [RpcColumn {
+            [ColumnNames {
                 stream: 1,
                 column: 2,
                 choice: true,

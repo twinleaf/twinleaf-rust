@@ -57,8 +57,7 @@ pub use error::{CallError, RpcErrorPayload};
 pub(crate) use outcome::plan;
 pub use outcome::{Outcome, Refusal};
 pub use registry::{
-    RpcColumn, RpcDescriptor, RpcEnd, RpcGroup, RpcRegistry, RpcRegistryError, RpcRelation,
-    RpcTarget,
+    RpcDescriptor, RpcEnd, RpcGroup, RpcRegistry, RpcRegistryError, RpcRelation, RpcTarget,
 };
 pub use reply::{pipelined, PendingReply, ReplyFuture, READ_WINDOW};
 pub(crate) use reply::{Next, ReadWindow};

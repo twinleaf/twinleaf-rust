@@ -388,6 +388,14 @@ impl Store {
             .collect()
     }
 
+    /// Returns the RPC table the store holds of each device in `scope`, or why it did not load.
+    pub(crate) fn tabled(&self, scope: Scope) -> Vec<(DeviceRoute, RegistryState)> {
+        (self.devices.iter())
+            .filter(|(route, _)| scope.covers(**route))
+            .filter_map(|(route, entry)| Some((*route, entry.registry.value.clone()?)))
+            .collect()
+    }
+
     /// Returns the routes heard, sorted.
     pub(crate) fn routes(&self) -> &BTreeSet<DeviceRoute> {
         &self.routes

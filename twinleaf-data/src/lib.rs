@@ -149,6 +149,7 @@ pub use logfile::writer::{LogWriter, RecordMode};
 pub use model::carried::Carried;
 pub use model::continuity::{Boundary, BoundaryClass, Change, Generations, Loss, Lost};
 pub use model::filter::ColumnFilter;
+pub use model::names::{ColumnNames, Dictionary};
 pub use model::sample::{ColumnArray, ColumnData, SampleBatch, SampleRow, ScalarBuffer};
 pub use model::schema::{
     ColumnKey, DeviceMetadataSnapshot, MetadataQuery, StreamKey, StreamMetadataSnapshot,

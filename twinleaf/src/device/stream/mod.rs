@@ -24,7 +24,7 @@ use crate::data::{DeviceMetadataSnapshot, PacketParser, SampleBatch};
 use crate::proto::DeviceRoute;
 use crate::session::{
     encode, end_sinks, prune, pruned, BatchLane, End, Field, Handle, Inlet, Joined, Lane, Queued,
-    Received, Receiver, Scope, Sink, Store, Update, Watch, UNWATCH, WATCH,
+    Received, Receiver, RegistryState, Scope, Sink, Store, Update, Watch, REGISTRY, UNWATCH, WATCH,
 };
 use crate::tio;
 use crate::tio::packet::{self, LinkStatus, Packet, ProxyRx};
@@ -58,6 +58,8 @@ pub(crate) enum Tapped {
     Packet(tio::Packet),
     /// A device's complete metadata, where the proxy's update of it sat.
     Described(DeviceMetadataSnapshot),
+    /// The RPC table of the device at the route as the proxy loaded it, or why it did not load.
+    Named(DeviceRoute, RegistryState),
 }
 
 /// The connection's one stream, shared by every view. Its pump starts at the
@@ -92,10 +94,11 @@ impl Stream {
         receiver.tied_to(self)
     }
 
-    /// Subscribes to the packets in `scope` and to the metadata of each
-    /// device in it, in the order of the stream. The device at the root of
-    /// `scope` and each device the proxy lists in it is watched. A device
-    /// whose metadata is complete when this is called is described first.
+    /// Subscribes to the packets in `scope` and to the metadata and RPC table
+    /// of each device in it, in the order of the stream. The device at the
+    /// root of `scope` and each device the proxy lists in it is watched. A
+    /// device whose metadata is complete or whose table is loaded when this
+    /// is called is described and named first.
     pub(crate) fn recorded(self: &Arc<Stream>, scope: Scope) -> Receiver<Tapped> {
         let (sink, receiver) = Sink::new(PACKET_QUEUE_LEN, scope);
         let _ = self.pump().send(Tap::Recorded(sink));
@@ -188,9 +191,14 @@ impl Pump {
                     Some(Tap::Batches(sink)) => self.batches.push(sink),
                     Some(Tap::Packets(sink)) => self.packets.push(sink),
                     Some(Tap::Recorded(mut sink)) => {
-                        for snapshot in lock(&self.store).described(sink.scope) {
+                        let store = lock(&self.store);
+                        for snapshot in store.described(sink.scope) {
                             sink.lane.send_always(Tapped::Described(snapshot));
                         }
+                        for (route, table) in store.tabled(sink.scope) {
+                            sink.lane.send_always(Tapped::Named(route, table));
+                        }
+                        drop(store);
                         self.recorded.push(sink);
                     }
                     None => return,
@@ -230,18 +238,21 @@ impl Pump {
     /// Watches each device a receiver follows that is not watched yet, and
     /// stops each watch no receiver follows, dropping what it kept. A device
     /// whose batches a tap takes counts as followed, as its metadata decodes
-    /// them, and so does a device a recorder's tap covers.
+    /// them, and so does a device a recorder's tap covers, with its table,
+    /// which names its stream columns.
     fn reconcile(&mut self) {
         let session = self.root.session();
         let mut store = lock(&self.store);
         let mut wanted = store.demand();
-        let batches = self.batches.iter().map(|sink| sink.scope);
-        for scope in batches.chain(self.recorded.iter().map(|sink| sink.scope)) {
+        let batches = self.batches.iter().map(|sink| (sink.scope, false));
+        for (scope, named) in batches.chain(self.recorded.iter().map(|sink| (sink.scope, true))) {
             let covered = store.routes().iter().filter(|route| scope.covers(**route));
             let routes = std::iter::once(scope.route).chain(covered.copied());
-            wanted.extend(routes.map(|route| Watch {
-                route,
-                table: false,
+            wanted.extend(routes.flat_map(|route| {
+                let tables = [false, true]
+                    .into_iter()
+                    .filter(move |&table| named || !table);
+                tables.map(move |table| Watch { route, table })
             }));
         }
         self.watches.retain(|id, (watch, _)| {
@@ -325,18 +336,21 @@ impl Pump {
         };
         let route = watch.route;
         let described = matches!(update, Update::Metadata(Some(_)));
-        lock(&self.store).apply(route, update, &mut self.parser);
-        if !described {
-            return;
-        }
+        let tabled = matches!(update, Update::Table(..));
+        let mut store = lock(&self.store);
+        store.apply(route, update, &mut self.parser);
+        let named = store.value(route, REGISTRY).filter(|_| tabled);
+        drop(store);
         // A recorder takes the metadata the store now holds where the update
         // sat among the device's packets.
-        let Some(snapshot) = self.parser.metadata(route) else {
+        let snapshot = described.then(|| self.parser.metadata(route)).flatten();
+        let named = named.map(|table| Tapped::Named(route, table));
+        let Some(tapped) = snapshot.map(Tapped::Described).or(named) else {
             return;
         };
         for sink in &mut self.recorded {
             if sink.scope.covers(route) {
-                sink.lane.send_always(Tapped::Described(snapshot.clone()));
+                sink.lane.send_always(tapped.clone());
             }
         }
     }

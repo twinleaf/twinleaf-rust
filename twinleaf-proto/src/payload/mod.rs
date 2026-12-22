@@ -5,6 +5,7 @@ pub mod data;
 pub mod description;
 pub mod heartbeat;
 pub mod log;
+pub mod names;
 pub mod proxy;
 pub mod rpc;
 pub mod settings;
