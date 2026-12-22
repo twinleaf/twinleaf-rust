@@ -33,7 +33,7 @@ use super::board::{Board, Decay, Ramping, DEVICES};
 use super::{Call, Link, Profile, Sim, Slot};
 use crate::data::{filter, ColumnDef, DataStream, Params, StreamDef};
 use crate::device::{Identity, Restart, SyncRequest};
-use crate::rpc::{Access, Capture, Kind, Reply, RpcSpec, STANDARD};
+use crate::rpc::{Access, Capture, Kind, Named, Reply, RpcSpec, STANDARD};
 use crate::storage::update::{Package, Upload};
 use crate::Sink;
 
@@ -103,12 +103,14 @@ static SINE: StreamDef = StreamDef {
             units: "V",
             data_type: DataType::F64,
             description: "Noisy sine wave",
+            names: Named::None,
         },
         ColumnDef {
             name: "cosine",
             units: "V",
             data_type: DataType::F64,
             description: "Noisy quadrature wave",
+            names: Named::None,
         },
     ],
 };
@@ -121,18 +123,21 @@ static STATUS: StreamDef = StreamDef {
             units: "",
             data_type: DataType::U8,
             description: "Mirrors the test.status RPC",
+            names: Named::None,
         },
         ColumnDef {
             name: "signal_level",
             units: "",
             data_type: DataType::U8,
             description: "Fixed simulated signal level",
+            names: Named::None,
         },
         ColumnDef {
             name: "session",
             units: "",
             data_type: DataType::U32,
             description: "The session that took the sample",
+            names: Named::None,
         },
     ],
 };
@@ -145,12 +150,14 @@ static AUX: StreamDef = StreamDef {
             units: "arb",
             data_type: DataType::F64,
             description: "Triangle wave",
+            names: Named::None,
         },
         ColumnDef {
             name: "sawtooth",
             units: "arb",
             data_type: DataType::F64,
             description: "Sawtooth wave",
+            names: Named::None,
         },
     ],
 };

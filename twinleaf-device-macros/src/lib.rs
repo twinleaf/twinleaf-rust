@@ -1232,12 +1232,21 @@ impl Parse for Field {
 /// A struct declared with `settings!`: its groups and readouts.
 struct Settings {
     head: Head,
+    streams: Option<Expr>,
     fields: Vec<Field>,
 }
 
 impl Parse for Settings {
     fn parse(input: ParseStream) -> Result<Self> {
         let head: Head = input.parse()?;
+        let streams = match word(input, "streams")? {
+            true => {
+                let streams;
+                parenthesized!(streams in input);
+                Some(streams.parse()?)
+            }
+            false => None,
+        };
         let content;
         braced!(content in input);
         let root = &head.root;
@@ -1250,6 +1259,7 @@ impl Parse for Settings {
         let fields = content.parse_terminated(Field::parse, Token![,])?;
         Ok(Self {
             head,
+            streams,
             fields: std::iter::once(standard).chain(fields).collect(),
         })
     }
@@ -1259,6 +1269,11 @@ impl Settings {
     fn expand(&self) -> TokenStream {
         let (root, name) = (&self.head.root, &self.head.name);
         let counted = quote!(#root::declare::Counted);
+        let streams = (self.streams.iter()).map(
+            |streams| quote!(const STREAMS: &'static [&'static #root::data::StreamDef] = #streams;),
+        );
+        let checked = (self.streams.iter())
+            .map(|streams| quote!(const _: usize = #root::data::named_columns(#streams);));
         let (field, ty, attrs, init) = (
             each(&self.fields, |f| &f.name),
             each(&self.fields, |f| &f.ty),
@@ -1349,6 +1364,12 @@ impl Settings {
                     &mut self.#unique
                 }
             })*
+
+            impl #root::rpc::Columns for #name {
+                #(#streams)*
+            }
+
+            #(#checked)*
 
             impl #counted for #name {
                 const ENTRIES: usize = 0 #(+ <#listed as #counted>::ENTRIES)*;

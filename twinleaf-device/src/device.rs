@@ -500,7 +500,7 @@ impl<S: Board> Device<S> {
     /// Write the description of the table as this session sees it, locked or unlocked.
     pub fn describe(&self, sink: &mut impl Described) {
         let groups = |visit: &mut dyn FnMut(&'static GroupFacts)| self.settings.groups(visit);
-        describe(self.table, self.privileged, &groups, sink);
+        describe::<S>(self.table, self.privileged, &groups, sink);
     }
 
     /// `rpc.description`: no argument reads the length of the description in bytes, and a
@@ -1482,6 +1482,7 @@ pub(crate) mod tests {
             units: "V",
             data_type: twinleaf_proto::data::DataType::F32,
             description: "Input voltage",
+            names: crate::rpc::Named::None,
         }],
     };
 
@@ -1708,6 +1709,8 @@ pub(crate) mod tests {
             Member::Readout(_) => panic!("the standard settings are a group"),
         };
     }
+
+    impl<G> crate::rpc::Columns for Alone<G> {}
 
     impl<G: declare::Part<Self, Only> + declare::Counted + 'static> declare::Board for Alone<G> {
         const ORDER: &'static [Option<Step<Self>>] = match G::MEMBER {

@@ -17,4 +17,4 @@ pub use filter::Filter;
 pub use metadata::Streams;
 pub use publisher::{Publisher, MAX_SAMPLE_BYTES};
 pub use segments::{Busy, Issued, Params, Segment, SegmentState, Segments, Timeref};
-pub use stream::{float_columns, ColumnDef, DataStream, StreamDef};
+pub use stream::{float_columns, named_columns, ColumnDef, DataStream, StreamDef};

@@ -12,7 +12,7 @@ mod table;
 
 pub use capture::{Capture, Selector, Status};
 pub use facts::{
-    describe, Confirm, Edge, End, Facts, GroupFacts, Groups, Named, Range, Relation, Role,
+    describe, Columns, Confirm, Edge, End, Facts, GroupFacts, Groups, Named, Range, Relation, Role,
 };
 pub use settings::{finite, Atomic, Publish, Scalar, Text};
 pub use table::{

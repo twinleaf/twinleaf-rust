@@ -11,8 +11,10 @@
 //! [`twinleaf_proto::description`], for the session that asked: the records
 //! of the entries it is listed, in listed order, each link a listed id.
 
+use twinleaf_proto::data::FIRST_STREAM_ID;
 use twinleaf_proto::description::{self as wire, Counts, Marks, Names, Sink, Target, Writer};
 
+use crate::data::{named_columns, StreamDef};
 use crate::rpc::{listed, Kind, RpcSpec};
 
 /// What an entry is, as a board states it.
@@ -202,6 +204,12 @@ pub enum Named {
     Choice(&'static [&'static str]),
     /// Each name is that of one bit of the value, from bit zero.
     Bits(&'static [&'static str]),
+}
+
+/// The streams a board declares, whose named columns its description holds.
+pub trait Columns {
+    /// Each of them in the order of their ids from the first, none unless the board declares them.
+    const STREAMS: &'static [&'static StreamDef] = &[];
 }
 
 /// What a board states of one entry, constant for the build.
@@ -467,11 +475,7 @@ impl<'a> Walk<'a> {
         let to = |name: &'static str, relation: fn(Target) -> wire::Relation| {
             self.target(name).map_or(wire::Relation::None, relation)
         };
-        let (choice, names) = match facts.names {
-            Named::None => (false, Names::NONE),
-            Named::Choice(names) => (true, Names::of(names)),
-            Named::Bits(names) => (false, Names::of(names)),
-        };
+        let (choice, names) = wired(facts.names);
         wire::Entry {
             group: facts.group.and_then(|group| self.group(group)),
             kind: facts.role,
@@ -494,8 +498,17 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// Whether `names` name a choice, and the names a description writes.
+fn wired(names: Named) -> (bool, Names<'static>) {
+    match names {
+        Named::None => (false, Names::NONE),
+        Named::Choice(names) => (true, Names::of(names)),
+        Named::Bits(names) => (false, Names::of(names)),
+    }
+}
+
 /// Write the description of `table` as a session sees it, locked or
-/// `unlocked`, into `sink`.
+/// `unlocked`, into `sink`, and the columns `C` names of the streams it declares.
 ///
 /// It holds a record for each entry the session is listed and none for any
 /// other. A link or an edge end that names an entry the session is not listed
@@ -503,8 +516,14 @@ impl<'a> Walk<'a> {
 /// listed, and a group with none does not show. Every edge is written,
 /// whichever entries it joins, but one that names an entry or an output the
 /// table and the groups do not hold. The first 64 groups `groups` visits
-/// are described, and parents are followed eight groups deep.
-pub fn describe(table: &[RpcSpec], unlocked: bool, groups: Groups<'_>, sink: &mut impl Sink) {
+/// are described, and parents are followed eight groups deep. A board that
+/// names no column builds no code that writes one.
+pub fn describe<C: Columns>(
+    table: &[RpcSpec],
+    unlocked: bool,
+    groups: Groups<'_>,
+    sink: &mut impl Sink,
+) {
     let walk = Walk::new(table, unlocked, groups);
     let (mut edges, mut outputs) = (0u16, 0u8);
     walk.edges(u16::MAX, &mut |_| edges += 1);
@@ -517,7 +536,7 @@ pub fn describe(table: &[RpcSpec], unlocked: bool, groups: Groups<'_>, sink: &mu
             outputs,
             entries: entries as u16,
             edges,
-            columns: 0,
+            columns: const { named_columns(C::STREAMS) } as u16,
         },
     );
     let mut visited = 0;
@@ -539,5 +558,20 @@ pub fn describe(table: &[RpcSpec], unlocked: bool, groups: Groups<'_>, sink: &mu
     }
     walk.edges(edges, &mut |edge| writer.edge(edge));
     walk.outputs(&mut |output| writer.output(output));
+    if const { named_columns(C::STREAMS) > 0 } {
+        (FIRST_STREAM_ID..)
+            .zip(C::STREAMS)
+            .flat_map(|(stream, def)| (0..).zip(def.columns).map(move |at| (stream, at)))
+            .filter(|(_, (_, column))| column.names != Named::None)
+            .for_each(|(stream, (column, def))| {
+                let (choice, names) = wired(def.names);
+                writer.column(&wire::Column {
+                    stream,
+                    column,
+                    choice,
+                    names,
+                });
+            });
+    }
     writer.finish();
 }

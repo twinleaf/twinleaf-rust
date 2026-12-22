@@ -13,11 +13,13 @@ use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::description::{Description, End, Range, Relation, Target};
 
 use super::{Board, Counted};
+use crate::data::{ColumnDef, StreamDef};
 use crate::device::tests::{described, harnessed, id_of, identity, image, opened, table};
 use crate::device::tests::{Alone, Harness, BOOT, PASSWORD, POWERED};
 use crate::device::{Input, Reason, PRIVILEGED};
-use crate::rpc::Role;
+use crate::rpc::{Named, Role};
 use crate::timeline::clock::{self, Clocks, Period};
+use twinleaf_proto::data::DataType;
 
 mod commits;
 mod laws;
@@ -402,6 +404,63 @@ fn a_report_describes_the_unit_and_names_its_fields_state() {
         stated(&mut serving(|| Alone::new(Mode::new())), "mode.now"),
         of("", "off on")
     );
+}
+
+/// A column of codes that `names` names.
+const fn code(names: Named) -> ColumnDef {
+    ColumnDef {
+        name: "code",
+        units: "",
+        data_type: DataType::U16,
+        description: "A code",
+        names,
+    }
+}
+
+/// The streams [`Naming`] declares, the second naming its last two columns.
+const NAMING: &[&StreamDef] = &[
+    &StreamDef {
+        name: "plain",
+        columns: &[code(Named::None)],
+    },
+    &StreamDef {
+        name: "status",
+        columns: &[
+            code(Named::None),
+            code(Named::Choice(&["off", "on"])),
+            code(Named::Bits(&["sensor", "held"])),
+        ],
+    },
+];
+
+crate::settings! {
+    /// A board that names the values of two of its stream columns.
+    pub struct Naming streams(NAMING) {
+        /// Its mode.
+        mode: Mode = Mode::new(),
+    }
+}
+
+/// A board's names come back as declared, and a board that names none describes no column.
+#[test]
+fn a_board_describes_the_columns_it_names_as_declared() {
+    let columns = |bytes: Vec<u8>| {
+        (Description::parse(&bytes).unwrap().columns())
+            .map(|column| {
+                let names = column.names.iter().map(str::to_owned).collect::<Vec<_>>();
+                (column.stream, column.column, column.choice, names)
+            })
+            .collect::<Vec<_>>()
+    };
+    let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    assert_eq!(
+        columns(described(&mut serving(Naming::new))),
+        [
+            (2, 1, true, named(&["off", "on"])),
+            (2, 2, false, named(&["sensor", "held"]))
+        ]
+    );
+    assert_eq!(columns(described(&mut serving(Pair::new))), []);
 }
 
 crate::plan! {

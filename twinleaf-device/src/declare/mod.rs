@@ -69,7 +69,9 @@
 //! ```
 
 use crate::device::{Ask, Pass, Reason, Refusal, Restart, Standard, PRIVILEGED};
-use crate::rpc::{put, Access, Atomic, GroupFacts, Kind, Range, Relation, Reply, RpcSpec, Scalar};
+use crate::rpc::{
+    put, Access, Atomic, Columns, GroupFacts, Kind, Range, Relation, Reply, RpcSpec, Scalar,
+};
 use crate::storage::conf;
 use twinleaf_proto::rpc::RpcError;
 
@@ -322,7 +324,7 @@ pub trait Has<G> {
 }
 
 /// A board's struct of settings, whose plans one commit runs in order.
-pub trait Board: Sized + 'static + Has<Standard> {
+pub trait Board: Sized + 'static + Has<Standard> + Columns {
     /// Its groups' plans, each after every plan whose share it reads.
     const ORDER: &'static [Option<Step<Self>>];
     /// For each place in [`Board::ORDER`], the places whose shares it reads.
@@ -1111,7 +1113,10 @@ pub const fn joined<const N: usize>(lists: &[&[&'static str]]) -> [&'static str;
 /// Declares a board's struct of groups and readouts; see [the module](crate::declare).
 ///
 /// `pub struct Settings(range: Range) { … }` takes `range` in `new`, for initial
-/// values a board reads at boot, such as its straps. A struct of groups plans each after
+/// values a board reads at boot, such as its straps. `pub struct Settings streams(STREAMS) { … }`
+/// describes the named columns of `STREAMS`, its [`StreamDef`](crate::data::StreamDef)s in the
+/// order of their ids, and a board without it names none. A board that names a column that is not
+/// an unsigned integer does not compile. A struct of groups plans each after
 /// every group whose share it reads; groups that read each other's shares do not compile:
 ///
 /// ```compile_fail
@@ -1145,6 +1150,26 @@ pub const fn joined<const N: usize>(lists: &[&[&'static str]]) -> [&'static str;
 ///         /// The one that answers.
 ///         echo: Echo = Echo::new(),
 ///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// # use twinleaf_device::data::{ColumnDef, StreamDef};
+/// # use twinleaf_device::rpc::Named;
+/// static LEVEL: StreamDef = StreamDef {
+///     name: "level",
+///     columns: &[ColumnDef {
+///         name: "level",
+///         units: "V",
+///         data_type: twinleaf_proto::data::DataType::F32,
+///         description: "A level",
+///         names: Named::Choice(&["low", "high"]),
+///     }],
+/// };
+///
+/// twinleaf_device::settings! {
+///     /// A board that names the values of a float column.
+///     pub struct Floating streams(&[&LEVEL]) {}
 /// }
 /// ```
 ///

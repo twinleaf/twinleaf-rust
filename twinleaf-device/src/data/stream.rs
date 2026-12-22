@@ -11,6 +11,7 @@ use super::filter::{Filter, MAX_COLUMNS};
 use super::metadata::Streams;
 use super::publisher::{Publisher, MAX_SAMPLE_BYTES};
 use super::segments::{Busy, Params, Segment, Segments, Timeref};
+use crate::rpc::Named;
 use crate::Sink;
 
 /// One column of a stream's sample.
@@ -23,6 +24,8 @@ pub struct ColumnDef {
     pub data_type: DataType,
     /// What the column is.
     pub description: &'static str,
+    /// The names of its values, which only an unsigned integer column has.
+    pub names: Named,
 }
 
 /// What a stream carries: its name and the columns of one sample.
@@ -61,6 +64,28 @@ pub const fn float_columns(columns: &[ColumnDef]) -> usize {
             count += 1;
         }
         index += 1;
+    }
+    count
+}
+
+/// Columns of `streams` whose values they name, as a board's description counts them. A board that
+/// names one not an unsigned integer of at most 64 bits fails to build, as this panics.
+pub const fn named_columns(streams: &[&StreamDef]) -> usize {
+    let (mut count, mut stream) = (0, 0);
+    while stream < streams.len() {
+        let columns = streams[stream].columns;
+        let mut index = 0;
+        while index < columns.len() {
+            let data_type = columns[index].data_type;
+            let named = !matches!(columns[index].names, Named::None);
+            assert!(
+                !named || (data_type.value() & 0x0F == 0 && data_type.size() <= 8),
+                "a named column is an unsigned integer of at most 64 bits"
+            );
+            count += named as usize;
+            index += 1;
+        }
+        stream += 1;
     }
     count
 }
@@ -338,6 +363,7 @@ mod tests {
         units: "",
         data_type: DataType::U32,
         description: "The board's count of its samples",
+        names: Named::None,
     };
 
     const LEVEL: ColumnDef = ColumnDef {
@@ -345,6 +371,7 @@ mod tests {
         units: "V",
         data_type: DataType::F32,
         description: "A level",
+        names: Named::None,
     };
 
     const ROW: StreamDef = StreamDef {
