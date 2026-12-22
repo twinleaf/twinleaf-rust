@@ -186,7 +186,7 @@ fn print_streams(cli: &SimulateCli, bench: &Bench) {
         cli.segment_seconds
     );
     terminal_println!(
-        "  stream 2: status={} signal_level={}",
+        "  stream 2: status={} signal_level={} session, and the thermostat's state and faults",
         board.status(),
         simulated::SIGNAL_LEVEL
     );

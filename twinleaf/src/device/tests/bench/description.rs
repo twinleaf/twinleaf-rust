@@ -100,7 +100,23 @@ fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
             (RpcKind::Report, RpcKind::Report, "Hz")
         );
         assert_eq!(table.outputs(), ["ramp.sweep", "therm.control"]);
-        assert!(table.columns().is_empty());
+        let columns: Vec<_> = (table.columns().iter())
+            .map(|column| {
+                (
+                    column.stream,
+                    column.column,
+                    column.choice,
+                    column.names.join(" "),
+                )
+            })
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                (2, 3, true, "inactive heating locked".to_owned()),
+                (2, 4, false, "sensor".to_owned())
+            ]
+        );
         let sweep = RpcEnd::Output("ramp.sweep".to_string());
         assert!(table.edges().contains(&(end("ramp.pace"), sweep)));
     }

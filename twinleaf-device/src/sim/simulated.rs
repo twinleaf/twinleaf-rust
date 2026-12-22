@@ -20,7 +20,7 @@ use std::vec;
 use std::vec::Vec;
 
 use twinleaf_proto::capture::{CaptureMetadata, Selector, Status, METADATA_VERSION};
-use twinleaf_proto::data::DataType;
+use twinleaf_proto::data::{DataType, FIRST_STREAM_ID};
 use twinleaf_proto::log::LogLevel;
 use twinleaf_proto::packet::{Packet, PacketType, PacketView, Payload};
 use twinleaf_proto::rpc::{self as wire, Method, RpcError, RpcMetaFlags};
@@ -139,6 +139,20 @@ static STATUS: StreamDef = StreamDef {
             description: "The session that took the sample",
             names: Named::None,
         },
+        ColumnDef {
+            name: "state",
+            units: "",
+            data_type: DataType::U8,
+            description: "Where the thermostat stands",
+            names: Named::Choice(&["inactive", "heating", "locked"]),
+        },
+        ColumnDef {
+            name: "faults",
+            units: "",
+            data_type: DataType::U8,
+            description: "What the thermostat finds wrong, a bit each",
+            names: Named::Bits(&["sensor"]),
+        },
     ],
 };
 
@@ -162,22 +176,26 @@ static AUX: StreamDef = StreamDef {
     ],
 };
 
+/// The streams the board declares, in the order of their ids.
+pub const STREAMS: &[&StreamDef] = &[&SINE, &STATUS, &AUX];
+
 impl super::Board<SEGMENTS> for Board {
     fn streams(&self) -> Vec<DataStream<SEGMENTS>> {
-        let stream = |id: u8, def: &'static StreamDef, rate: u32| {
-            let params = Params {
-                rate: NonZeroU32::new(rate).expect("a sample rate is never zero"),
-                decimation: NonZeroU32::MIN,
-                enabled: true,
-            };
-            let filter = Box::leak(Box::new(filter::None));
-            DataStream::new(StreamId::new(id), def, filter, params).expect("a sample fits a packet")
-        };
-        vec![
-            stream(1, &SINE, self.samplerate()),
-            stream(2, &STATUS, self.samplerate()),
-            stream(3, &AUX, self.aux_rate()),
-        ]
+        let rates = [self.samplerate(), self.samplerate(), self.aux_rate()];
+        (FIRST_STREAM_ID..)
+            .zip(STREAMS)
+            .zip(rates)
+            .map(|((id, def), rate)| {
+                let params = Params {
+                    rate: NonZeroU32::new(rate).expect("a sample rate is never zero"),
+                    decimation: NonZeroU32::MIN,
+                    enabled: true,
+                };
+                let filter = Box::leak(Box::new(filter::None));
+                DataStream::new(StreamId::new(id), def, filter, params)
+                    .expect("a sample fits a packet")
+            })
+            .collect()
     }
 }
 
@@ -856,6 +874,17 @@ impl SimDevice {
         self.sim.device().settings().warm(now_ns);
         self.sim.tick(now_ns);
         self.follow();
+        let decimation = self.sim.device().settings().status_decimation();
+        let current = *self.sim.streams[1].current().params();
+        if current.decimation != decimation {
+            self.sim.retune(
+                1,
+                Params {
+                    decimation,
+                    ..current
+                },
+            );
+        }
         self.update_captures(now_ns);
         self.log_if_due(now_ns);
         if let Some(started_ns) = self.started_ns {
@@ -897,6 +926,7 @@ impl SimDevice {
         let (amplitude, frequency) = (board.amplitude(), board.frequency());
         let noise_sigma = board.noise() * (rate / 2.0).sqrt();
         let status = board.status();
+        let [state, faults] = board.thermostat();
         let phase = std::f64::consts::TAU * frequency * (self.main.taken as f64 / rate);
         let sine = amplitude * phase.sin() + noise_sigma * self.rng.next_gaussian();
         let cosine = amplitude * phase.cos() + noise_sigma * self.rng.next_gaussian();
@@ -905,7 +935,7 @@ impl SimDevice {
         sample[8..].copy_from_slice(&cosine.to_le_bytes());
         let [a, b, c, d] = self.session().value().to_le_bytes();
         self.push(0, &sample);
-        self.push(1, &[status, SIGNAL_LEVEL, a, b, c, d]);
+        self.push(1, &[status, SIGNAL_LEVEL, a, b, c, d, state, faults]);
         self.main.taken += 1;
     }
 

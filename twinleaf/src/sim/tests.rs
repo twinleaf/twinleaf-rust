@@ -496,6 +496,61 @@ fn a_heater_driven_by_hand_is_pegged_and_its_loop_takes_over_without_a_step() {
     assert!(short(&mut bench) < before / 2.0);
 }
 
+/// The status stream carries the thermostat's state, inactive while off, heating in auto and
+/// locked once near its setpoint, and a fault bit for an unplugged sensor, which stops the heater
+/// in every mode and reads as not a number. Decimated, a row holds the least state and every fault
+/// of the samples it stands for.
+#[test]
+fn the_status_stream_follows_the_thermostat_and_its_sensor() {
+    let mut bench = bench(slow());
+    let number = |bench: &mut Bench, name| {
+        f32::from_le_bytes(bench.call(root(), name, &[]).unwrap().try_into().unwrap())
+    };
+    let status = |bench: &mut Bench| {
+        bench.up.clear();
+        bench.run(1);
+        let samples: Vec<_> = (bench.up.iter())
+            .filter_map(|packet| match packet.payload() {
+                Payload::Samples(samples) if samples.stream_id.value() == 2 => Some(
+                    samples
+                        .data
+                        .chunks(8)
+                        .map(|row| [row[6], row[7]])
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        (samples.len(), *samples.last().expect("a status sample"))
+    };
+    bench.run(6);
+    assert_eq!(status(&mut bench), (10, [0, 0]));
+    bench.call(root(), "therm.control.enable", &[1]).unwrap();
+    assert_eq!(status(&mut bench), (10, [1, 0]));
+    let temperature = number(&mut bench, "therm.temperature");
+    (bench.call(root(), "therm.control.setpoint", &temperature.to_le_bytes())).unwrap();
+    assert_eq!(status(&mut bench), (10, [2, 0]));
+    (bench.call(root(), "status.data.decimation", &10u32.to_le_bytes())).unwrap();
+    bench.run(2);
+    bench.call(root(), "therm.sensor.unplugged", &[1]).unwrap();
+    bench.advance(2);
+    bench.call(root(), "therm.sensor.unplugged", &[0]).unwrap();
+    assert_eq!(status(&mut bench), (1, [0, 1]));
+    bench.call(root(), "therm.sensor.unplugged", &[1]).unwrap();
+    bench.call(root(), "therm.control.manual", &[1]).unwrap();
+    let refused = bench.call(root(), "therm.heater.power", &100f32.to_le_bytes());
+    assert_eq!(
+        (
+            status(&mut bench),
+            refused,
+            number(&mut bench, "therm.heater.power"),
+            number(&mut bench, "therm.temperature").is_nan()
+        ),
+        ((1, [0, 1]), Err(RpcError::ReadOnly), 0.0, true)
+    );
+}
+
 /// Each number a host may write to the board is refused unless it is finite, with the heater
 /// driven by hand so that its write has no other reason to be refused.
 #[test]

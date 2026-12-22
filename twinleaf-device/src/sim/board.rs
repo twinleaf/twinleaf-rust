@@ -1,12 +1,13 @@
 //! The entries a simulated device adds after the standard table, declared as a firmware board
 //! declares its own, and the task that moves the ramp.
 
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use twinleaf_proto::rpc::RpcError;
 
-use super::simulated::Config;
+use super::simulated::{Config, STREAMS};
 use crate::device::Refusal;
 use crate::rpc::{finite, Publish};
 use crate::timeline::clock::{self, Clocks, Period};
@@ -28,6 +29,8 @@ const AMBIENT: f32 = 20.0;
 const HEAT_GAIN: f32 = 0.05;
 /// Seconds the plant takes to come within 1/e of where its drive holds it.
 const HEAT_LAG_S: f32 = 30.0;
+/// Degrees from its setpoint within which the thermostat's loop is locked.
+const LOCK_BAND: f32 = 0.5;
 /// Timer clocks in a second, as the board reports them.
 fn clock_rate() -> u32 {
     CLOCK.0 as u32
@@ -65,6 +68,14 @@ plan! {
         request status as "test.status": u8 = 0;
         /// Whether the waves run.
         request enable as "test.enable": bool = true;
+    }
+}
+
+plan! {
+    /// How the status stream decimates, so that a host sees its rows hold its samples.
+    pub(super) struct Rows {
+        /// Status samples each row stands for.
+        request decimation as "status.data.decimation": u32 = 1, 1..=1000, persistent;
     }
 }
 
@@ -205,6 +216,8 @@ pub(super) enum Mode {
     Auto,
     /// A host drives the heater by hand.
     Manual,
+    /// Its sensor is unplugged, so nothing drives the heater whatever a host asks.
+    Inhibited,
 }
 
 /// The loop the thermostat runs.
@@ -246,7 +259,7 @@ impl Heater {
         } = self.control;
         let error = setpoint - self.temperature();
         let (power, integral) = match mode {
-            Mode::Off => (0.0, self.integral),
+            Mode::Off | Mode::Inhibited => (0.0, self.integral),
             Mode::Manual => (self.power, self.integral),
             Mode::Auto => {
                 let power = (kp * error + self.integral + ki * error * HEAT_STEP_S).clamp(0.0, max);
@@ -279,7 +292,7 @@ impl Publish<Control> for Heating {
     fn publish(&self, control: Control) {
         let mut heater = self.held();
         let power = match control.mode {
-            Mode::Off => 0.0,
+            Mode::Off | Mode::Inhibited => 0.0,
             Mode::Auto | Mode::Manual => heater.power.min(control.max),
         };
         let integral = match control.mode == heater.control.mode {
@@ -306,6 +319,7 @@ impl Heating {
                 Ok(())
             }
             Mode::Off | Mode::Auto => Err(Refusal::new(RpcError::ReadOnly, "therm.control.manual")),
+            Mode::Inhibited => Err(Refusal::new(RpcError::ReadOnly, "therm.sensor.unplugged")),
         }
     }
 }
@@ -325,10 +339,13 @@ plan! {
         request ki as "control.Ki": f32 ["mW/°C/s"] = 2.0, checked(finite), persistent;
         /// The most the heater is driven.
         request max as "heater.power.max": f32 ["mW", caps "therm.heater.power"] = 1000.0, 0.0..=1000.0, persistent;
-        mode = match (manual, enable) {
-            (true, true) | (true, false) => Mode::Manual,
-            (false, true) => Mode::Auto,
-            (false, false) => Mode::Off,
+        /// Whether its sensor is unplugged, which stops the heater in every mode.
+        request unplugged as "sensor.unplugged": bool = false;
+        mode = match (unplugged, manual, enable) {
+            (true, true | false, true | false) => Mode::Inhibited,
+            (false, true, true | false) => Mode::Manual,
+            (false, false, true) => Mode::Auto,
+            (false, false, false) => Mode::Off,
         };
         /// The loop its task runs.
         output control: Control { mode, setpoint, kp, ki, max } => heating;
@@ -341,8 +358,11 @@ report! {
         let heater = *heating.held();
         /// The drive, a host's in manual and the loop's in auto.
         power as "heater.power": f32 ["mW", 0.0..=1000.0] = heater.power => |power| heating.set(power),
-        /// The plant's temperature.
-        temperature: f32 ["°C", derived] = heater.temperature(),
+        /// The plant's temperature, which an unplugged sensor reads as not a number.
+        temperature: f32 ["°C", derived] = match heater.control.mode {
+            Mode::Inhibited => f32::NAN,
+            Mode::Off | Mode::Auto | Mode::Manual => heater.temperature(),
+        },
     }
 }
 
@@ -393,8 +413,9 @@ diagnostics! {
 
 settings! {
     /// Every entry the board adds, in table order.
-    pub struct Board(config: &Config, sweeping: Arc<Sweeping>, heating: Arc<Heating>) {
+    pub struct Board(config: &Config, sweeping: Arc<Sweeping>, heating: Arc<Heating>) streams(STREAMS) {
         test: Test = Test::new(config.samplerate, config.aux_rate, config.amplitude, config.frequency, config.noise),
+        rows: Rows = Rows::new(),
         go: Go = Go::new(),
         fid: Fid = Fid::new(config.fid_frequency, config.fid_t2, config.fid_amplitude, config.fid_noise),
         load: Load = Load::new(),
@@ -412,6 +433,11 @@ impl Board {
     /// Samples a second the sine and status streams take.
     pub fn samplerate(&self) -> u32 {
         self.test.samplerate
+    }
+
+    /// Status samples each row of the status stream stands for.
+    pub fn status_decimation(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.rows.decimation()).expect("a decimation is at least one")
     }
 
     /// Samples a second the aux stream takes.
@@ -437,6 +463,18 @@ impl Board {
     /// The status the status stream carries.
     pub fn status(&self) -> u8 {
         self.test.status()
+    }
+
+    /// The thermostat's state and faults, as the status stream's named columns hold them.
+    pub fn thermostat(&self) -> [u8; 2] {
+        let heater = *self.heated.heating.held();
+        let locked = (heater.control.setpoint - heater.temperature()).abs() <= LOCK_BAND;
+        let state = match (heater.control.mode, locked) {
+            (Mode::Auto, true) => 2,
+            (Mode::Auto, false) => 1,
+            (Mode::Off | Mode::Manual | Mode::Inhibited, true | false) => 0,
+        };
+        [state, u8::from(heater.control.mode == Mode::Inhibited)]
     }
 
     /// The precession frequency the shots wander about, in Hz.
