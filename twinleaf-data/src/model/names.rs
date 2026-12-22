@@ -7,7 +7,7 @@ use crate::proto::data::DeviceView;
 use crate::proto::description::{Column, Counts, Description, Names, Sink, Writer};
 use crate::proto::names::Record;
 use crate::proto::packet::{Checked, Packet, PacketType, Payload};
-use crate::proto::{ColumnId, DeviceRoute, SessionId};
+use crate::proto::{ColumnId, DeviceRoute, SessionId, StreamId};
 use std::collections::BTreeMap;
 
 /// The names of the values of one stream column, as a device's description gives them.
@@ -143,6 +143,15 @@ impl Dictionary {
         if held.hash == record.hash {
             held.columns.extend(ColumnNames::of(&description));
         }
+    }
+
+    /// Whether a session of the device at `route` names the values of `column` of its stream
+    /// `stream`.
+    pub fn named(&self, route: DeviceRoute, stream: StreamId, column: ColumnId) -> bool {
+        (self.0.iter())
+            .filter(|((at, _), _)| *at == route)
+            .flat_map(|(_, held)| &held.columns)
+            .any(|names| (names.stream, names.column) == (stream.value(), column.value()))
     }
 
     /// The names of `column` of the stream `metadata` describes, as its device names them in its

@@ -1,7 +1,8 @@
 //! Records, packet bytes and expected values for tests of code that uses
 //! `data`.
 
-use crate::model::continuity::{Boundary, Change, Loss};
+use crate::model::continuity::{Boundary, Change, Generations, Loss};
+use crate::model::sample::{BatchContext, ColumnData, SampleBatchBuilder};
 use crate::model::schema::{
     ColumnRecord, DeviceRecord, SegmentRecord, StreamKey, StreamMetadataSnapshot, StreamRecord,
     StreamSchema,
@@ -11,7 +12,7 @@ use crate::proto::data::DataType;
 use crate::proto::packet::Checked;
 use crate::proto::sync::Epoch;
 use crate::proto::{ColumnId, DeviceRoute, SampleNumber, SegmentId, SessionId, StreamId};
-use crate::{PacketParser, SampleBatch};
+use crate::{ColumnNames, Dictionary, PacketParser, SampleBatch};
 use std::sync::Arc;
 
 /// The boundary that names `change` and `loss`.
@@ -58,6 +59,28 @@ pub fn table_steps(
         let after = tables.index(key).expect("tables split by run");
         after - before
     })
+}
+
+/// The `flag_meanings` of each field of the table `table` of the HDF5 file at `path`, by field
+/// name, or `None` if the file holds no such table.
+#[cfg(feature = "hdf5")]
+pub fn flag_meanings(path: &std::path::Path, table: &str) -> Option<Vec<(String, String)>> {
+    let attributes = hdf5_pure::File::open(path)
+        .ok()?
+        .dataset(table)
+        .ok()?
+        .attrs()
+        .ok()?;
+    let mut meanings: Vec<(String, String)> = (attributes.into_iter())
+        .filter_map(|(name, value)| {
+            let hdf5_pure::AttrValue::VarLenString(meanings) = value else {
+                return None;
+            };
+            Some((name.strip_suffix(".flag_meanings")?.to_string(), meanings))
+        })
+        .collect();
+    meanings.sort();
+    Some(meanings)
 }
 
 /// Retains the records of one routed stream as the parser would, with the
@@ -214,6 +237,64 @@ pub fn metadata_reply(records: &[wire::Metadata<'_>]) -> Vec<u8> {
 /// Panics if `packet` is not one whole valid packet.
 pub fn checked(packet: &[u8]) -> Checked<'_> {
     Checked::exact(packet).expect("one whole valid packet")
+}
+
+/// The names a recording keeps of `columns`, as the device of `batch` gives
+/// them in its session.
+///
+/// # Panics
+///
+/// Panics if the names of a column do not fit a packet.
+pub fn dictionary(batch: &SampleBatch, columns: &[ColumnNames]) -> Dictionary {
+    let mut dictionary = Dictionary::default();
+    (columns.iter())
+        .map(|column| column.record(batch.route(), batch.metadata().device(), 1))
+        .map(|record| record.expect("the names fit a packet"))
+        .for_each(|record| dictionary.learn(&checked(&record)));
+    dictionary
+}
+
+/// A batch of stream `stream_id` sampled at 4 Hz, with a column of
+/// each of `columns`, its name and type, and a row of `rows` for each
+/// sample number from `first`.
+pub fn batch(
+    stream_id: u8,
+    columns: &[(&str, DataType)],
+    first: u32,
+    rows: &[Vec<ColumnData>],
+) -> SampleBatch {
+    let columns: Vec<wire::Column> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, (name, data_type))| wire::Column {
+            name,
+            ..column(stream_id, index as u8, *data_type)
+        })
+        .collect();
+    let metadata = metadata(
+        DeviceRoute::root(),
+        device(),
+        stream(stream_id),
+        wire::Segment {
+            sampling_rate: 4,
+            ..segment(stream_id)
+        },
+        &columns,
+    );
+    let context = BatchContext {
+        metadata,
+        boundary: None,
+        generations: Generations {
+            stream: 1,
+            device: 0,
+            global: 0,
+        },
+    };
+    let mut builder = SampleBatchBuilder::new(context, rows.len());
+    for (n, row) in rows.iter().enumerate() {
+        builder.push_row(SampleNumber::new(first + n as u32), row.iter().copied());
+    }
+    builder.finish()
 }
 
 /// A parser told of stream 1 at `rate` Hz, as [`describe`] tells it.

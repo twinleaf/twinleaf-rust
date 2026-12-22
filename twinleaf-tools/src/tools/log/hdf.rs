@@ -85,7 +85,9 @@ pub fn log_hdf(cli: LogHdfCli) -> eyre::Result<()> {
     // Open every input before creating the output. Besides validating all paths,
     // retaining the mappings ensures an output alias can never replace an input
     // between validation and writer creation.
-    let reader = LogReader::open(&files)?.with_progress();
+    let reader = LogReader::open(&files)?;
+    let names = reader.names();
+    let reader = reader.with_progress();
 
     let output_path = Path::new(&output);
     if output_path.exists() {
@@ -112,7 +114,8 @@ pub fn log_hdf(cli: LogHdfCli) -> eyre::Result<()> {
         split_policy.clone().into(),
         split_level.clone().into(),
     )
-    .wrap_err_with(|| format!("could not create HDF5 file {}", output))?;
+    .wrap_err_with(|| format!("could not create HDF5 file {}", output))?
+    .with_names(names);
 
     let parser = PacketParser::new(files.len() > 1).with_batch_rows(LOG_BATCH_ROWS);
     let total_input_bytes = reader.total_bytes();

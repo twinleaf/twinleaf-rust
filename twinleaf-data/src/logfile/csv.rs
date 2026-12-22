@@ -1,7 +1,8 @@
 //! CSV tables of sample batches.
 //!
 //! [`StreamTable`] writes one stream, a row per sample with its time and
-//! every column. [`write_merged`] writes chosen columns of any streams onto
+//! every column, and beside each column whose values its device names, what
+//! each value reads as. [`write_merged`] writes chosen columns of any streams onto
 //! one time column, a row per distinct time, with a cell left empty where a
 //! column has no sample at that time. Both write each row as they read it.
 //!
@@ -13,6 +14,8 @@
 
 use super::super::{ColumnArray, ColumnData, SampleBatch, StreamSchema};
 use crate::proto::ColumnId;
+use crate::Dictionary;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -51,18 +54,20 @@ fn significant(value: f64) -> f64 {
     format!("{value:.8e}").parse().unwrap_or(value)
 }
 
-/// Returns `fields` as one CSV line without its line end. A field with a
-/// comma, a quote or a line break is quoted, its quotes doubled.
+/// Returns `field` as one CSV field. A field with a comma, a quote or a line
+/// break is quoted, its quotes doubled.
+fn quoted(field: &str) -> Cow<'_, str> {
+    match field.contains([',', '"', '\n', '\r']) {
+        true => Cow::Owned(format!("\"{}\"", field.replace('"', "\"\""))),
+        false => Cow::Borrowed(field),
+    }
+}
+
+/// Returns `fields` as one CSV line without its line end.
 fn header_line(fields: &[String]) -> String {
     fields
         .iter()
-        .map(|field| {
-            if field.contains([',', '"', '\n', '\r']) {
-                format!("\"{}\"", field.replace('"', "\"\""))
-            } else {
-                field.clone()
-            }
-        })
+        .map(|field| quoted(field))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -83,31 +88,47 @@ pub enum WriteError {
 /// A CSV table of one stream, written to `W` as batches arrive.
 ///
 /// The header is `time` and the name of each column of the stream, in
-/// schema order. Each row is a sample's end time and its value in every
-/// column.
+/// schema order, each column whose values its device names in any session
+/// followed by `<name>_name`. Each row is a sample's end time and its value in
+/// every column, and beside a named one what the value reads as in the row's
+/// own session, nothing where that session names none.
 #[derive(Debug)]
 pub struct StreamTable<W: Write> {
     out: W,
     schema: Arc<StreamSchema>,
+    names: Dictionary,
+    /// Whether the header gives each column a name column.
+    named: Vec<bool>,
     header: Vec<String>,
     line: String,
     rows: u64,
 }
 
 impl<W: Write> StreamTable<W> {
-    /// Starts the table of the stream `schema` describes, and writes its
+    /// Starts the table of the stream of `first`, naming the columns whose
+    /// values `names` names in any session of its device, and writes its
     /// header to `out`.
     ///
     /// # Errors
     ///
     /// Returns the error writing the header to `out` gives.
-    pub fn new(schema: &Arc<StreamSchema>, mut out: W) -> io::Result<StreamTable<W>> {
-        let mut header = vec!["time".to_string()];
-        header.extend(schema.columns().map(|column| column.name().to_string()));
+    pub fn new(first: &SampleBatch, names: Dictionary, mut out: W) -> io::Result<StreamTable<W>> {
+        let schema = first.schema();
+        let stream = first.stream_key();
+        let named: Vec<bool> = (schema.columns())
+            .map(|column| names.named(stream.route, stream.stream_id, column.index()))
+            .collect();
+        let columns = schema.columns().zip(&named).flat_map(|(column, &named)| {
+            let label = named.then(|| format!("{}_name", column.name()));
+            std::iter::once(column.name().to_string()).chain(label)
+        });
+        let header: Vec<String> = std::iter::once("time".to_string()).chain(columns).collect();
         writeln!(out, "{}", header_line(&header))?;
         Ok(StreamTable {
             out,
             schema: Arc::clone(schema),
+            names,
+            named,
             header,
             line: String::new(),
             rows: 0,
@@ -135,12 +156,24 @@ impl<W: Write> StreamTable<W> {
         if batch.schema() != &self.schema {
             return Err(WriteError::Schema);
         }
+        let names: Vec<_> = (batch.schema().columns().zip(&self.named))
+            .map(|(column, &named)| {
+                named.then(|| self.names.names(batch.metadata(), column.index()))
+            })
+            .collect();
         for sample in batch.iter() {
             self.line.clear();
             Digits::Fixed.time(&mut self.line, sample.timestamp_end());
-            for value in sample.values() {
+            for (value, names) in sample.values().zip(&names) {
                 self.line.push(',');
                 Digits::Fixed.value(&mut self.line, value);
+                if let Some(names) = names {
+                    let label = names.map_or_else(String::new, |names| {
+                        names.label(value).unwrap_or_else(|| value.to_string())
+                    });
+                    self.line.push(',');
+                    self.line.push_str(&quoted(&label));
+                }
             }
             self.line.push('\n');
             self.out.write_all(self.line.as_bytes())?;
@@ -282,54 +315,8 @@ pub fn write_merged(columns: &[MergedColumn], out: &mut impl Write) -> io::Resul
 mod tests {
     use super::*;
     use crate::fixtures;
-    use crate::model::continuity::Generations;
-    use crate::model::sample::{BatchContext, SampleBatchBuilder};
-    use crate::proto::data as wire;
     use crate::proto::data::DataType;
-    use crate::proto::{DeviceRoute, SampleNumber};
-
-    /// A batch of stream `stream_id` sampled at 4 Hz, with a column of
-    /// each of `columns`, its name and type, and a row of `rows` for each
-    /// sample number from `first`.
-    fn batch(
-        stream_id: u8,
-        columns: &[(&str, DataType)],
-        first: u32,
-        rows: &[Vec<ColumnData>],
-    ) -> SampleBatch {
-        let columns: Vec<wire::Column> = columns
-            .iter()
-            .enumerate()
-            .map(|(index, (name, data_type))| wire::Column {
-                name,
-                ..fixtures::column(stream_id, index as u8, *data_type)
-            })
-            .collect();
-        let metadata = fixtures::metadata(
-            DeviceRoute::root(),
-            fixtures::device(),
-            fixtures::stream(stream_id),
-            wire::Segment {
-                sampling_rate: 4,
-                ..fixtures::segment(stream_id)
-            },
-            &columns,
-        );
-        let context = BatchContext {
-            metadata,
-            boundary: None,
-            generations: Generations {
-                stream: 1,
-                device: 0,
-                global: 0,
-            },
-        };
-        let mut builder = SampleBatchBuilder::new(context, rows.len());
-        for (n, row) in rows.iter().enumerate() {
-            builder.push_row(SampleNumber::new(first + n as u32), row.iter().copied());
-        }
-        builder.finish()
-    }
+    use crate::ColumnNames;
 
     #[test]
     fn a_stream_table_writes_six_decimal_times_and_native_values() {
@@ -338,8 +325,8 @@ mod tests {
             vec![ColumnData::F32(0.1), ColumnData::U16(7)],
             vec![ColumnData::F32(-2.5), ColumnData::U16(65535)],
         ];
-        let batch = batch(1, &columns, 0, &rows);
-        let mut table = StreamTable::new(batch.schema(), Vec::new()).unwrap();
+        let batch = fixtures::batch(1, &columns, 0, &rows);
+        let mut table = StreamTable::new(&batch, Dictionary::default(), Vec::new()).unwrap();
         table.write_batch(&batch).unwrap();
         assert_eq!(table.rows(), 2);
         assert_eq!(table.header(), ["time", "x,\"q\"", "count"]);
@@ -348,11 +335,45 @@ mod tests {
         assert_eq!(written, expected);
     }
 
+    /// A column whose values its device names gains a column beside it of what each value reads
+    /// as, quoted where it needs to be, and a column with no names stays as it was.
+    #[test]
+    fn a_named_column_reads_beside_its_codes() {
+        let columns = [
+            ("state", DataType::U8),
+            ("faults", DataType::U16),
+            ("x", DataType::F32),
+        ];
+        let rows = [
+            vec![ColumnData::U8(1), ColumnData::U16(3), ColumnData::F32(0.5)],
+            vec![ColumnData::U8(2), ColumnData::U16(0), ColumnData::F32(1.5)],
+        ];
+        let batch = fixtures::batch(1, &columns, 0, &rows);
+        let named = |column, choice, names: &[&str]| ColumnNames {
+            stream: 1,
+            column,
+            choice,
+            names: names.iter().map(|name| name.to_string()).collect(),
+        };
+        let names = [
+            named(0, true, &["off", "on"]),
+            named(1, false, &["low", "b,c"]),
+        ];
+        let dictionary = fixtures::dictionary(&batch, &names);
+        let mut table = StreamTable::new(&batch, dictionary, Vec::new()).unwrap();
+        table.write_batch(&batch).unwrap();
+        let written = String::from_utf8(table.out).unwrap();
+        let expected = "time,state,state_name,faults,faults_name,x\n\
+                        0.250000,1,on,3,\"low|b,c\",0.5\n\
+                        0.500000,2,2,0,,1.5\n";
+        assert_eq!(written, expected);
+    }
+
     #[test]
     fn a_stream_table_refuses_a_batch_of_another_schema() {
-        let one = batch(1, &[("a", DataType::F32)], 0, &[vec![ColumnData::F32(1.0)]]);
-        let other = batch(2, &[("a", DataType::F32)], 0, &[vec![ColumnData::F32(1.0)]]);
-        let mut table = StreamTable::new(one.schema(), Vec::new()).unwrap();
+        let one = fixtures::batch(1, &[("a", DataType::F32)], 0, &[vec![ColumnData::F32(1.0)]]);
+        let other = fixtures::batch(2, &[("a", DataType::F32)], 0, &[vec![ColumnData::F32(1.0)]]);
+        let mut table = StreamTable::new(&one, Dictionary::default(), Vec::new()).unwrap();
         let error = table.write_batch(&other).unwrap_err();
         assert!(matches!(error, WriteError::Schema), "{error:?}");
         assert_eq!(table.rows(), 0);
@@ -393,9 +414,10 @@ mod tests {
     /// output's error.
     #[test]
     fn a_failed_output_is_an_io_error() {
-        let one = batch(1, &[("a", DataType::F32)], 0, &[vec![ColumnData::F32(1.0)]]);
+        let one = fixtures::batch(1, &[("a", DataType::F32)], 0, &[vec![ColumnData::F32(1.0)]]);
         let header = "time,a\n".len();
-        let mut table = StreamTable::new(one.schema(), Fails { left: header }).unwrap();
+        let mut table =
+            StreamTable::new(&one, Dictionary::default(), Fails { left: header }).unwrap();
         let error = table.write_batch(&one).unwrap_err();
         assert!(matches!(&error, WriteError::Io(_)), "{error:?}");
         assert_eq!(error.to_string(), "the disk is full");
@@ -414,7 +436,7 @@ mod tests {
                 units: "V".into(),
                 unix: true,
                 column: ColumnId::new(0),
-                batches: vec![batch(1, &[("x", DataType::F32)], 0, &a)],
+                batches: vec![fixtures::batch(1, &[("x", DataType::F32)], 0, &a)],
             },
             MergedColumn {
                 name: "b.y".into(),
@@ -422,8 +444,8 @@ mod tests {
                 unix: false,
                 column: ColumnId::new(0),
                 batches: vec![
-                    batch(2, &[("y", DataType::F32)], 1, &b[..1]),
-                    batch(2, &[("y", DataType::F32)], 3, &b[1..]),
+                    fixtures::batch(2, &[("y", DataType::F32)], 1, &b[..1]),
+                    fixtures::batch(2, &[("y", DataType::F32)], 3, &b[1..]),
                 ],
             },
         ];
@@ -453,7 +475,7 @@ mod tests {
             units: units.into(),
             unix: false,
             column: ColumnId::new(0),
-            batches: vec![batch(1, &[("x", DataType::F32)], 0, &rows)],
+            batches: vec![fixtures::batch(1, &[("x", DataType::F32)], 0, &rows)],
         };
         let columns = [
             column("a,b", "V"),

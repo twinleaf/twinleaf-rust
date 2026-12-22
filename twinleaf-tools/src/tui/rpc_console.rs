@@ -66,6 +66,11 @@ impl RpcConsole {
         }
     }
 
+    /// Returns the RPC list of `route`, if one has loaded.
+    pub fn registry(&self, route: DeviceRoute) -> Option<&RpcRegistry> {
+        registry(&self.routes, route)
+    }
+
     /// Returns `true` if the palette is open.
     pub fn is_open(&self) -> bool {
         self.open

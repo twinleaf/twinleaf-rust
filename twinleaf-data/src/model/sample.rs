@@ -166,7 +166,7 @@ macro_rules! define_columns {
             /// # Panics
             ///
             /// Panics if the cell is `Unknown`.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             fn push_data(&mut self, cell: &ColumnData) {
                 let value = cell.try_as_f64().expect("a known cell");
                 match self {
@@ -418,7 +418,7 @@ impl SampleBatchBuilder {
     ///
     /// Panics if `cells` yields too few values or a value its column cannot
     /// hold. Debug builds also panic if it yields too many.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn push_row(
         &mut self,
         n: SampleNumber,

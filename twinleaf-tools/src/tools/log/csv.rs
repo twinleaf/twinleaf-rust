@@ -7,7 +7,7 @@ use crate::{parse_csv_target, LogCsvCli, StreamSel};
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
 use twinleaf::data::csv::{StreamTable, WriteError};
-use twinleaf::data::{PacketParser, SampleBatch};
+use twinleaf::data::{Dictionary, PacketParser, SampleBatch};
 use twinleaf::DeviceRoute;
 
 struct CsvOutput {
@@ -15,18 +15,26 @@ struct CsvOutput {
     route: DeviceRoute,
     prefix: String,
     force: bool,
+    names: Dictionary,
     path: Option<String>,
     stream_name: Option<String>,
     table: Option<StreamTable<BufWriter<File>>>,
 }
 
 impl CsvOutput {
-    fn new(stream: StreamSel, route: DeviceRoute, prefix: String, force: bool) -> Self {
+    fn new(
+        stream: StreamSel,
+        route: DeviceRoute,
+        prefix: String,
+        force: bool,
+        names: Dictionary,
+    ) -> Self {
         Self {
             stream,
             route,
             prefix,
             force,
+            names,
             path: None,
             stream_name: None,
             table: None,
@@ -66,7 +74,8 @@ impl CsvOutput {
                 .truncate(true)
                 .open(&path)
                 .wrap_err_with(|| format!("could not open {}", path))?;
-            let table = StreamTable::new(batch.schema(), BufWriter::new(file))
+            let names = std::mem::take(&mut self.names);
+            let table = StreamTable::new(&batch, names, BufWriter::new(file))
                 .wrap_err_with(|| format!("failed to write {}", path))?;
             self.table = Some(table);
             self.stream_name = Some(batch.schema().stream().name().to_string());
@@ -158,12 +167,12 @@ pub fn log_csv(cli: LogCsvCli) -> eyre::Result<()> {
         StreamSel::Name(name) => name.clone(),
     };
 
-    let reader = LogReader::open(&files)
-        .suggestion(usage_hint)?
-        .with_progress();
+    let reader = LogReader::open(&files).suggestion(usage_hint)?;
+    let names = reader.names();
+    let reader = reader.with_progress();
     let parser = PacketParser::new(files.len() > 1).with_batch_rows(LOG_BATCH_ROWS);
     let output_prefix = output.unwrap_or_else(|| files.last().cloned().unwrap_or_default());
-    let mut csv = CsvOutput::new(target.stream, target_route, output_prefix, force);
+    let mut csv = CsvOutput::new(target.stream, target_route, output_prefix, force, names);
 
     // Only the target route's stream data is decoded.
     let read = reader.batches(

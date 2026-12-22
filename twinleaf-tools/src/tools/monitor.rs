@@ -1318,6 +1318,9 @@ fn build_left_lines(
 
     for (dev_idx, route) in routes.iter().enumerate() {
         let dev = app.device_metadata.get(route).map(|m| m.device());
+        let columns = (app.console.registry(*route))
+            .filter(|table| table.session == dev.as_ref().map(|device| device.session()))
+            .map_or(&[][..], |table| table.columns());
 
         let is_alive = matches!(app.device_presence.get(route), Some(Presence::Alive { .. }));
 
@@ -1410,6 +1413,12 @@ fn build_left_lines(
                     });
                     let label_style = row_style(Color::Reset, is_sel, is_stale);
                     let (val_str, val_f64) = fmt_value(&value);
+                    let label = (columns.iter())
+                        .find(|names| {
+                            (names.stream, names.column) == (sid.value(), column.index().value())
+                        })
+                        .and_then(|names| names.label(value))
+                        .map_or_else(String::new, |label| format!(" {label}"));
                     let val_col = app
                         .view
                         .theme
@@ -1453,6 +1462,7 @@ fn build_left_lines(
                         Span::styled(val_str, val_style),
                         Span::raw(" "),
                         Span::styled(padded_units, val_style),
+                        Span::styled(label, val_style),
                     ]));
                 }
             }

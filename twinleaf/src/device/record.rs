@@ -572,18 +572,47 @@ mod tests {
         WARNINGS.with(|warnings| warnings.borrow_mut().take().unwrap_or_default())
     }
 
-    /// A recorder warns of each device whose names it cannot keep, as its table timed out or was
-    /// refused, has no session, or names a column past what a packet holds.
-    #[test]
-    fn a_recording_warns_of_the_names_it_cannot_keep() {
-        use crate::device::Connection;
-        use crate::proto::description::{Column, Counts, Names, Sink, Writer};
-        use crate::proto::rpc::{Method, RpcError};
-        use crate::proto::SessionId;
-        use crate::session::rpc::{CallError, RpcErrorPayload, RpcRegistry, RpcRegistryError};
-        use crate::session::tests::packets::description;
-        use crate::session::{decode, parts, RegistryState, Session, Update, Watch, WATCH};
+    /// Steps `recorder` until it watches `route` through `proxy`, and returns the ids of its
+    /// watch of the metadata and of its watch of the table.
+    fn watches<W: Write>(
+        recorder: &mut Recorder<W>,
+        proxy: &crate::session::TestProxy,
+        route: DeviceRoute,
+    ) -> [u16; 2] {
+        use crate::proto::rpc::Method;
+        use crate::session::{decode, Watch, WATCH};
         use crate::tio::tests::WAIT;
+
+        let deadline = Instant::now() + WAIT;
+        let mut watches = [None; 2];
+        while watches.contains(&None) {
+            assert!(Instant::now() < deadline, "the recorder never watched");
+            let wake = Instant::now() + std::time::Duration::from_millis(20);
+            recorder.step(Some(wake)).unwrap();
+            for packet in std::iter::from_fn(|| proxy.sent.try_recv().ok()) {
+                let packet::Payload::ProxyTx(request) = packet.payload() else {
+                    continue;
+                };
+                let Ok(watch) = decode::<Watch>(request.args) else {
+                    continue;
+                };
+                if request.method == Method::ByName(WATCH.as_bytes()) && watch.route == route {
+                    watches[usize::from(watch.table)] = Some(request.id.value());
+                }
+            }
+        }
+        watches.map(Option::unwrap)
+    }
+
+    /// The table of a device in `session`, of `hash`, whose description names the values of
+    /// `named`.
+    fn named_table(
+        session: Option<crate::proto::SessionId>,
+        hash: u32,
+        named: &[crate::proto::description::Column<'_>],
+    ) -> crate::session::RegistryState {
+        use crate::proto::description::{Counts, Sink, Writer};
+        use crate::session::rpc::RpcRegistry;
 
         struct Bytes(Vec<u8>);
         impl Sink for Bytes {
@@ -591,6 +620,31 @@ mod tests {
                 self.0.extend_from_slice(bytes);
             }
         }
+        let mut description = Bytes(Vec::new());
+        let counts = Counts {
+            columns: u16::try_from(named.len()).unwrap(),
+            ..Counts::default()
+        };
+        let mut writer = Writer::new(&mut description, counts);
+        named.iter().for_each(|column| writer.column(column));
+        writer.finish();
+        let table = RpcRegistry::from_entries(Vec::new(), description.0, Some(hash), session);
+        Ok(Arc::new(table))
+    }
+
+    /// A recorder warns of each device whose names it cannot keep, as its table timed out or was
+    /// refused, has no session, or names a column past what a packet holds.
+    #[test]
+    fn a_recording_warns_of_the_names_it_cannot_keep() {
+        use crate::device::Connection;
+        use crate::proto::description::{Column, Names};
+        use crate::proto::rpc::RpcError;
+        use crate::proto::SessionId;
+        use crate::session::rpc::{CallError, RpcErrorPayload, RpcRegistryError};
+        use crate::session::tests::packets::description;
+        use crate::session::{parts, Session, Update};
+        use crate::tio::tests::WAIT;
+
         let route = DeviceRoute::root();
         let (session, proxy) = Session::test_pair();
         let connection = Connection::over(session);
@@ -599,57 +653,27 @@ mod tests {
             Spy::default(),
             RecordMode::Described,
         );
-        let deadline = Instant::now() + WAIT;
-        let mut step = || {
-            assert!(Instant::now() < deadline, "the recorder never caught up");
-            let wake = Instant::now() + std::time::Duration::from_millis(20);
-            recorder.step(Some(wake)).unwrap();
-        };
-        let watch = loop {
-            step();
-            let Ok(packet) = proxy.sent.try_recv() else {
-                continue;
-            };
-            let packet::Payload::ProxyTx(request) = packet.payload() else {
-                continue;
-            };
-            let table = decode::<Watch>(request.args)
-                .is_ok_and(|watch| watch.route == route && watch.table);
-            if request.method == Method::ByName(WATCH.as_bytes()) && table {
-                break request.id.value();
-            }
-        };
+        let [_, watch] = watches(&mut recorder, &proxy, route);
         let long: Vec<String> = (0..40)
             .map(|at| format!("the name of value {at}"))
             .collect();
         let long: Vec<&str> = long.iter().map(String::as_str).collect();
-        let mut named = Bytes(Vec::new());
-        let mut writer = Writer::new(
-            &mut named,
-            Counts {
-                columns: 1,
-                ..Counts::default()
-            },
-        );
-        writer.column(&Column {
+        let named = [Column {
             stream: 1,
             column: 0,
             choice: true,
             names: Names::of(&long),
-        });
-        writer.finish();
-        let table = |session| -> RegistryState {
-            let table = RpcRegistry::from_entries(Vec::new(), named.0.clone(), Some(7), session);
-            Ok(Arc::new(table))
-        };
+        }];
         let refused = RpcErrorPayload {
             error: RpcError::NotFound,
             extra: Vec::new(),
         };
         let failed =
             [CallError::Timeout, CallError::DeviceError(refused)].map(RpcRegistryError::from);
-        let tables =
-            (failed.iter().cloned().map(Err)).chain([table(None), table(Some(SessionId::new(1)))]);
+        let tables = (failed.iter().cloned().map(Err)).chain([
+            named_table(None, 7, &named),
+            named_table(Some(SessionId::new(1)), 7, &named),
+        ]);
         for packet in description(route, 1) {
             proxy.send(packet);
         }
@@ -658,10 +682,13 @@ mod tests {
                 .into_iter()
                 .for_each(|part| proxy.send(part));
         }
+        let deadline = Instant::now() + WAIT;
         let warned = || WARNINGS.with(|warnings| warnings.borrow().as_ref().map_or(0, Vec::len));
         let warnings = warnings_during(|| {
             while warned() < 4 {
-                step()
+                assert!(Instant::now() < deadline, "the recorder never caught up");
+                let wake = Instant::now() + std::time::Duration::from_millis(20);
+                recorder.step(Some(wake)).unwrap();
             }
         });
 
@@ -676,6 +703,99 @@ mod tests {
                 format!("the names of a column of {route} do not fit a packet"),
             ]
         );
+    }
+
+    /// A recording through sessions that name a column's values in turn as nothing, then one way,
+    /// then another, exports each row by its own session's names, in a CSV whose header names
+    /// the column and in an HDF5 table for each set of names.
+    #[test]
+    fn an_export_reads_each_session_of_a_recording_by_its_own_names() {
+        use crate::data::csv::StreamTable;
+        use crate::data::fixtures::metadata_records;
+        use crate::data::{Dictionary, LogFile};
+        use crate::device::Connection;
+        use crate::proto::description::{Column, Names};
+        use crate::proto::SessionId;
+        use crate::session::{parts, Session, Update};
+        use crate::tio::tests::WAIT;
+
+        let route = DeviceRoute::root();
+        let (session, proxy) = Session::test_pair();
+        let connection = Connection::over(session);
+        let spy = Spy::default();
+        let tree = connection.tree(route);
+        let mut recorder = Recorder::new(&tree, spy.clone(), RecordMode::Described);
+        let [described, table] = watches(&mut recorder, &proxy, route);
+        let names: [&[&str]; 3] = [&[], &["off", "on"], &["idle", "busy"]];
+        for (session, names) in (1..).zip(names) {
+            let packets = metadata_records(session).map(|record| {
+                let record = match record {
+                    wire::Metadata::Column(column) => wire::Metadata::Column(wire::Column {
+                        data_type: wire::DataType::U32,
+                        ..column
+                    }),
+                    record => record,
+                };
+                broadcast(record, route).as_bytes().to_vec().into()
+            });
+            let named = (!names.is_empty()).then_some(Column {
+                stream: 1,
+                column: 0,
+                choice: true,
+                names: Names::of(names),
+            });
+            let table_of = named_table(Some(SessionId::new(session)), session, named.as_slice());
+            let updates = [
+                Update::Metadata(Some(packets.to_vec())),
+                Update::table(&table_of),
+            ];
+            for (watch, update) in [described, table].into_iter().zip(&updates) {
+                (parts(watch, update).into_iter()).for_each(|part| proxy.send(part));
+            }
+            proxy.send(Packet::samples(1, 0, 0, &1u32.to_le_bytes(), route).unwrap());
+        }
+        let last = Packet::heartbeat_session(3, route);
+        proxy.send(last.clone());
+        let deadline = Instant::now() + WAIT;
+        while !spy.written().ends_with(last.as_bytes()) {
+            assert!(Instant::now() < deadline, "the recorder never caught up");
+            let wake = Instant::now() + std::time::Duration::from_millis(20);
+            recorder.step(Some(wake)).unwrap();
+        }
+
+        let log = LogFile::from_bytes(spy.written());
+        let mut dictionary = Dictionary::default();
+        (log.packets().flatten()).for_each(|(_, packet)| dictionary.learn(&packet));
+        let batches: Vec<_> = log.scan(false).batches(1).flatten().collect();
+        let mut csv = Vec::new();
+        let mut rows = StreamTable::new(&batches[0], dictionary.clone(), &mut csv).unwrap();
+        (batches.iter()).for_each(|batch| rows.write_batch(batch).unwrap());
+        drop(rows);
+        let csv: Vec<&str> = (std::str::from_utf8(&csv).unwrap().lines())
+            .map(|line| line.split_once(',').map_or(line, |(_, values)| values))
+            .collect();
+        assert_eq!(csv, ["col,col_name", "1,", "1,on", "1,busy"]);
+
+        #[cfg(feature = "hdf5")]
+        {
+            use crate::data::export::{Hdf5Appender, RunSplitLevel, SplitPolicy};
+            use crate::data::fixtures::flag_meanings;
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("named.h5");
+            let split = (SplitPolicy::Continuous, RunSplitLevel::None);
+            let mut export = Hdf5Appender::with_options(&path, false, None, split.0, split.1)
+                .unwrap()
+                .with_names(dictionary);
+            (batches.into_iter()).for_each(|batch| export.write_batch(batch).unwrap());
+            export.finish().unwrap();
+            let tables = ["stream", "stream_names000001", "stream_names000002"];
+            let col = |meanings: &str| Some(vec![("col".to_string(), meanings.to_string())]);
+            assert_eq!(
+                tables.map(|table| flag_meanings(&path, table)),
+                [Some(Vec::new()), col("off on"), col("idle busy")]
+            );
+        }
     }
 
     /// Samples the recorder's tap had no room for are counted as lost, and

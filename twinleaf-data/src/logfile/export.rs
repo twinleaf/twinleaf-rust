@@ -23,6 +23,12 @@
 //! Fields are little-endian at C-aligned offsets. Compression is byte shuffle
 //! then deflate, which every HDF5 reader decodes without a plugin.
 //!
+//! A field whose values its device names keeps its integers. Its table names
+//! them in CF attributes of the field's name and a dot, `flag_values` for a
+//! choice or `flag_masks` for bits, with `flag_meanings`. A session whose
+//! names differ from its table's starts a table of its own, the name of the
+//! last with `_names` and a count after it.
+//!
 //! Tables are jagged. Streams sample independently, so two tables in one file
 //! do not start or end at the same `time`, even at the same run number. Align
 //! rows on the `time` field, not on row index.
@@ -33,6 +39,7 @@
 
 use crate::model::continuity::{Boundary, Generations};
 use crate::model::filter::ColumnFilter;
+use crate::model::names::{ColumnNames, Dictionary};
 use crate::model::sample::{native_types, ColumnArray, SampleBatch};
 use crate::model::schema::{StreamKey, StreamMetadataSnapshot};
 use crate::proto::data as wire;
@@ -258,6 +265,8 @@ struct TableInfo {
     /// schema and device serial. Segment and session may change, so a table
     /// spans segment rollovers.
     metadata: StreamMetadataSnapshot,
+    /// The names of the values of each field its attributes give, which later batches must share.
+    names: Vec<Option<ColumnNames>>,
 }
 
 impl TableInfo {
@@ -278,6 +287,9 @@ pub struct Hdf5Appender {
     tables: HashMap<String, TableInfo>,
     filter: Option<ColumnFilter>,
     compress: bool,
+    names: Dictionary,
+    /// The tables each set of names after the first has started, by the path of the first.
+    renamed: HashMap<String, u32>,
     runs: RunTables,
     stats: ExportStats,
 }
@@ -338,9 +350,17 @@ impl Hdf5Appender {
             tables: HashMap::new(),
             filter,
             compress,
+            names: Dictionary::default(),
+            renamed: HashMap::new(),
             runs: RunTables::new(split_policy, split_level),
             stats: ExportStats::default(),
         })
+    }
+
+    /// Names the values of each column whose device names them, a table for
+    /// each set of names the sessions of its stream give in turn.
+    pub fn with_names(self, names: Dictionary) -> Self {
+        Self { names, ..self }
     }
 
     /// Appends `batch` to its stream's table, creating the table on first
@@ -438,17 +458,31 @@ impl Hdf5Appender {
             Some(run) => format!("{table_stem}_run{run:06}"),
             None => table_stem,
         };
-        let table_path = if group_path == "/" {
-            format!("/{}", table_name)
-        } else {
-            format!("{}/{}", group_path, table_name)
-        };
-
-        if let Some(info) = self.tables.get(&table_path) {
-            if !info.accepts(batch) {
-                return Err(ExportError::SchemaChanged { table: table_path });
+        let path = |name: &str| {
+            if group_path == "/" {
+                format!("/{name}")
+            } else {
+                format!("{group_path}/{name}")
             }
+        };
+        let names: Vec<Option<ColumnNames>> = (valid.iter())
+            .map(|col| self.names.names(batch.metadata(), col.index()).cloned())
+            .collect();
+        let renamed = self.renamed.entry(path(&table_name)).or_default();
+        let named = |renamed: u32| match renamed {
+            0 => table_name.clone(),
+            renamed => format!("{table_name}_names{renamed:06}"),
+        };
+        let current = path(&named(*renamed));
+        match self.tables.get(&current) {
+            Some(info) if !info.accepts(batch) => {
+                return Err(ExportError::SchemaChanged { table: current })
+            }
+            Some(info) if info.names != names => *renamed += 1,
+            Some(_) | None => {}
         }
+        let table_name = named(*renamed);
+        let table_path = path(&table_name);
 
         // Create the compound table on first sight of this stream/run.
         if !self.tables.contains_key(&table_path) {
@@ -488,8 +522,17 @@ impl Hdf5Appender {
             }
             let datatype = layout.build().map_err(hdf5_pure::Error::from)?;
 
-            let mut attributes = self.metadata_attributes(batch, &key);
-            attributes.extend(field_metadata_attributes(&valid));
+            let flags = (valid.iter().zip(&names))
+                .filter_map(|(col, names)| {
+                    flag_attributes(col.name(), names.as_ref()?, batch.column(col.index())?)
+                })
+                .flatten();
+            let attributes: Vec<(String, AttrValue)> = (self.metadata_attributes(batch, &key))
+                .into_iter()
+                .chain(field_metadata_attributes(&valid))
+                .map(|(name, value)| (name.to_string(), value))
+                .chain(flags)
+                .collect();
 
             // Aim for ~64 KiB chunks: large enough to compress and stream well,
             // small enough that short captures don't over-allocate a chunk tail.
@@ -507,7 +550,7 @@ impl Hdf5Appender {
                         builder.with_shuffle().with_deflate(DEFLATE_LEVEL);
                     }
                     for (name, value) in attributes {
-                        builder.set_attr(name, value);
+                        builder.set_attr(&name, value);
                     }
                 })?;
             // Appends need the table in the file, not only staged.
@@ -520,6 +563,7 @@ impl Hdf5Appender {
                     row_size,
                     fields,
                     metadata: batch.metadata().clone(),
+                    names,
                 },
             );
         }
@@ -667,6 +711,55 @@ fn field_metadata_attributes(valid: &[wire::ColumnView<'_>]) -> [(&'static str, 
         ("units", AttrValue::VarLenStringArray(units)),
         ("descriptions", AttrValue::VarLenStringArray(descriptions)),
     ]
+}
+
+/// Returns the CF attributes of the field `field`, which name its unsigned
+/// `values` as `names` does, or none where its values are not unsigned.
+fn flag_attributes(
+    field: &str,
+    names: &ColumnNames,
+    values: &ColumnArray,
+) -> Option<[(String, AttrValue); 2]> {
+    fn typed<T: TryFrom<u64>>(
+        flags: Vec<(u64, String)>,
+        array: fn(Vec<T>) -> AttrValue,
+    ) -> (AttrValue, AttrValue) {
+        let (codes, meanings): (Vec<T>, Vec<String>) = (flags.into_iter())
+            .filter_map(|(code, meaning)| Some((T::try_from(code).ok()?, meaning)))
+            .unzip();
+        (array(codes), string_attr(&meanings.join(" ")))
+    }
+    let flags = (0..)
+        .zip(&names.names)
+        .filter(|(_, name)| !name.is_empty())
+        .filter_map(|(at, name)| {
+            let code = match names.choice {
+                true => Some(u64::from(at)),
+                false => 1u64.checked_shl(at),
+            };
+            Some((code?, name.replace(char::is_whitespace, "_")))
+        })
+        .collect();
+    let (codes, meanings) = match values {
+        ColumnArray::U8(_) => typed(flags, AttrValue::U8Array),
+        ColumnArray::U16(_) => typed(flags, AttrValue::U16Array),
+        ColumnArray::U32(_) => typed(flags, AttrValue::U32Array),
+        ColumnArray::U64(_) => typed(flags, AttrValue::U64Array),
+        ColumnArray::I8(_)
+        | ColumnArray::I16(_)
+        | ColumnArray::I32(_)
+        | ColumnArray::I64(_)
+        | ColumnArray::F32(_)
+        | ColumnArray::F64(_) => return None,
+    };
+    let kind = match names.choice {
+        true => "flag_values",
+        false => "flag_masks",
+    };
+    Some([
+        (format!("{field}.{kind}"), codes),
+        (format!("{field}.flag_meanings"), meanings),
+    ])
 }
 
 /// A protocol identifier's value, stored as an attribute of its own width.
@@ -943,6 +1036,61 @@ mod tests {
             .write_batch(batch(1, "field", "renamed"))
             .expect_err("schema change must fail");
         assert!(error.to_string().contains("schema changed"));
+    }
+
+    /// A named field keeps its integers, and its table names the choices and bits that fit it,
+    /// spaces as underscores, while a float field gets no names.
+    #[test]
+    fn a_named_field_keeps_its_codes_and_names_them_in_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("named.h5");
+        let columns = [
+            ("state", DataType::U16),
+            ("faults", DataType::U8),
+            ("x", DataType::F32),
+        ];
+        let row = [ColumnData::U16(2), ColumnData::U8(1), ColumnData::F32(0.5)];
+        let batch = fixtures::batch(1, &columns, 0, &[row.to_vec()]);
+        let named = |column, choice, names: &[&str]| ColumnNames {
+            stream: 1,
+            column,
+            choice,
+            names: names.iter().map(|name| name.to_string()).collect(),
+        };
+        let ninth = ["low", "b", "", "", "", "", "", "", "ninth"];
+        let names = [
+            named(0, true, &["off", "", "on high"]),
+            named(1, false, &ninth),
+            named(2, true, &["x"]),
+        ];
+        let mut writer = appender(&path).with_names(fixtures::dictionary(&batch, &names));
+        writer.write_batch(batch).unwrap();
+        writer.finish().unwrap();
+
+        let file = File::open(&path).unwrap();
+        let attributes = file.dataset("test-stream").unwrap().attrs().unwrap();
+        let mut flags: Vec<_> = (attributes.into_iter())
+            .filter(|(name, _)| name.contains(".flag_"))
+            .collect();
+        flags.sort_by(|(one, _), (other, _)| one.cmp(other));
+        assert_eq!(
+            flags,
+            [
+                (
+                    "faults.flag_masks".to_string(),
+                    AttrValue::U8Array(vec![1, 2])
+                ),
+                ("faults.flag_meanings".to_string(), string_attr("low b")),
+                (
+                    "state.flag_meanings".to_string(),
+                    string_attr("off on_high")
+                ),
+                (
+                    "state.flag_values".to_string(),
+                    AttrValue::U16Array(vec![0, 2])
+                ),
+            ]
+        );
     }
 
     mod read_back {

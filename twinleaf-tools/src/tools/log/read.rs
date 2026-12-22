@@ -4,7 +4,7 @@
 use super::progress::ByteProgress;
 use std::collections::HashSet;
 use std::convert::Infallible;
-use twinleaf::data::{LogError, LogFile, PacketOutcome, PacketParser, SampleBatch};
+use twinleaf::data::{Dictionary, LogError, LogFile, PacketOutcome, PacketParser, SampleBatch};
 use twinleaf::proto::packet::Checked;
 use twinleaf::tio::packet::Payload;
 use twinleaf::DeviceRoute;
@@ -55,6 +55,13 @@ impl LogReader {
     #[cfg(feature = "hdf5")]
     pub(super) fn total_bytes(&self) -> u64 {
         self.logs.iter().map(|(_, log)| log.len() as u64).sum()
+    }
+
+    /// Returns the names the logs keep of their devices' stream columns.
+    pub(super) fn names(&self) -> Dictionary {
+        let mut names = Dictionary::default();
+        self.packets(|packet| names.learn(&packet));
+        names
     }
 
     /// Hands `visit` every packet of every log in order. A log stops at its
