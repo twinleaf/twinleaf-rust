@@ -1305,9 +1305,10 @@ pub use twinleaf_device_macros::plan;
 /// `prefix.rpc`, or `prefix.field` without its `as`, and by its `as` alone without a prefix. Each
 /// `value` reads an atomic, a function or what a leading `let now = source;` holds, which each
 /// sample reads once for every field, so the fields of a sample come from one read of the source.
-/// A field's type may be followed by its facts, `[…]`, a unit such as `"Hz"`, a range `lo..=hi`
-/// and `choice("first", …)` as [`plan!`](crate::plan) writes them, and `owned by "entry"` for one
-/// its source moves itself while that entry is true.
+/// A field's type may be followed by its facts, `[…]`, a unit such as `"Hz"`, a range `lo..=hi`,
+/// `choice("first", …)` and `confirm true`, `confirm false` or `confirm always` as
+/// [`plan!`](crate::plan) writes them, and `owned by "entry"` for one its source moves itself while
+/// that entry is true.
 ///
 /// A `derived` field is sampled as each commit that publishes outputs ends, as well as when read.
 /// A field followed by `=> process` is sampled so too, and is a request a host writes through that
@@ -1401,6 +1402,12 @@ macro_rules! report {
     (@facts [$($facts:tt)*] $ty:ty; [choice($($name:literal),* $(,)?) $(, $($rest:tt)*)?]) => {
         $crate::report!(@facts [$($facts)*.names($crate::rpc::Named::Choice(&[$($name),*]))] $ty; [$($($rest)*)?])
     };
+    (@facts [$($facts:tt)*] $ty:ty; [confirm $how:tt $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.confirm($crate::report!(@confirm $how))] $ty; [$($($rest)*)?])
+    };
+    (@confirm true) => { $crate::rpc::Confirm::True };
+    (@confirm false) => { $crate::rpc::Confirm::False };
+    (@confirm always) => { $crate::rpc::Confirm::Always };
     (@facts [$($facts:tt)*] $ty:ty; [$range:expr $(, $($rest:tt)*)?]) => {
         $crate::report!(@facts [$($facts)*.range(&const {
             let range = $range;

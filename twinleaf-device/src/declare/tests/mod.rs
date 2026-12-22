@@ -353,6 +353,8 @@ crate::report! {
         phase as "doing": u32 [choice("rest", "run")] = counted,
         /// How many it has counted.
         turns: u32 = counted,
+        /// Whether it runs, each write of which a host confirms.
+        running: bool [confirm always] = false => |_: bool| Ok::<_, RpcError>(()),
     }
 }
 
@@ -377,25 +379,37 @@ crate::report! {
     }
 }
 
-/// The unit and the value names, a space between them, that `device` describes of `name`.
-fn stated<S: Board>(device: &mut Harness<S>, name: &str) -> (String, String) {
+/// The unit, the value names with a space between them, and the confirm marks that `device`
+/// describes of `name`.
+fn stated<S: Board>(device: &mut Harness<S>, name: &str) -> (String, String, bool, bool) {
     let bytes = described(device);
     let read = Description::parse(&bytes).unwrap();
     let listing = device.listing();
     let at = listing.iter().position(|listed| listed == name).unwrap();
     let entry = read.entries().nth(at).unwrap();
     let names = entry.names.iter().collect::<Vec<_>>().join(" ");
-    (entry.unit.to_owned(), names)
+    let marks = entry.marks;
+    (
+        entry.unit.to_owned(),
+        names,
+        marks.confirm_true,
+        marks.confirm_false,
+    )
 }
 
-/// A report's field describes the unit and the value names it states, in each form of a report.
+/// A report's field describes the unit, the value names and the confirm it states, in each form
+/// of a report.
 #[test]
 fn a_report_describes_the_unit_and_names_its_fields_state() {
-    let of = |unit: &str, names: &str| (unit.to_owned(), names.to_owned());
+    let of = |unit: &str, names: &str| (unit.to_owned(), names.to_owned(), false, false);
     let mut made = serving(|| Alone::new(Stated::new(AtomicU32::new(1))));
     assert_eq!(stated(&mut made, "stated.length"), of("mm", ""));
     assert_eq!(stated(&mut made, "stated.doing"), of("", "rest run"));
     assert_eq!(stated(&mut made, "stated.turns"), of("", ""));
+    assert_eq!(
+        stated(&mut made, "stated.running"),
+        (String::new(), String::new(), true, true)
+    );
     assert_eq!(
         stated(&mut serving(|| Alone::new(Lines::new())), "line1.rate"),
         of("Hz", "")
