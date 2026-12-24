@@ -50,9 +50,12 @@ fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
                 size: 4,
                 min: 0.0,
                 max: 100.0,
-                step: None
+                step: Some(0.5)
             })
         );
+        let limits = find("ramp.limits");
+        assert!(!limits.marks.choice);
+        assert_eq!(limits.names, ["at the least", "at the most"]);
         let power = find("load.power");
         assert_eq!(
             (power.kind, power.unit.as_str(), &power.relation),

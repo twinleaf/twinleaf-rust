@@ -27,6 +27,29 @@ pub fn settings(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     syn::parse_macro_input!(input as Settings).expand().into()
 }
 
+/// The sentence the doc comment among some attributes says, empty for none.
+#[doc(hidden)]
+#[proc_macro]
+pub fn sentence(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let attrs = syn::parse_macro_input!(input with Attribute::parse_outer);
+    said(&attrs).into_token_stream().into()
+}
+
+/// The lines of the doc comment in `attrs`, joined with a space.
+fn said(attrs: &[Attribute]) -> String {
+    let docs = attrs.iter().filter(|attr| attr.path().is_ident("doc"));
+    let texts = docs.filter_map(|attr| {
+        let value = &attr.meta.require_name_value().ok()?.value;
+        syn::parse2::<LitStr>(value.to_token_stream()).ok()
+    });
+    let lines: Vec<String> = texts.map(|text| text.value()).collect();
+    let lines = lines.iter().flat_map(|text| text.lines().map(str::trim));
+    lines
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What `f` makes of each of `items`.
 fn each<'a, T, U>(items: &'a [T], f: impl Fn(&'a T) -> U) -> Vec<U> {
     items.iter().map(f).collect()
@@ -254,9 +277,11 @@ enum Bounded {
 /// A fact in a request's or a view's `[…]`.
 enum Fact {
     Unit(LitStr),
+    Step(Ident, Box<Expr>),
     Bounds(bool, Bounded),
     Confirm(Ident),
     Choice(Punctuated<LitStr, Token![,]>),
+    Bits(Punctuated<LitStr, Token![,]>),
 }
 
 impl Parse for Fact {
@@ -266,6 +291,7 @@ impl Parse for Fact {
         }
         let kind = input.call(Ident::parse_any)?;
         match kind.to_string().as_str() {
+            "step" => Ok(Fact::Step(kind, input.parse()?)),
             "caps" | "floors" => {
                 let bounded = match input.peek(LitStr) {
                     true => Bounded::Entry(input.parse()?),
@@ -281,16 +307,18 @@ impl Parse for Fact {
                     &how[1..]
                 )))
             }
-            "choice" => {
+            list @ ("choice" | "bits") => {
                 let names;
                 parenthesized!(names in input);
-                names
-                    .parse_terminated(<LitStr as Parse>::parse, Token![,])
-                    .map(Fact::Choice)
+                let names = names.parse_terminated(<LitStr as Parse>::parse, Token![,])?;
+                Ok(match list {
+                    "choice" => Fact::Choice(names),
+                    _ => Fact::Bits(names),
+                })
             }
             _ => Err(Error::new_spanned(
                 kind,
-                "a fact is a unit, caps, floors, confirm or choice",
+                "a fact is a unit, step, caps, floors, confirm, choice or bits",
             )),
         }
     }
@@ -298,6 +326,7 @@ impl Parse for Fact {
 
 /// A request's or a view's `name as "rpc": ty [facts]`, its full name joined to the group's.
 struct Named {
+    doc: Vec<Attribute>,
     name: Ident,
     full: String,
     ty: Type,
@@ -305,8 +334,8 @@ struct Named {
 }
 
 impl Named {
-    /// `name as "rpc": ty [facts]`, in the group `prefix` if it has one.
-    fn parse(input: ParseStream, prefix: Option<&str>) -> Result<Self> {
+    /// `name as "rpc": ty [facts]`, in the group `prefix` if it has one, under `doc`.
+    fn parse(input: ParseStream, prefix: Option<&str>, doc: Vec<Attribute>) -> Result<Self> {
         let name: Ident = input.parse()?;
         let rpc = after::<Token![as], LitStr>(input)?.map_or(name.to_string(), |rpc| rpc.value());
         let ty = input.parse::<Token![:]>().and_then(|_| input.parse())?;
@@ -317,6 +346,7 @@ impl Named {
             facts.extend(content.parse_terminated(Fact::parse, Token![,])?);
         }
         Ok(Self {
+            doc,
             name,
             full: prefix.map_or(rpc.clone(), |prefix| format!("{prefix}.{rpc}")),
             ty,
@@ -366,7 +396,7 @@ struct Plan {
     views: Vec<View>,
     outputs: Vec<Output>,
     nodes: Vec<(Ident, Expr)>,
-    actions: Vec<(String, Option<Ident>)>,
+    actions: Vec<(String, Option<Ident>, Vec<Attribute>)>,
     boots: Vec<(Ident, ExprClosure)>,
 }
 
@@ -429,7 +459,7 @@ impl Parse for Plan {
                     assigned(&body)?,
                 )),
                 "request" => {
-                    let named = Named::parse(&body, prefix.as_deref())?;
+                    let named = Named::parse(&body, prefix.as_deref(), doc)?;
                     let default = assigned(&body)?;
                     let (mut range, mut flags) = (None, Vec::new());
                     while body.parse::<Option<Token![,]>>()?.is_some() {
@@ -464,7 +494,7 @@ impl Parse for Plan {
                     });
                 }
                 "view" => {
-                    let view = Named::parse(&body, prefix.as_deref())?;
+                    let view = Named::parse(&body, prefix.as_deref(), doc)?;
                     plan.views.push((view, assigned(&body)?, put(&body)?))
                 }
                 "share" | "output" => {
@@ -499,7 +529,7 @@ impl Parse for Plan {
                     let full = prefix
                         .as_ref()
                         .map_or(rpc.clone(), |prefix| format!("{prefix}.{rpc}"));
-                    plan.actions.push((full, body.parse()?));
+                    plan.actions.push((full, body.parse()?, doc));
                 }
                 "boot" => plan.boots.push((body.parse()?, assigned(&body)?)),
                 _ => {
@@ -555,8 +585,15 @@ impl Plan {
     }
 
     /// `named`'s facts as a [`Facts`] builder of `role` in the group, `more` before them; a plain
-    /// group's requests state no role, and it describes no group.
-    fn facts(&self, named: &Named, role: &str, more: TokenStream) -> Result<TokenStream> {
+    /// group's requests state no role, and it describes no group. Only a `ranged` entry takes a
+    /// step, which `more` holds.
+    fn facts(
+        &self,
+        named: &Named,
+        role: &str,
+        ranged: bool,
+        more: TokenStream,
+    ) -> Result<TokenStream> {
         let (root, plain) = (&self.head.root, self.hold.is_none());
         let role = format_ident!(
             "{}",
@@ -569,6 +606,8 @@ impl Plan {
         let group = (!plain).then(|| quote!(.group(&GROUP)));
         let calls = named.facts.iter().map(|fact| match fact {
             Fact::Unit(unit) => Ok(quote!(.unit(#unit))),
+            Fact::Step(word, _) if !ranged => Err(Error::new_spanned(word, "a step needs a range")),
+            Fact::Step(..) => Ok(quote!()),
             Fact::Bounds(_, Bounded::Request(of)) if self.named.is_some() => {
                 Err(Error::new_spanned(of, "a named group bounds no request"))
             }
@@ -585,6 +624,11 @@ impl Plan {
             }
             Fact::Confirm(how) => Ok(quote!(.confirm(#root::rpc::Confirm::#how))),
             Fact::Choice(names) => Ok(quote!(.names(#root::rpc::Named::Choice(&[#names])))),
+            Fact::Bits(names) => {
+                let ty = &named.ty;
+                let kind = quote!(<#ty as #root::rpc::Scalar>::KIND);
+                Ok(quote!(.names(#root::rpc::Named::bits(#kind, &[#names]))))
+            }
         });
         let calls = calls.collect::<Result<TokenStream>>()?;
         Ok(quote!(&const { #root::rpc::Facts::new(#root::rpc::Role::#role) #group #more #calls }))
@@ -780,10 +824,15 @@ impl Plan {
         let checks = checks.collect::<Vec<_>>();
         let request_fields = requests.iter().enumerate().map(|(field, request)| {
             let (ty, full, at) = (&request.named.ty, &request.named.full, index(field));
-            let range = request.range.iter().map(|(lo, hi)| {
-                quote!(.range(&const { #root::rpc::Range::float((#lo) as #ty as f64, (#hi) as #ty as f64) }))
+            let step = request.named.facts.iter().find_map(|fact| match fact {
+                Fact::Step(_, step) => Some(quote!(.step((#step) as #ty as f64))),
+                _ => None,
             });
-            let facts = self.facts(&request.named, "Request", quote!(#(#range)*))?;
+            let range = request.range.iter().map(|(lo, hi)| {
+                quote!(.range(&const { #root::rpc::Range::float((#lo) as #ty as f64, (#hi) as #ty as f64) #step }))
+            });
+            let ranged = request.range.is_some();
+            let facts = self.facts(&request.named, "Request", ranged, quote!(#(#range)*))?;
             let flags = ["persistent", "privileged", "checked", "publishes"];
             if let Some((flag, _)) = (request.flags.iter()).find(|(flag, _)| !flags.contains(&flag.to_string().as_str())) {
                 return Err(Error::new_spanned(flag, "a request's flag is `persistent`, `privileged`, `checked(check)` or `publishes(target)`"));
@@ -884,7 +933,7 @@ impl Plan {
             let (ty, full) = (&view.ty, &view.full);
             let written = put.iter().map(|(request, _)| self.request(request)).collect::<Result<Vec<_>>>()?;
             let written = (!plain).then(|| quote!(#(.relation(#root::rpc::Relation::ViewOf(#written)))*));
-            let facts = self.facts(view, "View", quote!(#written))?;
+            let facts = self.facts(view, "View", false, quote!(#written))?;
             let named = entry_name(requests.len() + at, full);
             let (access, holds, privileged) = match put {
                 Some((request, _)) => {
@@ -904,7 +953,7 @@ impl Plan {
             }))
         });
         let view_fields = view_fields.collect::<Result<Vec<_>>>()?;
-        let action_fields = self.actions.iter().enumerate().map(|(at, (full, reset))| {
+        let action_fields = self.actions.iter().enumerate().map(|(at, (full, reset, _))| {
             let (target, privileged) = match reset {
                 Some(reset) => {
                     let target = request_at(reset)?;
@@ -1111,6 +1160,16 @@ impl Plan {
                 }
             }
         });
+        // A named group's names are the ones `new` takes, which no type states.
+        let entries_said = (requests.iter().map(|r| (&r.named.full, &r.named.doc)))
+            .chain(views.iter().map(|(view, _, _)| (&view.full, &view.doc)))
+            .chain(self.actions.iter().map(|(full, _, doc)| (full, doc)))
+            .filter(|_| self.named.is_none());
+        let entries_said = entries_said.map(|(full, doc)| (quote!(Entry(#full)), said(doc)));
+        let group_said = (!plain).then(|| (quote!(Group(#prefix)), said(&head.attrs)));
+        let (about, sentence): (Vec<_>, Vec<_>) = (group_said.into_iter().chain(entries_said))
+            .filter(|(_, sentence)| !sentence.is_empty())
+            .unzip();
         let request_doc = each(requests, |r| {
             format!("The `{}` request as it runs.", r.named.name)
         });
@@ -1203,6 +1262,11 @@ impl Plan {
                     const ENTRIES: usize = #entries;
                     const READS: &'static [&'static str] = &[#(<#read_group>::#read_field),*];
                     const SHARES: &'static [&'static str] = &[#(#share_name),*];
+
+                    #[allow(unused_variables)]
+                    fn sentences(visit: &mut dyn FnMut(#root::declare::Subject, &'static str)) {
+                        #(visit(#root::declare::Subject::#about, #sentence);)*
+                    }
                 }
             };
         })
@@ -1375,6 +1439,10 @@ impl Settings {
                 const ENTRIES: usize = 0 #(+ <#listed as #counted>::ENTRIES)*;
                 const READS: &'static [&'static str] = #reads;
                 const SHARES: &'static [&'static str] = #shares;
+
+                fn sentences(visit: &mut dyn FnMut(#root::declare::Subject, &'static str)) {
+                    #(<#ty as #counted>::sentences(visit);)*
+                }
             }
         }
     }

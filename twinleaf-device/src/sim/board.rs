@@ -123,7 +123,7 @@ plan! {
     /// A load driven at a current.
     pub(super) struct Load as "load" refuse {
         /// The current through it.
-        request current: f32 ["mA"] = 10.0, 0.0..=100.0, persistent;
+        request current: f32 ["mA", step 0.5] = 10.0, 0.0..=100.0, persistent;
         /// Its resistance.
         request resistance: f32 ["ohm"] = 20.0, 1.0..=1000.0;
         /// The power it takes. A write moves the current.
@@ -198,9 +198,12 @@ plan! {
 report! {
     /// The level the ramp's task sweeps, and the task as it reports itself.
     pub(super) struct Swept(sweeping: Arc<Sweeping>, counted: AtomicU32) as "ramp" {
-        let level = sweeping.held().1;
+        let now = *sweeping.held();
+        /// Which limits of its sweep the level is at.
+        limits: u8 [bits("at the least", "at the most"), derived] =
+            u8::from(now.1 == now.0.least) | u8::from(now.1 == now.0.most) << 1,
         /// The level, the task's while the sweep is enabled.
-        level: u32 ["V", 0..=10, owned by "ramp.enable"] = level => |level| sweeping.set(level),
+        level: u32 ["V", 0..=10, owned by "ramp.enable"] = now.1 => |level| sweeping.set(level),
         /// Times the sweep it runs has turned round at a limit, none at rest.
         turns: u32 = counted,
     }

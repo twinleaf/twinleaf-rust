@@ -79,7 +79,8 @@ use twinleaf_proto::rpc::RpcError;
 pub(crate) mod tests;
 
 /// A board's part that states how many entries it visits, so its board's table is sized at
-/// compile time, and the shares by path it reads and keeps, so its board orders its plans.
+/// compile time, the shares by path it reads and keeps, so its board orders its plans, and what
+/// its source says of its entries.
 pub trait Counted {
     /// How many entries it visits.
     const ENTRIES: usize;
@@ -87,7 +88,30 @@ pub trait Counted {
     const READS: &'static [&'static str] = &[];
     /// The shares, by name, it keeps for other groups' plans.
     const SHARES: &'static [&'static str] = &[];
+
+    /// Hands `visit` each entry and group that has a doc comment, and that comment's lines
+    /// joined with a space, for a host's tool to write to a file. Only a build that calls it
+    /// holds their text.
+    ///
+    /// [`plan!`](crate::plan), [`report!`](crate::report), [`diagnostics!`](crate::diagnostics)
+    /// and [`settings!`](crate::settings) write it. A part written by hand says nothing unless it
+    /// does, and nor does a group `named(…)`, as `new` takes its names.
+    fn sentences(visit: &mut dyn FnMut(Subject, &'static str)) {
+        let _ = visit;
+    }
 }
+
+/// What a sentence is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subject {
+    /// The group of this name.
+    Group(&'static str),
+    /// The entry of this full name.
+    Entry(&'static str),
+}
+
+#[doc(hidden)]
+pub use twinleaf_device_macros::sentence;
 
 /// A host's cell for a plan's outputs and shares: the last value until it is taken.
 #[cfg(any(test, feature = "sim"))]
@@ -1220,7 +1244,10 @@ pub use twinleaf_device_macros::settings;
 /// under several names.
 ///
 /// A request's or view's type may be followed by its facts, `[…]`, comma separated: a unit such as
-/// `"mW"`, `caps request` or `floors request` for a request that bounds another, clamping each
+/// `"mW"`, `step 10` for the distance between the values a host's slider and number field offer in
+/// a request's range, which is above zero and no wider than the range and refuses no value between
+/// two steps, `bits("first", …)` for the names of an unsigned integer's bits from bit zero,
+/// `caps request` or `floors request` for a request that bounds another, clamping each
 /// write of it by a host and moving it along when the bound moves past it, or `caps "entry"` for an
 /// entry outside the group, which only the description states, `confirm true`, `confirm false` or
 /// `confirm always`, and `choice("first", …)` for the names of its values. The group describes
@@ -1277,6 +1304,38 @@ pub use twinleaf_device_macros::settings;
 /// assert_eq!((alone.budget.total(), Budget::ENTRIES), (10, 4));
 /// ```
 ///
+/// A step with no range, or one wider than its range, does not compile, and nor do more names of
+/// bits than a value has, names of the bits of what is no unsigned integer, or a choice beside
+/// them:
+///
+/// ```compile_fail
+/// twinleaf_device::plan! { pub struct P as "p" refuse { request a: u32 [step 10] = 0; } }
+/// ```
+///
+/// ```compile_fail
+/// twinleaf_device::plan! { pub struct P as "p" refuse { request a: u32 [step 11] = 0, 0..=10; } }
+/// ```
+///
+/// ```compile_fail
+/// twinleaf_device::report! { pub struct R { a: u32 [step 10] = || 0 } }
+/// ```
+///
+/// ```compile_fail
+/// twinleaf_device::report! { pub struct R { a: u32 [0..=10, step 0] = || 0 } }
+/// ```
+///
+/// ```compile_fail
+/// twinleaf_device::report! { pub struct R { a: u8 [bits("a","b","c","d","e","f","g","h","i")] = || 0 } }
+/// ```
+///
+/// ```compile_fail
+/// twinleaf_device::report! { pub struct R { a: bool [bits("a")] = || false } }
+/// ```
+///
+/// ```compile_fail
+/// twinleaf_device::report! { pub struct R { a: u8 [choice("a"), bits("b")] = || 0 } }
+/// ```
+///
 /// A node or an output that reads a view, which nothing but a later view reads, does not compile:
 ///
 /// ```compile_fail
@@ -1305,8 +1364,8 @@ pub use twinleaf_device_macros::plan;
 /// `prefix.rpc`, or `prefix.field` without its `as`, and by its `as` alone without a prefix. Each
 /// `value` reads an atomic, a function or what a leading `let now = source;` holds, which each
 /// sample reads once for every field, so the fields of a sample come from one read of the source.
-/// A field's type may be followed by its facts, `[…]`, a unit such as `"Hz"`, a range `lo..=hi`,
-/// `choice("first", …)` and `confirm true`, `confirm false` or `confirm always` as
+/// A field's type may be followed by its facts, `[…]`, a unit such as `"Hz"`, a range `lo..=hi`
+/// and its `step`, `choice("first", …)` or `bits("first", …)` and `confirm true`, `confirm false` or `confirm always` as
 /// [`plan!`](crate::plan) writes them, and `owned by "entry"` for one its source moves itself while
 /// that entry is true.
 ///
@@ -1386,34 +1445,47 @@ macro_rules! report {
         $crate::rpc::RpcSpec::prop($name, <$ty as $crate::rpc::Scalar>::KIND, $crate::report!(@access $process))
             .announced()
             .described(&const {
-                $crate::report!(@facts [$crate::rpc::Facts::new($crate::report!(@role $process))] $ty; $facts)
+                $crate::report!(@facts [$crate::rpc::Facts::new($crate::report!(@role $process))] [] [] $ty; $facts)
             })
     };
-    (@facts [$($facts:tt)*] $ty:ty; []) => { $($facts)* };
-    (@facts [$($facts:tt)*] $ty:ty; [derived $(, $($rest:tt)*)?]) => {
-        $crate::report!(@facts [$($facts)*] $ty; [$($($rest)*)?])
+    (@facts $facts:tt $range:tt $step:tt $ty:ty; [derived $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts $facts $range $step $ty; [$($($rest)*)?])
     };
-    (@facts [$($facts:tt)*] $ty:ty; [$unit:literal $(, $($rest:tt)*)?]) => {
-        $crate::report!(@facts [$($facts)*.unit($unit)] $ty; [$($($rest)*)?])
+    (@facts [$($facts:tt)*] $range:tt $step:tt $ty:ty; [$unit:literal $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.unit($unit)] $range $step $ty; [$($($rest)*)?])
     };
-    (@facts [$($facts:tt)*] $ty:ty; [owned by $owner:literal $(, $($rest:tt)*)?]) => {
-        $crate::report!(@facts [$($facts)*.relation($crate::rpc::Relation::OwnedBy($owner))] $ty; [$($($rest)*)?])
+    (@facts [$($facts:tt)*] $range:tt $step:tt $ty:ty; [owned by $owner:literal $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.relation($crate::rpc::Relation::OwnedBy($owner))] $range $step $ty; [$($($rest)*)?])
     };
-    (@facts [$($facts:tt)*] $ty:ty; [choice($($name:literal),* $(,)?) $(, $($rest:tt)*)?]) => {
-        $crate::report!(@facts [$($facts)*.names($crate::rpc::Named::Choice(&[$($name),*]))] $ty; [$($($rest)*)?])
+    (@facts [$($facts:tt)*] $range:tt $step:tt $ty:ty; [choice($($name:literal),* $(,)?) $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.names($crate::rpc::Named::Choice(&[$($name),*]))] $range $step $ty; [$($($rest)*)?])
     };
-    (@facts [$($facts:tt)*] $ty:ty; [confirm $how:tt $(, $($rest:tt)*)?]) => {
-        $crate::report!(@facts [$($facts)*.confirm($crate::report!(@confirm $how))] $ty; [$($($rest)*)?])
+    (@facts [$($facts:tt)*] $range:tt $step:tt $ty:ty; [bits($($name:literal),* $(,)?) $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.names($crate::rpc::Named::bits(<$ty as $crate::rpc::Scalar>::KIND, &[$($name),*]))] $range $step $ty; [$($($rest)*)?])
+    };
+    (@facts [$($facts:tt)*] $range:tt $step:tt $ty:ty; [confirm $how:tt $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts [$($facts)*.confirm($crate::report!(@confirm $how))] $range $step $ty; [$($($rest)*)?])
     };
     (@confirm true) => { $crate::rpc::Confirm::True };
     (@confirm false) => { $crate::rpc::Confirm::False };
     (@confirm always) => { $crate::rpc::Confirm::Always };
-    (@facts [$($facts:tt)*] $ty:ty; [$range:expr $(, $($rest:tt)*)?]) => {
-        $crate::report!(@facts [$($facts)*.range(&const {
-            let range = $range;
-            $crate::rpc::Range::float(*range.start() as $ty as f64, *range.end() as $ty as f64)
-        })] $ty; [$($($rest)*)?])
+    (@facts $facts:tt $range:tt $old:tt $ty:ty; [step $step:expr $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts $facts $range [$step] $ty; [$($($rest)*)?])
     };
+    (@facts $facts:tt $old:tt $step:tt $ty:ty; [$range:expr $(, $($rest:tt)*)?]) => {
+        $crate::report!(@facts $facts [$range] $step $ty; [$($($rest)*)?])
+    };
+    (@facts [$($facts:tt)*] [] [] $ty:ty; []) => { $($facts)* };
+    (@facts [$($facts:tt)*] [] [$step:expr] $ty:ty; []) => { compile_error!("a step needs a range") };
+    (@facts [$($facts:tt)*] [$range:expr] $step:tt $ty:ty; []) => {
+        $($facts)*.range(&const {
+            let range = $range;
+            let range = $crate::rpc::Range::float(*range.start() as $ty as f64, *range.end() as $ty as f64);
+            $crate::report!(@step range $step $ty)
+        })
+    };
+    (@step $range:ident [] $ty:ty) => { $range };
+    (@step $range:ident [$step:expr] $ty:ty) => { $range.step($step as $ty as f64) };
     (@access []) => { $crate::rpc::Access::READ };
     (@access [$($process:tt)+]) => { $crate::rpc::Access::RW };
     (@role []) => { $crate::rpc::Role::Report };
@@ -1431,6 +1503,12 @@ macro_rules! report {
             $cached = now;
         }
     };
+    (@said $visit:ident $name:expr, [$($meta:tt)*]) => {{
+        let sentence = $crate::declare::sentence!($($meta)*);
+        if !sentence.is_empty() {
+            $visit($crate::declare::Subject::Entry($name), sentence);
+        }
+    }};
     (@value $ty:ty, [$value:expr]) => { $crate::declare::Source::<$ty, _>::read(&$value) };
     (@put $asked:ident $value:ident $name:expr, $ty:ty, []) => {};
     (@put $asked:ident $value:ident $name:expr, $ty:ty, [$process:expr]) => {
@@ -1450,6 +1528,9 @@ macro_rules! report {
     (@ports [$($port:literal),+]) => { [$($port),+].len() };
     (@each $prefix:literal [$($port:literal),+] $fields:tt $then:tt) => {
         $($crate::report!(@port $prefix $port $fields $then);)+
+    };
+    (@port $prefix:literal $port:literal [$($field:ident [$($meta:tt)*])*] [said $visit:ident]) => {
+        $($crate::report!(@said $visit concat!($prefix, $port, ".", stringify!($field)), [$($meta)*]);)*
     };
     (@port $prefix:literal $port:literal [$($field:ident $ty:ty, $facts:tt)*] [$self:ident read $visit:ident]) => {
         $($visit(
@@ -1517,6 +1598,10 @@ macro_rules! report {
 
         impl $crate::declare::Counted for $name {
             const ENTRIES: usize = [$(stringify!($field)),*].len();
+
+            fn sentences(visit: &mut dyn FnMut($crate::declare::Subject, &'static str)) {
+                $($crate::report!(@said visit $crate::report!(@name $prefix $field $rpc), [$(#[$field_meta])*]);)*
+            }
         }
     };
     (
@@ -1556,6 +1641,10 @@ macro_rules! report {
         impl $crate::declare::Counted for $name {
             const ENTRIES: usize =
                 $crate::report!(@ports $ports) * [$(stringify!($field)),*].len();
+
+            fn sentences(visit: &mut dyn FnMut($crate::declare::Subject, &'static str)) {
+                $crate::report!(@each $prefix $ports [$($field [$(#[$field_meta])*])*] [said visit]);
+            }
         }
     };
     (
@@ -1632,6 +1721,10 @@ macro_rules! diagnostics {
 
         impl $crate::declare::Counted for $name {
             const ENTRIES: usize = [$(stringify!($field)),*].len();
+
+            fn sentences(visit: &mut dyn FnMut($crate::declare::Subject, &'static str)) {
+                $($crate::report!(@said visit $crate::diagnostics!(@name $prefix $field $($rpc)?), [$(#[$field_meta])*]);)*
+            }
         }
     };
 }

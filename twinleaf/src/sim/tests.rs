@@ -13,8 +13,9 @@ use crate::sim::{Bench, Config, UploadKind};
 use crate::tio::packet::{Packet, Payload};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use twinleaf_device::declare::Subject;
 use twinleaf_device::device::PRIVILEGED;
-use twinleaf_device::rpc::{Access, Kind};
+use twinleaf_device::rpc::{Access, Kind, RpcSpec};
 use twinleaf_device::sim::simulated::*;
 use twinleaf_device::sim::tree::missing_parent;
 
@@ -915,4 +916,29 @@ fn a_layout_names_the_parents_it_leaves_out() {
         bench.call(route("/0/1"), "dev.name", &[]),
         Ok(b"tio-test".to_vec())
     );
+}
+
+/// The board's sentences are those of what a locked session is listed, under each table's hash.
+#[test]
+fn a_boards_sentences_leave_developer_settings_out() {
+    let said = sentences(&Config::default()).unwrap();
+    let power = "The power it takes. A write moves the current.";
+    assert!(said.settings.contains(&("load.power", power)));
+    assert!(said.settings.iter().all(|(name, _)| *name != "shot.gap"));
+    assert!(said
+        .groups
+        .contains(&("load", "A load driven at a current.")));
+    assert_ne!(said.tables[0], said.tables[1]);
+    let table = [
+        RpcSpec::action("a.go"),
+        RpcSpec::action("b.go").privileged(),
+    ];
+    let told = |sentence| {
+        public_sentences([0; 2], &table, |visit| {
+            visit(Subject::Group("b"), "Hidden.");
+            visit(Subject::Entry("a.go"), sentence);
+        })
+    };
+    assert!(told("Goes.").is_ok_and(|said| said.groups.is_empty()));
+    assert_eq!(told("Goes before b.go.").err(), Some("a.go"));
 }

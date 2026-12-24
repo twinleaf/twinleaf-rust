@@ -1,5 +1,7 @@
 //! The arguments of `tio simulate`.
 
+use std::path::PathBuf;
+
 use clap::{Parser, ValueEnum};
 use twinleaf::sim::{Config, Listen};
 use twinleaf::DeviceRoute;
@@ -86,6 +88,10 @@ pub struct SimulateCli {
     /// The kind of firmware the devices take, as a real device of that kind does
     #[arg(long = "upload", value_enum, default_value_t = UploadKind::Image)]
     pub(crate) upload: UploadKind,
+
+    /// Write the doc comment over each of the simulated board's settings to FILE, as JSON, and exit
+    #[arg(long = "sentences", value_name = "FILE")]
+    pub(crate) sentences: Option<PathBuf>,
 
     /// The name the devices report as `dev.name`, at most 32 bytes
     #[arg(long = "name", default_value_t = Config::default().name, value_parser = name)]

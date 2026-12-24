@@ -78,6 +78,9 @@ pub struct RpcInfo {
     /// The names of its values, the value being a name's position.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    /// The names of its value's bits, from bit zero.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bits: Vec<String>,
     /// What a change to it moves.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<RpcEnd>,
@@ -166,9 +169,9 @@ impl RpcInfo {
             (true, false) => Some("true"),
             (false, true) => Some("false"),
         };
-        let choices = match desc.marks.choice {
-            true => desc.names.clone(),
-            false => Vec::new(),
+        let (choices, bits) = match desc.marks.choice {
+            true => (desc.names.clone(), Vec::new()),
+            false => (Vec::new(), desc.names.clone()),
         };
         let end = RpcEnd::Entry(desc.full_name.clone());
         let edges = table.edges();
@@ -202,6 +205,7 @@ impl RpcInfo {
             floored_by: bounds(RpcRelation::LowerLimitOf),
             confirm,
             choices,
+            bits,
             moves: (edges.iter())
                 .filter(|(from, _)| *from == end)
                 .map(|(_, to)| to.clone())
@@ -228,6 +232,8 @@ impl RpcInfo {
         };
         let choices =
             (self.choices.iter().enumerate()).map(|(value, name)| format!("{value} is {name:?}"));
+        let bits =
+            (self.bits.iter().enumerate()).map(|(bit, name)| format!("bit {bit} is {name:?}"));
         let stated = [
             self.unit.as_ref().map(|unit| format!("in {unit:?}")),
             range.filter(|_| self.choices.is_empty()),
@@ -246,7 +252,10 @@ impl RpcInfo {
             all(&self.moves).map(|ends| format!("moves {ends}")),
             all(&self.follows).map(|ends| format!("follows {ends}")),
         ];
-        choices.chain(stated.into_iter().flatten()).collect()
+        choices
+            .chain(bits)
+            .chain(stated.into_iter().flatten())
+            .collect()
     }
 }
 
@@ -283,6 +292,7 @@ mod tests {
             ..setting("level", "f32", RpcRelation::OwnedBy(of("on")))
         };
         let on = RpcDescriptor {
+            names: vec!["hot".into()],
             marks: RpcMarks {
                 confirm_true: true,
                 ..RpcMarks::default()
@@ -306,7 +316,8 @@ mod tests {
         ];
         assert_eq!(facts("level"), level);
         assert_eq!(facts("low"), [r#"floors "level""#]);
-        assert_eq!(facts("on"), ["ask a person before a write"]);
+        let on = [r#"bit 0 is "hot""#, "ask a person before a write"];
+        assert_eq!(facts("on"), on);
     }
 
     /// An integer's least and greatest are the values its type encodes at

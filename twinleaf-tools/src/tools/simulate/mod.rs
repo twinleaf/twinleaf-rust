@@ -11,12 +11,14 @@
 //! own waits on the keyboard, and the keys ask the devices from within.
 
 use crate::SimulateCli;
+use eyre::WrapErr;
 use ratatui::crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     terminal::{disable_raw_mode, enable_raw_mode},
 };
 use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use twinleaf::proto::DeviceRoute;
@@ -41,6 +43,9 @@ macro_rules! terminal_eprintln {
 pub fn run_simulate(cli: SimulateCli) -> eyre::Result<()> {
     let seed = unix_duration().as_nanos() as u64 ^ u64::from(cli.port).rotate_left(32);
     let config = cli.config(seed);
+    if let Some(file) = &cli.sentences {
+        return write_sentences(&config, file);
+    }
     let bench = Bench::new(&config, 0, Arc::new(())).map_err(|why| eyre::eyre!(why))?;
     // Raw mode takes Ctrl-C as a key, so it is on only while the keys are read.
     let keyboard = RawModeGuard::enable().and_then(|guard| Ok((guard, keys()?)));
@@ -64,6 +69,25 @@ pub fn run_simulate(cli: SimulateCli) -> eyre::Result<()> {
     loop {
         std::thread::park();
     }
+}
+
+/// Writes the [`simulated::sentences`] of `config` to `file`.
+fn write_sentences(config: &sim::Config, file: &Path) -> eyre::Result<()> {
+    let sentences = simulated::sentences(config).map_err(|name| {
+        eyre::eyre!("the sentence of {name} names a developer entry, so reword it")
+    })?;
+    let named = |said: &[(&str, &str)]| {
+        (said.iter())
+            .map(|&(name, sentence)| (name.to_string(), sentence.into()))
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let json = serde_json::json!({
+        "tables": sentences.tables.map(|hash| format!("{hash:08x}")),
+        "groups": named(&sentences.groups),
+        "settings": named(&sentences.settings),
+    });
+    let text = serde_json::to_string_pretty(&json)? + "\n";
+    std::fs::write(file, text).wrap_err_with(|| format!("cannot write {}", file.display()))
 }
 
 /// What a person at the terminal sees the layout do, and what their keys ask of it.

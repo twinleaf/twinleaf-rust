@@ -378,6 +378,11 @@ impl<S: Board> Device<S> {
 
     /// `rpc.hash`, which the table, its description and whether the session is unlocked fix.
     pub fn hash(&self) -> u32 {
+        self.hash_as(self.privileged)
+    }
+
+    /// `rpc.hash` as a session `unlocked` or not reads it.
+    pub(crate) fn hash_as(&self, unlocked: bool) -> u32 {
         /// Hands a description's bytes on to a digest.
         struct Fed<'a>(&'a mut dyn FnMut(&[u8]));
 
@@ -387,15 +392,19 @@ impl<S: Board> Device<S> {
             }
         }
 
-        hash_with(self.table, self.privileged, |update| {
-            self.describe(&mut Fed(update));
+        hash_with(self.table, unlocked, |update| {
+            self.describe_as(unlocked, &mut Fed(update));
         })
     }
 
     /// Write the description of the table as this session sees it, locked or unlocked.
     pub fn describe(&self, sink: &mut impl Described) {
+        self.describe_as(self.privileged, sink);
+    }
+
+    fn describe_as(&self, unlocked: bool, sink: &mut impl Described) {
         let groups = |visit: &mut dyn FnMut(&'static GroupFacts)| self.settings.groups(visit);
-        describe::<S>(self.table, self.privileged, &groups, sink);
+        describe::<S>(self.table, unlocked, &groups, sink);
     }
 
     /// `rpc.description`: no argument reads the length of the description in bytes, and a

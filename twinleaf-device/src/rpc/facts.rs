@@ -68,6 +68,35 @@ impl Range {
         }
     }
 
+    /// The same range, its values `step` apart. A step is a hint for a host's slider and number
+    /// field, and no value between two steps is refused.
+    ///
+    /// # Panics
+    ///
+    /// For a step not above zero or wider than the range, which in a const is a compile error.
+    pub const fn step(self, step: f64) -> Self {
+        const WRONG: &str = "a step is above zero and no wider than its range";
+        match self {
+            Self::Int { min, max, .. } => {
+                let step = step as i64;
+                assert!(step > 0 && step <= max.saturating_sub(min), "{}", WRONG);
+                Self::Int {
+                    min,
+                    max,
+                    step: Some(step),
+                }
+            }
+            Self::Float { min, max, .. } => {
+                assert!(step > 0.0 && step <= max - min, "{}", WRONG);
+                Self::Float {
+                    min,
+                    max,
+                    step: Some(step),
+                }
+            }
+        }
+    }
+
     /// Whether it holds the whole number `value`.
     pub fn holds_int(&self, value: i64) -> bool {
         match *self {
@@ -206,6 +235,25 @@ pub enum Named {
     Bits(&'static [&'static str]),
 }
 
+impl Named {
+    /// `names` for the bits of a value of `kind`, from bit zero.
+    ///
+    /// # Panics
+    ///
+    /// For a kind that is no unsigned integer or has fewer bits than there are names, which in
+    /// a const is a compile error.
+    pub const fn bits(kind: Kind, names: &'static [&'static str]) -> Self {
+        let Kind::Uint(size) = kind else {
+            panic!("bits are named for an unsigned integer");
+        };
+        assert!(
+            names.len() <= size as usize * 8,
+            "more bit names than the value has bits"
+        );
+        Self::Bits(names)
+    }
+}
+
 /// The streams a board declares, whose named columns its description holds.
 pub trait Columns {
     /// Each of them in the order of their ids from the first, none unless the board declares them.
@@ -272,7 +320,15 @@ impl Facts {
     }
 
     /// The same facts, its values named by `names`.
+    ///
+    /// # Panics
+    ///
+    /// For facts that name values already, which in a const is a compile error.
     pub const fn names(self, names: Named) -> Self {
+        assert!(
+            matches!(self.names, Named::None),
+            "an entry names a choice or bits, once"
+        );
         Self { names, ..self }
     }
 
