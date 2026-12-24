@@ -399,7 +399,7 @@ pub(crate) static DEFAULT_RX_CHANNEL_SIZE: usize = 32768;
 /// The default size of a port's send queue.
 pub(crate) static DEFAULT_TX_CHANNEL_SIZE: usize = 32768;
 
-/// How long a port's task may take to write one packet before it gives up
+/// How long a port's task may take over one write before it gives up
 /// the link.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 

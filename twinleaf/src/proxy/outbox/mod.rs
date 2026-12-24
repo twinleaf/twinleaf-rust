@@ -7,7 +7,8 @@
 //! queued, where samples may still be dropped and urgent packets queued
 //! later still go ahead of it. So an urgent packet waits behind at most
 //! [`TAKE_LIMIT`] bytes of the stream and the rest of one update, then the
-//! [`SOCKET_QUEUE`](super::client::SOCKET_QUEUE) packets the socket holds.
+//! [`SOCKET_QUEUE`](super::client::SOCKET_QUEUE) packets the socket queues and
+//! those it is writing.
 //!
 //! Two parties fill an outbox. The engine of each link the client mounts
 //! puts the link's packets on the stream in device order, and each metadata
@@ -96,7 +97,7 @@ use std::sync::Mutex;
 pub(super) enum ClientError {
     /// The client closed its connection, or the connection failed. A write
     /// to a client that stops reading fails so once the transport has
-    /// waited its drain timeout, `DRAIN_TIMEOUT`, for one packet to go out,
+    /// waited its drain timeout, `DRAIN_TIMEOUT`, for one write to go out,
     /// and the connection of a client quiet for longer than the keepalive
     /// allows fails so too.
     #[error("it hung up")]

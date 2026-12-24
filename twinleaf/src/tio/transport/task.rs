@@ -2,10 +2,10 @@
 //!
 //! Each [`Port`](super::Port) has one task on the runtime it opened on,
 //! which owns the link and its buffers. The task hands what arrives to the
-//! port's receiver. It writes what the port queues one packet at a time, sends
-//! heartbeats, and keeps the startup holdoff. It ends when the link closes,
-//! when nothing receives what it reads, or once the port is dropped and the
-//! packets it queued are written. The link closes as the task ends. A link
+//! port's receiver. It writes what the port queues, sends heartbeats, and
+//! keeps the startup holdoff. It ends when the link closes, when nothing
+//! receives what it reads, or once the port is dropped and the packets it
+//! queued are written. The link closes as the task ends. A link
 //! whose [`Rules`] close it in stages first waits a moment for its peer to
 //! close.
 //!
@@ -30,6 +30,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::time::{timeout_at, Instant};
 use tokio_util::codec::{Decoder, Encoder, Framed};
+
+/// The most queued packets a byte stream is given in one write. At 115200
+/// baud that many of the largest go out well within [`DRAIN_TIMEOUT`].
+const WRITE_BATCH: usize = 16;
 
 /// What a port's task does beside moving packets, which depends on its link.
 pub(super) struct Rules {
@@ -226,8 +230,9 @@ impl Task {
         false
     }
 
-    /// Runs the link through Tokio's framed stream and sink. A queued packet
-    /// is fed once, then flushed while receiving remains responsive.
+    /// Runs the link through Tokio's framed stream and sink. The packets that
+    /// wait in the queue, up to [`WRITE_BATCH`], are fed at once, then flushed
+    /// together while receiving remains responsive.
     pub(super) async fn run_stream<S, C>(mut self, stream: S, codec: C)
     where
         S: ByteStream,
@@ -237,10 +242,15 @@ impl Task {
             + Unpin
             + 'static,
     {
-        let (mut sink, mut source) = Framed::new(stream, codec).split();
+        let mut framed = Framed::new(stream, codec);
+        // Feeding only buffers. Only a flush writes, and waits for the peer to
+        // read.
+        framed.set_backpressure_boundary(usize::MAX);
+        let (mut sink, mut source) = framed.split();
+        let mut batch = Vec::with_capacity(WRITE_BATCH);
         let mut writing = false;
         let mut write_by = Instant::now();
-        loop {
+        'link: loop {
             let now = Instant::now();
             if !writing && self.heartbeat_due(now) {
                 if let Err(error) = sink.feed((self.beat)()).await {
@@ -275,30 +285,39 @@ impl Task {
                         }
                     }
                 }
-                message = self.queue.recv(), if !writing && self.holdoff.is_none() => {
-                    match message {
-                        Some(PacketOrControl::Pkt(packet)) => {
-                            // The preceding packet was flushed, so feed has room
-                            // immediately. Only flush waits for the peer to read.
-                            if let Err(error) = sink.feed(packet).await {
-                                self.deliver(Err(error));
-                                break;
-                            }
-                            writing = true;
-                            write_by = Instant::now() + DRAIN_TIMEOUT;
+                queued = self.queue.recv_many(&mut batch, WRITE_BATCH),
+                    if !writing && self.holdoff.is_none() =>
+                {
+                    if queued == 0 {
+                        if let Some(within) = self.half_close {
+                            close_in_stages(&mut sink, &mut source, within).await;
                         }
-                        Some(PacketOrControl::SetRate(rate, result)) => {
-                            let mut framed = sink.reunite(source)
-                                .unwrap_or_else(|_| unreachable!("matching framed halves"));
-                            let _ = result.send(framed.get_mut().set_rate(rate));
-                            (sink, source) = framed.split();
-                        }
-                        Some(PacketOrControl::KeepAlive(keep_alive)) => self.keep_alive(keep_alive),
-                        None => {
-                            if let Some(within) = self.half_close {
-                                close_in_stages(&mut sink, &mut source, within).await;
+                        break;
+                    }
+                    write_by = Instant::now() + DRAIN_TIMEOUT;
+                    for message in batch.drain(..) {
+                        match message {
+                            PacketOrControl::Pkt(packet) => {
+                                if let Err(error) = sink.feed(packet).await {
+                                    self.deliver(Err(error));
+                                    break 'link;
+                                }
+                                writing = true;
                             }
-                            break;
+                            PacketOrControl::SetRate(rate, result) => {
+                                // What was queued before the change goes out at
+                                // the rate before it.
+                                if let Err(error) = flush_by(&mut sink, write_by).await {
+                                    self.deliver(Err(error));
+                                    break 'link;
+                                }
+                                writing = false;
+                                let mut framed = sink.reunite(source)
+                                    .unwrap_or_else(|_| unreachable!("matching framed halves"));
+                                let _ = result.send(framed.get_mut().set_rate(rate));
+                                (sink, source) = framed.split();
+                            }
+                            PacketOrControl::KeepAlive(keep_alive) => self.keep_alive(keep_alive),
                         }
                     }
                 }

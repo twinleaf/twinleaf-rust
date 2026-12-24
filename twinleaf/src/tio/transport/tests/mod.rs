@@ -179,8 +179,9 @@ async fn a_port_stuck_draining_gives_up_on_its_write_budget() {
 }
 
 /// A link that closes in stages shuts down its sending side once the
-/// port is dropped and its queue is written. The peer reads all of it,
-/// then the end of the stream, and the task lets go once the peer closes.
+/// port is dropped and its queue is written. The peer reads all of it, what
+/// a rate change was queued behind too, then the end of the stream, and the
+/// task lets go once the peer closes.
 #[tokio::test(start_paused = true)]
 async fn a_link_closing_in_stages_lets_go_once_its_peer_closes() {
     let Fake {
@@ -191,6 +192,7 @@ async fn a_link_closing_in_stages_lets_go_once_its_peer_closes() {
     } = fake(tcp::CLIENT_RULES, codec::tcp::Codec::default(), false);
     let last = Packet::heartbeat(proto::DeviceRoute::root());
     port.try_send(last.clone()).unwrap();
+    let _ = port.set_rate(230_400).await;
     drop(port);
 
     let mut read = Vec::new();

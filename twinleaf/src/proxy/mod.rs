@@ -73,8 +73,9 @@
 //! the whole urgent queue and then the oldest 64 KiB of the stream,
 //! `TAKE_LIMIT`, at a time, and writes them into the socket's queue of 64
 //! packets, `SOCKET_QUEUE`, from which the transport writes them to the
-//! connection. So an answer waits behind at most 64 KiB of the stream and
-//! the rest of one update, then the 64 packets the socket holds.
+//! connection, up to 16 at once, `WRITE_BATCH`. So an answer waits behind at
+//! most 64 KiB of the stream and the rest of one update, then the 80 packets
+//! the socket holds.
 //!
 //! What a client sends goes from its connection into a queue of 32768
 //! packets, or as many as `TWINLEAF_PROXY_INTERFACE_TX_BUFSIZE` asks for
