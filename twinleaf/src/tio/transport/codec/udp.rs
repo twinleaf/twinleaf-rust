@@ -33,15 +33,12 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
-        /// The datagram of any packet decodes as that packet. One that is not
-        /// exactly one packet gives one error. Bytes after the packet give
-        /// `TrailingBytes`, a datagram that ends before its packet does, the
-        /// empty one too, gives `PacketTooSmall`, and an invalid header or
-        /// payload gives the error the packet gives.
+        /// The datagram of any packet decodes as that packet, and one that is not exactly one
+        /// packet gives its error.
         #[test]
         fn a_datagram_decodes_as_its_one_packet_or_its_error(
             packet in strategy::packet(),
-            (datagram, error, _) in strategy::not_one_packet(),
+            (datagram, error) in strategy::not_one_packet(),
         ) {
             let decoded = decode(encode(&packet)).unwrap();
             prop_assert_eq!(decoded.as_bytes(), packet.as_bytes());

@@ -25,11 +25,6 @@ pub(crate) fn assemble(ptype: u8, ttl: u8, payload: &[u8], hops: &[u8]) -> Vec<u
     raw
 }
 
-/// The packet the valid wire bytes `raw` hold.
-pub(crate) fn wire(raw: Vec<u8>) -> Packet {
-    Packet::from_wire(raw.into()).expect("a valid packet")
-}
-
 /// A type byte that starts a packet.
 fn ptype() -> impl Strategy<Value = u8> {
     any::<u8>().prop_filter("a valid type", |t| !matches!(t, 0 | 9 | 10 | 13))
@@ -37,9 +32,9 @@ fn ptype() -> impl Strategy<Value = u8> {
 
 /// The bytes of a packet whose header decodes, with any TTL and any payload.
 /// Half are of a type whose payload has a layout, which the payload may not
-/// hold, metadata the most often of them. The route is most often of no hops or eight. A payload length is
-/// often 0, 500, at most 8, or one whose low byte is a line end, which a
-/// serial link reads in a header as text.
+/// hold, metadata the most often of them. The route is most often of no hops
+/// or eight. A payload length is often 0, 500, at most 8, or one whose low
+/// byte is a line end.
 pub(crate) fn framed() -> impl Strategy<Value = Vec<u8>> {
     let with_layout = select(vec![1, 2, 3, 4, 5, 11, 11, 11, 12, 64, 66, 67, 129]);
     let payload = prop_oneof![
@@ -89,11 +84,11 @@ pub(crate) fn invalid_header() -> impl Strategy<Value = (Vec<u8>, DecodeError)> 
 }
 
 /// The bytes of a frame or a datagram that are not exactly one packet,
-/// at most 512 of them, with the error they give and their class. They
+/// at most 512 of them, with the error they give. They
 /// are a packet with bytes after it, a packet cut short anywhere from
 /// empty to one byte less, a header that does not decode, or a packet
 /// whose payload is not valid for its type.
-pub(crate) fn not_one_packet() -> impl Strategy<Value = (Vec<u8>, Error, &'static str)> {
+pub(crate) fn not_one_packet() -> impl Strategy<Value = (Vec<u8>, Error)> {
     let packet = || packet().prop_map(|packet| packet.as_bytes().to_vec());
     prop_oneof![
         (packet(), bytes(1..=WirePacket::MAX_SIZE)).prop_filter_map(
@@ -101,22 +96,17 @@ pub(crate) fn not_one_packet() -> impl Strategy<Value = (Vec<u8>, Error, &'stati
             |(packet, more)| {
                 let room = WirePacket::MAX_SIZE - packet.len();
                 let bytes = [&packet, &more[..more.len().min(room)]].concat();
-                (room > 0).then_some((bytes, Error::TrailingBytes, "bytes after the packet"))
+                (room > 0).then_some((bytes, Error::TrailingBytes))
             }
         ),
         (packet(), prop::option::of(any::<Index>())).prop_map(|(mut packet, cut)| {
             packet.truncate(cut.map_or(0, |cut| cut.index(packet.len())));
-            let error = Error::Invalid(DecodeError::PacketTooSmall);
-            (packet, error, "cut short")
+            (packet, Error::Invalid(DecodeError::PacketTooSmall))
         }),
-        invalid_header().prop_map(|(bytes, error)| (
-            bytes,
-            Error::Invalid(error),
-            "invalid header"
-        )),
+        invalid_header().prop_map(|(bytes, error)| (bytes, Error::Invalid(error))),
         framed().prop_filter_map("an invalid payload", |raw| {
             let error = Packet::from_wire(raw.clone().into()).err()?;
-            Some((raw, Error::Invalid(error), "invalid payload"))
+            Some((raw, Error::Invalid(error)))
         }),
     ]
 }
