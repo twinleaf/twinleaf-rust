@@ -2,7 +2,7 @@
 
 How the keyboard moves through the page, and where a click leaves it. Every
 interactive part of the page sits in one tree. One cursor in that tree says
-where the keyboard is, one handler moves it (`focus.js`), and one ring shows
+where the keyboard is, one handler moves it (`focus.ts`), and one ring shows
 it (`FocusRing.svelte`).
 
 ## The tree
@@ -44,7 +44,7 @@ Splitters are not in the tree. The command palette resizes the docks.
    bar's value field: to its property table). **F6 and Shift+F6 move between
    the regions**, each to where it was last.
 5. **Every other key goes to the highlighted plot**, wherever the cursor is,
-   unless what has focus keeps it (keys.js). F on a plot's maximize button
+   unless what has focus keeps it (keys.ts). F on a plot's maximize button
    maximizes that plot. ? and Ctrl K reach the page.
 6. **What is open keeps its keys first.** A menu, dropdown or dialog keeps
    every key. A field keeps its typing. Esc closes or clears what it can
@@ -66,7 +66,7 @@ highlighted item shows instead.
 
 ## How a part joins the tree
 
-By attributes, which `focus.js` reads from the page as it is when a key is
+By attributes, which `focus.ts` reads from the page as it is when a key is
 pressed:
 
 | Attribute | Means |

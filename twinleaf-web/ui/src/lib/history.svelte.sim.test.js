@@ -5,12 +5,12 @@
 // they read without view fields.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { History } from './history.svelte.js';
-import { Workspace } from './workspace.svelte.js';
-import { Favorites } from './favorites.svelte.js';
-import { makeTab, newPlot, VIEW_FIELDS } from './tabs.js';
-import { plotIds } from './layout.js';
-import { CursorEdits } from './cursors.js';
+import { History } from './history.svelte.ts';
+import { Workspace } from './workspace.svelte.ts';
+import { Favorites } from './favorites.svelte.ts';
+import { makeTab, newPlot, VIEW_FIELDS } from './tabs.ts';
+import { plotIds } from './layout.ts';
+import { CursorEdits } from './cursors.ts';
 
 const edits = (ws, favorites) => JSON.stringify([JSON.parse(JSON.stringify(ws.tabs, (k, v) => (VIEW_FIELDS.has(k) ? undefined : v))), [...favorites.names].sort()]);
 

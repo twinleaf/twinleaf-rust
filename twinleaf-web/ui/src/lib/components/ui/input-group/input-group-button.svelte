@@ -1,4 +1,4 @@
-<script module>
+<script module lang="ts">
 	import { tv } from "tailwind-variants";
 
 	const inputGroupButtonVariants = tv({
@@ -17,9 +17,11 @@
 	});
 </script>
 
-<script>
-	import { Button } from "$lib/components/ui/button/index.js";
-	import { cn } from "$lib/utils.js";
+<script lang="ts">
+	import { Button } from "$lib/components/ui/button/index.ts";
+	import { cn } from "$lib/utils.ts";
+	import type { VariantProps } from "tailwind-variants";
+	import type { ComponentProps } from "svelte";
 	let {
 		ref = $bindable(null),
 		class: className,
@@ -28,6 +30,8 @@
 		variant = "ghost",
 		size = "xs",
 		...restProps
+	}: Omit<ComponentProps<typeof Button>, "href" | "size"> & {
+		size?: VariantProps<typeof inputGroupButtonVariants>["size"];
 	} = $props();
 </script>
 

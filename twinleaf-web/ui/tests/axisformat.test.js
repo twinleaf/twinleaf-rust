@@ -1,6 +1,6 @@
 // A y axis's own label, digits, notation and unit, and a spectrum's x
-// axis's digits and notation, as its popover sets them (commands.js yLabel,
-// yDigits, yNotation, yUnit, xDigits, xNotation; units.js numberText).
+// axis's digits and notation, as its popover sets them (commands.ts yLabel,
+// yDigits, yNotation, yUnit, xDigits, xNotation; units.ts numberText).
 // Each setting is the axis's own and writes its tick numbers, its cursor
 // tags and the cursors' readout alike, as one undo step, kept with the tab;
 // at Auto the plot is drawn as one with no settings. The popover's sample
@@ -9,12 +9,12 @@
 // clear of its numbers.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { unitChoices } from '../src/lib/units.js';
+import { unitChoices } from '../src/lib/units.ts';
 import { commands, page as browser } from 'vitest/browser';
 import { centre, click, closeAll, editCursors, feed, leafOf, mountPage, pressKey, rightClick, settle, typeInto, wait, withYPair } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { SAVE_KEY } from '../src/lib/tabs.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { SAVE_KEY } from '../src/lib/tabs.ts';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];
 const MODES = ['overlay', 'independent', 'stacked'];

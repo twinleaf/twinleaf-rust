@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { exportName, exportUrl, filesText } from './exportfile.js';
+import { exportName, exportUrl, filesText } from './exportfile.ts';
 
 describe('An export', () => {
   it('is named for when it was made, with its format as the extension', () => {

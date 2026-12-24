@@ -1,12 +1,13 @@
-<script>
-	import { Textarea } from "$lib/components/ui/textarea/index.js";
-	import { cn } from "$lib/utils.js";
+<script lang="ts">
+	import { Textarea } from "$lib/components/ui/textarea/index.ts";
+	import { cn } from "$lib/utils.ts";
+	import type { ComponentProps } from "svelte";
 	let {
 		ref = $bindable(null),
 		value = $bindable(),
 		class: className,
 		...props
-	} = $props();
+	}: ComponentProps<typeof Textarea> = $props();
 </script>
 
 <Textarea

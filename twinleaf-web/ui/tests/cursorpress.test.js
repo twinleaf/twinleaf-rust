@@ -20,9 +20,9 @@ import { commands } from 'vitest/browser';
 import fc from 'fast-check';
 import { flushSync } from 'svelte';
 import { OPEN, editCursors, feed, frames, glide, leafOf, mountPage, settle, until, wait } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { xOf, yOf } from '../src/lib/cursors.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { xOf, yOf } from '../src/lib/cursors.ts';
 
 const SIGNALS = ['sine.sine', 'aux.triangle', 'sine.cosine'];
 const LAYOUTS = {

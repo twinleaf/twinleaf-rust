@@ -29,14 +29,14 @@ import fc from 'fast-check';
 import { flushSync } from 'svelte';
 import { centre, clickOn, closeAll, focusPage, frames, holdHistory, leafOf, mountPage, pickItem, plotMenu, pressKey, settle, until, wait } from './harness/page.js';
 import { exported } from './fixtures/hub.js';
-import * as clock from '../src/lib/clock.js';
+import * as clock from '../src/lib/clock.ts';
 import { fid, keyOf } from './harness/captures.js';
-import { plotIds } from '../src/lib/layout.js';
-import { SAVE_KEY } from '../src/lib/tabs.js';
-import { colors } from '../src/lib/colors.svelte.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
-import { exportUrl } from '../src/lib/exportfile.js';
-import { theme as themeOf } from '../src/lib/plot.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { SAVE_KEY } from '../src/lib/tabs.ts';
+import { colors } from '../src/lib/colors.svelte.ts';
+import { prefs } from '../src/lib/prefs.svelte.ts';
+import { exportUrl } from '../src/lib/exportfile.ts';
+import { theme as themeOf } from '../src/lib/plot.ts';
 
 /** Where VITE_TL_SHOTS names a folder, relative to this file, the screenshots go there. */
 const SHOTS = import.meta.env.VITE_TL_SHOTS;

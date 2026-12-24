@@ -1,6 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { DEFAULT, Docks, KEY, PANELS, SIDES, move, normalize, panelsOn } from './docks.svelte.js';
+import { DEFAULT, Docks, KEY, PANELS, SIDES, move, normalize, panelsOn } from './docks.svelte.ts';
 
 const IDS = Object.keys(PANELS);
 const ids = (docks) => ({ left: docks.left.map((p) => p.id), right: docks.right.map((p) => p.id) });

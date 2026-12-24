@@ -8,7 +8,7 @@
 //   colours and the tabs it keeps stay as they were, and the page's plot
 //   goes on following live.
 // - A copy does not follow live, and its menu has no row of a command that
-//   needs a workspace or a live plot (commands.js HOSTED). A key pressed in
+//   needs a workspace or a live plot (commands.ts HOSTED). A key pressed in
 //   it is not the page's: it runs no command on the page's plots.
 // - A picture is the stage's size times its pixel ratio, at 1 and at 2,
 //   and holds the traces whenever it is asked for.
@@ -30,13 +30,13 @@ import { commands, page as browser } from 'vitest/browser';
 import { flushSync, mount, unmount } from 'svelte';
 import Stage from './harness/Stage.svelte';
 import { centre, closeAll, feed, focusPage, frames, holdHistory, leafOf, mountPage, pickItem, pressKey, quietApi, settle, until, wait } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
-import { COMMANDS, HOSTED } from '../src/lib/commands.js';
-import { SAVE_KEY } from '../src/lib/tabs.js';
-import { monitorOf, theme } from '../src/lib/plot.js';
-import { bandsOf } from '../src/lib/figure.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
-import { colors } from '../src/lib/colors.svelte.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { COMMANDS, HOSTED } from '../src/lib/commands.ts';
+import { SAVE_KEY } from '../src/lib/tabs.ts';
+import { monitorOf, theme } from '../src/lib/plot.ts';
+import { bandsOf } from '../src/lib/figure.ts';
+import { prefs } from '../src/lib/prefs.svelte.ts';
+import { colors } from '../src/lib/colors.svelte.ts';
 
 /** Where VITE_TL_SHOTS names a folder, relative to this file, the screenshots go there. */
 const SHOTS = import.meta.env.VITE_TL_SHOTS;

@@ -2,9 +2,9 @@
 // of its plots, each through a derived as a tile reads its plot, counting
 // their runs, and a change to what one plot's view shows.
 import { flushSync } from 'svelte';
-import { Workspace } from './workspace.svelte.js';
-import { makeTab } from './tabs.js';
-import { plotIds } from './layout.js';
+import { Workspace } from './workspace.svelte.ts';
+import { makeTab } from './tabs.ts';
+import { plotIds } from './layout.ts';
 
 export function probe() {
   const t = makeTab('A');

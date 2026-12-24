@@ -1,5 +1,5 @@
 // Who gets a key, on the whole page, with the real keys and mouse: the key
-// router's order (keyrouter.js ORDER), from every place on the page a key
+// router's order (keyrouter.ts ORDER), from every place on the page a key
 // can be pressed, found on the page.
 // - Escape belongs first to a drag or a resize under way, which it cancels;
 //   then to an open menu, popover or dialog, which closes, or to a field
@@ -23,10 +23,10 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { OPEN, centre, clickOn, closeAll, editCursors, emptySpots, feed, focusPage, frames, headerSpot, leafOf, mountPage, plotMenu, pressKey, quietApi, settle, until, withExamples, withYPair } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
-import { cursorOf, out as outOf, page as tree } from '../src/lib/focus.js';
-import { ORDER, lastKey } from '../src/lib/keyrouter.js';
-import { actionFor } from '../src/lib/keymap.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { cursorOf, out as outOf, page as tree } from '../src/lib/focus.ts';
+import { ORDER, lastKey } from '../src/lib/keyrouter.ts';
+import { actionFor } from '../src/lib/keymap.ts';
 
 const KEYS = [['sine.sine', 'sine.cosine'], ['aux.triangle'], ['aux.sawtooth']];
 const SIGNALS = ['vector.x', 'vector.y'];

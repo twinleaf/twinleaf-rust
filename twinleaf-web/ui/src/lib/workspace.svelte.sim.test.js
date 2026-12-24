@@ -4,15 +4,15 @@
 // reset) with undo and redo between, each step made as the page makes it,
 // checking after every step that what the page keeps about the tabs only
 // names plots the open tab shows, and that the maximized plots are those a
-// model of the rules gives (workspace.svelte.js).
+// model of the rules gives (workspace.svelte.ts).
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { flushSync } from 'svelte';
-import { History } from './history.svelte.js';
-import { Workspace } from './workspace.svelte.js';
-import { Favorites } from './favorites.svelte.js';
-import { makeTab, newPlot } from './tabs.js';
-import { dock, plotIds } from './layout.js';
+import { History } from './history.svelte.ts';
+import { Workspace } from './workspace.svelte.ts';
+import { Favorites } from './favorites.svelte.ts';
+import { makeTab, newPlot } from './tabs.ts';
+import { dock, plotIds } from './layout.ts';
 
 function setup() {
   const a = makeTab('A'), b = makeTab('B');
@@ -54,7 +54,7 @@ const stateOf = (ws) => JSON.stringify([ws.tabs, ws.activeId, ws.maximized, ws.f
 /** How many steps of each kind changed anything, over every run: a kind that never did tests nothing. */
 const changed = {};
 
-/** F, or a plot's Maximize, on plots `ids` (commands.js): it leaves a maximized view, else shows `ids` alone. */
+/** F, or a plot's Maximize, on plots `ids` (commands.ts): it leaves a maximized view, else shows `ids` alone. */
 const toggle = (ws, ids) => (ws.maximized ? ws.restoreLayout() : ids.length && ws.maximize(ids));
 
 /**

@@ -3,7 +3,7 @@
 // sorts them by due time and then by the order they were made.
 import { afterEach, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import * as clock from './clock.js';
+import * as clock from './clock.ts';
 
 let v = null;
 afterEach(() => v?.end());

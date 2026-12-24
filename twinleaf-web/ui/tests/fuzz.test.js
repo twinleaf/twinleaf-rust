@@ -52,9 +52,9 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, dropped, emptySpots, feed, focusPage, frames, glide, headerSpot, holding, leafOf, mountPage, pressKey, quietApi, rested, showing, until, withExamples } from './harness/page.js';
-import { GUTTER, plotIds, rects, restrict } from '../src/lib/layout.js';
-import { STEP } from '../src/lib/moves.js';
-import { hasTimeX } from '../src/lib/cursors.js';
+import { GUTTER, plotIds, rects, restrict } from '../src/lib/layout.ts';
+import { STEP } from '../src/lib/moves.ts';
+import { hasTimeX } from '../src/lib/cursors.ts';
 
 const KEYS = [['sine.sine', 'sine.cosine'], ['aux.triangle'], ['sine.cosine'], ['aux.sawtooth']];
 const SIGNALS = ['vector.x', 'vector.y'];

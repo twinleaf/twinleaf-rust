@@ -1,6 +1,6 @@
-<script>
+<script lang="ts">
   // A button's tooltip: what it does, and its keys when it has any, which
-  // show while the hints show (prefs.svelte.js). Every button the label
+  // show while the hints show (prefs.svelte.ts). Every button the label
   // alone does not explain takes one, so it shows on hover and on keyboard
   // focus alike.
   // Text, inputs, drag handles and other passive things keep the browser's
@@ -8,9 +8,16 @@
   //
   // `children(props)` draws the button with the trigger's props. A menu's
   // trigger takes them, and merges them with its own.
-  import * as Tooltip from '$lib/components/ui/tooltip/index.js';
+  import type { Snippet } from 'svelte';
+  import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
 
-  let { text, keys = [], children } = $props();
+  interface Props {
+    text: string | undefined;
+    keys?: readonly string[];
+    children: Snippet<[Record<string, unknown>]>;
+  }
+
+  let { text, keys = [], children }: Props = $props();
 </script>
 
 <Tooltip.Root>

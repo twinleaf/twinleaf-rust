@@ -8,10 +8,10 @@
 import fc from 'fast-check';
 import { afterAll, describe, expect, it } from 'vitest';
 import { page as browser, commands } from 'vitest/browser';
-import { PANELS } from '../src/lib/docks.svelte.js';
-import { SCROLL_REST_MS } from '../src/lib/scrolling.js';
+import { PANELS } from '../src/lib/docks.svelte.ts';
+import { SCROLL_REST_MS } from '../src/lib/scrolling.ts';
 import { centre, clickOn, glide, mountPage, pickItem, pressKey, rightClick, rested, settle, typeInto, until, wait, watchFrames, withExamples } from './harness/page.js';
-import { lastKey } from '../src/lib/keyrouter.js';
+import { lastKey } from '../src/lib/keyrouter.ts';
 import { entry, message, trace } from './fixtures/hub.js';
 
 const LIST = '[data-slot=scroll-area-viewport]';

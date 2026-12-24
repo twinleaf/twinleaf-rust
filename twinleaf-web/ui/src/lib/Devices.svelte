@@ -1,4 +1,4 @@
-<script>
+<script lang="ts">
   // The devices the hub's connection sees, each with a checkbox that says
   // whether the Properties panels show it. Every device starts checked, so
   // one device needs no clicks; `unchecked` holds the routes unchecked, one
@@ -6,7 +6,7 @@
   //
   // Under a device's name is one line, in every state, so a row is one
   // height and what is under it never moves: the firmware it runs, once
-  // the hub has read it, and at the line's right what firmware.js
+  // the hub has read it, and at the line's right what firmware.ts
   // `rowState` says of it, a newer release, which a press on it offers to
   // install, or how the device stands to the catalog. An upgrade of it
   // takes the line in the version's place: its step, the percent uploaded
@@ -15,21 +15,31 @@
   // itself whole in its tooltip; an upgrade's number keeps its width, and
   // what is pressed stays in view at any width of the dock. The row's menu, the
   // panel's (Dock.svelte) and the buttons under the list run the firmware
-  // commands (commands.js).
+  // commands (commands.ts).
   import { getContext } from 'svelte';
-  import { Button } from '$lib/components/ui/button/index.js';
-  import { Checkbox } from '$lib/components/ui/checkbox/index.js';
-  import { ScrollArea } from '$lib/components/ui/scroll-area/index.js';
-  import * as ContextMenu from '$lib/components/ui/context-menu/index.js';
+  import { Button } from '$lib/components/ui/button/index.ts';
+  import { Checkbox } from '$lib/components/ui/checkbox/index.ts';
+  import { ScrollArea } from '$lib/components/ui/scroll-area/index.ts';
+  import * as ContextMenu from '$lib/components/ui/context-menu/index.ts';
   import CommandItem from './CommandItem.svelte';
   import DevicePicker from './DevicePicker.svelte';
   import IconButton from './IconButton.svelte';
   import RiSearch from '@lucide/svelte/icons/search';
-  import { byRoute } from './properties.js';
-  import { hasUpdate, releaseText, rowState, versionShort, versionText } from './firmware.js';
+  import { byRoute } from './properties.ts';
+  import type { commands as commandsOf } from './commands.ts';
+  import type { RowState } from './firmware.ts';
+  import type { Device, Session } from './session.svelte.ts';
+  import type { CatalogState } from './protocol.ts';
+  import { hasUpdate, releaseText, rowState, versionShort, versionText } from './firmware.ts';
 
-  let { session, unchecked } = $props();
-  const commands = getContext('commands');
+  interface Props {
+    session: Pick<Session, 'devices' | 'mounts'>;
+    /** The routes whose devices the Properties panels leave out. */
+    unchecked: Set<string>;
+  }
+
+  let { session, unchecked }: Props = $props();
+  const commands = getContext<ReturnType<typeof commandsOf>>('commands');
 
   const devices = $derived([...session.devices.values()].sort(byRoute));
   /** The rows of the commands the panel's buttons run, as the table words them. */
@@ -38,12 +48,12 @@
 
   let pickerOpen = $state(false);
   /** What device `d`'s pressable item says in its tooltip: its words whole, as they may be cut short, and what a press does. */
-  function offerTitle(d, state) {
+  function offerTitle(d: Device, state: RowState) {
     if (state.kind === 'progress') return `${state.text}${state.percent === null ? '' : ` ${state.percent}%`}: show the upgrade`;
-    return state.kind === 'update' ? `${state.text}: upgrade firmware to ${releaseText(d.fw.catalog.releases[0])}…` : `${state.text}: show why`;
+    return state.kind === 'update' ? `${state.text}: upgrade firmware to ${releaseText((d.fw!.catalog as Extract<CatalogState, { releases: unknown }>).releases[0])}…` : `${state.text}: show why`;
   }
   /** Opens the upgrade dialog of the device at `route`. */
-  const upgrade = (route) => commands.run('upgradeFirmware', { how: { to: route }, from: 'button' });
+  const upgrade = (route: string) => commands.run('upgradeFirmware', { how: { to: route }, from: 'button' });
 </script>
 
 <div class="devices">
@@ -91,7 +101,7 @@
   {/if}
   <div class="device-buttons">
     <Button variant="outline" size="xs" class="min-w-0 flex-1" onclick={() => (pickerOpen = true)}><RiSearch />Find devices…</Button>
-    <IconButton icon={check.icon} label={check.label} variant="outline" disabled={check.disabled} data-command="checkFirmware" onclick={() => commands.run('checkFirmware', { from: 'button' })} />
+    <IconButton icon={check.icon!} label={check.label!} variant="outline" disabled={check.disabled} data-command="checkFirmware" onclick={() => commands.run('checkFirmware', { from: 'button' })} />
   </div>
 </div>
 

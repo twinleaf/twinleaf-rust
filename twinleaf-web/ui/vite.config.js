@@ -9,7 +9,8 @@ import { mouse } from './tests/harness/commands.js';
 /**
  * Every package path the page tests import, from the page's sources and the
  * tests themselves: each package of package.json named in an `import` or
- * `export … from`, the test runner's own aside. Listed in `optimizeDeps.include`
+ * `export … from`, the test runner's own and imports of types aside, which
+ * have no code to bundle. Listed in `optimizeDeps.include`
  * they enter the bundle cache's key, so an import added to the sources
  * rebundles before the first test instead of reloading a test midway.
  */
@@ -22,13 +23,14 @@ function pageImports() {
     fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) return files(p);
-      return /\.(js|svelte)$/.test(e.name) ? [p] : [];
+      return /\.(js|ts|svelte)$/.test(e.name) ? [p] : [];
     });
-  const sources = [...files('src').filter((f) => !f.endsWith('.test.js')), ...files('tests')];
+  const sources = [...files('src').filter((f) => !/\.test\.(js|ts)$/.test(f)), ...files('tests')];
   const found = new Set();
+  const types = /^\s*(import|export) type\b[^;]*;/gm;
   const spec = /(?:\bfrom\s*|\bimport\s*\(?\s*)['"]([^'".$/][^'"]*)['"]/g;
   for (const f of sources) {
-    for (const [, s] of fs.readFileSync(f, 'utf8').matchAll(spec)) {
+    for (const [, s] of fs.readFileSync(f, 'utf8').replace(types, '').matchAll(spec)) {
       const name = nameOf(s);
       if (packages.has(name) && !runner(name)) found.add(s);
     }
@@ -69,19 +71,19 @@ export default defineConfig({
       {
         extends: true,
         resolve: { conditions: ['browser'] },
-        test: { name: 'unit', environment: 'jsdom', include: ['src/**/*.test.js'], provide: fc(100) },
+        test: { name: 'unit', environment: 'jsdom', include: ['src/**/*.test.{js,ts}'], provide: fc(100) },
       },
       {
         extends: true,
         // The page's dependencies are bundled before the first test imports
         // them, so none is found late and reloads the test.
-        optimizeDeps: { entries: ['src/main.js', 'tests/**/*.test.js'], include: pageImports() },
+        optimizeDeps: { entries: ['src/main.ts', 'tests/**/*.test.{js,ts}'], include: pageImports() },
         test: {
           name: 'browser',
           // A case here mounts the page and moves the real mouse, so a run
           // tries few; each property's `examples` are always tried.
           provide: fc(20),
-          include: ['tests/**/*.test.js'],
+          include: ['tests/**/*.test.{js,ts}'],
           api: { host: '127.0.0.1', port: testPort, strictPort: true },
           browser: {
             enabled: true,

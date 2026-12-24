@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { Workspace } from './workspace.svelte.js';
-import { emptyTab, makeTab, newPlot } from './tabs.js';
-import { plotIds } from './layout.js';
+import { Workspace } from './workspace.svelte.ts';
+import { emptyTab, makeTab, newPlot } from './tabs.ts';
+import { plotIds } from './layout.ts';
 
 function workspace() {
   const a = makeTab('A'), b = emptyTab('B');

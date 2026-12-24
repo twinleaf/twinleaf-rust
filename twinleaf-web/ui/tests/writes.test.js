@@ -14,8 +14,8 @@ import { describe, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
 import { page as browser } from 'vitest/browser';
 import { centre, clickOn, frames, mountPage, pressKey, typeInto, wait } from './harness/page.js';
-import { NOTICE_MS, REVERT_MS } from '../src/lib/writes.svelte.js';
-import { UNDO_ACTION, UNDO_UNKNOWN, USE_REVERT } from '../src/lib/words.js';
+import { NOTICE_MS, REVERT_MS } from '../src/lib/writes.svelte.ts';
+import { UNDO_ACTION, UNDO_UNKNOWN, USE_REVERT } from '../src/lib/words.ts';
 
 const RPCS = [
   { name: 'gain', channel: 'setting', value: 5 },

@@ -1,9 +1,9 @@
-<script>
+<script lang="ts">
   // A plot shown away from the page's tiles, bare: its body alone, with no
   // header and no border, on a canvas of its own, laid out `width` by
   // `height` CSS px: the size of its picture (PlotHost `picture`), which is
   // `pixelRatio` device pixels a CSS px, its windows of the hub's history
-  // read as finely. With a `figure` (figure.js), the stage is that figure:
+  // read as finely. With a `figure` (figure.ts), the stage is that figure:
   // the plot takes the room its bands leave.
   //
   // With no `scale` the stage is on the page at its size, drawn at
@@ -15,12 +15,27 @@
   // preview has the picture's layout, ticks and text, however small it is.
   import { onMount, untrack } from 'svelte';
   import PlotCard from './PlotCard.svelte';
-  import { boxFrame } from './gl.js';
-  import { bandsOf } from './figure.js';
-  import * as clock from './clock.js';
+  import { boxFrame } from './gl.ts';
+  import { bandsOf } from './figure.ts';
+  import * as clock from './clock.ts';
+  import type { PlotHost } from './plothost.ts';
+  import type { Figure } from './figure.ts';
 
-  /** `host` is the PlotHost of plot `id`; `width`, `height`, `pixelRatio`, `figure`, `scale` and `screenRatio` as above. */
-  let { host, id, width, height, pixelRatio = 1, figure = null, scale = null, screenRatio = 1 } = $props();
+  interface Props {
+    /** The PlotHost of plot `id`. */
+    host: PlotHost;
+    id: string;
+    width: number;
+    height: number;
+    pixelRatio?: number;
+    figure?: Figure | null;
+    /** How many times its size a preview is shown. */
+    scale?: number | null;
+    /** The screen's device pixels a CSS px. */
+    screenRatio?: number;
+  }
+
+  let { host, id, width, height, pixelRatio = 1, figure = null, scale = null, screenRatio = 1 }: Props = $props();
   const plot = $derived(host.plot(id));
   const bands = $derived(figure ? bandsOf(figure, width) : { top: 0, bottom: 0 });
   const apart = $derived(scale !== null);
@@ -28,15 +43,15 @@
   const drawRatio = () => (scale === null ? pixelRatio : scale * screenRatio);
   /** The look the host's colours are drawn in, for what the page lays over the plot. */
   const look = $derived(host.colors.dark === null ? '' : host.colors.dark ? 'dark' : 'light');
-  let box = $state(), canvas = $state(), shown = $state();
+  let box = $state<HTMLDivElement>(), canvas = $state<HTMLCanvasElement>(), shown = $state<HTMLCanvasElement>();
   /** Whether the host has its surface, which the plot mounts once it has. */
   let surfaced = $state(false);
 
   onMount(() => {
-    const release = host.surface(canvas, boxFrame(box, drawRatio), () => pixelRatio);
+    const release = host.surface(canvas!, boxFrame(box!, drawRatio), () => pixelRatio);
     surfaced = true;
-    let frame;
-    const loop = (perf) => {
+    let frame: ReturnType<typeof clock.frame>;
+    const loop = (perf: number) => {
       if (scale === null) host.draw(perf);
       else if (host.pv(id) && shown) host.picture(id, { ratio: drawRatio(), into: shown, figure });
       frame = clock.frame(loop);
@@ -63,5 +78,5 @@
       {#if surfaced && plot}<PlotCard {plot} {host} />{/if}
     </div>
   </div>
-  {#if apart}<canvas class="stage-shown" bind:this={shown} style="width: {width * scale}px; height: {height * scale}px"></canvas>{/if}
+  {#if apart}<canvas class="stage-shown" bind:this={shown} style="width: {width * scale!}px; height: {height * scale!}px"></canvas>{/if}
 </div>

@@ -1,31 +1,36 @@
-<script>
+<script lang="ts">
   // The time window's field, in the top bar and a time axis's popover: the
   // span shown, in the unit that reads shortest, the unit inside the field's
-  // outline, typed as window.js reads it, a number alone in the unit shown.
+  // outline, typed as window.ts reads it, a number alone in the unit shown.
   // Enter sets what is typed and a blur sets it when it is a window; what is
   // refused leaves the window as it was and marks the field until it is
   // corrected or Escape puts back what was there, focus kept; with nothing
-  // typed, Escape is the page's, as in any field (keys.js `escapeTyped`),
+  // typed, Escape is the page's, as in any field (keys.ts `escapeTyped`),
   // and goes out a level. The arrows (key router, place 'window') and the
-  // wheel step along the wheel zoom's clock ladder (wheelzoom.js).
+  // wheel step along the wheel zoom's clock ladder (wheelzoom.ts).
   import { onDestroy } from 'svelte';
-  import { claim } from './keyrouter.js';
-  import { escapeTyped } from './keys.js';
-  import { LADDERS, LINE_PX, stepped } from './wheelzoom.js';
-  import { windowParts, windowText, windowTyped } from './window.js';
+  import type { HTMLAttributes } from 'svelte/elements';
+  import { claim } from './keyrouter.ts';
+  import { escapeTyped } from './keys.ts';
+  import { LADDERS, LINE_PX, stepped } from './wheelzoom.ts';
+  import { windowParts, windowText, windowTyped } from './window.ts';
 
-  /**
-   * `value` is the window shown, in seconds, and `widest()` the widest the
-   * views can show now. `onchange(s, typed)` sets a window: `typed` for one
-   * typed, else a step of the arrows or the wheel. Any other attribute is
-   * the field's own, as the command it runs (`data-command`).
-   */
-  let { value, onchange, widest, ...own } = $props();
+  /** Any other attribute is the field's own, as the command it runs (`data-command`). */
+  interface Props extends Omit<HTMLAttributes<HTMLLabelElement>, 'onchange'> {
+    /** The window shown, in seconds. */
+    value: number;
+    /** Sets a window: `typed` for one typed, else a step of the arrows or the wheel. */
+    onchange: (s: number, typed: boolean) => void;
+    /** The widest the views can show now, in seconds. */
+    widest: () => number;
+  }
 
-  let box = $state();
+  let { value, onchange, widest, ...own }: Props = $props();
+
+  let box = $state<HTMLLabelElement>();
   // What the field holds while it is typed in, or null; why what was set from it was refused, or null, and the widest then.
-  let typed = $state(null);
-  let refused = $state(null);
+  let typed = $state<string | null>(null);
+  let refused = $state<'none' | 'long' | null>(null);
   let most = $state(0);
   // The wheel's travel toward the next step, in px.
   let travel = 0;
@@ -45,7 +50,7 @@
     refused = w.refused ?? null;
     if (refused) return false;
     typed = null;
-    onchange(w.s, true);
+    onchange(w.s!, true);
     return true;
   }
   /** Puts back what was there, focus kept. */
@@ -54,20 +59,20 @@
     refused = null;
   }
   /** Steps the window one span along the clock ladder, longer for `dir` 1, no wider than the views can show. */
-  function step(dir) {
+  function step(dir: number) {
     typed = null;
     refused = null;
     const s = Math.min(widest(), stepped(value, dir, LADDERS.clock));
     if (s !== value) onchange(s, false);
   }
-  // The arrows (keymap.js, place 'window'): up a span, down a span.
+  // The arrows (keymap.ts, place 'window'): up a span, down a span.
   onDestroy(
     claim('window', {
-      when: (e, at) => !!box?.contains(at),
+      when: (e, at) => !!box?.contains(at as Node | null),
       on: { step: (e) => step(e.key === 'ArrowUp' ? 1 : -1) },
     }),
   );
-  function wheel(e) {
+  function wheel(e: WheelEvent) {
     e.preventDefault();
     travel += e.deltaY * (e.deltaMode === 1 ? LINE_PX : e.deltaMode === 2 ? 400 : 1);
     if (Math.abs(travel) < WHEEL_STEP) return;

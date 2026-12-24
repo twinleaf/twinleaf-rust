@@ -10,7 +10,7 @@
 // header. Through those, Escape, splits, tabs opened, closes, moves to
 // another tab, undos and redos, what shows is the maximized plots still in
 // the tab, or every plot once none is left (#6) or an undo or a redo brings
-// a plot into the tab, and what is selected shows (workspace.svelte.js). A paused plot's
+// a plot into the tab, and what is selected shows (workspace.svelte.ts). A paused plot's
 // page, taken down, asks the hub for no more windows. A plot menu's copy
 // count is the count of the window shown now, whichever count the hub
 // answers last (class 7).
@@ -20,9 +20,9 @@ import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { OPEN, centre, clearNotices, feed, focusPage, frames, headerSpot, leafOf, mountPage, pickItem, plotMenu, pressKey, quietApi, settle, showing, until, wait, withExamples } from './harness/page.js';
 import { reply } from './fixtures/hub.js';
-import { GUTTER, plotIds, rects, restrict } from '../src/lib/layout.js';
-import { api } from '../src/lib/protocol.js';
-import { COMMANDS } from '../src/lib/commands.js';
+import { GUTTER, plotIds, rects, restrict } from '../src/lib/layout.ts';
+import { api } from '../src/lib/protocol.ts';
+import { COMMANDS } from '../src/lib/commands.ts';
 
 const KEYS = [['sine.sine'], ['aux.triangle'], ['sine.cosine'], ['aux.sawtooth']];
 

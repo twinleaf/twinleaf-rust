@@ -7,7 +7,7 @@
 import fc from 'fast-check';
 import { afterAll, describe, expect, it } from 'vitest';
 import { page as browser, commands } from 'vitest/browser';
-import { DEFAULT, KEY, PANELS } from '../src/lib/docks.svelte.js';
+import { DEFAULT, KEY, PANELS } from '../src/lib/docks.svelte.ts';
 import { centre, clickOn, dropped, glide, mountPage, pickItem, pressKey, rested, rightClick, settle, until, wait, watchFrames } from './harness/page.js';
 
 const SIDES = ['left', 'right'];

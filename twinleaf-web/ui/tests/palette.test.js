@@ -16,10 +16,10 @@ import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { page as browser } from 'vitest/browser';
 import { clickOn, editCursors, feed, focusPage, frames, mountPage, pressKey, typeInto, until, wait } from './harness/page.js';
-import { SHOWN } from '../src/lib/palette.js';
+import { SHOWN } from '../src/lib/palette.ts';
 import { outcome, reply } from './fixtures/hub.js';
-import { COMMANDS, PALETTE, PLOTLESS, listed } from '../src/lib/commands.js';
-import { plotIds } from '../src/lib/layout.js';
+import { COMMANDS, PALETTE, PLOTLESS, listed } from '../src/lib/commands.ts';
+import { plotIds } from '../src/lib/layout.ts';
 
 const ROUTES = ['/0', '/1'];
 const FILL = Array.from({ length: 300 }, (_, i) => ({ name: `fill.n${i}`, channel: 'diagnostic', access: ['read'], value: i }));

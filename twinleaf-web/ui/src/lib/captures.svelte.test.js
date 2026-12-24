@@ -3,10 +3,10 @@
 // what the hub holds of the page's asks.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { Hub } from './hub.svelte.js';
-import { Capture } from './session.svelte.js';
-import { SHOTS_KEPT } from './shots.js';
-import { captureMessage, decodeFrame } from './protocol.js';
+import { Hub } from './hub.svelte.ts';
+import { Capture } from './session.svelte.ts';
+import { SHOTS_KEPT } from './shots.ts';
+import { captureMessage, decodeFrame } from './protocol.ts';
 import { encodeCapture } from '../../tests/harness/captures.js';
 import { message } from '../../tests/fixtures/hub.js';
 import { ask } from '../../tests/fixtures/page.js';

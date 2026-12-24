@@ -1,12 +1,15 @@
-<script>
+<script lang="ts">
 	import * as ResizablePrimitive from "paneforge";
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
 		class: className,
 		withHandle = false,
 		...restProps
+	}: WithoutChildrenOrChild<ResizablePrimitive.PaneResizerProps> & {
+		withHandle?: boolean;
 	} = $props();
 </script>
 

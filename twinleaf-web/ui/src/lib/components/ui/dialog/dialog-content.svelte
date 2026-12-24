@@ -1,11 +1,13 @@
-<script>
+<script lang="ts">
 	import { Dialog as DialogPrimitive } from "bits-ui";
 	import XIcon from '@lucide/svelte/icons/x';
-	import { Button } from "$lib/components/ui/button/index.js";
-	import { cn } from "$lib/utils.js";
-	import { overlayContent } from "$lib/overlay.svelte.js";
+	import { Button } from "$lib/components/ui/button/index.ts";
+	import { cn } from "$lib/utils.ts";
+	import { overlayContent } from "$lib/overlay.svelte.ts";
 	import DialogOverlay from "./dialog-overlay.svelte";
 	import DialogPortal from "./dialog-portal.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { WithoutChild, WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
@@ -14,8 +16,11 @@
 		showCloseButton = true,
 		onCloseAutoFocus,
 		...restProps
+	}: WithoutChild<DialogPrimitive.ContentProps> & {
+		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof DialogPortal>>;
+		showCloseButton?: boolean;
 	} = $props();
-	// What opens inside the dialog is its own, and focus goes back as it closes (overlay.svelte.js).
+	// What opens inside the dialog is its own, and focus goes back as it closes (overlay.svelte.ts).
 	const layer = overlayContent();
 </script>
 

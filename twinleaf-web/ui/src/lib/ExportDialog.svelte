@@ -1,4 +1,4 @@
-<script>
+<script lang="ts">
   // Exporting plots, as they were when the dialog opened: their data, every
   // raw sample of their signals as the hub writes it (CSV or HDF5) and the
   // shots of their captures as the page writes them (CSV), or an image of
@@ -17,31 +17,79 @@
   // browser asks only shortly after one, then makes them, a bar showing how
   // far, with Cancel, and writes each there once it is whole.
   import { getContext, untrack } from 'svelte';
-  import * as Dialog from '$lib/components/ui/dialog/index.js';
-  import * as Tooltip from '$lib/components/ui/tooltip/index.js';
+  import * as Dialog from '$lib/components/ui/dialog/index.ts';
+  import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
   import PlotStage from './PlotStage.svelte';
   import ExportPlotPane from './ExportPlotPane.svelte';
-  import { FORMATS, exportName, exportStamp, fetchExport, filesText, askWhere, giveUp, putFiles } from './exportfile.js';
-  import { IMAGE_FORMATS, LEAST_SIDE, SHAPES, UNITS, bandsOf, canvasFits, devicesText, fileSafe, pictureSize, stampText } from './figure.js';
-  import { xOf } from './cursors.js';
-  import { timeAxis, titleOf } from './plot.js';
-  import { shotCount, shotMode, shotsCsv, shown } from './shots.js';
-  import { prefs } from './prefs.svelte.js';
-  import { api } from './protocol.js';
-  import { bytesEstimate, bytesText, spanText } from './units.js';
-  import { toast } from './toast.svelte.js';
-  import * as clock from './clock.js';
+  import { FORMATS, exportName, exportStamp, fetchExport, filesText, askWhere, giveUp, putFiles } from './exportfile.ts';
+  import { IMAGE_FORMATS, LEAST_SIDE, SHAPES, UNITS, bandsOf, canvasFits, devicesText, fileSafe, pictureSize, stampText } from './figure.ts';
+  import { xOf } from './cursors.ts';
+  import { timeAxis, titleOf } from './plot.ts';
+  import { shotCount, shotMode, shotsCsv, shown } from './shots.ts';
+  import { prefs } from './prefs.svelte.ts';
+  import { api } from './protocol.ts';
+  import { bytesEstimate, bytesText, spanText } from './units.ts';
+  import { toast } from './toast.svelte.ts';
+  import * as clock from './clock.ts';
+  import type { PlotEntry } from './ExportPlotPane.svelte';
+  import type { Format, FileType, Made, Where } from './exportfile.ts';
+  import type { Figure, ShapeId, Unit } from './figure.ts';
+  import type { Hub } from './hub.svelte.ts';
+  import type { PlotHost } from './plothost.ts';
+  import type { Span } from './plot.ts';
+  import type { Kind } from './constants.ts';
+  import type { Capture, Trace } from './session.svelte.ts';
+  import type { Shot, ShotMode } from './shots.ts';
+  import type { ExportRange } from './protocol.ts';
 
-  /** `what` is the export to offer, {ids}, the plots of the page's open tab to export, or null. */
-  let { what = $bindable(null) } = $props();
-  const { hub, plots } = getContext('page');
+  interface Props {
+    /** The export to offer, the plots of the page's open tab to export. */
+    what?: { ids: string[] } | null;
+  }
+
+  let { what = $bindable(null) }: Props = $props();
+  const { hub, plots } = getContext<{ hub: Hub; plots: PlotHost }>('page');
+
+  type Range = 'shows' | 'all' | 'cursors';
+  type ImageId = keyof typeof IMAGE_FORMATS;
+  /** A plot exported, with what the page showed as the dialog opened. */
+  interface Entry extends PlotEntry {
+    id: string;
+    traces: (Trace | Capture)[];
+    kind: Kind;
+    /** Ticked to be exported. */
+    on: boolean;
+    captures: { c: Capture; shots: Shot[] }[];
+    shotMode: ShotMode;
+    shotCount: number;
+    thumb: { src: string; w: number; h: number } | null;
+    /** Its body's size on the page, in CSS px. */
+    screen: { w: number; h: number };
+    /** The stretch of time it showed, and all it had captured: a time plot's. */
+    shows: Span | null;
+    captured: Span | null;
+    /** The oldest time the hub holds of its signals, or -Infinity. */
+    oldest: number;
+    /** The stretch between its X cursors. */
+    cursors: Span | null;
+  }
+  /** A data file to write: of the hub's history, by `request`, or of one capture. */
+  type DataFile = { name: string; samples: number | null; holds: string } & (
+    | { request: ExportRange; keys: string[]; capture?: undefined }
+    | { capture: { c: Capture; shots: Shot[]; mode: ShotMode; count: number; device: string }; request?: undefined }
+  );
+  interface ImageFile {
+    name: string;
+    holds: string;
+    entries: Entry[];
+  }
 
   /** The stretches of time the figure and the files can hold, by value: their names. */
   const RANGES = { shows: 'As the plot shows', all: 'All captured', cursors: 'Between X cursors' };
   /** About how many bytes a sample takes in each data format, for the files' sizes. */
-  const SAMPLE_BYTES = { csv: 14, h5: 8 };
+  const SAMPLE_BYTES: Record<Format, number> = { csv: 14, h5: 8 };
   /** About how many bytes a pixel takes in each image format. */
-  const PIXEL_BYTES = { png: 0.15, jpg: 0.09 };
+  const PIXEL_BYTES: Record<ImageId, number> = { png: 0.15, jpg: 0.09 };
   /** The tallest the figure shows, in CSS px. */
   const PREVIEW_HEIGHT = 340;
   /**
@@ -52,7 +100,7 @@
   const THUMB = { w: 116, h: 96 };
 
   // What one opening exports: each plot, its copy, and what the page showed.
-  let entries = $state([]);
+  let entries = $state<Entry[]>([]);
   let openedAt = $state(0), openedWall = $state(0);
   let at = $state(0);
   const open = $derived(!!what);
@@ -61,18 +109,18 @@
   const several = $derived(entries.length > 1);
 
   // The choices, as last left while the page is open; each opening starts on the Data tab.
-  let tab = $state('data');
-  let pane = $state('all');
-  let range = $state('shows');
-  let format = $state('csv');
-  let files = $state('each');
-  let imageFormat = $state('png');
-  let shape = $state('screen');
-  let unit = $state('px');
+  let tab = $state<'data' | 'image'>('data');
+  let pane = $state<'all' | 'plot'>('all');
+  let range = $state<Range>('shows');
+  let format = $state<Format>('csv');
+  let files = $state<'each' | 'one'>('each');
+  let imageFormat = $state<ImageId>('png');
+  let shape = $state<ShapeId>('screen');
+  let unit = $state<Unit>('px');
   let dpi = $state(300);
   let width = $state(0), height = $state(0);
-  let background = $state(prefs.dark ? 'dark' : 'white');
-  let xTime = $state('clock');
+  let background = $state<'dark' | 'white'>(prefs.dark ? 'dark' : 'white');
+  let xTime = $state<'clock' | 'secs'>('clock');
   let xLabel = $state('Time');
   let shows = $state({ grid: true, stamp: true, device: true });
 
@@ -83,20 +131,20 @@
   });
 
   /** Makes the copies of plots `ids` and reads what the page shows of them now. */
-  function begin(ids) {
+  function begin(ids: string[]) {
     const session = hub.session, perf = clock.now();
     openedAt = hub.now(perf);
     openedWall = clock.wall();
-    entries = ids.flatMap((id) => {
+    entries = ids.flatMap((id): Entry[] => {
       const plot = plots.plot(id);
       if (!plot) return [];
-      const copy = plots.copy(id), cid = copy.id, pv = plots.pv(id);
-      const traces = plot.items.map((i) => session.byKey.get(i.key)).filter(Boolean);
-      const oldest = Math.min(...traces.map((t) => session.memory?.oldest?.[t.meta.id] ?? Infinity));
+      const copy = plots.copy(id), cid = copy.id!, pv = plots.pv(id);
+      const traces = plot.items.map((i) => session.byKey.get(i.key)).filter(Boolean) as (Trace | Capture)[];
+      const oldest = Math.min(...traces.map((t) => session.memory?.oldest?.[(t as Trace).meta.id] ?? Infinity));
       const { a, b } = xOf(plot.cursors, 'time');
       return [{
         id, copy, cid, traces, kind: plot.kind, on: true, title: '', yRanges: {},
-        captures: traces.filter((t) => t.shots).map((c) => ({ c, shots: c.shots.slice() })),
+        captures: (traces.filter((t) => (t as Capture).shots) as Capture[]).map((c) => ({ c, shots: c.shots.slice() })),
         shotMode: shotMode(plot.shots), shotCount: shotCount(plot.shotCount),
         thumb: pv?.drawnOn ? thumbOf(id, pv.drawnOn) : null,
         screen: pv?.drawnOn ? { w: Math.round(pv.drawnOn.w), h: Math.round(pv.drawnOn.h) } : { w: 640, h: 300 },
@@ -123,7 +171,7 @@
   }
 
   /** Page plot `id`'s thumbnail, its body `body` in CSS px: {src, w, h}, its picture at the size it shows, w by h CSS px within THUMB. */
-  function thumbOf(id, body) {
+  function thumbOf(id: string, body: { w: number; h: number }) {
     const k = Math.min(THUMB.w / body.w, THUMB.h / body.h);
     return { src: plots.picture(id, { ratio: k * screenRatio }).toDataURL('image/png'), w: body.w * k, h: body.h * k };
   }
@@ -134,7 +182,7 @@
    * captured is all the plot can show, and of the data, from the oldest the
    * hub holds to when the dialog opened, as the export always asked.
    */
-  function stretchOf(e, which = range, data = false) {
+  function stretchOf(e: Entry, which: Range = range, data = false): Span | null {
     if (e.kind !== 'time') return null;
     if (which === 'all') return data || !e.captured ? [e.oldest, openedAt] : e.captured;
     if (which === 'cursors' && e.cursors) return e.cursors;
@@ -150,7 +198,7 @@
   // The copies look as the tab shows them: as the page does on Data, as the image asks on Image.
   $effect(() => {
     const image = tab === 'image';
-    const look = { dark: image ? background === 'dark' : null, grid: image ? shows.grid : true, xTime: image && xTime === 'secs' ? 'seconds' : null };
+    const look = { dark: image ? background === 'dark' : null, grid: image ? shows.grid : true, xTime: image && xTime === 'secs' ? ('seconds' as const) : null };
     untrack(() => {
       for (const e of entries) {
         e.copy.colors.dark = look.dark;
@@ -161,26 +209,26 @@
   });
 
   /** The device line of plot `e`'s caption: each device of its signals by name and serial, or route. */
-  function deviceOf(e) {
+  function deviceOf(e: Entry) {
     const devices = hub.session.devices;
     return devicesText(e.traces.map((t) => {
-      const route = t.meta.route ?? t.route, d = devices?.get(route);
+      const route = (t as Trace).meta.route ?? (t as Capture).route, d = devices?.get(route);
       return d?.name ? [d.name, d.serial].filter(Boolean).join(' ') : route;
     }));
   }
   /** Plot `e`'s figure: its title, the x label and the caption, as the image's settings ask. */
-  function figureOf(e) {
+  function figureOf(e: Entry): Figure {
     const s = stretchOf(e);
-    const right = shows.stamp && s && isFinite(s[0]) ? stampText(s[0], s[1], e.traces[0]?.meta.epoch) : '';
+    const right = shows.stamp && s && isFinite(s[0]) ? stampText(s[0], s[1], (e.traces[0] as Trace | undefined)?.meta.epoch) : '';
     const left = shows.device ? deviceOf(e) : '';
     return { title: e.title.trim(), xLabel: xLabel.trim(), caption: left || right ? { left, right } : null };
   }
 
   // The image's size: `width` by `height` CSS px, shown in `unit`.
   const sized = $derived(pictureSize({ width, height, unit, dpi }));
-  const aspectOf = (s) => (s === 'screen' ? (current ? current.screen.w / current.screen.h : 2) : SHAPES.find((x) => x[0] === s)[2]);
-  const inUnit = (v) => (unit === 'px' ? Math.round(v) : +(v / UNITS[unit]).toFixed(2));
-  function setSide(side, typed) {
+  const aspectOf = (s: ShapeId) => (s === 'screen' ? (current ? current.screen.w / current.screen.h : 2) : SHAPES.find((x) => x[0] === s)![2]);
+  const inUnit = (v: number) => (unit === 'px' ? Math.round(v) : +(v / UNITS[unit]).toFixed(2));
+  function setSide(side: 'w' | 'h', typed: string) {
     const v = Math.max(LEAST_SIDE, Math.round(Number(typed) * UNITS[unit] * 100) / 100);
     if (!isFinite(v)) return;
     if (side === 'w') {
@@ -192,7 +240,7 @@
       shape = 'custom';
     }
   }
-  function setShape(s) {
+  function setShape(s: ShapeId) {
     shape = s;
     const a = aspectOf(s);
     if (s === 'screen' && current) [width, height] = [current.screen.w, current.screen.h];
@@ -212,7 +260,7 @@
   const screenRatio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
 
   /** Why the image cannot be made at its size, or null: past what the browser draws. */
-  let refused = $state(null);
+  let refused = $state<string | null>(null);
   $effect(() => {
     void [width, height, sized.ratio, figure, files, chosen.length, tab];
     if (tab !== 'image' || !current) return void (refused = null);
@@ -226,24 +274,24 @@
   });
 
   // How many samples each plot's signals hold in its stretch, as the hub counts them, by entry and range.
-  let counts = $state({});
+  let counts = $state<Record<string, number>>({});
   /** The counts asked for, by key, so each is asked once. */
-  const asked = new Set();
+  const asked = new Set<string>();
   $effect(() => {
-    const asks = chosen.map((e) => [e, stretchOf(e, range, true) ?? [e.oldest, openedAt]]);
+    const asks = chosen.map((e): [Entry, Span] => [e, stretchOf(e, range, true) ?? [e.oldest, openedAt]]);
     for (const [e, [t0, t1]] of asks) {
       const key = `${e.cid}|${t0}|${t1}`;
       if (asked.has(key)) continue;
       asked.add(key);
-      Promise.all(e.traces.filter(streams).map((t) => api.rows({ hub: hub.session.id, id: t.meta.id, t0, t1, limit: 0 }))).then(
+      Promise.all(e.traces.filter(streams).map((t) => api.rows({ hub: hub.session.id!, id: t.meta.id, t0, t1, limit: 0 }))).then(
         (replies) => (counts = { ...counts, [key]: replies.reduce((n, r) => n + r.count, 0) }),
         () => {},
       );
     }
   });
-  const countOf = (e, t0, t1) => counts[`${e.cid}|${t0}|${t1}`] ?? null;
+  const countOf = (e: Entry, t0: number, t1: number) => counts[`${e.cid}|${t0}|${t1}`] ?? null;
   /** Whether trace `t` is a signal that streams, whose samples the hub holds and writes to a file: a capture is none. */
-  const streams = (t) => !t.shots;
+  const streams = (t: Trace | Capture): t is Trace => !(t as Partial<Capture>).shots;
 
   /** Whether a capture plot is among the plots ticked, whose data the page writes from its shots, as CSV alone. */
   const capturesChosen = $derived(chosen.some((e) => e.captures.length));
@@ -251,53 +299,52 @@
   const formatUsed = $derived(capturesChosen ? 'csv' : format);
 
   /**
-   * The data files the choices make. Of the hub's history, each {name,
-   * request, samples, holds}: one of every signal of the plots ticked over
-   * the time they span, or one each. One file of them is the request the
-   * hub always had for them: each signal once, from the earliest to the
-   * latest time the plots show, or the whole capture with no time plot
-   * among them. And of each capture a capture plot ticked shows, as the hub
-   * holds no capture, {name, capture, samples, holds}: the CSV the page
-   * writes of the shots it held as the dialog opened, as the plot shows
-   * them (shots.js `shotsCsv`), a file each.
+   * The data files the choices make. Of the hub's history: one of every
+   * signal of the plots ticked over the time they span, or one each. One
+   * file of them is the request the hub always had for them: each signal
+   * once, from the earliest to the latest time the plots show, or the whole
+   * capture with no time plot among them. And of each capture a capture plot
+   * ticked shows, as the hub holds no capture: the CSV the page writes of the
+   * shots it held as the dialog opened, as the plot shows them (shots.ts
+   * `shotsCsv`), a file each.
    */
-  const dataFiles = $derived.by(() => {
+  const dataFiles = $derived.by((): DataFile[] => {
     const stamp = exportStamp(new Date(openedWall));
     const captures = chosen.flatMap((e) =>
       e.captures.filter(({ shots }) => shots.length).map(({ c, shots }) => {
-        const s = shown(shots, e.shotMode, e.shotCount);
+        const s = shown(shots, e.shotMode, e.shotCount)!;
         return { name: `twinleaf-${stamp}-${fileSafe(c.key)}.csv`, capture: { c, shots, mode: e.shotMode, count: e.shotCount, device: deviceOf(e) }, samples: s.line.n * (e.shotMode === 'overlay' ? s.count : 1), holds: c.title };
       }),
     );
     return unique([...historyFiles(stamp), ...captures]);
   });
   /** The data files of the hub's history the choices make (`dataFiles`). */
-  function historyFiles(stamp) {
+  function historyFiles(stamp: string): DataFile[] {
     const held = chosen.filter((e) => e.traces.some(streams));
     if (!held.length) return [];
     const ext = FORMATS[formatUsed].ext;
-    const ask = (es) => {
+    const ask = (es: Entry[]) => {
       const traces = [...new Map(es.flatMap((e) => e.traces.filter(streams)).map((t) => [t.key, t])).values()];
-      const spans = es.map((e) => stretchOf(e, range, true)).filter(Boolean);
-      const whole = [Math.min(...es.map((e) => e.oldest)), openedAt];
+      const spans = es.map((e) => stretchOf(e, range, true)).filter(Boolean) as Span[];
+      const whole: Span = [Math.min(...es.map((e) => e.oldest)), openedAt];
       const [t0, t1] = spans.length ? [Math.min(...spans.map((s) => s[0])), Math.max(...spans.map((s) => s[1]))] : whole;
-      const samples = es.reduce((n, e) => (n === null || countOf(e, ...(stretchOf(e, range, true) ?? whole)) === null ? null : n + countOf(e, ...(stretchOf(e, range, true) ?? whole))), 0);
-      return { request: { hub: hub.session.id, ids: traces.map((t) => t.meta.id), t0, t1 }, samples, holds: traces.length === 1 ? traces[0].key : `${traces.length} signals`, keys: traces.map((t) => t.key) };
+      const samples = es.reduce<number | null>((n, e) => (n === null || countOf(e, ...(stretchOf(e, range, true) ?? whole)) === null ? null : n + countOf(e, ...(stretchOf(e, range, true) ?? whole))!), 0);
+      return { request: { hub: hub.session.id!, ids: traces.map((t) => t.meta.id), t0, t1 }, samples, holds: traces.length === 1 ? traces[0].key : `${traces.length} signals`, keys: traces.map((t) => t.key) };
     };
     if (files === 'one' || held.length === 1) return [{ name: exportName(formatUsed, new Date(openedWall)), ...ask(held) }];
     return held.map((e) => ({ name: `twinleaf-${stamp}-${fileSafe(e.traces.map((t) => t.key).join('+'))}.${ext}`, ...ask([e]) }));
   }
-  /** The image files the choices make, each {name, holds, entries}: one image of the plots ticked, one above another, or one each. */
-  const imageFiles = $derived.by(() => {
+  /** The image files the choices make: one image of the plots ticked, one above another, or one each. */
+  const imageFiles = $derived.by((): ImageFile[] => {
     if (!chosen.length) return [];
     const stamp = exportStamp(new Date(openedWall)), ext = IMAGE_FORMATS[imageFormat].ext;
     if (files === 'one' || chosen.length === 1) return [{ name: `twinleaf-${stamp}.${ext}`, holds: chosen.length > 1 ? `${chosen.length} plots` : signalsText(chosen[0]), entries: chosen }];
     return unique(chosen.map((e) => ({ name: `twinleaf-${stamp}-${fileSafe(e.traces.map((t) => t.key).join('+'))}.${ext}`, holds: signalsText(e), entries: [e] })));
   });
-  const signalsText = (e) => (e.traces.length === 1 ? '1 signal' : `${e.traces.length} signals`);
+  const signalsText = (e: Entry) => (e.traces.length === 1 ? '1 signal' : `${e.traces.length} signals`);
   /** `list` with each name made unique by a count. */
-  function unique(list) {
-    const seen = new Map();
+  function unique<F extends { name: string }>(list: F[]): F[] {
+    const seen = new Map<string, number>();
     return list.map((f) => {
       const n = (seen.get(f.name) ?? 0) + 1;
       seen.set(f.name, n);
@@ -305,21 +352,21 @@
     });
   }
   const filesShown = $derived(tab === 'image' ? imageFiles : dataFiles);
-  const sizeOf = (f) => (tab === 'image' ? sized.pixels[0] * sized.pixels[1] * f.entries.length * PIXEL_BYTES[imageFormat] : f.samples === null ? null : f.samples * SAMPLE_BYTES[formatUsed]);
+  const sizeOf = (f: DataFile | ImageFile) => (tab === 'image' ? sized.pixels[0] * sized.pixels[1] * (f as ImageFile).entries.length * PIXEL_BYTES[imageFormat] : (f as DataFile).samples === null ? null : (f as DataFile).samples! * SAMPLE_BYTES[formatUsed]);
 
   /** The span the figure's plot shows, as the inspector reads it. */
   const span = $derived.by(() => {
     const s = current && stretchOf(current);
     if (!s || !isFinite(s[0])) return null;
-    const time = timeAxis(current.traces[0]?.meta.epoch);
+    const time = timeAxis((current!.traces[0] as Trace | undefined)?.meta.epoch);
     return { from: time.readout(s[0]), to: time.readout(s[1]), long: spanText(s[1] - s[0]) };
   });
   const madeAt = $derived(openedWall ? timeAxis('unix').readout(openedWall / 1000).slice(0, 8) : '');
 
-  // Saving: {busy} while the files are made, `busy` how far, 0 to 1, with
-  // `said` what is being made.
-  let progress = $state({ busy: null });
-  let abort = null;
+  // Saving: `busy` while the files are made, how far, 0 to 1, with `said`
+  // what is being made.
+  let progress = $state<{ busy: number | null; said?: string }>({ busy: null });
+  let abort: AbortController | null = null;
   /** Stops an export under way; the files made so far go, and the place picked for them is left as it was. */
   function stop() {
     abort?.abort();
@@ -327,7 +374,7 @@
     progress = { busy: null };
   }
   /** Waits for the next frame. */
-  const nextFrame = () => new Promise((done) => clock.frame(done));
+  const nextFrame = () => new Promise<number>((done) => clock.frame(done));
 
   /**
    * Saves the files the choices make, called by the press: it asks where
@@ -339,17 +386,17 @@
   async function save() {
     const tabNow = tab, saving = tabNow === 'image' ? imageFiles : dataFiles;
     const type = tabNow === 'image' ? IMAGE_FORMATS[imageFormat] : FORMATS[formatUsed];
-    let where;
+    let where: Where | null;
     try {
       where = await askWhere(saving.map((f) => ({ name: f.name, type })));
     } catch (error) {
-      return void toast.error(`Could not save: ${error.message}`);
+      return void toast.error(`Could not save: ${(error as Error).message}`);
     }
     if (!where) return;
     const job = (abort = new AbortController());
     progress = { busy: 0, said: '' };
     try {
-      const made = tabNow === 'image' ? await makeImages(saving, job) : await makeData(saving, job);
+      const made = tabNow === 'image' ? await makeImages(saving as ImageFile[], job) : await makeData(saving as DataFile[], job);
       if (job.signal.aborted) return void (await giveUp(where));
       const saved = await putFiles(where, made);
       progress = { busy: null };
@@ -360,18 +407,18 @@
       await giveUp(where);
       if (job.signal.aborted) return;
       progress = { busy: null };
-      toast.error(`Could not export: ${error.message}`);
+      toast.error(`Could not export: ${(error as Error).message}`);
     }
   }
 
   /** Makes each data file of `list`: one of a capture as the page writes it, any other fetched from the hub, the bar following the bytes against the size each is about. */
-  async function makeData(list, job) {
-    const type = FORMATS[formatUsed], made = [], about = list.reduce((n, f) => n + Math.max(1, sizeOf(f) ?? 1), 0);
+  async function makeData(list: DataFile[], job: AbortController) {
+    const type: FileType = FORMATS[formatUsed], made: (Made & { type: FileType })[] = [], about = list.reduce((n, f) => n + Math.max(1, sizeOf(f) ?? 1), 0);
     let before = 0;
     for (const f of list) {
       if (f.capture) {
         const { c, shots, mode, count, device } = f.capture;
-        const blob = new Blob([shotsCsv(c, shots, mode, count, device)], { type: FORMATS.csv.mime });
+        const blob = new Blob([shotsCsv(c, shots, mode, count, device)!], { type: FORMATS.csv.mime });
         before += blob.size;
         progress = { busy: Math.min(0.97, before / about), said: bytesText(before) };
         made.push({ name: f.name, blob, type: FORMATS.csv });
@@ -379,7 +426,7 @@
       }
       const blob = await fetchExport(f.request, formatUsed, f.name, {
         signal: job.signal,
-        progress: (bytes) => !job.signal.aborted && (progress = { busy: Math.min(0.97, (before + bytes) / about), said: bytesText(before + bytes) }),
+        progress: (bytes: number) => !job.signal.aborted && (progress = { busy: Math.min(0.97, (before + bytes) / about), said: bytesText(before + bytes) }),
       });
       before += blob.size;
       made.push({ name: f.name, blob, type });
@@ -388,12 +435,12 @@
   }
 
   /** Draws each image file of `list`, plot by plot, each on the stage at its full size, one above another in a file of several. */
-  async function makeImages(list, job) {
-    const type = IMAGE_FORMATS[imageFormat], made = [], all = list.flatMap((f) => f.entries), back = at;
+  async function makeImages(list: ImageFile[], job: AbortController) {
+    const type = IMAGE_FORMATS[imageFormat], made: (Made & { type: FileType })[] = [], all = list.flatMap((f) => f.entries), back = at;
     let done = 0;
     try {
       for (const f of list) {
-        const pictures = [];
+        const pictures: HTMLCanvasElement[] = [];
         for (const e of f.entries) {
           progress = { busy: done / all.length, said: `Image ${done + 1} of ${all.length}` };
           at = entries.indexOf(e);
@@ -402,7 +449,7 @@
           done++;
         }
         const out = pictures.length === 1 ? pictures[0] : stacked(pictures);
-        const blob = await new Promise((done) => out.toBlob(done, type.mime, type.quality));
+        const blob = await new Promise<Blob | null>((done) => out.toBlob(done, type.mime, type.quality));
         if (!blob) throw new Error('the browser made no image');
         made.push({ name: f.name, blob, type });
       }
@@ -413,7 +460,7 @@
     return made;
   }
   /** Plot `e`'s image at its full size, once its stage shows it and its windows of the hub's history have come. */
-  async function pictureOf(e, job) {
+  async function pictureOf(e: Entry, job: AbortController) {
     for (let n = 0; n < 600 && !job.signal.aborted; n++) {
       await nextFrame();
       if (e.copy.pv(e.cid) && n >= 2 && !hub.session.reading(e.cid)) break;
@@ -424,11 +471,11 @@
     return e.copy.picture(e.cid, { ratio: sized.ratio, figure: fig });
   }
   /** Pictures `list`, one above another, on one canvas. */
-  function stacked(list) {
+  function stacked(list: HTMLCanvasElement[]) {
     const c = document.createElement('canvas');
     c.width = Math.max(...list.map((p) => p.width));
     c.height = list.reduce((n, p) => n + p.height, 0);
-    const ctx = c.getContext('2d');
+    const ctx = c.getContext('2d')!;
     let y = 0;
     for (const p of list) {
       ctx.drawImage(p, 0, y);
@@ -442,19 +489,20 @@
   // to that element of the plot the figure is drawn from, at the place on
   // that plot they land, so the plot's own drag moves it, snapping as it
   // does there.
-  let fig = $state(null);
+  let fig = $state<HTMLDivElement | null>(null);
   /** What a handle stands over, by name: the plot's element it forwards to. */
   const LAID_OVER = { legend: '.pinned-legend', readout: '.cursor-readout' };
-  /** Each handle's box on the figure, by name, {left, top, width, height} in CSS px, for those that show. */
-  let handles = $state({});
+  type Handle = keyof typeof LAID_OVER;
+  /** Each handle's box on the figure in CSS px, for those that show. */
+  let handles = $state<Partial<Record<Handle, { left: number; top: number; width: number; height: number }>>>({});
   $effect(() => {
     if (tab !== 'image' || !fig) return void (handles = {});
     const handle = clock.every(50, () => {
-      const shown = fig.querySelector('.stage-shown'), next = {};
-      for (const name of Object.keys(LAID_OVER)) {
+      const shown = fig!.querySelector('.stage-shown'), next: typeof handles = {};
+      for (const name of Object.keys(LAID_OVER) as Handle[]) {
         const el = laidOver(name);
         if (!el || !shown) continue;
-        const [r, s, f, at] = [el.getBoundingClientRect(), shown.getBoundingClientRect(), fig.getBoundingClientRect(), placeOf()];
+        const [r, s, f, at] = [el.getBoundingClientRect(), shown.getBoundingClientRect(), fig!.getBoundingClientRect(), placeOf()];
         next[name] = { left: s.left - f.left + (r.left - at.x) * scale, top: s.top - f.top + (r.top - at.y + at.top) * scale, width: r.width * scale, height: r.height * scale };
       }
       if (JSON.stringify(next) !== JSON.stringify(handles)) handles = next;
@@ -462,15 +510,15 @@
     return () => clock.cancel(handle);
   });
   /** The element `name` of LAID_OVER of the plot the figure is drawn from, or null. */
-  const laidOver = (name) => fig?.querySelector(`.stage-box ${LAID_OVER[name]}`) ?? null;
+  const laidOver = (name: Handle) => fig?.querySelector(`.stage-box ${LAID_OVER[name]}`) ?? null;
   /** Where the figure's plot lies: its body's top left in client px, and the room the figure's title takes above it, in CSS px. */
   const placeOf = () => {
-    const body = fig.querySelector('.stage-box').getBoundingClientRect();
+    const body = fig!.querySelector('.stage-box')!.getBoundingClientRect();
     return { x: body.left, y: body.top, top: figure ? bandsOf(figure, layout.width).top : 0 };
   };
   /** Sends pointer event `e` on handle `name` on to that element of the plot, at the place on the plot it lands. */
-  function forward(name, e) {
-    const el = laidOver(name), shown = fig.querySelector('.stage-shown');
+  function forward(name: Handle, e: PointerEvent & { currentTarget: HTMLElement }) {
+    const el = laidOver(name), shown = fig!.querySelector('.stage-shown');
     if (!el || !shown) return;
     const s = shown.getBoundingClientRect(), at = placeOf();
     const clientX = at.x + (e.clientX - s.left) / scale, clientY = at.y + (e.clientY - s.top) / scale - at.top;
@@ -482,7 +530,7 @@
   const saveLabel = $derived(tab === 'image' ? 'Save image…' : 'Save data…');
   /** `name` as the table of files shows it: its start and its end about an ellipsis, past MIDDLE characters. */
   const MIDDLE = 34;
-  const shortName = (name) => (name.length > MIDDLE ? `${name.slice(0, 20)}…${name.slice(-12)}` : name);
+  const shortName = (name: string) => (name.length > MIDDLE ? `${name.slice(0, 20)}…${name.slice(-12)}` : name);
 </script>
 
 <!-- The figure's plot has the tooltips a plot has, as on the page. -->
@@ -514,7 +562,7 @@
         {#each current ? [{ e: current, tab }] : [] as shown (`${shown.e.cid}|${shown.tab}`)}
           <div class="fig" bind:this={fig}>
             <PlotStage host={shown.e.copy} id={shown.e.cid} width={layout.width} height={layout.height} pixelRatio={layout.ratio} {figure} {scale} {screenRatio} />
-            {#each Object.entries(handles) as [name, box] (name)}
+            {#each Object.entries(handles) as [Handle, NonNullable<(typeof handles)[Handle]>][] as [name, box] (name)}
               <div class="handle" data-handle={name} role="presentation" style="left: {box.left}px; top: {box.top}px; width: {box.width}px; height: {box.height}px" onpointerdown={(e) => forward(name, e)} onpointermove={(e) => forward(name, e)} onpointerup={(e) => forward(name, e)} onlostpointercapture={(e) => laidOver(name)?.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: e.pointerId }))}></div>
             {/each}
           </div>
@@ -527,8 +575,8 @@
                 <tr>
                   <td title={f.name}>{shortName(f.name)}</td>
                   <td class="c">{f.holds}</td>
-                  <td class="n">{tab === 'image' ? `${sized.pixels[0]} × ${sized.pixels[1] * f.entries.length}` : f.samples === null ? '…' : f.samples.toLocaleString()}</td>
-                  <td class="n">{sizeOf(f) === null ? '…' : bytesEstimate(sizeOf(f))}</td>
+                  <td class="n">{tab === 'image' ? `${sized.pixels[0]} × ${sized.pixels[1] * (f as ImageFile).entries.length}` : (f as DataFile).samples === null ? '…' : (f as DataFile).samples!.toLocaleString()}</td>
+                  <td class="n">{sizeOf(f) === null ? '…' : bytesEstimate(sizeOf(f)!)}</td>
                 </tr>
               {:else}
                 <tr><td class="c" colspan="4">{chosen.length ? 'Nothing yet: no capture has come.' : 'Nothing: tick a plot at the side.'}</td></tr>
@@ -558,7 +606,7 @@
             <h3>File</h3>
             <div class="r">
               <span>Format <button class="info" aria-label="About the formats" title="HDF5 keeps the devices' details. CSV is a plain table. A capture, which the page writes from the shots its plot holds, is CSV alone.">i</button></span>
-              <select aria-label="Format" value={formatUsed} onchange={(e) => (format = e.currentTarget.value)}>
+              <select aria-label="Format" value={formatUsed} onchange={(e) => (format = e.currentTarget.value as Format)}>
                 <option value="h5" disabled={capturesChosen}>{capturesChosen ? 'HDF5: not of a capture' : 'HDF5'}</option>
                 <option value="csv">CSV</option>
               </select>
@@ -584,19 +632,19 @@
               <div class="r">
                 <span>Format</span>
                 <span class="seg" role="group" aria-label="Image format">
-                  {#each Object.entries(IMAGE_FORMATS) as [v, f] (v)}<button aria-pressed={imageFormat === v} onclick={() => (imageFormat = v)}>{f.name}</button>{/each}
+                  {#each Object.entries(IMAGE_FORMATS) as [ImageId, (typeof IMAGE_FORMATS)[ImageId]][] as [v, f] (v)}<button aria-pressed={imageFormat === v} onclick={() => (imageFormat = v)}>{f.name}</button>{/each}
                 </span>
               </div>
               <div class="r">
                 <span>Shape</span>
-                <select aria-label="Shape" value={shape} onchange={(e) => setShape(e.currentTarget.value)}>
+                <select aria-label="Shape" value={shape} onchange={(e) => setShape(e.currentTarget.value as ShapeId)}>
                   {#each SHAPES as [v, name] (v)}<option value={v}>{name}</option>{/each}
                 </select>
               </div>
               <div class="r">
                 <span>Units</span>
                 <span class="seg" role="group" aria-label="Units">
-                  {#each Object.keys(UNITS) as u (u)}<button aria-pressed={unit === u} onclick={() => (unit = u)}>{u}</button>{/each}
+                  {#each Object.keys(UNITS) as Unit[] as u (u)}<button aria-pressed={unit === u} onclick={() => (unit = u)}>{u}</button>{/each}
                 </span>
               </div>
               <div class="r"><span>Width</span><span class="unit" data-slot="input-group"><input type="number" step="any" aria-label="Width" value={inUnit(width)} onchange={(e) => setSide('w', e.currentTarget.value)} />{unit}</span></div>
@@ -624,7 +672,7 @@
             <div class="sec">
               <h3>Shows</h3>
               <span class="chips">
-                {#each [['grid', 'Grid'], ['stamp', 'Date and time'], ['device', 'Device']] as [k, name] (k)}
+                {#each [['grid', 'Grid'], ['stamp', 'Date and time'], ['device', 'Device']] as [keyof typeof shows, string][] as [k, name] (k)}
                   <button aria-pressed={shows[k]} onclick={() => (shows = { ...shows, [k]: !shows[k] })}>{name}</button>
                 {/each}
               </span>

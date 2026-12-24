@@ -3,7 +3,7 @@
 // order; no word shows them all.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { panelRows } from './properties.js';
+import { panelRows } from './properties.ts';
 
 const NAMES = ['dev.name', 'data.rate', 'field.gain', 'field.offset', 'therm.pid.Kp', 'therm.pid.Ki', 'Laser.power'];
 const device = (names) => ({ route: '/', table: { rpcs: names.map((name) => ({ name, type: 'f32', access: ['read', 'write'], channel: 'setting', readable: true, persistent: false })) } });

@@ -1,13 +1,14 @@
-<script>
+<script lang="ts">
 	import { Select as SelectPrimitive } from "bits-ui";
 	import ChevronUpIcon from '@lucide/svelte/icons/chevron-up';
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
 		class: className,
 		...restProps
-	} = $props();
+	}: WithoutChildrenOrChild<SelectPrimitive.ScrollUpButtonProps> = $props();
 </script>
 
 <SelectPrimitive.ScrollUpButton

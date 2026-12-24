@@ -4,7 +4,7 @@
 import { expect } from 'vitest';
 import { commands } from 'vitest/browser';
 import { centre, click, editCursors, feed, leafOf, mountPage, rightClick, settle, until, wait, withYPair } from './page.js';
-import { plotIds } from '../../src/lib/layout.js';
+import { plotIds } from '../../src/lib/layout.ts';
 
 export { OPEN, click, closeAll, leafOf, rightClick, settle } from './page.js';
 export const SIGNALS = ['sine.sine', 'aux.triangle'];

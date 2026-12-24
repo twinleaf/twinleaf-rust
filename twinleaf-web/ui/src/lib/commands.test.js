@@ -20,12 +20,12 @@
 // Zoom to X1–X2 cannot be chosen until its plot has both X cursors.
 import { afterEach, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { COMMANDS, HOSTED, ORIGIN, PALETTE, PLOTLESS, commandOf, commands, listed } from './commands.js';
-import { KEYMAP, actionFor, scopeOf } from './keymap.js';
-import { KINDS } from './constants.js';
-import { SIGNAL, Selection } from './selection.svelte.js';
-import { CursorEdits, xOf } from './cursors.js';
-import { PlotView } from './plot.js';
+import { COMMANDS, HOSTED, ORIGIN, PALETTE, PLOTLESS, commandOf, commands, listed } from './commands.ts';
+import { KEYMAP, actionFor, scopeOf } from './keymap.ts';
+import { KINDS } from './constants.ts';
+import { SIGNAL, Selection } from './selection.svelte.ts';
+import { CursorEdits, xOf } from './cursors.ts';
+import { PlotView } from './plot.ts';
 
 const IDS = ['a', 'b', 'c', 'd'];
 /** The hub's devices as the services list them: one a newer release is published for, one up to date, and one the hub has not read. */

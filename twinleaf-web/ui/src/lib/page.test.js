@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { SLIDER_POSITIONS, controlOf, mergeRows, sliderOf, writersOf } from './properties.js';
+import { SLIDER_POSITIONS, controlOf, mergeRows, sliderOf, writersOf } from './properties.ts';
 import { entry } from '../../tests/fixtures/hub.js';
-import { KEYMAP, actionFor, sheet } from './keymap.js';
-import { lanesOf } from './plot.js';
-import { Views } from './views.js';
+import { KEYMAP, actionFor, sheet } from './keymap.ts';
+import { lanesOf } from './plot.ts';
+import { Views } from './views.ts';
 import fc from 'fast-check';
-import { BASE_UNITS, DIGITS, axisFormat, fixedUnit, formOf, fromUnit, inUnit, numberText, rangeText, si, siRange, unitChoices, unitOf, bytesEstimate, bytesText, spanText } from './units.js';
+import { BASE_UNITS, DIGITS, axisFormat, fixedUnit, formOf, fromUnit, inUnit, numberText, rangeText, si, siRange, unitChoices, unitOf, bytesEstimate, bytesText, spanText } from './units.ts';
 
 const rpc = (name, type, access, channel = 'setting') => entry(type, { name, access, channel, readable: access.includes('read'), persistent: false });
 

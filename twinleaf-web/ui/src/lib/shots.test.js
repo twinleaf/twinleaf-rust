@@ -2,7 +2,7 @@
 // plot shows of them, each against a rule worked out apart from the module.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { SHOTS_KEPT, SHOT_COUNT, SHOT_COUNTS, alike, calibrated, keep, mean, run, shotCount, shotMode, shotOf, shotsCsv, shown, shownText, spectraShown, xsOf } from './shots.js';
+import { SHOTS_KEPT, SHOT_COUNT, SHOT_COUNTS, alike, calibrated, keep, mean, run, shotCount, shotMode, shotOf, shotsCsv, shown, shownText, spectraShown, xsOf } from './shots.ts';
 
 /** A shot numbered `number` of shape `shape`, [n, x0, dx], its values `number` + i. */
 const shot = (number, [n, x0, dx]) => ({ number, n, x0, dx, y: Float32Array.from({ length: n }, (_, i) => number + i) });

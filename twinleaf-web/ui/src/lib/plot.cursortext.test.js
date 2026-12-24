@@ -5,7 +5,7 @@
 // seconds group their digits.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { cursorText } from './plot.js';
+import { cursorText } from './plot.ts';
 
 /** A span from a microsecond to a year, spread evenly over its decades. */
 const span = fc.double({ min: -6, max: 7.5, noNaN: true }).map((e) => 10 ** e);

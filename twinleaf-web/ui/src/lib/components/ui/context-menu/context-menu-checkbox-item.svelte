@@ -1,7 +1,9 @@
-<script>
+<script lang="ts">
 	import { ContextMenu as ContextMenuPrimitive } from "bits-ui";
 	import CheckIcon from '@lucide/svelte/icons/check';
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { Snippet } from "svelte";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		checked = $bindable(false),
@@ -11,6 +13,9 @@
 		children: childrenProp,
 		closeOnSelect = false,
 		...restProps
+	}: WithoutChildrenOrChild<ContextMenuPrimitive.CheckboxItemProps> & {
+		inset?: boolean;
+		children?: Snippet;
 	} = $props();
 </script>
 

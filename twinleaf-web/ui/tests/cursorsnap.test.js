@@ -1,6 +1,6 @@
 // A cursor dragged with Shift held snaps: its place is that of the axis's
 // drawn ticks, the other cursor of its pair or the shown signals' features
-// the rule of snap.js picks by where the pointer is, placed as the page
+// the rule of snap.ts picks by where the pointer is, placed as the page
 // draws them (tests/harness/snaporacle.js states the rule), or the
 // pointer's own with none near. Shift pressed or let go mid-drag places it at
 // once. The drag is one undo step and moves the cursor on the same plots
@@ -18,9 +18,9 @@ import fc from 'fast-check';
 import { editCursors, feed, frames, leafOf, mountPage, pressKey, settle, wait, withExamples } from './harness/page.js';
 import { oracleSnap, RULE } from './harness/snaporacle.js';
 import { asKind } from './harness/captures.js';
-import * as clock from '../src/lib/clock.js';
-import { withX, withY, xOf, yOf } from '../src/lib/cursors.js';
-import { plotIds } from '../src/lib/layout.js';
+import * as clock from '../src/lib/clock.ts';
+import { withX, withY, xOf, yOf } from '../src/lib/cursors.ts';
+import { plotIds } from '../src/lib/layout.ts';
 
 // Two time plots and two spectra of one signal, every plot selected.
 const KEYS = [['sine.sine'], ['sine.sine'], ['sine.sine'], ['sine.sine']];

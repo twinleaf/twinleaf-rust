@@ -1,7 +1,7 @@
 // A stub hub's firmware: what each device runs, the catalog a check
 // answers from, and upgrades taken, queued, run a step at a time, refused,
 // cancelled and retried as the hub does (twinleaf-web/src/firmware.rs).
-import * as clock from '../../src/lib/clock.js';
+import * as clock from '../../src/lib/clock.ts';
 import { change, message } from '../fixtures/hub.js';
 
 /** The most bytes of an image the hub takes, as its `firmware` message says. */

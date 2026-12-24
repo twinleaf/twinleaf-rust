@@ -35,11 +35,11 @@ import { page as browser, commands } from 'vitest/browser';
 import fc from 'fast-check';
 import { centre, clearNotices, clickOn, closeAll, feed, focusPage, frames, mountPage, pressKey, settle, typeInto, until, wait, withExamples } from './harness/page.js';
 import { axisPopover } from './harness/menus.js';
-import { plotIds } from '../src/lib/layout.js';
-import { cursorOf } from '../src/lib/focus.js';
-import { lastKey } from '../src/lib/keyrouter.js';
-import { KEY, SIZE } from '../src/lib/log.svelte.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { cursorOf } from '../src/lib/focus.ts';
+import { lastKey } from '../src/lib/keyrouter.ts';
+import { KEY, SIZE } from '../src/lib/log.svelte.ts';
+import { prefs } from '../src/lib/prefs.svelte.ts';
 import { message } from './fixtures/hub.js';
 
 /** Where VITE_TL_SHOTS names a folder, relative to this file, the screenshots go there. */

@@ -4,10 +4,10 @@
 // lays it out the same; after a ratio moved, none.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { Workspace } from './workspace.svelte.js';
-import { makeTab, newPlot } from './tabs.js';
-import { presets } from './layout.js';
-import { ARRANGEMENTS } from './constants.js';
+import { Workspace } from './workspace.svelte.ts';
+import { makeTab, newPlot } from './tabs.ts';
+import { presets } from './layout.ts';
+import { ARRANGEMENTS } from './constants.ts';
 
 /**
  * The arrangement checked after arranging `n` plots as `name`, by hand:

@@ -8,8 +8,8 @@ import { describe, expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import fc from 'fast-check';
 import { centre, mountPage, pressKey, until, wait, withExamples } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
-import { toast } from '../src/lib/toast.svelte.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { toast } from '../src/lib/toast.svelte.ts';
 import { closeAll, menuPage, plotArea, settle } from './harness/menus.js';
 
 /** A layer's content, open or closing: a menu, a dropdown, a popover, a list or a dialog; a submenu is its menu's. */

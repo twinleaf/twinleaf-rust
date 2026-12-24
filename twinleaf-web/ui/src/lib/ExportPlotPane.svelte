@@ -1,4 +1,29 @@
-<script>
+<script module lang="ts">
+  import type { PlotHost } from './plothost.ts';
+  import type { Span } from './plot.ts';
+
+  /** A y axis's range as picked in the pane: as the plot had it, fitted to what it shows, or typed. */
+  export interface AxisRange {
+    how: 'plot' | 'fit' | 'typed';
+    /** The range the plot had. */
+    was?: Span | null;
+    lo?: number;
+    hi?: number;
+  }
+
+  /** A plot exported, as the pane edits it. */
+  export interface PlotEntry {
+    /** Its copy's host and plot id. */
+    copy: PlotHost;
+    cid: string;
+    /** Its image's title. */
+    title: string;
+    /** Each y axis's range as picked here, by range key. */
+    yRanges: Record<string, AxisRange>;
+  }
+</script>
+
+<script lang="ts">
   // The export inspector's Plot tab: what belongs to the one plot picked, a
   // paused copy of it (PlotHost `copy`). Its rows are the plot's own
   // settings and commands, run on the copy, so the figure shows them as the
@@ -11,17 +36,23 @@
   // the same settings as the axis's own popover. A stacked plot's signals
   // drag to reorder its lanes and its legend. The title is the image's.
   import { flushSync, setContext } from 'svelte';
-  import { placedIn } from './cursors.js';
-  import * as clock from './clock.js';
-  import * as Popover from '$lib/components/ui/popover/index.js';
+  import { placedIn } from './cursors.ts';
+  import * as clock from './clock.ts';
+  import * as Popover from '$lib/components/ui/popover/index.ts';
   import ColorPicker from './ColorPicker.svelte';
-  import { colorOf, shownUnit } from './plot.js';
-  import { MODES, drawnKind } from './constants.js';
-  import { AXIS_SETTINGS } from './commands.js';
-  import { axisFormat, fromUnit, inUnit, unitChoices } from './units.js';
+  import { colorOf, shownUnit } from './plot.ts';
+  import { MODES, drawnKind } from './constants.ts';
+  import { AXIS_SETTINGS } from './commands.ts';
+  import type { How } from './commands.ts';
+  import { axisFormat, fromUnit, inUnit, unitChoices } from './units.ts';
+  import type { AxisFormat } from './units.ts';
+  import type { At, Plot } from './tabs.ts';
 
-  /** `entry` is the plot exported: {copy, cid, title, yRanges}, its copy's host and plot id, its image's title, and each y axis's range as picked here. */
-  let { entry = $bindable() } = $props();
+  interface Props {
+    entry: PlotEntry;
+  }
+
+  let { entry = $bindable() }: Props = $props();
   // svelte-ignore state_referenced_locally
   const { copy, cid } = entry;
   // The colour pickers and the commands here are the copy's.
@@ -31,33 +62,32 @@
   const session = $derived(copy.hub.session);
   const stacked = $derived(plot.mode === 'stacked');
   /** The signal whose axis shows below the list. */
-  let picked = $state(null);
+  let picked = $state<string | null>(null);
   const pickedKey = $derived(plot.items.some((i) => i.key === picked) ? picked : (plot.items[0]?.key ?? null));
-  /** The key of the y axis of signal `key`: an overlay's one shared axis, else the signal's own (plot.js `rangeKey`). */
-  const axisOf = (key) => (plot.mode === 'overlay' ? 'shared' : key);
+  /** The key of the y axis of signal `key`: an overlay's one shared axis, else the signal's own (plot.ts `rangeKey`). */
+  const axisOf = (key: string) => (plot.mode === 'overlay' ? 'shared' : key);
   const axis = $derived(pickedKey && axisOf(pickedKey));
   const axisSignals = $derived(plot.items.filter((i) => axisOf(i.key) === axis));
-  const unitsOf = (key) => session.trace(key)?.meta.units ?? '';
-  /** The unit the copy's plot shows signal `key` in (plot.js `shownUnit`), as the plot's own chips and legend name it. */
-  const unitShown = (key) => shownUnit({ kind: drawnKind(plot), mode: plot.mode, keys: plot.items.filter((i) => !i.hidden).map((i) => i.key), yFormat: plot.yFormat }, key, unitsOf);
-  const set = $derived(axisFormat(plot.yFormat?.[axis]));
+  const unitsOf = (key: string) => session.trace(key)?.meta.units ?? '';
+  /** The unit the copy's plot shows signal `key` in (plot.ts `shownUnit`), as the plot's own chips and legend name it. */
+  const unitShown = (key: string) => shownUnit({ kind: drawnKind(plot), mode: plot.mode, keys: plot.items.filter((i) => !i.hidden).map((i) => i.key), yFormat: plot.yFormat }, key, unitsOf);
+  const set = $derived(axisFormat(plot.yFormat?.[axis!]));
   /** Each value of axis setting `field` as a <select> holds it, and back. */
-  const optionOf = (v) => (v === null ? 'auto' : String(v));
-  const valueOf = (field, s) => (field === 'digits' || field === 'unit' ? (s === 'auto' ? null : Number(s)) : s);
+  const optionOf = (v: string | number | null) => (v === null ? 'auto' : String(v));
+  const valueOf = (field: keyof AxisFormat, s: string) => (field === 'digits' || field === 'unit' ? (s === 'auto' ? null : Number(s)) : s);
   /** Sets axis setting `field` to `to` on the copy: the axis popover's command. */
-  const setAxis = (field, to) => copy.commands.run({ label: 'yLabel', digits: 'yDigits', notation: 'yNotation', unit: 'yUnit' }[field], { on: cid, how: { key: axis, to } });
+  const setAxis = (field: keyof AxisFormat, to: string | number | null) => copy.commands.run(({ label: 'yLabel', digits: 'yDigits', notation: 'yNotation', unit: 'yUnit' } as const)[field], { on: cid, how: { key: axis!, to } as How<'yLabel' | 'yDigits' | 'yNotation' | 'yUnit'> });
 
   /** The units the axis shows (PlotView `axisUnits`), the units it may fix its numbers in, and the one it fixes, which its range fields read and take (PlotView `yFixed`). */
   const units = $derived((plot.items, plot.mode, plot.kind, plot.captureView, (axis && copy.pv(cid)?.axisUnits(axis)) ?? ''));
   const choices = $derived(unitChoices(units));
   const fixed = $derived((plot.yFormat, axis ? copy.pv(cid)?.yFixed(axis) : undefined));
   /** The value of each axis setting `field` as its <select> shows it: a unit the axis's units do not offer at Auto. */
-  const current = (field) => (field === 'unit' && !fixed ? null : set[field]);
+  const current = (field: keyof AxisFormat) => (field === 'unit' && !fixed ? null : set[field]);
 
-  /** The range picked for the axis: 'plot', as the plot had it, 'fit' or 'typed', with its [lo, hi]. */
-  const range = $derived(entry.yRanges[axis] ?? { how: 'plot' });
+  const range = $derived<AxisRange>(entry.yRanges[axis!] ?? { how: 'plot' });
   /** Sets the axis's range: as the plot had it, fitted to what it shows, or typed. */
-  function setRange(how, lo, hi) {
+  function setRange(how: AxisRange['how'], lo?: number, hi?: number) {
     const pv = copy.pv(cid);
     if (!pv || !axis) return;
     const was = entry.yRanges[axis]?.was ?? pv.yBounds(axis);
@@ -70,39 +100,40 @@
     const now = pv.yBounds(axis);
     entry.yRanges = { ...entry.yRanges, [axis]: { how, was, lo: now?.[0], hi: now?.[1] } };
   }
-  const shown = (v) => (v === undefined || v === null ? '' : String(+v.toPrecision(6)));
+  const shown = (v: number | null | undefined) => (v === undefined || v === null ? '' : String(+v.toPrecision(6)));
 
   /** The nine places the legend and the readout take, as [x, y, name]. */
-  const PLACES = [0, 0.5, 1].flatMap((y) => [0, 0.5, 1].map((x) => [x, y, `${['Top', 'Middle', 'Bottom'][y * 2]} ${['left', 'centre', 'right'][x * 2]}`]));
+  const PLACES = [0, 0.5, 1].flatMap((y) => [0, 0.5, 1].map((x): [x: number, y: number, name: string] => [x, y, `${['Top', 'Middle', 'Bottom'][y * 2]} ${['left', 'centre', 'right'][x * 2]}`]));
+  type Overlay = 'legend' | 'readout';
   /**
    * What the page lays over the plot that the pane places: the legend and
    * the cursors' readout, each with its name here, the command that shows
    * or hides it, whether it shows, its field and where it sits without one
    * (PlotCard.svelte), the edit that moves it, and its element.
    */
-  const OVERLAYS = {
+  const OVERLAYS: Record<Overlay, { name: string; command: Overlay; shown: (p: Plot) => boolean; field: 'legendAt' | 'readoutAt'; fallback: At; what: string; el: string }> = {
     legend: { name: 'Legend', command: 'legend', shown: (p) => !!p.legend, field: 'legendAt', fallback: { x: 1, y: 0 }, what: 'Move the legend', el: '.pinned-legend' },
     readout: { name: 'Cursors', command: 'readout', shown: (p) => p.readout !== false, field: 'readoutAt', fallback: { x: 0, y: 0 }, what: 'Move the readout', el: '.cursor-readout' },
   };
-  const atOf = (which) => plot[OVERLAYS[which].field] ?? OVERLAYS[which].fallback;
+  const atOf = (which: Overlay) => plot[OVERLAYS[which].field] ?? OVERLAYS[which].fallback;
   const hasCursors = $derived(placedIn(plot.cursors, drawnKind(plot)) > 0);
   /** The box of overlay `which` on the copy's plot, in client px, or null while it shows none. */
-  const boxOf = (which) => copy.pv(cid)?.body.querySelector(OVERLAYS[which].el)?.getBoundingClientRect() ?? null;
-  const overlap = (a, b) => !!a && !!b && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-  /** Lays the copy's plot out and draws it, as a frame does, so what it lays over itself is where the next frame shows it: the readout moves clear of the cursors' tags as it draws (plot.js `placeReadout`). */
+  const boxOf = (which: Overlay) => copy.pv(cid)?.body.querySelector(OVERLAYS[which].el)?.getBoundingClientRect() ?? null;
+  const overlap = (a: DOMRect | null, b: DOMRect | null) => !!a && !!b && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+  /** Lays the copy's plot out and draws it, as a frame does, so what it lays over itself is where the next frame shows it: the readout moves clear of the cursors' tags as it draws (plot.ts `placeReadout`). */
   const laidOut = () => (flushSync(), copy.renderer && copy.draw(clock.now(), { still: true }));
   /**
    * Puts overlay `which` at place `at`, as one edit. Where it then lies over
    * the other one, the other moves to the place nearest its own where the
    * two lie clear of each other, or with none, the place farthest from `at`.
    */
-  function place(which, at) {
-    const me = OVERLAYS[which], other = which === 'legend' ? 'readout' : 'legend', o = OVERLAYS[other];
+  function place(which: Overlay, at: At) {
+    const me = OVERLAYS[which], other: Overlay = which === 'legend' ? 'readout' : 'legend', o = OVERLAYS[other];
     copy.history.group(me.what, () => {
       copy.ws.setPlot(cid, { [me.field]: at });
       laidOut();
       if (!overlap(boxOf(which), boxOf(other))) return;
-      const from = atOf(other), far = (p) => Math.hypot(p[0] - at.x, p[1] - at.y);
+      const from = atOf(other), far = (p: readonly [number, number, string]) => Math.hypot(p[0] - at.x, p[1] - at.y);
       const tries = PLACES.filter(([x, y]) => x !== at.x || y !== at.y).sort((a, b) => Math.hypot(a[0] - from.x, a[1] - from.y) - Math.hypot(b[0] - from.x, b[1] - from.y) || far(b) - far(a));
       for (const [x, y] of tries) {
         copy.ws.setPlot(cid, { [o.field]: { x, y } });
@@ -115,7 +146,7 @@
   }
 
   /** Renames signal `key` in the legend: `name`, or its key with none. */
-  function rename(key, name) {
+  function rename(key: string, name: string) {
     const label = name.trim() && name.trim() !== key ? name.trim() : undefined;
     copy.edit(cid, 'Rename a signal', { items: plot.items.map((i) => (i.key === key ? { ...i, label } : i)) });
   }
@@ -123,10 +154,10 @@
   // A stacked plot's signals drag to reorder: the row dragged lands where
   // the line shows, before the row it is over when it came from below that
   // row, after it when from above.
-  let dragged = $state(null), over = $state(null);
+  let dragged = $state<number | null>(null), over = $state<number | null>(null);
   /** The signal whose colour picker is open, or null. */
-  let colorKey = $state(null);
-  function drop(to) {
+  let colorKey = $state<string | null>(null);
+  function drop(to: number) {
     if (dragged === null || dragged === to) return;
     const items = [...plot.items];
     items.splice(to, 0, ...items.splice(dragged, 1));
@@ -144,7 +175,7 @@
 </div>
 <!-- The legend and, while the plot has cursors, their readout, side by side: each shown or not, and its place among nine. -->
 <div class="sec overlays">
-  {#each Object.entries(OVERLAYS) as [which, o] (which)}
+  {#each Object.entries(OVERLAYS) as [Overlay, (typeof OVERLAYS)[Overlay]][] as [which, o] (which)}
     {#if which === 'legend' || hasCursors}
       <div class="overlay" data-overlay={which}>
         <h3>{o.name}</h3>
@@ -196,10 +227,10 @@
     </div>
   {/each}
   {#if axis}
-    <div class="axis-of">{axisSignals.length > 1 ? `Axis of ${axisSignals.length} signals` : 'Axis'}{#if unitShown(pickedKey)} · <span data-unit-of={pickedKey}>{unitShown(pickedKey)}</span>{/if}</div>
+    <div class="axis-of">{axisSignals.length > 1 ? `Axis of ${axisSignals.length} signals` : 'Axis'}{#if unitShown(pickedKey!)} · <span data-unit-of={pickedKey}>{unitShown(pickedKey!)}</span>{/if}</div>
     <div class="r">
       <span>Range</span>
-      <select aria-label="Range" value={range.how} onchange={(e) => setRange(e.currentTarget.value)}>
+      <select aria-label="Range" value={range.how} onchange={(e) => setRange(e.currentTarget.value as AxisRange['how'])}>
         <option value="plot">As on the plot</option>
         <option value="fit">Fitted</option>
         <option value="typed">Typed</option>
@@ -209,12 +240,12 @@
       <div class="r">
         <span>From, to</span>
         <span class="pairin">
-          <input type="number" step="any" aria-label="From" value={shown(inUnit(range.lo, fixed))} onchange={(e) => setRange('typed', fromUnit(Number(e.currentTarget.value), fixed), range.hi)} />
-          <input type="number" step="any" aria-label="To" value={shown(inUnit(range.hi, fixed))} onchange={(e) => setRange('typed', range.lo, fromUnit(Number(e.currentTarget.value), fixed))} />
+          <input type="number" step="any" aria-label="From" value={shown(inUnit(range.lo!, fixed))} onchange={(e) => setRange('typed', fromUnit(Number(e.currentTarget.value), fixed), range.hi)} />
+          <input type="number" step="any" aria-label="To" value={shown(inUnit(range.hi!, fixed))} onchange={(e) => setRange('typed', range.lo, fromUnit(Number(e.currentTarget.value), fixed))} />
         </span>
       </div>
     {/if}
-    {#each choices.length ? ['label', 'digits', 'notation', 'unit'] : ['label', 'digits', 'notation'] as field (field)}
+    {#each (choices.length ? ['label', 'digits', 'notation', 'unit'] : ['label', 'digits', 'notation']) as (keyof AxisFormat)[] as field (field)}
       <div class="r">
         <span>{AXIS_SETTINGS[field].what}</span>
         <select aria-label="Axis {field}" value={optionOf(current(field))} onchange={(e) => setAxis(field, valueOf(field, e.currentTarget.value))}>

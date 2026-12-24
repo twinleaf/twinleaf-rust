@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { features, nearestPeak, peaks, pickSnap, SNAP, snapCandidates, STAND, stepPeak } from './snap.js';
+import { features, nearestPeak, peaks, pickSnap, SNAP, snapCandidates, STAND, stepPeak } from './snap.ts';
 import { cost, oracleSnap, qualifies, reach, RULE } from '../../tests/harness/snaporacle.js';
 
-/** A signal of points (xs[i], ys[i]), as snap.js reads one. */
+/** A signal of points (xs[i], ys[i]), as snap.ts reads one. */
 const signal = (key, xs, ys, more = {}) => ({ key, n: xs.length, x: (i) => xs[i], y: (i) => ys[i], stand: 0, ...more });
 
 const view = fc.tuple(fc.double({ min: -1e3, max: 1e3, noNaN: true }), fc.double({ min: 1, max: 1e3, noNaN: true })).map(([lo, span]) => [lo, lo + span]);

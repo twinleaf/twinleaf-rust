@@ -1,9 +1,11 @@
-<script>
+<script lang="ts">
 	import { AlertDialog as AlertDialogPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
-	import { overlayContent } from "$lib/overlay.svelte.js";
+	import { cn } from "$lib/utils.ts";
+	import { overlayContent } from "$lib/overlay.svelte.ts";
 	import AlertDialogOverlay from "./alert-dialog-overlay.svelte";
 	import AlertDialogPortal from "./alert-dialog-portal.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { WithoutChild, WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
@@ -11,8 +13,11 @@
 		portalProps,
 		onCloseAutoFocus,
 		...restProps
+	}: WithoutChild<AlertDialogPrimitive.ContentProps> & {
+		size?: "default" | "sm";
+		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof AlertDialogPortal>>;
 	} = $props();
-	// What opens inside the dialog is its own, and focus goes back as it closes (overlay.svelte.js).
+	// What opens inside the dialog is its own, and focus goes back as it closes (overlay.svelte.ts).
 	const layer = overlayContent();
 </script>
 

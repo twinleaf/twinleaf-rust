@@ -3,8 +3,8 @@
 // the element with focus hears it only when none before the element did.
 import { afterEach, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { ORDER, PAGE, claim, lastKey } from './keyrouter.js';
-import { KEYMAP, actionFor } from './keymap.js';
+import { ORDER, PAGE, claim, lastKey } from './keyrouter.ts';
+import { KEYMAP, actionFor } from './keymap.ts';
 
 const AT = ORDER.findIndex((o) => o.id === 'element');
 const BEFORE = ORDER.slice(0, AT).map((o) => o.id), AFTER = ORDER.slice(AT + 1).map((o) => o.id);

@@ -1,6 +1,7 @@
-<script>
+<script lang="ts">
 	import { Slider as SliderPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -10,6 +11,9 @@
 		label,
 		class: className,
 		...restProps
+	}: WithoutChildrenOrChild<SliderPrimitive.RootProps> & {
+		/** What a screen reader calls the thumb. */
+		label?: string;
 	} = $props();
 </script>
 
@@ -19,7 +23,7 @@ get along, so we shut typescript up by casting `value` to `never`.
 -->
 <SliderPrimitive.Root
 	bind:ref
-	bind:value={value}
+	bind:value={value as never}
 	data-slot="slider"
 	{orientation}
 	class={cn(

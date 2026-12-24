@@ -24,10 +24,10 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, frames, HISTORY_HEADROOM, holdHistory, leafOf, mountPage, pressKey, settle, turnWheel, turnWheelToRest, wheelRest, until, wait, withExamples } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { WINDOW_LIMITS, windowText } from '../src/lib/window.js';
-import { GONE } from '../src/lib/viewhistory.svelte.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { WINDOW_LIMITS, windowText } from '../src/lib/window.ts';
+import { GONE } from '../src/lib/viewhistory.svelte.ts';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];
 /** The History settings tried, in seconds: ten minutes, an hour, six hours, a day. */

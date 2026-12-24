@@ -1,8 +1,9 @@
-<script>
+<script lang="ts">
 	import { Checkbox as CheckboxPrimitive } from "bits-ui";
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import MinusIcon from '@lucide/svelte/icons/minus';
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -10,7 +11,7 @@
 		indeterminate = $bindable(false),
 		class: className,
 		...restProps
-	} = $props();
+	}: WithoutChildrenOrChild<CheckboxPrimitive.RootProps> = $props();
 </script>
 
 <CheckboxPrimitive.Root

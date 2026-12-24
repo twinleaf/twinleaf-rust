@@ -10,10 +10,10 @@ import { describe, expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import { centre, feed, leafOf, mountPage, plotMenu, pressKey, turnWheel, turnWheelToRest, wait } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { IDLE_MS } from '../src/lib/viewhistory.svelte.js';
-import { DOUBLE_CLICK_MS } from '../src/lib/selection.svelte.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { IDLE_MS } from '../src/lib/viewhistory.svelte.ts';
+import { DOUBLE_CLICK_MS } from '../src/lib/selection.svelte.ts';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];
 /** The page on the real clock: three plots in rows, fed. `wait` then waits real time, and `frames` the browser's frames. */

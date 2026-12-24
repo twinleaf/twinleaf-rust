@@ -1,4 +1,4 @@
-<script module>
+<script module lang="ts">
 	import { tv } from "tailwind-variants";
 	export const inputGroupAddonVariants = tv({
 		base: "text-muted-foreground h-auto gap-2 py-1.5 text-sm font-medium group-data-[disabled=true]/input-group:opacity-50 [&>kbd]:rounded-[calc(var(--radius)_-_5px)] [&>svg:not([class*='size-'])]:size-4 flex cursor-text items-center justify-center select-none",
@@ -16,14 +16,19 @@
 	});
 </script>
 
-<script>
-	import { cn } from "$lib/utils.js";
+<script lang="ts">
+	import { cn } from "$lib/utils.ts";
+	import type { VariantProps } from "tailwind-variants";
+	import type { HTMLAttributes } from "svelte/elements";
+	import type { WithElementRef } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
 		children,
 		align = "inline-start",
 		...restProps
+	}: WithElementRef<HTMLAttributes<HTMLDivElement>> & {
+		align?: VariantProps<typeof inputGroupAddonVariants>["align"];
 	} = $props();
 </script>
 
@@ -34,7 +39,7 @@
 	data-align={align}
 	class={cn(inputGroupAddonVariants({ align }), className)}
 	onclick={(e) => {
-		if ((e.target).closest("button")) {
+		if ((e.target as HTMLElement).closest("button")) {
 			return;
 		}
 		e.currentTarget.parentElement?.querySelector("input")?.focus();

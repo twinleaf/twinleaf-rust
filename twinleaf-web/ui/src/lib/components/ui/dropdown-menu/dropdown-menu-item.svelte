@@ -1,6 +1,6 @@
-<script>
+<script lang="ts">
 	import { DropdownMenu as DropdownMenuPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -8,6 +8,9 @@
 		inset,
 		variant = "default",
 		...restProps
+	}: DropdownMenuPrimitive.ItemProps & {
+		inset?: boolean;
+		variant?: "default" | "destructive";
 	} = $props();
 </script>
 

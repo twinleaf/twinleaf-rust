@@ -1,7 +1,8 @@
-<script>
+<script lang="ts">
 	import { DropdownMenu as DropdownMenuPrimitive } from "bits-ui";
 	import CheckIcon from '@lucide/svelte/icons/check';
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -9,7 +10,7 @@
 		children: childrenProp,
 		closeOnSelect = false,
 		...restProps
-	} = $props();
+	}: WithoutChild<DropdownMenuPrimitive.RadioItemProps> = $props();
 </script>
 
 <DropdownMenuPrimitive.RadioItem

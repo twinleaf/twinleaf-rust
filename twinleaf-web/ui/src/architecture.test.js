@@ -15,12 +15,12 @@
 // in one place, `once` matches that line, and a second in the owner fails.
 //
 // A menu row that shows a key is a command's, drawn by CommandItem from the
-// command table (commands.js), so its key is the key that runs it: no other
+// command table (commands.ts), so its key is the key that runs it: no other
 // component writes a `<kbd>` into a menu row, but the rows of commands the
 // table does not hold yet (OWN_KEYS). Every menu row is drawn by
 // CommandItem, but the rows of what the table does not hold (OWN_ROWS): a
 // row written where it shows, in any component, fails until it is listed
-// there. A command's keys are in the keymap (keymap.js) from the table
+// there. A command's keys are in the keymap (keymap.ts) from the table
 // alone: no entry there names a command by hand or changes what the table
 // says of its keys. The command palette is handed no actions: the commands
 // it lists are the table's. A command reads one way wherever it shows: no
@@ -28,22 +28,22 @@
 // only the fields the table lists, and an axis popover's buttons take their
 // words and picture from the table.
 //
-// The key router (keyrouter.js) is the one listener for keys: no other
+// The key router (keyrouter.ts) is the one listener for keys: no other
 // module listens for a key on the window or an element, and a component
 // hears keys only on a text field, for the field's own editing.
 //
-// The clock (clock.js) is the one reader of the time: no other module reads
+// The clock (clock.ts) is the one reader of the time: no other module reads
 // the browser's time, asks it for a frame or sets a timer, so a test that
 // puts the clock in virtual mode holds all of the page's time. A page test
 // reads the time from the clock and lets it pass through its harness
 // (tests/harness/page.js), which alone waits real time.
 //
-// A plot reaches its surroundings through its PlotHost (plothost.js) alone,
+// A plot reaches its surroundings through its PlotHost (plothost.ts) alone,
 // so it is drawn and edited the same wherever it lives, in a tab or as a
 // copy on a stage of its own. PlotCard takes its settings and its host and
 // no other prop. The plot's own modules (PLOT) import none of the page's
 // (PAGE), nor the page's colours, and read the window's size and pixel
-// ratio nowhere but in gl.js's `windowFrame`, the page's frame: a plot is
+// ratio nowhere but in gl.ts's `windowFrame`, the page's frame: a plot is
 // drawn at the size and pixel ratio of the surface its host has. A plot's
 // component asks its host which plots a command acts on only to tell its
 // gestures what they move, and edits no other plot itself. And the
@@ -53,33 +53,33 @@ import { describe, expect, it } from 'vitest';
 import { compile, parse } from 'svelte/compiler';
 import fs from 'node:fs';
 import path from 'node:path';
-import { COMMANDS } from './lib/commands.js';
+import { COMMANDS } from './lib/commands.ts';
 
-/** Svelte's PROPS_IS_UPDATED and PROPS_IS_BINDABLE flags (svelte/src/constants.js). */
+/** Svelte's PROPS_IS_UPDATED and PROPS_IS_BINDABLE flags (svelte/src/constants.ts). */
 const UPDATED = 1 << 2, BINDABLE = 1 << 3;
 
 /** State one module owns: `writes` matches a line that changes it, and `once`, where there is one, the owner's one line that sets it. */
 const OWNED = [
   {
     what: 'the maximized plots',
-    owner: 'lib/workspace.svelte.js',
+    owner: 'lib/workspace.svelte.ts',
     writes: /\.#?maximized\s*(=[^=>]|\.(push|pop|shift|unshift|splice|sort|reverse|fill)\()/,
     once: /\.#maximized\s*=[^=>]/,
   },
   {
     what: 'the selection of plots and rows',
-    owner: 'lib/selection.svelte.js',
+    owner: 'lib/selection.svelte.ts',
     writes: /\.selected\.(add|delete|clear)\(|\bfocusedId\s*=[^=]|\.selection\.(plots\.(add|delete|clear)\(|last\s*=[^=]|rows\s*=[^=])/,
   },
   {
     what: 'which dock holds a panel, whether a dock is hidden, and whether a panel is dragged',
-    owner: 'lib/docks.svelte.js',
+    owner: 'lib/docks.svelte.ts',
     writes: /\bdocks\.(left|right|hidden|dragging)\b[\w.[\]]*\s*=[^=>]|\.#(places|hidden|dragging)\s*=[^=>]/,
     once: /\.#places\s*=[^=>]/,
   },
   {
     what: 'a plot’s cursors',
-    owner: 'lib/cursors.js',
+    owner: 'lib/cursors.ts',
     writes: /setPlot\([^)]*\bcursors\b|\.cursors\s*=[^=]|\.cursors\.[\w.[\]]+\s*=[^=]/,
   },
   {
@@ -89,27 +89,27 @@ const OWNED = [
   },
   {
     what: 'whether the hub holds its history for a host’s paused plots',
-    owner: 'lib/plothost.js',
+    owner: 'lib/plothost.ts',
     writes: /\.hold\(/,
   },
   {
     what: 'the renderer of a host’s surface',
-    owner: 'lib/plothost.js',
+    owner: 'lib/plothost.ts',
     writes: /\.renderer\s*=[^=>]/,
   },
   {
     what: 'what the page counts lost',
-    owner: 'lib/loss.svelte.js',
+    owner: 'lib/loss.svelte.ts',
     writes: /\.(behind|recent|missing)\s*(=[^=>]|\+\+)|\bloss\.devices\.(set|delete|clear)\(/,
   },
   {
     what: 'the log’s rows, what of them is unseen, and the drawer’s state',
-    owner: 'lib/log.svelte.js',
+    owner: 'lib/log.svelte.ts',
     writes: /\blog\.(rows|unseen|open|levels|lossOnly|source|query|size)\b[\w.[\]]*\s*(=[^=>]|\+\+)/,
   },
   {
     what: 'what the page serves its plots',
-    owner: 'App.svelte',
+    owner: 'lib/page.svelte.ts',
     writes: /\.serve\(/,
     once: /\.serve\(/,
   },
@@ -120,7 +120,7 @@ const SRC = path.resolve('src');
 const sources = (dir) =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
     const p = path.join(dir, e.name);
-    return e.isDirectory() ? sources(p) : /\.(js|svelte)$/.test(e.name) && !e.name.endsWith('.test.js') ? [p] : [];
+    return e.isDirectory() ? sources(p) : /\.(js|ts|svelte)$/.test(e.name) && !/\.test\.(js|ts)$/.test(e.name) ? [p] : [];
   });
 const rel = (file) => path.relative(SRC, file).replaceAll('\\', '/');
 
@@ -218,7 +218,7 @@ describe('a menu row', () => {
 });
 
 describe('a command’s key', () => {
-  const keymap = fs.readFileSync(path.join(SRC, 'lib/keymap.js'), 'utf8');
+  const keymap = fs.readFileSync(path.join(SRC, 'lib/keymap.ts'), 'utf8');
   /** The lines of keymap source `source` that give a command its keys by hand: an entry that names a command as its action, or one that changes what the table says. */
   const byHand = (source) => source.split('\n').flatMap((line, i) => (!/^\s*(\/\/|\*)/.test(line) && (COMMANDS.some((c) => new RegExp(`action:\\s*['"\`]${c.id}['"\`]`).test(line)) || /\{\s*\.\.\.keysOf\(/.test(line)) ? [i + 1] : []));
 
@@ -250,20 +250,20 @@ describe.each(OWNED)('$what', ({ owner, writes, once }) => {
 });
 
 /** The plot's own modules: what draws a plot and its controls, wherever it lives. */
-const PLOT = ['lib/PlotCard.svelte', 'lib/PlotStage.svelte', 'lib/plot.js', 'lib/gl.js', 'lib/commands.js', 'lib/CommandItem.svelte', 'lib/KindPicker.svelte', 'lib/Swatch.svelte', 'lib/ColorPicker.svelte'];
+const PLOT = ['lib/PlotCard.svelte', 'lib/PlotStage.svelte', 'lib/plot.ts', 'lib/gl.ts', 'lib/commands.ts', 'lib/CommandItem.svelte', 'lib/KindPicker.svelte', 'lib/Swatch.svelte', 'lib/ColorPicker.svelte'];
 /** The page's modules, by file name, which a plot reaches through its host alone. */
-const PAGE = ['App.svelte', 'main.js', 'plothost.js', 'workspace.svelte.js', 'selection.svelte.js', 'history.svelte.js', 'viewhistory.svelte.js', 'views.js', 'drag.svelte.js', 'docks.svelte.js', 'hub.svelte.js', 'session.svelte.js'];
+const PAGE = ['App.svelte', 'main.ts', 'page.svelte.ts', 'plothost.ts', 'workspace.svelte.ts', 'selection.svelte.ts', 'history.svelte.ts', 'viewhistory.svelte.ts', 'views.ts', 'drag.svelte.ts', 'docks.svelte.ts', 'hub.svelte.ts', 'session.svelte.ts'];
 /** The one maker of what a host's plots share. */
-const HOST = 'lib/plothost.js';
+const HOST = 'lib/plothost.ts';
 /** What a host makes for its plots: each of these is made there, once. */
 const MADE = ['new CursorEdits(', 'new ViewHistory(', 'new Renderer(', 'plotCommands('];
 /** A read of the window's size or its pixel ratio. */
 const WINDOW_READ = /\bdevicePixelRatio\b|\binner(Width|Height)\b/;
 
-/** The modules `source` imports, as written, each with the names it imports in braces. */
-const imported = (source) => [...source.matchAll(/^\s*import\s+(?:[\w*\s]+,?\s*)?(?:\{([^}]*)\})?\s*(?:from\s*)?['"]([^'"]+)['"]/gm)].map(([, names = '', from]) => ({ from, names: names.split(',').map((n) => n.trim().split(/\s+as\s+/)[0]).filter(Boolean) }));
+/** The modules `source` imports, as written, each with the names it imports in braces; an `import type` runs nothing, and is left out. */
+const imported = (source) => [...source.matchAll(/^\s*import\s+(?!type\s)(?:[\w*\s]+,?\s*)?(?:\{([^}]*)\})?\s*(?:from\s*)?['"]([^'"]+)['"]/gm)].map(([, names = '', from]) => ({ from, names: names.split(',').map((n) => n.trim().split(/\s+as\s+/)[0]).filter(Boolean) }));
 /** The props component `source` takes, by name. */
-const props = (source) => (source.match(/let\s*\{([^}]*)\}\s*=\s*\$props\(\)/)?.[1] ?? '').split(',').map((p) => p.trim().split(/[\s=:]/)[0]).filter(Boolean);
+const props = (source) => (source.match(/let\s*\{([^}]*)\}\s*(?::[^=]+)?=\s*\$props\(\)/)?.[1] ?? '').split(',').map((p) => p.trim().split(/[\s=:]/)[0]).filter(Boolean);
 
 describe('a plot', () => {
   const read = (file) => fs.readFileSync(path.join(SRC, file), 'utf8');
@@ -277,8 +277,8 @@ describe('a plot', () => {
       { from: '$lib/e.js', names: [] },
       { from: './f.css', names: [] },
     ]);
-    expect(props('<script>\n  let { plot, host = null, other: renamed } = $props();\n</script>')).toEqual(['plot', 'host', 'other']);
-    expect(imported(read('lib/PlotCard.svelte')).map(({ from }) => from)).toContain('./plot.js');
+    expect(props('<script>\n  let { plot, host = null, other: renamed }: Props = $props();\n</script>')).toEqual(['plot', 'host', 'other']);
+    expect(imported(read('lib/PlotCard.svelte')).map(({ from }) => from)).toContain('./plot.ts');
   });
   it('takes its settings and its host, and no other prop', () => {
     expect(props(read('lib/PlotCard.svelte'))).toEqual(['plot', 'host']);
@@ -286,14 +286,14 @@ describe('a plot', () => {
   it('imports none of the page’s modules, nor the page’s colours: it reaches them through its host', () => {
     const found = PLOT.flatMap((file) =>
       imported(read(file))
-        .filter(({ from, names }) => PAGE.includes(from.split('/').at(-1)) || (from.endsWith('/colors.svelte.js') && names.includes('colors')))
+        .filter(({ from, names }) => PAGE.includes(from.split('/').at(-1)) || (from.endsWith('/colors.svelte.ts') && names.includes('colors')))
         .map(({ from }) => `${file} ${from}`),
     );
     expect(found).toEqual([]);
   });
   it('is drawn at its surface’s size and pixel ratio: the window’s are read by the page’s frame alone', () => {
     expect([...PLOT, HOST].flatMap((file) => lines(file, (line) => WINDOW_READ.test(line) && !line.includes('export const windowFrame')))).toEqual([]);
-    expect(lines('lib/gl.js', (line) => WINDOW_READ.test(line))).toHaveLength(1);
+    expect(lines('lib/gl.ts', (line) => WINDOW_READ.test(line))).toHaveLength(1);
   });
   it('asks its host what a command acts on for its gestures alone, and edits no other plot itself: what a command acts on is the table’s', () => {
     /** What gives a plot's gestures the plots they move. */
@@ -312,7 +312,7 @@ describe('a plot', () => {
 });
 
 describe('a command’s words', () => {
-  const table = fs.readFileSync(path.join(SRC, 'lib/commands.js'), 'utf8');
+  const table = fs.readFileSync(path.join(SRC, 'lib/commands.ts'), 'utf8');
   /** The fields an entry of the command table has, as its file lists them. */
   const FIELDS = table.match(/An entry is \{([^}]*)\}/)[1].replace(/\/\//g, '').split(',').map((f) => f.trim());
   /** What of a command's look may be a function of where it is made. */
@@ -330,7 +330,7 @@ describe('a command’s words', () => {
     expect(COMMANDS.flatMap((c) => byPlace(c).map((f) => `${c.id}.${f}`))).toEqual([]);
     expect(COMMANDS.flatMap((c) => Object.keys(c).filter((k) => !FIELDS.includes(k)).map((k) => `${c.id}.${k}`))).toEqual([]);
     // An axis popover's buttons take their name, tip and picture from the table: the snippet that draws one takes the command and what it adds alone.
-    expect(fs.readFileSync(path.join(SRC, 'lib/PlotCard.svelte'), 'utf8')).toMatch(/\{#snippet tool\(id, how\)\}/);
+    expect(fs.readFileSync(path.join(SRC, 'lib/PlotCard.svelte'), 'utf8')).toMatch(/\{#snippet tool\(id(: \w+)?, how(\?: \w+)?\)\}/);
   });
 });
 
@@ -341,7 +341,7 @@ describe('the command palette', () => {
 });
 
 /** The one module that listens for keys. */
-const KEY_ROUTER = 'lib/keyrouter.js';
+const KEY_ROUTER = 'lib/keyrouter.ts';
 /** What a text field is: what is typed into. */
 const FIELDS = ['input', 'Input', 'textarea', 'Command.Input'];
 /** A key event's handler as an attribute, and a key event named to listen for. */
@@ -383,7 +383,7 @@ describe('a key', () => {
 });
 
 /** The one module that reads the time, asks for a frame or sets a timer. */
-const CLOCK = 'lib/clock.js';
+const CLOCK = 'lib/clock.ts';
 /** A read of the time, a frame or a timer asked of the browser, or one called off. */
 const TIMED = /\bperformance\s*\.\s*now\b|\bDate\s*\.\s*now\b|\bnew\s+Date\b\s*(\(\s*\)|(?![\s(]))|\b(request|cancel)AnimationFrame\b|\b(set|clear)(Timeout|Interval)\b/;
 /** The files of tests/ that touch the browser's time: the harness's real frames and waits, and the mouse command's rests. */

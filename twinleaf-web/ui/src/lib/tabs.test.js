@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { SAVE_KEY, defaultContent, exportText, importText, joined, kindWith, loadTabs, makeTab, newPlot, remapIds, saveTabs, tabFromJson, yLogOf, yScaleField } from './tabs.js';
-import { drawnKind } from './constants.js';
-import { plotIds, presets } from './layout.js';
+import { SAVE_KEY, defaultContent, exportText, importText, joined, kindWith, loadTabs, makeTab, newPlot, remapIds, saveTabs, tabFromJson, yLogOf, yScaleField } from './tabs.ts';
+import { drawnKind } from './constants.ts';
+import { plotIds, presets } from './layout.ts';
 
 /** A localStorage of one Map. */
 function storage() {

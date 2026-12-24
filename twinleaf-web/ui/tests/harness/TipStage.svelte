@@ -1,7 +1,7 @@
 <script>
   // A button with a tooltip (Tip.svelte) reading `text`, fixed at `left` and
   // `top` of the window, inside the tooltips' provider as the page has it.
-  import * as Tooltip from '$lib/components/ui/tooltip/index.js';
+  import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
   import Tip from '../../src/lib/Tip.svelte';
 
   let { text, left = 0, top = 0 } = $props();

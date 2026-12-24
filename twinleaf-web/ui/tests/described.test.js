@@ -19,7 +19,7 @@ import { describe, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
 import { change, message } from './fixtures/hub.js';
 import { clickOn, focusPage, frames, mountPage, pressKey, typeInto, until, wait } from './harness/page.js';
-import { KEY as DOCKS_KEY } from '../src/lib/docks.svelte.js';
+import { KEY as DOCKS_KEY } from '../src/lib/docks.svelte.ts';
 
 const DOCKS = {
   left: [{ id: 'devices', open: true }, { id: 'settings', open: true }],

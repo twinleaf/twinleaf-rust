@@ -21,10 +21,10 @@
 //   2 ms to a day.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { oldestShown, timeAxis, View } from './plot.js';
-import { HISTORY_SPANS } from './constants.js';
-import { WINDOW_LIMITS, windowText } from './window.js';
-import { spanText } from './units.js';
+import { oldestShown, timeAxis, View } from './plot.ts';
+import { HISTORY_SPANS } from './constants.ts';
+import { WINDOW_LIMITS, windowText } from './window.ts';
+import { spanText } from './units.ts';
 
 /** The seconds a hub keeps of each stream beyond its History setting: twinleaf-web/src/hub.rs HISTORY_HEADROOM. */
 const HEADROOM = 2;

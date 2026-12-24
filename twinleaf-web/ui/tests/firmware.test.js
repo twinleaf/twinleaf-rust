@@ -10,10 +10,10 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { page as browser } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import { clickOn, closeAll, feed, holdHistory, mountPage, pickItem, plotMenu, pressKey, settle, until, wait } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
+import { plotIds } from '../src/lib/layout.ts';
 import { installed, release, serveFirmware } from './harness/firmware.js';
-import { RUNNING } from '../src/lib/firmware.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
+import { RUNNING } from '../src/lib/firmware.ts';
+import { prefs } from '../src/lib/prefs.svelte.ts';
 import { message } from './fixtures/hub.js';
 import { ask } from './fixtures/page.js';
 
@@ -445,7 +445,7 @@ describe('the Devices panel', () => {
       ...['check', 'download', 'upload', 'finalize'].map((step) => ['failed', { step, error: 'timed out' }]),
     ];
     try {
-      // The narrowest a dock goes is 12% of the window (App.svelte DOCK.min), of the smallest window the page is made for.
+      // The narrowest a dock goes is 12% of the window (DockPanes.svelte DOCK.min), of the smallest window the page is made for.
       for (const [w, h, dock, name] of [[1280, 800, 22, 'usual'], [900, 600, 12, 'narrow']]) {
         await browser.viewport(w, h);
         const fw = await mount([{ ...THREE()[0], installed: null }, ...THREE().slice(1)], dock);

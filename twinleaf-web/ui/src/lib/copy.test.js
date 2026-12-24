@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { blockTable, toHtml, toTsv } from './copy.js';
+import { blockTable, toHtml, toTsv } from './copy.ts';
 
 describe('copying', () => {
   it('lays signals out on one time column, blank where a signal did not sample', () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deepest, down, region, step } from './focus.js';
+import { deepest, down, region, step } from './focus.ts';
 
 /**
  * A tree from nested arrays of names: ['toolbar', ['live', 'clear']] is a

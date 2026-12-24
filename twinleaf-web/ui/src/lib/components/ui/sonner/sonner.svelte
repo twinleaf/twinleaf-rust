@@ -1,13 +1,14 @@
-<script>
-	import { prefs } from "$lib/prefs.svelte.js";
+<script lang="ts">
+	import { prefs } from "$lib/prefs.svelte.ts";
 	import { Toaster as Sonner } from "svelte-sonner";
 	import Loader2Icon from '@lucide/svelte/icons/loader-circle';
 	import CircleCheckIcon from '@lucide/svelte/icons/circle-check';
 	import OctagonXIcon from '@lucide/svelte/icons/octagon-x';
 	import InfoIcon from '@lucide/svelte/icons/info';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-exclamation-point';
+	import type { ToasterProps } from "svelte-sonner";
 
-	let { ...restProps } = $props();
+	let { ...restProps }: ToasterProps = $props();
 </script>
 
 <Sonner

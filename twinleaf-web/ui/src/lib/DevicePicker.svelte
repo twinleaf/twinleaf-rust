@@ -1,23 +1,30 @@
-<script>
+<script lang="ts">
   // Finds the devices this host reaches, as `tio list` does, and opens the
   // ones checked as the hub's layout. The server gives them their routes,
   // one device at the root and several at /0, /1 and on in the order of
   // their URL and subtree (`layout_of` in routes.rs), whatever order they
   // were checked in. Opening replaces the hub, so the page takes the new
   // hub's snapshot.
-  import * as Dialog from '$lib/components/ui/dialog/index.js';
-  import { Button } from '$lib/components/ui/button/index.js';
-  import { Checkbox } from '$lib/components/ui/checkbox/index.js';
-  import { Input } from '$lib/components/ui/input/index.js';
-  import { ScrollArea } from '$lib/components/ui/scroll-area/index.js';
+  import * as Dialog from '$lib/components/ui/dialog/index.ts';
+  import { Button } from '$lib/components/ui/button/index.ts';
+  import { Checkbox } from '$lib/components/ui/checkbox/index.ts';
+  import { Input } from '$lib/components/ui/input/index.ts';
+  import { ScrollArea } from '$lib/components/ui/scroll-area/index.ts';
   import { untrack } from 'svelte';
-  import { api } from './protocol.js';
+  import { api } from './protocol.ts';
+  import type { FoundDevice, MountArg } from './protocol.ts';
+  import type { Session } from './session.svelte.ts';
 
-  let { session, open = $bindable(false) } = $props();
+  interface Props {
+    session: Pick<Session, 'mounts'>;
+    open?: boolean;
+  }
+
+  let { session, open = $bindable(false) }: Props = $props();
 
   let scanning = $state(false);
-  let found = $state([]);
-  let notices = $state([]);
+  let found = $state<FoundDevice[]>([]);
+  let notices = $state<string[]>([]);
   // Whether a scan browses the network too, remembered in this browser.
   // Outside tools set this key before a scan, so it is stable.
   const NETWORK_KEY = 'tl-picker-network';
@@ -34,8 +41,8 @@
       localStorage.setItem(NETWORK_KEY, String(network));
     } catch {}
   });
-  // The subtrees checked, each {url, source}, by `pick(url, source)`.
-  let picked = $state(new Map());
+  // The subtrees checked, by `pick(url, source)`.
+  let picked = $state(new Map<string, MountArg>());
   let typed = $state('');
   let error = $state('');
   let opening = $state(false);
@@ -52,7 +59,7 @@
       found = reply.devices;
       notices = reply.notices;
     } catch (e) {
-      if (mine === scans) error = e.message;
+      if (mine === scans) error = (e as Error).message;
     }
     if (mine === scans) scanning = false;
   }
@@ -61,8 +68,8 @@
     if (open) untrack(scan);
   });
 
-  const pick = (url, source) => JSON.stringify([url, source]);
-  function toggle(url, source) {
+  const pick = (url: string, source: string) => JSON.stringify([url, source]);
+  function toggle(url: string, source: string) {
     const next = new Map(picked), k = pick(url, source);
     next.has(k) ? next.delete(k) : next.set(k, { url, source });
     picked = next;
@@ -76,14 +83,14 @@
   }
 
   /** Opens `mounts` as the hub's layout, or the proxy's default with none. */
-  async function mount(mounts) {
+  async function mount(mounts: MountArg[]) {
     opening = true;
     error = '';
     try {
       await api.mount(mounts);
       open = false;
     } catch (e) {
-      error = e.message;
+      error = (e as Error).message;
     }
     opening = false;
   }

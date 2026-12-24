@@ -1,8 +1,9 @@
-<script>
+<script lang="ts">
 	import { Command as CommandPrimitive } from "bits-ui";
-	import * as InputGroup from "$lib/components/ui/input-group/index.js";
+	import * as InputGroup from "$lib/components/ui/input-group/index.ts";
 	import SearchIcon from '@lucide/svelte/icons/search';
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { Snippet } from "svelte";
 
 	let {
 		ref = $bindable(null),
@@ -10,6 +11,9 @@
 		value = $bindable(""),
 		before,
 		...restProps
+	}: CommandPrimitive.InputProps & {
+		/** Drawn beside the search icon. */
+		before?: Snippet;
 	} = $props();
 </script>
 

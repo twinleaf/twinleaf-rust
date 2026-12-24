@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { CursorEdits, cursorsFromJson, placedIn, withX, withY, withoutX, withoutY, xOf, yOf } from './cursors.js';
-import { History } from './history.svelte.js';
-import { Workspace } from './workspace.svelte.js';
-import { Favorites } from './favorites.svelte.js';
-import { loadTabs, makeTab, newPlot, saveTabs } from './tabs.js';
-import { presets } from './layout.js';
+import { CursorEdits, cursorsFromJson, placedIn, withX, withY, withoutX, withoutY, xOf, yOf } from './cursors.ts';
+import { History } from './history.svelte.ts';
+import { Workspace } from './workspace.svelte.ts';
+import { Favorites } from './favorites.svelte.ts';
+import { loadTabs, makeTab, newPlot, saveTabs } from './tabs.ts';
+import { presets } from './layout.ts';
 
 describe('a plot’s cursors, as its tab keeps them', () => {
   it('hold X1 and X2 of each kind and Y1 and Y2 of each y axis of each kind, and nothing for what is not placed', () => {

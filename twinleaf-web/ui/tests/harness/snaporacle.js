@@ -1,5 +1,5 @@
 // The rule a cursor dragged with Shift held snaps by, stated on its own,
-// the long way, for the tests to hold snap.js to.
+// the long way, for the tests to hold snap.ts to.
 //
 // A target is {id, along, across, line}: its place in CSS px along the
 // cursor's direction and, for a point, across it (null for a line alone),

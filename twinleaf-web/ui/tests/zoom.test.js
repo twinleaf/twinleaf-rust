@@ -14,7 +14,7 @@
 // after a pause, whether or not the plot had drawn before it.
 //
 // The wheel over a time plot eases its span to rest on a span of a ladder
-// (wheelzoom.js), on a plot of a hub that holds an hour: turns alone step
+// (wheelzoom.ts), on a plot of a hub that holds an hour: turns alone step
 // fine spans, a few in quick succession middling ones, and a spin clock
 // spans, each sequence ending on the span the rule says in the frames the
 // ease takes; a trackpad's stream of small turns and its momentum tail
@@ -27,10 +27,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { clickOn, easing, feed, frames, holdHistory, leafOf, mountPage, settle, turnWheel, turnWheelToRest, wait, wheelRest, withExamples } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { GONE, IDLE_MS } from '../src/lib/viewhistory.svelte.js';
-import { EASE_MS, LADDERS, RATE_MS, REST } from '../src/lib/wheelzoom.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { GONE, IDLE_MS } from '../src/lib/viewhistory.svelte.ts';
+import { EASE_MS, LADDERS, RATE_MS, REST } from '../src/lib/wheelzoom.ts';
 import { message } from './fixtures/hub.js';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];

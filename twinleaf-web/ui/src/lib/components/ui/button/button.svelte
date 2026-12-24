@@ -1,6 +1,9 @@
-<script module>
+<script module lang="ts">
 	import { tv } from "tailwind-variants";
-	import { cn } from "$lib/utils.js";
+	import type { VariantProps } from "tailwind-variants";
+	import type { HTMLAnchorAttributes, HTMLButtonAttributes } from "svelte/elements";
+	import { cn } from "$lib/utils.ts";
+	import type { WithElementRef } from "$lib/utils.ts";
 	export const buttonVariants = tv({
 		base: " aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive dark:aria-invalid:border-destructive/50 rounded-lg border border-transparent bg-clip-padding text-sm font-medium aria-invalid:ring-3 [&_svg:not([class*='size-'])]:size-4 group/button inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-all outline-none select-none disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0",
 		variants: {
@@ -29,9 +32,16 @@
 		},
 	});
 
+	export type ButtonVariant = VariantProps<typeof buttonVariants>["variant"];
+	export type ButtonSize = VariantProps<typeof buttonVariants>["size"];
+	export type ButtonProps = WithElementRef<HTMLButtonAttributes> &
+		WithElementRef<HTMLAnchorAttributes> & {
+			variant?: ButtonVariant;
+			size?: ButtonSize;
+		};
 </script>
 
-<script>
+<script lang="ts">
 	let {
 		class: className,
 		variant = "default",
@@ -42,7 +52,7 @@
 		disabled,
 		children,
 		...restProps
-	} = $props();
+	}: ButtonProps = $props();
 </script>
 
 {#if href}

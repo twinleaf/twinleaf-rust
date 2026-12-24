@@ -1,4 +1,4 @@
-<script>
+<script lang="ts">
   // One dock, left or right: its panels in a column, each under a header
   // that drags it, within this dock or to the other, and folds it with its
   // chevron. A dock that shows no panels, as it has none or is hidden, is a
@@ -18,7 +18,7 @@
   //
   // Property rows or actions carried over the page land on the panel that
   // takes them, the Favorites panel, anywhere on it: its header alone while
-  // it is folded (drag.svelte.js `carryRows`).
+  // it is folded (drag.svelte.ts `carryRows`).
   //
   // The header's menu moves a panel without dragging, and the header folds
   // it on Enter, so the keyboard reaches all of it.
@@ -33,11 +33,11 @@
   // shows its header alone, and the place is read from the cursor, as the
   // panel dragged is its header too.
   import { onDestroy, tick } from 'svelte';
-  import { PAGE, claim } from './keyrouter.js';
-  import * as clock from './clock.js';
+  import { PAGE, claim } from './keyrouter.ts';
+  import * as clock from './clock.ts';
   import { flip } from 'svelte/animate';
   import { dragHandleZone, dragHandle, TRIGGERS, SHADOW_ITEM_MARKER_PROPERTY_NAME as SHADOW } from 'svelte-dnd-action';
-  import * as ContextMenu from '$lib/components/ui/context-menu/index.js';
+  import * as ContextMenu from '$lib/components/ui/context-menu/index.ts';
   import RiGrip from '@lucide/svelte/icons/grip-vertical';
   import RiChevron from '@lucide/svelte/icons/chevron-right';
   import RiHideLeft from '@lucide/svelte/icons/panel-left-close';
@@ -50,24 +50,34 @@
   import RiToLeft from '@lucide/svelte/icons/panel-left';
   import RiToRight from '@lucide/svelte/icons/panel-right';
   import RiReset from '@lucide/svelte/icons/rotate-ccw';
-  import { PANELS } from './docks.svelte.js';
-  import { enter, focusNode } from './focus.js';
-  import { focusedByKeyboard } from './keys.js';
+  import { PANELS } from './docks.svelte.ts';
+  import { enter, focusNode } from './focus.ts';
+  import { focusedByKeyboard } from './keys.ts';
   import Tip from './Tip.svelte';
-  import { counted } from './menus.js';
+  import { counted } from './menus.ts';
+  import type { Snippet } from 'svelte';
+  import type { DndEvent } from 'svelte-dnd-action';
+  import type { Docks, Panel, PanelId, Side } from './docks.svelte.ts';
+  import type { Drags } from './drag.svelte.ts';
 
-  /**
-   * `docks` is the page's Docks, `side` this dock's, and `content(id)` draws
-   * a panel's body. `top(side)` draws what the dock's top row holds beside
-   * its button; without it the dock has no top row. `menu(id)` draws the
-   * rows a panel's own commands have in its header's menu, above the rows
-   * every panel has. `railed` draws the rail in the panels' place: the page says
-   * when, as a dock sliding shut keeps its panels until it has.
-   * `carrying` is what the page's Drags carries, property rows or actions,
-   * or null: while it is something, the panel that takes rows shows it
-   * does, and shows it more while the pointer is on it.
-   */
-  let { docks, side, content, menu = undefined, top = undefined, railed, carrying = null } = $props();
+  interface Props {
+    /** The page's Docks. */
+    docks: Docks;
+    /** This dock's side. */
+    side: Side;
+    /** Draws a panel's body. */
+    content: Snippet<[PanelId]>;
+    /** Draws the rows a panel's own commands have in its header's menu, above the rows every panel has. */
+    menu?: Snippet<[PanelId]>;
+    /** Draws what the dock's top row holds beside its button; without it the dock has no top row. */
+    top?: Snippet<[Side]>;
+    /** Draws the rail in the panels' place: the page says when, as a dock sliding shut keeps its panels until it has. */
+    railed: boolean;
+    /** What the page's Drags carries: while it is something, the panel that takes rows shows it does, and shows it more while the pointer is on it. */
+    carrying?: Drags['carrying'];
+  }
+
+  let { docks, side, content, menu = undefined, top = undefined, railed, carrying = null }: Props = $props();
 
   // Panels slide only while one is dragged, so a fold resizes them in place.
   const FLIP_MS = 150;
@@ -77,35 +87,35 @@
    * Hides or shows the dock. Focus that was in it moves to what it shows
    * next: to its button once it is the rail, into its panels once shown.
    */
-  function setHidden(hidden) {
+  function setHidden(hidden: boolean) {
     const had = root?.contains(document.activeElement);
     docks.hide(side, hidden);
     if (!had) return;
     const until = clock.now() + RAIL_WAIT_MS;
     const land = () => {
-      const now = document.querySelector(hidden ? `.dock-side.${side}.rail` : `.dock-side.${side}:not(.rail)`);
+      const now = document.querySelector<HTMLElement>(hidden ? `.dock-side.${side}.rail` : `.dock-side.${side}:not(.rail)`);
       if (!now) return void (clock.now() < until && clock.frame(land));
-      const show = hidden && now.querySelector('.dock-button');
+      const show = hidden && now.querySelector<HTMLElement>('.dock-button');
       if (show) focusNode(show);
       else if (!enter(now)) focusNode(now);
     };
     tick().then(land);
   }
-  let root = $state(null);
+  let root = $state<HTMLDivElement | null>(null);
   /** How far the pointer may move between press and release for a click on a header to fold it, not drag it, in px. */
   const CLICK_SLOP = 4;
-  let pressedAt = null;
+  let pressedAt: { x: number; y: number } | null = null;
   /** Folds or unfolds panel `id` when a click on its header was a click, not the end of a drag. */
-  function clickHead(e, id) {
+  function clickHead(e: MouseEvent, id: PanelId) {
     const still = pressedAt && Math.hypot(e.clientX - pressedAt.x, e.clientY - pressedAt.y) < CLICK_SLOP;
     pressedAt = null;
     if (still && e.button === 0) docks.toggle(id);
   }
   /** The panel whose header is `head`. */
-  const panelOf = (head) => items.find((p) => `panel-${p.id}` === head.dataset.focusKey);
-  /** What a header's key does only when the keyboard moved focus to the header, as keys.js has buttons keep the keys that press them; after a click the key is the page's, so Space pauses the plots. */
-  const whenReached = (fn) => (e, head) => (focusedByKeyboard(head) ? fn(head, panelOf(head)) : PAGE);
-  // A header's keys (keymap.js, place 'panel'): Space folds or unfolds, and
+  const panelOf = (head: HTMLElement) => items.find((p) => `panel-${p.id}` === head.dataset.focusKey);
+  /** What a header's key does only when the keyboard moved focus to the header, as keys.ts has buttons keep the keys that press them; after a click the key is the page's, so Space pauses the plots. */
+  const whenReached = (fn: (head: HTMLElement, panel: Panel) => unknown) => (e: KeyboardEvent, head: EventTarget | null) => (focusedByKeyboard(head as HTMLElement) ? fn(head as HTMLElement, panelOf(head as HTMLElement)!) : PAGE);
+  // A header's keys (keymap.ts, place 'panel'): Space folds or unfolds, and
   // Enter goes into the contents, unfolding them first. Neither reaches the
   // drag library, whose listeners on the header and its panel would start a
   // keyboard drag of the panel.
@@ -122,7 +132,7 @@
       },
     }),
   );
-  let items = $state([]);
+  let items = $state<(Panel & { [SHADOW]?: boolean })[]>([]);
   const rail = $derived(railed);
   $effect(() => {
     const own = rail ? [] : docks[side];
@@ -131,16 +141,16 @@
   const other = $derived(side === 'left' ? 'right' : 'left');
   const [HideIcon, ShowIcon] = side === 'left' ? [RiHideLeft, RiShowLeft] : [RiHideRight, RiShowRight];
 
-  function consider(e) {
+  function consider(e: CustomEvent<DndEvent<Panel>>) {
     if (e.detail.info.trigger === TRIGGERS.DRAG_STARTED) docks.startDrag();
     items = e.detail.items;
   }
   /** The drag ended. The dock the panel was let go in, or went back to, says where it landed; the dock it left for another only hears that it went. */
-  function finalize(e) {
+  function finalize(e: CustomEvent<DndEvent<Panel>>) {
     const { id, trigger } = e.detail.info;
     if (trigger === TRIGGERS.DROPPED_INTO_ANOTHER) return docks.endDrag();
     // A rail draws none of its dock's panels, so what lands on it joins them at the end.
-    docks.drop(id, side, rail ? docks[side].length : e.detail.items.findIndex((p) => p.id === id));
+    docks.drop(id as PanelId, side, rail ? docks[side].length : e.detail.items.findIndex((p) => p.id === id));
   }
 </script>
 

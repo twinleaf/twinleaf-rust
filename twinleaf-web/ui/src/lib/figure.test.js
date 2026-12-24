@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { UNITS, devicesText, fileSafe, pictureSize, stampText } from './figure.js';
+import { UNITS, devicesText, fileSafe, pictureSize, stampText } from './figure.ts';
 
 describe('an image’s size', () => {
   it('is its pixels in px, and its length times its resolution in inches or centimetres', () => {

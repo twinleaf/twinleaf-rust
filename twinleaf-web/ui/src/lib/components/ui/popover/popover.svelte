@@ -1,9 +1,9 @@
-<script>
-	// One popup layer open at a time (overlay.svelte.js).
+<script lang="ts">
+	// One popup layer open at a time (overlay.svelte.ts).
 	import { Popover as PopoverPrimitive } from "bits-ui";
-	import { overlayRoot } from "$lib/overlay.svelte.js";
+	import { overlayRoot } from "$lib/overlay.svelte.ts";
 
-	let { open = $bindable(false), ...restProps } = $props();
+	let { open = $bindable(false), ...restProps }: PopoverPrimitive.RootProps = $props();
 	const shown = overlayRoot(() => (open = false));
 	$effect(() => shown(open));
 </script>

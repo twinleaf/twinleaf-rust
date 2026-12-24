@@ -1,4 +1,4 @@
-// The page's one popup layer (bug class 9, overlay.svelte.js): for any tree
+// The page's one popup layer (bug class 9, overlay.svelte.ts): for any tree
 // of layers, each opened from the page or from inside another, and any run
 // of them opening and closing, those open are a chain, each opened from the
 // one before; opening one closes exactly the open layers it was not opened
@@ -6,7 +6,7 @@
 // from inside which none is open.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { Layers } from './overlay.svelte.js';
+import { Layers } from './overlay.svelte.ts';
 
 const within = (l, outer) => {
   for (; l; l = l.parent) if (l === outer) return true;

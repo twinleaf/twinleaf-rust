@@ -1,8 +1,10 @@
-<script>
+<script lang="ts">
 	import { Popover as PopoverPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
-	import { overlayContent } from "$lib/overlay.svelte.js";
+	import { cn } from "$lib/utils.ts";
+	import { overlayContent } from "$lib/overlay.svelte.ts";
 	import PopoverPortal from "./popover-portal.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
@@ -13,9 +15,11 @@
 		onCloseAutoFocus,
 		onEscapeKeydown,
 		...restProps
+	}: PopoverPrimitive.ContentProps & {
+		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof PopoverPortal>>;
 	} = $props();
 	// A press outside, or another layer opening, leaves focus where it put it,
-	// and a part inside that takes Escape first keeps it open (overlay.svelte.js).
+	// and a part inside that takes Escape first keeps it open (overlay.svelte.ts).
 	const layer = overlayContent();
 </script>
 

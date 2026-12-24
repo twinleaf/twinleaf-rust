@@ -1,9 +1,19 @@
 <script
 	lang="ts"
-	generics="TData, TValue, TContext extends HeaderContext<TData, TValue> | CellContext<TData, TValue>"
+	generics="TContext extends object"
 >
-	import { RenderComponentConfig, RenderSnippetConfig } from "./render-helpers.js";
-	let { content, context, attach } = $props();
+	import type { ColumnDefTemplate } from "@tanstack/table-core";
+	import type { Attachment } from "svelte/attachments";
+	import { RenderComponentConfig, RenderSnippetConfig } from "./render-helpers.ts";
+	let {
+		content,
+		context,
+		attach,
+	}: {
+		content?: ColumnDefTemplate<TContext>;
+		context: TContext;
+		attach?: Attachment;
+	} = $props();
 </script>
 
 {#if typeof content === "string"}

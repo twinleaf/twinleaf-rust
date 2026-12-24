@@ -1,7 +1,8 @@
-<script>
+<script lang="ts">
 	import { Select as SelectPrimitive } from "bits-ui";
 	import CheckIcon from '@lucide/svelte/icons/check';
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -10,7 +11,7 @@
 		label,
 		children: childrenProp,
 		...restProps
-	} = $props();
+	}: WithoutChild<SelectPrimitive.ItemProps> = $props();
 </script>
 
 <SelectPrimitive.Item

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { History } from './history.svelte.js';
-import { Workspace } from './workspace.svelte.js';
-import { Favorites } from './favorites.svelte.js';
-import { emptyTab, makeTab } from './tabs.js';
-import { plotIds } from './layout.js';
+import { History } from './history.svelte.ts';
+import { Workspace } from './workspace.svelte.ts';
+import { Favorites } from './favorites.svelte.ts';
+import { emptyTab, makeTab } from './tabs.ts';
+import { plotIds } from './layout.ts';
 
 function setup() {
   const a = makeTab('A'), b = emptyTab('B');

@@ -22,10 +22,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { page as browser, commands } from 'vitest/browser';
 import fc from 'fast-check';
 import { centre, clickOn, mountPage, settle, until, wait, withExamples } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { RECENT_MS } from '../src/lib/loss.svelte.js';
-import { plotIds } from '../src/lib/layout.js';
-import { LINK_DOWN, LOSS_CAUSE, shareText } from '../src/lib/words.js';
+import * as clock from '../src/lib/clock.ts';
+import { RECENT_MS } from '../src/lib/loss.svelte.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { LINK_DOWN, LOSS_CAUSE, shareText } from '../src/lib/words.ts';
 import { message, trace } from './fixtures/hub.js';
 
 /** Where VITE_TL_SHOTS names a folder, relative to this file, the screenshots go there. */

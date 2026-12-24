@@ -1,12 +1,12 @@
-<script>
+<script lang="ts">
   // The page's status along its foot: whether it reaches the hub, its
   // devices and how many are lost, what streams in, the raw history the hub
   // holds, what is missing of the data, and the frame rate. The log, and
   // the keys and mouse gestures, are a click away.
   //
   // The Log item opens the log drawer and closes it
-  // (commands.js `showLog`), and counts the warnings and errors that
-  // arrived unseen (log.svelte.js), in the error's colour while one of
+  // (commands.ts `showLog`), and counts the warnings and errors that
+  // arrived unseen (log.svelte.ts), in the error's colour while one of
   // them is an error. It shows its key, as Keys does, and is as wide as
   // what it says: its count takes room only while there is one. It is the
   // first item after the bar's free room, which it grows into, so the frame
@@ -17,26 +17,36 @@
   // colour: of the device longest down, counted from when the page heard
   // it lost. Else, while the last minute lost anything, it reads the share
   // of that minute's data that is missing and the cause that stands for
-  // the most of it (loss.svelte.js `missing`, `recent`), in the warning's
+  // the most of it (loss.svelte.ts `missing`, `recent`), in the warning's
   // colour. Its tooltip is one line of what the page counts lost since it
   // opened, and a press opens the log on the lines of lost data. It comes
   // after History, the last item before the bar's free room, and each
   // item before that room has the room of the longest it says, so nothing
   // moves as the mark comes, goes or counts.
   import { getContext } from 'svelte';
+  import type { commands as commandsOf } from './commands.ts';
+  import type { Hub } from './hub.svelte.ts';
   import RiKeys from '@lucide/svelte/icons/keyboard';
   import RiWarn from '@lucide/svelte/icons/triangle-alert';
   import RiDown from '@lucide/svelte/icons/unplug';
   import Tip from './Tip.svelte';
   import HistorySettings from './HistorySettings.svelte';
-  import { LINK_DOWN, LOSS_CAUSE, device as deviceName, lossTip, shareText } from './words.js';
-  import * as Popover from '$lib/components/ui/popover/index.js';
-  import { bytesText as bytes, spanText as span } from './units.js';
+  import { LINK_DOWN, LOSS_CAUSE, device as deviceName, lossTip, shareText } from './words.ts';
+  import * as Popover from '$lib/components/ui/popover/index.ts';
+  import { bytesText as bytes, spanText as span } from './units.ts';
 
-  /** `hub` is the page's Hub, `hud` the frame stats, and `onKeys` opens the keys. */
-  let { hub, hud, onKeys } = $props();
+  interface Props {
+    /** The page's Hub. */
+    hub: Pick<Hub, 'session' | 'connected' | 'loss' | 'log'>;
+    /** The frame stats. */
+    hud: { rxKBs: number; gpu: string; fps: number };
+    /** Opens the keys. */
+    onKeys: () => void;
+  }
 
-  const commands = getContext('commands');
+  let { hub, hud, onKeys }: Props = $props();
+
+  const commands = getContext<ReturnType<typeof commandsOf>>('commands');
   const session = $derived(hub.session);
   const devices = $derived([...session.devices.values()]);
   const lost = $derived(devices.filter((d) => d.presence === 'lost'));
@@ -44,19 +54,19 @@
   const full = $derived(memory?.budget ? Math.min(1, memory.bytes / memory.budget) : 0);
   const loss = $derived(hub.loss);
   const log = $derived(hub.log);
-  /** The longest a span of time reads as (units.js `spanText`), as the mark's room has it. */
+  /** The longest a span of time reads as (units.ts `spanText`), as the mark's room has it. */
   const LONGEST_SPAN = '119 min';
   /** Everything of a share the mark may say at its longest, a line each: all of the data, by each cause. */
   const SHARE_ROOM = Object.values(LOSS_CAUSE).map((cause) => `100% missing · ${cause}`).join('\n');
-  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
   /** The most unseen lines the Log item counts out. */
   const MOST_UNSEEN = 999;
   const unseen = $derived(log.unseen.error + log.unseen.warn);
   const logRow = $derived(commands.row('showLog'));
   /** The device whose link has been down longest, or undefined while none is. */
-  const down = $derived(lost.toSorted((a, b) => a.lostAt - b.lostAt)[0]);
+  const down = $derived(lost.toSorted((a, b) => a.lostAt! - b.lostAt!)[0]);
   /** How long its link has been down, in seconds, as of the page's last tick. */
-  const downFor = $derived(down ? Math.max(0, (loss.now - down.lostAt) / 1000) : 0);
+  const downFor = $derived(down ? Math.max(0, (loss.now - down.lostAt!) / 1000) : 0);
 </script>
 
 <!-- What an item says is set from its start in the room of the longest it
@@ -101,7 +111,7 @@
           {#if down}
             <RiDown /><span class="fit" data-room="{LINK_DOWN} {LONGEST_SPAN}"><span>{LINK_DOWN} {span(downFor)}</span></span>
           {:else}
-            <RiWarn /><span class="fit" data-room={SHARE_ROOM}><span>{shareText(loss.missing)} missing · {LOSS_CAUSE[loss.recent[0].kind]}</span></span>
+            <RiWarn /><span class="fit" data-room={SHARE_ROOM}><span>{shareText(loss.missing!)} missing · {LOSS_CAUSE[loss.recent[0].kind]}</span></span>
           {/if}
         </button>
       {/snippet}

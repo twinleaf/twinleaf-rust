@@ -21,8 +21,8 @@ import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { commands } from 'vitest/browser';
 import { centre, clickOn, dropped, frames, glide, mountPage, pressKey, settle, until, wait, withExamples } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
-import { KEY as DOCKS_KEY, PANELS } from '../src/lib/docks.svelte.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { KEY as DOCKS_KEY, PANELS } from '../src/lib/docks.svelte.ts';
 
 const KEYS = [['sine.sine'], ['aux.triangle']];
 const RPCS = [

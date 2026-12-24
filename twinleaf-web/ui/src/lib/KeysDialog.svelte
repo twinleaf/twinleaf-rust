@@ -1,11 +1,15 @@
-<script>
-  // Every key and gesture, a section per place, as keymap.js's sheet lists
+<script lang="ts">
+  // Every key and gesture, a section per place, as keymap.ts's sheet lists
   // them: the keys as caps, where a gesture is made beside them, then what
   // it does.
-  import * as Dialog from '$lib/components/ui/dialog/index.js';
-  import { sheet } from './keymap.js';
+  import * as Dialog from '$lib/components/ui/dialog/index.ts';
+  import { sheet } from './keymap.ts';
 
-  let { open = $bindable(false) } = $props();
+  interface Props {
+    open?: boolean;
+  }
+
+  let { open = $bindable(false) }: Props = $props();
 
   const sections = sheet();
 </script>

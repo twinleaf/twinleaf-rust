@@ -2,9 +2,9 @@
 // (twinleaf-web/src/wire.rs `encode_capture`), and a hub that lists capture
 // RPCs, takes the page's asks and tells where each capture stands as the
 // hub does (twinleaf-web/src/captures.rs).
-import { captureKey } from '../../src/lib/protocol.js';
-import { chip } from '../../src/lib/tabs.js';
-import * as clock from '../../src/lib/clock.js';
+import { captureKey } from '../../src/lib/protocol.ts';
+import { chip } from '../../src/lib/tabs.ts';
+import * as clock from '../../src/lib/clock.ts';
 import { change } from '../fixtures/hub.js';
 
 /** The typed array of each element type a capture frame carries, by the protocol's code. */

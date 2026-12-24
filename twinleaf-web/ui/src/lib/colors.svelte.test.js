@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Colors, hexToHsv, hsvToHex } from './colors.svelte.js';
+import { Colors, hexToHsv, hsvToHex } from './colors.svelte.ts';
 
 /** A stand-in for localStorage. */
 const storage = () => {

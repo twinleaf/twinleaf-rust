@@ -40,11 +40,11 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, clickOn, frames, mountPage, pickItem, plotMenu, pressKey, turnWheel, typeInto, until, wait, wheelRest, withExamples } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { GONE, IDLE_MS } from '../src/lib/viewhistory.svelte.js';
-import { hasTimeX, xOf } from '../src/lib/cursors.js';
-import { SAVE_KEY } from '../src/lib/tabs.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { GONE, IDLE_MS } from '../src/lib/viewhistory.svelte.ts';
+import { hasTimeX, xOf } from '../src/lib/cursors.ts';
+import { SAVE_KEY } from '../src/lib/tabs.ts';
 import { message } from './fixtures/hub.js';
 
 const KEYS = [['sine.sine'], ['aux.triangle'], ['sine.cosine']];

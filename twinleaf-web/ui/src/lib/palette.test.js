@@ -1,11 +1,11 @@
-// The command palette's properties (palette.js): the matcher over random
+// The command palette's properties (palette.ts): the matcher over random
 // names and fragments, its ranking, and the lock as a model of what Space,
 // Tab, Backspace, Enter and Escape do in each state, for each kind of
 // property, an argument typed or not, a read shown or not.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { actsOf, argProblem, findProperties, fragments, match, searching, step } from './palette.js';
-import { mergeRows } from './properties.js';
+import { actsOf, argProblem, findProperties, fragments, match, searching, step } from './palette.ts';
+import { mergeRows } from './properties.ts';
 import { entry } from '../../tests/fixtures/hub.js';
 
 const strip = (s) => s.toLowerCase().replace(/[._]/g, '');

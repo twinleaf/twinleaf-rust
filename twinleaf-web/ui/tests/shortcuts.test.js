@@ -13,7 +13,7 @@ import { commands } from 'vitest/browser';
 import fc from 'fast-check';
 import { MENUS, click, closeAll, menuPage, settle } from './harness/menus.js';
 import { OPEN, centre, pressKey, until, withExamples } from './harness/page.js';
-import { lastKey } from '../src/lib/keyrouter.js';
+import { lastKey } from '../src/lib/keyrouter.ts';
 
 /** The keys a row's `<kbd>`s name, as the keyboard command takes them. */
 const NAMES = { '⇧': 'Shift', Ctrl: 'Control', '|': '|', _: '_' };
@@ -115,7 +115,7 @@ describe('a key a menu row shows', () => {
     expect(new Set(rows.map(([menu]) => menu)).size).toBeGreaterThanOrEqual(4);
     const wrong = [];
     for (const [menu, label, keys] of rows) {
-      // Copying leaves the page as it was either way: what it puts on the clipboard is copy.js's to test.
+      // Copying leaves the page as it was either way: what it puts on the clipboard is copy.ts's to test.
       if (keys === 'Control+c') continue;
       const byRow = await after(menu, label, null);
       if ((await after(menu, label, keys)) !== byRow) wrong.push(`${menu} › ${label} (${keys}), menu open`);

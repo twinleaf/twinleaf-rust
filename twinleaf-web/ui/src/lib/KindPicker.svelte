@@ -1,4 +1,4 @@
-<script>
+<script lang="ts">
   // A plot's kind and layout: two independent choices, so two small
   // dropdowns whose triggers show the chosen one's icon, named in their
   // tooltips. Each item pairs its icon with its name, which teaches the icons. Layout applies to
@@ -7,9 +7,9 @@
   //
   // As in a menu bar, ← → move from one open dropdown to the other.
   import { getContext, onDestroy, tick } from 'svelte';
-  import { claim } from './keyrouter.js';
-  import * as clock from './clock.js';
-  import * as Select from '$lib/components/ui/select/index.js';
+  import { claim } from './keyrouter.ts';
+  import * as clock from './clock.ts';
+  import * as Select from '$lib/components/ui/select/index.ts';
   import RiTime from '@lucide/svelte/icons/chart-line';
   import RiSpectrum from '@lucide/svelte/icons/audio-lines';
   import RiOverlay from '@lucide/svelte/icons/layers';
@@ -17,26 +17,31 @@
   import RiStacked from '@lucide/svelte/icons/rows-3';
   import Tip from './Tip.svelte';
   import RiCapture from '@lucide/svelte/icons/camera';
-  import { KINDS, MODES, kindsFor } from './constants.js';
-  import { commandOf } from './commands.js';
+  import { KINDS, MODES, kindsFor } from './constants.ts';
+  import { commandOf } from './commands.ts';
+  import type { commands as plotCommands, How } from './commands.ts';
+  import type { Kind, Mode } from './constants.ts';
+  import type { Plot } from './tabs.ts';
 
-  /**
-   * `plot` is the plot whose `kind` and `mode` these show. `open` is the kind
-   * dropdown's, which the parent's K key opens, and `onOpenChange` hears
-   * both dropdowns, so the parent can take focus back once neither is open.
-   * A choice runs the plot's Kind or Layout command (commands.js), made on
-   * this plot.
-   */
-  let { plot, open = $bindable(false), onOpenChange } = $props();
-  const commands = getContext('commands');
+  /** A choice runs the plot's Kind or Layout command (commands.ts), made on this plot. */
+  interface Props {
+    plot: Pick<Plot, 'id' | 'kind' | 'mode'>;
+    /** Whether the kind dropdown is open, which the parent's K key opens. */
+    open?: boolean;
+    /** Hears both dropdowns, so the parent can take focus back once neither is open. */
+    onOpenChange?: (open: boolean) => void;
+  }
+
+  let { plot, open = $bindable(false), onOpenChange }: Props = $props();
+  const commands = getContext<ReturnType<typeof plotCommands>>('commands');
   /** Runs command `id`, made on this plot from its dropdown, with the value chosen. */
-  const choose = (id) => (to) => commands.run(id, { on: plot.id, from: 'button', how: { to } });
+  const choose = (id: 'setKind' | 'setLayout') => (to: string) => commands.run(id, { on: plot.id, from: 'button', how: { to } as How<typeof id> });
 
   const ICONS = { time: RiTime, spectrum: RiSpectrum, capture: RiCapture, overlay: RiOverlay, independent: RiIndependent, stacked: RiStacked };
-  const nameOf = (list, value) => list.find(([v]) => v === value)?.[1] ?? value;
+  const nameOf = (list: readonly (readonly [string, string])[], value: string) => list.find(([v]) => v === value)?.[1] ?? value;
   let layoutOpen = $state(false);
-  let kindTrigger = $state(null);
-  let layoutTrigger = $state(null);
+  let kindTrigger = $state<HTMLButtonElement | null>(null);
+  let layoutTrigger = $state<HTMLButtonElement | null>(null);
   // An open dropdown takes the keys on its trigger, however it opened: by
   // click, by K, or from the other one.
   $effect(() => {
@@ -46,10 +51,10 @@
     if (layoutOpen) layoutTrigger?.focus();
   });
 
-  // ← → on the trigger of the open dropdown move to the other one (keymap.js, place 'kind').
+  // ← → on the trigger of the open dropdown move to the other one (keymap.ts, place 'kind').
   onDestroy(
     claim('kind', {
-      when: (e, at) => (open && !!kindTrigger?.contains(at)) || (layoutOpen && !!layoutTrigger?.contains(at)),
+      when: (e, at) => (open && !!kindTrigger?.contains(at as Node | null)) || (layoutOpen && !!layoutTrigger?.contains(at as Node | null)),
       on: {
         across() {
           const toLayout = open;
@@ -64,7 +69,7 @@
   const changed = () => clock.after(0, () => onOpenChange?.(open || layoutOpen));
 </script>
 
-{#snippet items(list)}
+{#snippet items(list: readonly (readonly [Kind | Mode, string])[])}
   {#each list as [value, name]}
     {@const Icon = ICONS[value]}
     <Select.Item {value} label={name}><Icon class="text-muted-foreground" />{name}</Select.Item>
@@ -80,7 +85,7 @@
       </Select.Trigger>
     {/snippet}
   </Tip>
-  <!-- The kinds the plot may be: a plot of captures stays one (constants.js `kindsFor`). -->
+  <!-- The kinds the plot may be: a plot of captures stays one (constants.ts `kindsFor`). -->
   <Select.Content>{@render items(kindsFor(plot.kind))}</Select.Content>
 </Select.Root>
 <Select.Root type="single" value={plot.mode} onValueChange={choose('setLayout')} bind:open={layoutOpen} onOpenChange={changed}>

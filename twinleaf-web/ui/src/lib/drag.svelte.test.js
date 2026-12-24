@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { Drags } from './drag.svelte.js';
-import * as clock from './clock.js';
-import { History } from './history.svelte.js';
-import { Workspace } from './workspace.svelte.js';
-import { Favorites } from './favorites.svelte.js';
-import { makeTab, newPlot } from './tabs.js';
-import { plotIds, presets } from './layout.js';
+import { Drags } from './drag.svelte.ts';
+import * as clock from './clock.ts';
+import { History } from './history.svelte.ts';
+import { Workspace } from './workspace.svelte.ts';
+import { Favorites } from './favorites.svelte.ts';
+import { makeTab, newPlot } from './tabs.ts';
+import { plotIds, presets } from './layout.ts';
 
 /** The virtual clock a test runs on. */
 let time = null;

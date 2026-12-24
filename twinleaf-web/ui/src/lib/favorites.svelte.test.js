@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Favorites } from './favorites.svelte.js';
+import { Favorites } from './favorites.svelte.ts';
 
 const memory = () => {
   const kept = new Map();

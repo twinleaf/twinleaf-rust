@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
-import { Detail, Points, Trace } from './session.svelte.js';
+import { Detail, Points, Trace } from './session.svelte.ts';
 import { scaleLinear, scaleLog } from 'd3-scale';
-import { axisSlots, blurred, F_AUTO, followY, laneTicks, onPixelGrid, pickLevel, pickSource, PlotView, rowCounts, tickTexts, timeAxis, View, Y_AUTO, Y_FOLLOW } from './plot.js';
-import { axisFormat, formOf, numberText, si, tickText } from './units.js';
-import { Colors } from './colors.svelte.js';
+import { axisSlots, blurred, F_AUTO, followY, laneTicks, onPixelGrid, pickLevel, pickSource, PlotView, rowCounts, tickTexts, timeAxis, View, Y_AUTO, Y_FOLLOW } from './plot.ts';
+import { axisFormat, formOf, numberText, si, tickText } from './units.ts';
+import { Colors } from './colors.svelte.ts';
 import { reply } from '../../tests/fixtures/hub.js';
 
 const meta = { id: 0, name: 'sine.sine', route: '/', stream: 'sine', column: 'sine', units: 'V', rate: 1000 };
@@ -127,7 +127,7 @@ describe('laneTicks', () => {
   /** How far a number may reach past a lane's edge: 2 px into the gap to the next lane, and at a plot's top and foot the room the plot keeps there. */
   const INNER = { above: REACH, below: REACH }, OUTER = { above: 6, below: 7 };
   const scaleOf = (lo, span, lane, log = false) => (log ? scaleLog() : scaleLinear()).domain([lo, lo + span]).range([lane.y + lane.h, lane.y]);
-  /** The box each number of `labels` is drawn in, as plot.js draws it on the pixel grid. */
+  /** The box each number of `labels` is drawn in, as plot.ts draws it on the pixel grid. */
   const boxes = (sy, labels) => labels.map((v) => Math.round(sy(v)) + 0.5).map((py) => [py - UP, py + DOWN]);
   /** Whether a number at its tick's exact place fits the lane, with the pixel it may be drawn below that. */
   const fits = (sy, lane, v, reach = INNER) => sy(v) - UP >= lane.y - reach.above && sy(v) + 1 + DOWN <= lane.y + lane.h + reach.below;

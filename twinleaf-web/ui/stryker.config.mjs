@@ -5,12 +5,12 @@
 //
 // The score is of logic, not wording: no string is mutated anywhere. A
 // mutator is left out for a whole run, not for a file, so the two modules
-// that are tables of words, keymap.js and words.js, are a run of their own
+// that are tables of words, keymap.ts and words.ts, are a run of their own
 // (stryker.wording.config.mjs), which also leaves their arrays, objects
 // and regexes as they are.
 
 /** The modules that are tables of words, mutated by stryker.wording.config.mjs. */
-export const WORDING = ['src/lib/keymap.js', 'src/lib/words.js'];
+export const WORDING = ['src/lib/keymap.ts', 'src/lib/words.ts'];
 
 /** What both runs share. `name` is the report's file name in reports/mutation/. */
 export const run = (name) => ({
@@ -27,31 +27,31 @@ export const run = (name) => ({
 export default {
   ...run('mutation'),
   mutate: [
-    'src/lib/layout.js',
-    'src/lib/moves.js',
-    'src/lib/selection.svelte.js',
-    'src/lib/history.svelte.js',
-    'src/lib/viewhistory.svelte.js',
-    'src/lib/cursors.js',
-    'src/lib/writes.svelte.js',
-    'src/lib/editbar.js',
-    'src/lib/properties.js',
-    'src/lib/commands.js',
-    'src/lib/keyrouter.js',
-    'src/lib/menus.js',
-    'src/lib/tabs.js',
-    'src/lib/window.js',
-    'src/lib/units.js',
-    'src/lib/workspace.svelte.js',
-    'src/lib/copy.js',
-    'src/lib/exportfile.js',
-    'src/lib/focus.js',
-    'src/lib/colors.svelte.js',
-    'src/lib/docks.svelte.js',
-    'src/lib/favorites.svelte.js',
-    'src/lib/prefs.svelte.js',
-    'src/lib/drag.svelte.js',
-    'src/lib/session.svelte.js',
+    'src/lib/layout.ts',
+    'src/lib/moves.ts',
+    'src/lib/selection.svelte.ts',
+    'src/lib/history.svelte.ts',
+    'src/lib/viewhistory.svelte.ts',
+    'src/lib/cursors.ts',
+    'src/lib/writes.svelte.ts',
+    'src/lib/editbar.ts',
+    'src/lib/properties.ts',
+    'src/lib/commands.ts',
+    'src/lib/keyrouter.ts',
+    'src/lib/menus.ts',
+    'src/lib/tabs.ts',
+    'src/lib/window.ts',
+    'src/lib/units.ts',
+    'src/lib/workspace.svelte.ts',
+    'src/lib/copy.ts',
+    'src/lib/exportfile.ts',
+    'src/lib/focus.ts',
+    'src/lib/colors.svelte.ts',
+    'src/lib/docks.svelte.ts',
+    'src/lib/favorites.svelte.ts',
+    'src/lib/prefs.svelte.ts',
+    'src/lib/drag.svelte.ts',
+    'src/lib/session.svelte.ts',
   ],
   mutator: { excludedMutations: ['StringLiteral'] },
 };

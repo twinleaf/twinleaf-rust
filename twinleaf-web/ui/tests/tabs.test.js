@@ -6,8 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, clickOn, drag, dropped, feed, focusPage, frames, mountPage, pressKey, settle, turnWheel, wait, withExamples } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
-import { SAVE_KEY, newPlot } from '../src/lib/tabs.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { SAVE_KEY, newPlot } from '../src/lib/tabs.ts';
 
 const stripOrder = () => [...document.querySelectorAll('[role=tablist] [data-tab]')].map((e) => e.dataset.tab);
 

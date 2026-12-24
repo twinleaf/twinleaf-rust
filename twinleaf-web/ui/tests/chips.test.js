@@ -17,10 +17,10 @@ import fc from 'fast-check';
 import { commands } from 'vitest/browser';
 import { centre, clickOn, closeAll, drag, dropped, feed, frames, leafOf, mountPage, pressKey, settle, until, wait, withExamples } from './harness/page.js';
 import { openMenu } from './harness/menus.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { STEP } from '../src/lib/moves.js';
-import { chip } from '../src/lib/tabs.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { STEP } from '../src/lib/moves.ts';
+import { chip } from '../src/lib/tabs.ts';
 
 const KEYS = [['sine.sine', 'sine.cosine'], ['aux.triangle'], ['aux.sawtooth', 'sine.sine']];
 

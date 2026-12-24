@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { GUTTER, equal, leaf, plotIds, rects, removeAll, split, swap } from './layout.js';
-import { MIN_PLOT, SIDES, isColumn, moveCells } from './moves.js';
+import { GUTTER, equal, leaf, plotIds, rects, removeAll, split, swap } from './layout.ts';
+import { MIN_PLOT, SIDES, isColumn, moveCells } from './moves.ts';
 
 /** A layout tree of the plots `ids`, splits in either direction at any ratio. */
 const tree = (ids) =>

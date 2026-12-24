@@ -20,10 +20,10 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, clearNotices, clickOn, closeAll, editCursors, feed, leafOf, mountPage, pressKey, rightClick, settle, typeInto, until, wait, withExamples, withYPair } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { withX, withY, xOf, yOf } from '../src/lib/cursors.js';
-import { plotIds } from '../src/lib/layout.js';
-import { SAVE_KEY } from '../src/lib/tabs.js';
+import * as clock from '../src/lib/clock.ts';
+import { withX, withY, xOf, yOf } from '../src/lib/cursors.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { SAVE_KEY } from '../src/lib/tabs.ts';
 import { message } from './fixtures/hub.js';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];

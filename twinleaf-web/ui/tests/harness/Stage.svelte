@@ -4,7 +4,7 @@
   // from the page, inside what a page gives its components: the tooltips'
   // provider. `resize` gives the stage another size, pixel ratio, scale or
   // figure.
-  import * as Tooltip from '$lib/components/ui/tooltip/index.js';
+  import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
   import PlotStage from '../../src/lib/PlotStage.svelte';
 
   let { host, id, width, height, pixelRatio = 1, scale = null, screenRatio = 1, figure = null, left = 0, top = 0 } = $props();

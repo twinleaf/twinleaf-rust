@@ -18,8 +18,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { page as browser } from 'vitest/browser';
 import { clickOn, closeAll, frames, mountPage, pressKey, settle, until, wait } from './harness/page.js';
-import { pausedKeeps } from '../src/lib/words.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
+import { pausedKeeps } from '../src/lib/words.ts';
+import { prefs } from '../src/lib/prefs.svelte.ts';
 import { message, reply, trace } from './fixtures/hub.js';
 
 /** Where VITE_TL_SHOTS names a folder, relative to this file, the screenshots go there. */

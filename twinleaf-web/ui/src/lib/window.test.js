@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { WINDOW_LIMITS, parseSpan, windowParts, windowText, windowTyped } from './window.js';
+import { WINDOW_LIMITS, parseSpan, windowParts, windowText, windowTyped } from './window.ts';
 
 describe('The window field', () => {
   it('shows a span in the unit that reads shortest, exactly where one does', () => {

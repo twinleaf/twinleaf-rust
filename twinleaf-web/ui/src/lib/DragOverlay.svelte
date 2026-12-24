@@ -1,15 +1,25 @@
-<script>
+<script lang="ts">
   // What a drag shows over the page: the compass's drop cells, where a
   // moved plot would land, the selection box, and the ghost of the plots
   // being moved, beside the pointer, below and to the right so the cells
   // stay in view. Several plots moved together show as a stack of cards,
   // one row apiece. Property rows carried to Favorites show as a card of
   // their names, which says what a drop there does.
-  import { colorOf } from './plot.js';
-  import { colors } from './colors.svelte.js';
-  import { KINDS } from './constants.js';
+  import { colorOf } from './plot.ts';
+  import { colors } from './colors.svelte.ts';
+  import { KINDS } from './constants.ts';
+  import type { Drags } from './drag.svelte.ts';
+  import type { Session } from './session.svelte.ts';
+  import type { Plot } from './tabs.ts';
+  import type { Workspace } from './workspace.svelte.ts';
 
-  let { drags, ws, session } = $props();
+  interface Props {
+    drags: Pick<Drags, 'preview' | 'compass' | 'marquee' | 'carrying' | 'moving'>;
+    ws: Workspace;
+    session: Pick<Session, 'trace'>;
+  }
+
+  let { drags, ws, session }: Props = $props();
   /** The room a card of carried rows takes right of the pointer, in px: its widest and its offset. */
   const CARD_ROOM = 290;
 </script>
@@ -49,8 +59,8 @@
 {#if drags.moving}
   {@const moving = drags.moving}
   {@const p = ws.plots[moving.plotId]}
-  {@const kind = (q) => KINDS.find(([k]) => k === q?.kind)?.[1] ?? 'Time'}
-  {@const swatch = (key) => { const t = session.trace(key); return t ? colorOf(t, colors) : 'var(--muted-foreground)'; }}
+  {@const kind = (q: Plot | undefined) => KINDS.find(([k]) => k === q?.kind)?.[1] ?? 'Time'}
+  {@const swatch = (key: string) => { const t = session.trace(key); return t ? colorOf(t, colors) : 'var(--muted-foreground)'; }}
   <div class="move-ghost" class:stack={moving.group.size > 1} style="left: {moving.x + 18}px; top: {moving.y + 18}px">
     {#if moving.group.size > 1}
       <div class="ghost-head">{moving.group.size} plots</div>
@@ -72,7 +82,7 @@
     {/if}
     {#if moving.target}
       <div class="ghost-action">
-        {#if moving.target.tabId}Move to “{ws.tabs.find((t) => t.id === moving.target.tabId)?.name}”{:else}{moving.target.label}{/if}
+        {#if moving.target.tabId}Move to “{ws.tabs.find((t) => t.id === moving.target!.tabId)?.name}”{:else}{(moving.target as { label?: string }).label}{/if}
       </div>
     {/if}
   </div>

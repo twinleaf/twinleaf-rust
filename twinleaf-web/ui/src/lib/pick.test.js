@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { pickBy } from './pick.js';
+import { pickBy } from './pick.ts';
 
 describe('a click among rows', () => {
   it('picks the row alone, with Ctrl adds it or drops it, and with Shift picks the run from the anchor, which only a pick without a run moves', () => {

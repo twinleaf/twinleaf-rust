@@ -2,7 +2,7 @@
 // gestures the tests make on it with the real mouse.
 //
 // The page's time is the test's. A page is mounted on a virtual clock
-// (src/lib/clock.js) unless it asks for the real one: its time, its frames
+// (src/lib/clock.ts) unless it asks for the real one: its time, its frames
 // and its timers move only as `frames`, `settle`, `wait` and `until` step
 // them, by the same amounts on any machine, so nothing the page times
 // depends on how fast the test ran. The browser itself stays real: layout,
@@ -11,26 +11,27 @@
 // inside one frame of the browser's own, where the page's frame callbacks
 // run on a real page, and a test waits for what a library times with
 // `until`, on what the page shows and not for a duration.
-import { withY } from '../../src/lib/cursors.js';
+import { withY } from '../../src/lib/cursors.ts';
 import { flushSync, mount, unmount } from 'svelte';
 import fc from 'fast-check';
 import { expect, vi } from 'vitest';
 import { commands, userEvent } from 'vitest/browser';
 import { toast as notices } from 'svelte-sonner';
 import App from '../../src/App.svelte';
-import { Hub } from '../../src/lib/hub.svelte.js';
-import { Workspace } from '../../src/lib/workspace.svelte.js';
-import { History } from '../../src/lib/history.svelte.js';
-import { Favorites } from '../../src/lib/favorites.svelte.js';
-import { Views } from '../../src/lib/views.js';
-import { PlotHost } from '../../src/lib/plothost.js';
-import { colors } from '../../src/lib/colors.svelte.js';
-import { presets } from '../../src/lib/layout.js';
-import { emptyTab, joined, loadTabs, makeTab, newPlot } from '../../src/lib/tabs.js';
+import { Hub } from '../../src/lib/hub.svelte.ts';
+import { Workspace } from '../../src/lib/workspace.svelte.ts';
+import { History } from '../../src/lib/history.svelte.ts';
+import { Favorites } from '../../src/lib/favorites.svelte.ts';
+import { Views } from '../../src/lib/views.ts';
+import { PlotHost } from '../../src/lib/plothost.ts';
+import { Page } from '../../src/lib/page.svelte.ts';
+import { colors } from '../../src/lib/colors.svelte.ts';
+import { presets } from '../../src/lib/layout.ts';
+import { emptyTab, joined, loadTabs, makeTab, newPlot } from '../../src/lib/tabs.ts';
 import { serveCaptures } from './captures.js';
 import { change, entry, message, outcome, reply as recorded, trace } from '../fixtures/hub.js';
-import { api } from '../../src/lib/protocol.js';
-import * as clock from '../../src/lib/clock.js';
+import { api } from '../../src/lib/protocol.ts';
+import * as clock from '../../src/lib/clock.ts';
 import '../../src/app.css';
 import '../../src/plot.css';
 
@@ -72,7 +73,7 @@ const turn = (step) =>
 /**
  * Lets `n` frames pass. On the virtual clock each is one frame of the
  * browser's with one of the page's run inside it: the page's time moves on
- * by clock.js FRAME_MS, its timers due by then run, then its frame
+ * by clock.ts FRAME_MS, its timers due by then run, then its frame
  * callbacks. On the real clock, the browser's frames alone.
  */
 export async function frames(n = 2) {
@@ -259,7 +260,7 @@ export function stubHub(signals = [], rpcs = [], routes = ['/'], units = {}) {
 
 /**
  * The page with a tab of plots showing `keys`, a list of signal keys per
- * plot, laid out as layout.js preset `preset`, open, `more` empty tabs
+ * plot, laid out as layout.ts preset `preset`, open, `more` empty tabs
  * after it. Its hub has no socket and has announced the signals `signals`
  * in `units` and a device with `rpcs` at each of `routes`, as `stubHub`
  * takes them. localStorage holds `saved`, by key as JSON, and nothing
@@ -283,7 +284,7 @@ export async function mountPage(keys = [[], [], [], []], preset = 'grid', more =
   const mine = virtual;
   localStorage.clear();
   for (const [k, v] of Object.entries(saved)) localStorage.setItem(k, JSON.stringify(v));
-  // A plot of captures' keys is a capture plot, any other a time plot (tabs.js `joined`).
+  // A plot of captures' keys is a capture plot, any other a time plot (tabs.ts `joined`).
   const ps = keys.map((k) => newPlot('time', 'overlay', [])).map((p, i) => ({ ...p, ...joined(p, keys[i]) }));
   const tab = makeTab('A', { plots: Object.fromEntries(ps.map((p) => [p.id, p])), layout: ps.length ? presets[preset](ps.map((p) => p.id)) : null });
   const ws = new Workspace(fromSaved ? loadTabs(localStorage) : { tabs: [tab, ...Array.from({ length: more }, (_, i) => emptyTab(`Layout ${i + 2}`))], activeId: tab.id });
@@ -307,7 +308,8 @@ export async function mountPage(keys = [[], [], [], []], preset = 'grid', more =
   };
   await noticesGone();
   const plots = new PlotHost({ hub, ws, history, views, registry, colors });
-  const app = mount(App, { target, context: new Map([['page', { hub, ws, history, views, plots }]]) });
+  const page = new Page({ hub, ws, history, views, plots });
+  const app = mount(App, { target, context: new Map([['page', page]]) });
   await frames();
   return {
     ws,
@@ -381,7 +383,7 @@ export async function stream(hub, ms, each = () => {}) {
 
 /**
  * Gives plot `id` of `page`'s open tab the cursors `change(cursors)` makes
- * of those it has (cursors.js), as a step made before a case.
+ * of those it has (cursors.ts), as a step made before a case.
  */
 export function editCursors(page, id, change) {
   page.history.group('Prepare', () => page.ws.setPlot(id, { cursors: change(page.ws.plots[id].cursors) }));

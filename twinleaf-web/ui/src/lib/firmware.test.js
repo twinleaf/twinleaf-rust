@@ -4,8 +4,8 @@
 // messages.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { RUNNING, catalogNote, defaultSource, failureText, hasUpdate, percent, rowState, running, stepsOf, versionText } from './firmware.js';
-import { Session } from './session.svelte.js';
+import { RUNNING, catalogNote, defaultSource, failureText, hasUpdate, percent, rowState, running, stepsOf, versionText } from './firmware.ts';
+import { Session } from './session.svelte.ts';
 import { message } from '../../tests/fixtures/hub.js';
 
 const INSTALLED = { name: 'VMR', revision: 'R4', date: '2026-01-10', build: 'aaaaaa', serial: '0412', development: false };

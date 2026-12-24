@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { CAUSES, Losses, RECENT_MS } from './loss.svelte.js';
-import { Hub } from './hub.svelte.js';
-import { lossTip, lossWords, shareText } from './words.js';
+import { CAUSES, Losses, RECENT_MS } from './loss.svelte.ts';
+import { Hub } from './hub.svelte.ts';
+import { lossTip, lossWords, shareText } from './words.ts';
 import { message, trace } from '../../tests/fixtures/hub.js';
 
 /** Every stream at 1000 samples a second. */

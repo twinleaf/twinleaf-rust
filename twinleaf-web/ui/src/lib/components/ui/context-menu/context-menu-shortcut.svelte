@@ -1,13 +1,15 @@
-<script>
-	// A hint: it shows only while the hints show (prefs.svelte.js), so a menu
+<script lang="ts">
+	// A hint: it shows only while the hints show (prefs.svelte.ts), so a menu
 	// without them fits its labels, and its row's value takes its place.
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { HTMLAttributes } from "svelte/elements";
+	import type { WithElementRef } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
 		children,
 		...restProps
-	} = $props();
+	}: WithElementRef<HTMLAttributes<HTMLSpanElement>> = $props();
 </script>
 
 <span

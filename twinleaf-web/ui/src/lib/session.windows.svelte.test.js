@@ -9,12 +9,12 @@
 //   is never shown, though it lands;
 // - once every reply has landed, each layer shows the window last asked
 //   for, and never showed an older one after a newer;
-// - the request itself ends when its signal aborts (protocol.js).
+// - the request itself ends when its signal aborts (protocol.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
-import { Session } from './session.svelte.js';
-import { api } from './protocol.js';
-import * as clock from './clock.js';
+import { Session } from './session.svelte.ts';
+import { api } from './protocol.ts';
+import * as clock from './clock.ts';
 import { message, reply } from '../../tests/fixtures/hub.js';
 
 const WIDTH = 800;

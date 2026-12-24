@@ -1,12 +1,14 @@
-<script module>
+<script module lang="ts">
 	/** How near, in px, a tooltip comes to the window's edge: it flips or shifts to stay this far inside, and wraps to fit between the two edges. */
 	export const TIP_EDGE = 4;
 </script>
 
-<script>
+<script lang="ts">
 	import { Tooltip as TooltipPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
 	import TooltipPortal from "./tooltip-portal.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
@@ -17,6 +19,9 @@
 		arrowClasses,
 		portalProps,
 		...restProps
+	}: TooltipPrimitive.ContentProps & {
+		arrowClasses?: string;
+		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof TooltipPortal>>;
 	} = $props();
 </script>
 

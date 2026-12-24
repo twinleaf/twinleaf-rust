@@ -1,7 +1,8 @@
-<script>
+<script lang="ts">
 	import { DropdownMenu as DropdownMenuPrimitive } from "bits-ui";
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -9,6 +10,8 @@
 		inset,
 		children,
 		...restProps
+	}: WithoutChild<DropdownMenuPrimitive.SubTriggerProps> & {
+		inset?: boolean;
 	} = $props();
 </script>
 

@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import { centre, focusPage, frames, mountPage, pressKey, rested, settle, until, wait } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
+import { plotIds } from '../src/lib/layout.ts';
 
 const KEYS = [['sine.sine', 'sine.cosine'], ['aux.triangle']];
 

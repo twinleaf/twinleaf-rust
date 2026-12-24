@@ -1,4 +1,4 @@
-<script>
+<script lang="ts">
   // Upgrading a device's firmware, as `tio upgrade` does, by the hub, which
   // owns the device's connection: the device, the source (the newest
   // release published for it, another release, or a file from this
@@ -7,7 +7,7 @@
   // another, as `tio upgrade --all` does.
   //
   // The upgrade is the hub's, not the dialog's: what the dialog shows is the
-  // device's `upgrade` state (session.svelte.js), so it shows the same
+  // device's `upgrade` state (session.svelte.ts), so it shows the same
   // whenever it is opened, on any page, and closing it stops nothing. The
   // hub takes an upgrade back until its upload begins. Closing the dialog on
   // an upgrade that is done clears it at the hub, as read.
@@ -15,26 +15,33 @@
   // Opening the dialog on a device whose catalog the hub has not checked,
   // or did not reach, asks the hub to check it.
   import { getContext, untrack } from 'svelte';
-  import * as Dialog from '$lib/components/ui/dialog/index.js';
-  import * as Select from '$lib/components/ui/select/index.js';
-  import { Button } from '$lib/components/ui/button/index.js';
+  import * as Dialog from '$lib/components/ui/dialog/index.ts';
+  import * as Select from '$lib/components/ui/select/index.ts';
+  import { Button } from '$lib/components/ui/button/index.ts';
   import RiWait from '@lucide/svelte/icons/circle';
   import RiNow from '@lucide/svelte/icons/circle-dashed';
   import RiDone from '@lucide/svelte/icons/circle-check';
   import RiFailed from '@lucide/svelte/icons/octagon-x';
-  import { byRoute } from './properties.js';
-  import { imageSource } from './protocol.js';
-  import { catalogNote, defaultSource, deviceText, failureText, hardwareText, hasUpdate, percent, releaseText, releasesOf, rowState, running, statusOf, stepsOf, versionText } from './firmware.js';
-  import { bytesText } from './units.js';
-  import { toast } from './toast.svelte.js';
+  import { byRoute } from './properties.ts';
+  import { imageSource } from './protocol.ts';
+  import { catalogNote, defaultSource, deviceText, failureText, hardwareText, hasUpdate, percent, releaseText, releasesOf, rowState, running, statusOf, stepsOf, versionText } from './firmware.ts';
+  import { bytesText } from './units.ts';
+  import { toast } from './toast.svelte.ts';
+  import type { Hub } from './hub.svelte.ts';
+  import type { ImageSource } from './protocol.ts';
+  import type { Device } from './session.svelte.ts';
 
-  /** `what` is the upgrade to show: {route}, that of the device there, {all}, that of every device with an update, or null. */
-  let { what = $bindable(null) } = $props();
-  const { hub } = getContext('page');
+  interface Props {
+    /** The upgrade to show: of the device at `route`, of every device with an update with `all`, or null. */
+    what?: { route: string; all?: undefined } | { all: true; route?: undefined } | null;
+  }
+
+  let { what = $bindable(null) }: Props = $props();
+  const { hub } = getContext<{ hub: Hub }>('page');
 
   const STEP_ICONS = { wait: RiWait, now: RiNow, done: RiDone, failed: RiFailed };
   /** The sources, by value: their names. */
-  const SOURCES = [['latest', 'Latest'], ['release', 'Another'], ['file', 'File']];
+  const SOURCES: [ImageSource['kind'], string][] = [['latest', 'Latest'], ['release', 'Another'], ['file', 'File']];
   const WARNING = 'Streaming from the device stops during the upgrade, and it restarts afterwards. Keep it powered and connected.';
 
   const open = $derived(!!what);
@@ -44,24 +51,24 @@
   const status = $derived(statusOf(device));
 
   // The devices one opening for all upgrades: those that had an update as it opened.
-  let batch = $state.raw([]);
-  const batched = $derived(batch.map((route) => hub.session.devices.get(route)).filter(Boolean));
+  let batch = $state.raw<string[]>([]);
+  const batched = $derived(batch.map((route) => hub.session.devices.get(route)).filter(Boolean) as Device[]);
   /** Whether the upgrades of an opening for all were asked for. */
   let batchStarted = $state(false);
 
   // The choices of one opening: the source picked, or null for the device's own, the release and the file.
-  let picked = $state(null);
-  let releaseFile = $state(null);
-  let file = $state.raw(null);
-  let fileInput = $state(null);
+  let picked = $state<ImageSource['kind'] | null>(null);
+  let releaseFile = $state<string | null>(null);
+  let file = $state.raw<File | null>(null);
+  let fileInput = $state<HTMLInputElement | null>(null);
   const source = $derived(picked ?? (device ? defaultSource(device) : 'file'));
   /** The release Another installs: the one picked, or the newest after the latest that the device does not run. */
   const release = $derived(releases.find((r) => r.file === releaseFile) ?? releases.find((r, i) => i > 0 && !r.installed) ?? releases[0] ?? null);
   /** Whether source `s` can be picked: the catalog lists a release for it. */
-  const offered = (s) => s === 'file' || (releases.length > 0 && status !== 'development');
+  const offered = (s: ImageSource['kind']) => s === 'file' || (releases.length > 0 && status !== 'development');
   /** Why the file picked cannot be sent, or null. */
   const limit = $derived(device?.fw?.imageLimit);
-  const fileRefused = $derived(!file ? null : file.size === 0 ? `${file.name} is empty.` : file.size > limit ? `${file.name} is ${bytesText(file.size)}, more than the ${bytesText(limit)} an upgrade takes.` : null);
+  const fileRefused = $derived(!file ? null : file.size === 0 ? `${file.name} is empty.` : file.size > limit! ? `${file.name} is ${bytesText(file.size)}, more than the ${bytesText(limit!)} an upgrade takes.` : null);
   /** What the upgrade installs, as its button names it, or null while there is nothing to install. */
   const target = $derived(source === 'latest' ? (releases[0] ? releaseText(releases[0]) : null) : source === 'release' ? (release ? releaseText(release) : null) : file && !fileRefused ? file.name : null);
 
@@ -72,7 +79,7 @@
       releaseFile = null;
       file = null;
       batchStarted = false;
-      batch = what.all ? [...hub.session.devices.values()].sort(byRoute).filter(hasUpdate).map((d) => d.route) : [];
+      batch = what!.all ? [...hub.session.devices.values()].sort(byRoute).filter(hasUpdate).map((d) => d.route) : [];
       const state = device?.fw?.catalog.state;
       if (device && (state === 'unchecked' || state === 'unreachable')) hub.checkFirmware();
     });
@@ -89,11 +96,11 @@
 
   /** Asks the hub for the upgrade the choices make. */
   async function start() {
-    const route = device.route;
+    const route = device!.route;
     if (source === 'latest') return void (hub.upgrade(route, imageSource.latest()) || unreached());
-    if (source === 'release') return void (hub.upgrade(route, imageSource.release(release.file)) || unreached());
-    const bytes = await file.arrayBuffer();
-    if (!hub.upgrade(route, imageSource.file(file.name, bytes.byteLength), bytes)) unreached();
+    if (source === 'release') return void (hub.upgrade(route, imageSource.release(release!.file)) || unreached());
+    const bytes = await file!.arrayBuffer();
+    if (!hub.upgrade(route, imageSource.file(file!.name, bytes.byteLength), bytes)) unreached();
   }
 
   /** Asks the hub to upgrade each device of the opening to its newest release, which it does one at a time, in this order. */
@@ -142,10 +149,10 @@
           {:else}
             <span>File</span>
             <div class="set-control">
-              <Button size="xs" variant="outline" onclick={() => fileInput.click()}>Choose file…</Button>
+              <Button size="xs" variant="outline" onclick={() => fileInput!.click()}>Choose file…</Button>
               <span class="fact file" title={file?.name}>{file ? file.name : 'A firmware image on this computer'}</span>
               {#if file}<span class="set-value">{bytesText(file.size)}</span>{/if}
-              <input bind:this={fileInput} type="file" hidden aria-label="Firmware image" onchange={(e) => (file = e.currentTarget.files[0] ?? null)} />
+              <input bind:this={fileInput} type="file" hidden aria-label="Firmware image" onchange={(e) => (file = e.currentTarget.files![0] ?? null)} />
             </div>
           {/if}
         </div>
@@ -201,11 +208,11 @@
         <!-- A long file name is cut short in the button, which keeps the dialog's width. -->
         <Button size="sm" class="min-w-0 shrink" disabled={!target} title={target ?? undefined} onclick={start}><span class="truncate">{target ? `Upgrade to ${target}` : 'Upgrade'}</span></Button>
       {:else if device && running(upgrade)}
-        <Button size="sm" variant="ghost" disabled={!upgrade.cancellable} title={upgrade.cancellable ? undefined : 'The upload has begun: it cannot be cancelled'} onclick={() => hub.cancelUpgrade(device.route)}>Cancel upgrade</Button>
+        <Button size="sm" variant="ghost" disabled={!upgrade!.cancellable} title={upgrade!.cancellable ? undefined : 'The upload has begun: it cannot be cancelled'} onclick={() => hub.cancelUpgrade(device.route)}>Cancel upgrade</Button>
         <Button size="sm" variant="outline" onclick={close}>Close</Button>
-      {:else if device && upgrade.state === 'failed'}
+      {:else if device && upgrade!.state === 'failed'}
         <Button size="sm" variant="ghost" onclick={close}>Close</Button>
-        {#if upgrade.step === 'check'}
+        {#if upgrade!.step === 'check'}
           <Button size="sm" onclick={() => hub.cancelUpgrade(device.route)}>Choose another</Button>
         {:else}
           <Button size="sm" onclick={() => hub.retryUpgrade(device.route)}>Retry</Button>

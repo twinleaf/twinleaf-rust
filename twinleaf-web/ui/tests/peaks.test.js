@@ -13,9 +13,9 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import { centre, click, closeAll, editCursors, feed, leafOf, mountPage, pressKey, rightClick, settle, until, wait } from './harness/page.js';
 import { MENUS, openMenu } from './harness/menus.js';
-import * as clock from '../src/lib/clock.js';
-import { xOf } from '../src/lib/cursors.js';
-import { plotIds } from '../src/lib/layout.js';
+import * as clock from '../src/lib/clock.ts';
+import { xOf } from '../src/lib/cursors.ts';
+import { plotIds } from '../src/lib/layout.ts';
 
 const KEYS = [['sine.sine'], ['aux.triangle'], ['sine.sine'], ['aux.triangle']];
 const KIND = ['spectrum', 'spectrum', 'time', 'time'];

@@ -1,6 +1,6 @@
-<script>
+<script lang="ts">
 	import { Command as CommandPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
 
 	let {
 		api = $bindable(null),
@@ -8,6 +8,8 @@
 		value = $bindable(""),
 		class: className,
 		...restProps
+	}: CommandPrimitive.RootProps & {
+		api?: CommandPrimitive.Root | null;
 	} = $props();
 </script>
 

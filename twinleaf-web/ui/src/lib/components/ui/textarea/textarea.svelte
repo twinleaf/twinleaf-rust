@@ -1,12 +1,14 @@
-<script>
-	import { cn } from "$lib/utils.js";
+<script lang="ts">
+	import { cn } from "$lib/utils.ts";
+	import type { HTMLTextareaAttributes } from "svelte/elements";
+	import type { WithElementRef, WithoutChildren } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		value = $bindable(),
 		class: className,
 		"data-slot": dataSlot = "textarea",
 		...restProps
-	} = $props();
+	}: WithoutChildren<WithElementRef<HTMLTextareaAttributes>> = $props();
 </script>
 
 <textarea

@@ -1,13 +1,17 @@
-<script>
+<script lang="ts">
 	import { Dialog as DialogPrimitive } from "bits-ui";
-	import { Button } from "$lib/components/ui/button/index.js";
-	import { cn } from "$lib/utils.js";
+	import { Button } from "$lib/components/ui/button/index.ts";
+	import { cn } from "$lib/utils.ts";
+	import type { HTMLAttributes } from "svelte/elements";
+	import type { WithElementRef } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
 		children,
 		showCloseButton = false,
 		...restProps
+	}: WithElementRef<HTMLAttributes<HTMLDivElement>> & {
+		showCloseButton?: boolean;
 	} = $props();
 </script>
 

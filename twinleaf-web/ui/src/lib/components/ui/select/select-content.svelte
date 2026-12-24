@@ -1,10 +1,12 @@
-<script>
+<script lang="ts" generics="Unchecked extends object">
 	import { Select as SelectPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
-	import { overlayContent } from "$lib/overlay.svelte.js";
+	import { cn } from "$lib/utils.ts";
+	import { overlayContent } from "$lib/overlay.svelte.ts";
 	import SelectPortal from "./select-portal.svelte";
 	import SelectScrollDownButton from "./select-scroll-down-button.svelte";
 	import SelectScrollUpButton from "./select-scroll-up-button.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { WithoutChild, WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		class: className,
@@ -20,8 +22,14 @@
 		onInteractOutside,
 		onCloseAutoFocus,
 		...restProps
+	}: WithoutChild<SelectPrimitive.ContentProps> & {
+		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof SelectPortal>>;
+		onCloseAutoFocus?: (e: Event) => void;
 	} = $props();
-	// A press outside, or another layer opening, leaves focus where it put it (overlay.svelte.js).
+	// `Unchecked` is for the compiler only: a spread of a type parameter lets the
+	// content take `onCloseAutoFocus`, which bits-ui does not declare for a list
+	// and replaces with its own.
+	// A press outside, or another layer opening, leaves focus where it put it (overlay.svelte.ts).
 	const layer = overlayContent();
 </script>
 
@@ -36,9 +44,9 @@
 			"bg-popover text-popover-foreground data-closed:animate-out data-closed:fade-out-0 ring-foreground/10 min-w-36 rounded-lg shadow-md ring-1 duration-100 relative z-50 max-h-(--bits-select-content-available-height) origin-(--bits-select-content-transform-origin) overflow-x-hidden overflow-y-auto",
 			className
 		)}
-		{...restProps}
+		{...restProps as typeof restProps & Unchecked}
 		onInteractOutside={(e) => (layer.outside(), onInteractOutside?.(e))}
-		onCloseAutoFocus={(e) => (layer.closing(e), onCloseAutoFocus?.(e))}
+		onCloseAutoFocus={(e: Event) => (layer.closing(e), onCloseAutoFocus?.(e))}
 	>
 		<SelectScrollUpButton />
 		<SelectPrimitive.Viewport

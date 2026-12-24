@@ -1,8 +1,8 @@
-<script>
+<script lang="ts">
   // The page's one focus ring: one look, drawn here and nowhere else, around
   // what the keys act on (`ringTarget`).
   // - What has focus, after the keyboard moved focus to it, and a field
-  //   however focus came, as keys.js tells them apart. A click that only
+  //   however focus came, as keys.ts tells them apart. A click that only
   //   gives focus, as one that deselects the plots, shows none, nor does a
   //   key pressed after it, Space pausing. The ring goes around what looks
   //   like the field: an input with an icon or a unit beside it is one box.
@@ -22,8 +22,8 @@
   // covers the field. It stands outside its target, so no box clips it but
   // one that scrolls the target out of view.
   import { onMount } from 'svelte';
-  import { focusedByKeyboard } from './keys.js';
-  import * as clock from './clock.js';
+  import { focusedByKeyboard } from './keys.ts';
+  import * as clock from './clock.ts';
 
   /** A menu, whose items are highlighted. */
   const MENU = '[role=menu]';
@@ -62,7 +62,7 @@
    * px larger, as the ring stands outside `el`. Null when `el` is scrolled
    * out of one.
    */
-  function shown(el, box, out) {
+  function shown(el: Element, box: { l: number; t: number; r: number; b: number }, out: number) {
     const r = el.getBoundingClientRect();
     let { l, t, r: right, b } = box;
     [l, t, right, b] = [Math.max(0, l), Math.max(0, t), Math.min(innerWidth, right), Math.min(innerHeight, b)];
@@ -111,9 +111,9 @@
         [ox, oy] = [r.left + p.clientLeft - p.scrollLeft, r.top + p.clientTop - p.scrollTop];
       }
       const style = { left: `${box.x - ox}px`, top: `${box.y - oy}px`, width: `${box.w}px`, height: `${box.h}px`, borderRadius: `${box.radius}px` };
-      for (const [k, v] of Object.entries(style)) if (ring.style[k] !== v) ring.style[k] = v;
+      for (const [k, v] of Object.entries(style) as [keyof typeof style, string][]) if (ring.style[k] !== v) ring.style[k] = v;
     };
-    let frame;
+    let frame: ReturnType<typeof clock.frame>;
     const follow = () => {
       update();
       frame = clock.frame(follow);

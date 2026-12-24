@@ -7,8 +7,8 @@
 // several actions keep their order; rows that only show have no bar.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { checkValue, editBar, typeProblem } from './editbar.js';
-import { mergeRows } from './properties.js';
+import { checkValue, editBar, typeProblem } from './editbar.ts';
+import { mergeRows } from './properties.ts';
 import { entry, message } from '../../tests/fixtures/hub.js';
 
 const DECLS = {

@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import fs from 'node:fs';
 import path from 'node:path';
-import { dropping, Session, Trace } from './session.svelte.js';
-import { pausedKeeps } from './words.js';
-import { Hub } from './hub.svelte.js';
-import { decodeFrame, holdMessage, spectraMessage } from './protocol.js';
+import { dropping, Session, Trace } from './session.svelte.ts';
+import { pausedKeeps } from './words.ts';
+import { Hub } from './hub.svelte.ts';
+import { decodeFrame, holdMessage, spectraMessage } from './protocol.ts';
 import { message, trace } from '../../tests/fixtures/hub.js';
 
 /** The recorded trace as trace `id`, `name`, the column `column` of `stream`. */

@@ -10,8 +10,8 @@ import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import fs from 'node:fs';
 import path from 'node:path';
-import { captureKey, captureMessage, checkMessage, decodeFrame, holdMessage, imageSource, isCaptureKey, requests, spectraMessage, upgradeAsk, upgradeMessage } from './protocol.js';
-import { exportUrl } from './exportfile.js';
+import { captureKey, captureMessage, checkMessage, decodeFrame, holdMessage, imageSource, isCaptureKey, requests, spectraMessage, upgradeAsk, upgradeMessage } from './protocol.ts';
+import { exportUrl } from './exportfile.ts';
 import { ELEMENTS, encodeCapture } from '../../tests/harness/captures.js';
 
 /** The bytes of the recorded frame `name`, as `points`, in a buffer of their own. */

@@ -11,11 +11,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import { clickOn, frames, holdHistory, leafOf, mountPage, pressKey, typeInto, until, wait } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { IDLE_MS } from '../src/lib/viewhistory.svelte.js';
-import { lastKey } from '../src/lib/keyrouter.js';
-import { windowText } from '../src/lib/window.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { IDLE_MS } from '../src/lib/viewhistory.svelte.ts';
+import { lastKey } from '../src/lib/keyrouter.ts';
+import { windowText } from '../src/lib/window.ts';
 
 const KEYS = [['sine.sine'], ['sine.cosine']];
 

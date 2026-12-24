@@ -14,8 +14,8 @@
 // holds, within two frames of the time the reply takes.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { easing, frames, holdHistory, mountPage, settle, turnWheel } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];
 /** The turns of each zoom, one a frame, each 2.4 steps along the wheel's ladder. */

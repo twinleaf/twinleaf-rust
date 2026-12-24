@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { append, dock, dockNode, dockOuter, equal, fromJson, gutters, leaf, plotIds, presets, ratio as normal, rects, removeAll, removePlot, restrict, setRatio, split, splitBeside, swap } from './layout.js';
+import { append, dock, dockNode, dockOuter, equal, fromJson, gutters, leaf, plotIds, presets, ratio as normal, rects, removeAll, removePlot, restrict, setRatio, split, splitBeside, swap } from './layout.ts';
 
 describe('the layout tree', () => {
   it('lists its plots in reading order', () => {

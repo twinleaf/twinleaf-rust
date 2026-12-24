@@ -100,7 +100,7 @@ html, body { height: 100%; margin: 0; background: var(--background); color: var(
 .docked.narrow { flex-direction: column; }
 .docked > .layout { flex: 1; min-width: 0; }
 /* A dock slides open over Material's duration-medium2 and shut over
-   medium1 (App.svelte sets --slide-ms), on its standard easing, every pane
+   medium1 (DockPanes.svelte sets --slide-ms), on its standard easing, every pane
    on the same curve so the tiles' edge and the dock's move as one. */
 .layout.sliding > [data-pane] { transition: flex-grow var(--slide-ms, 250ms) cubic-bezier(0.2, 0, 0, 1); }
 /* The handle of a dock with no panels keeps its room, the gap between the
@@ -150,7 +150,7 @@ html, body { height: 100%; margin: 0; background: var(--background); color: var(
    in use. At rest a thumb is faint, so a dock or a list cut short still
    shows it has more. Every thumb of a dock has its full colour while the
    pointer is over the dock, while the dock or a list in it scrolls
-   (scrolling.js), and while the keys have focus in it. Only the colour
+   (scrolling.ts), and while the keys have focus in it. Only the colour
    changes: the lanes stay, so nothing moves. */
 .dock-frame { --thumb-rest: color-mix(in oklch, var(--muted-foreground) 14%, transparent); --thumb-used: color-mix(in oklch, var(--muted-foreground) 50%, transparent); }
 .dock-frame [data-slot=scroll-area-thumb] { background-color: var(--thumb-rest); }
@@ -421,7 +421,7 @@ html, body { height: 100%; margin: 0; background: var(--background); color: var(
 /* The legend in the plot: every signal and its value in one column. It is
    never taller than part of the plot; past that it scrolls. It sits at --x,
    --y, each a share of the room around it, so the same place holds as the
-   plot resizes. That room is the plot area, as plot.js gives its edges,
+   plot resizes. That room is the plot area, as plot.ts gives its edges,
    inset 8px, and 22px at the top, which clears the LIVE tag; --clear-top
    clears a monitor's header. */
 .pinned-legend { --clear-top: 0px; --room-l: calc(var(--frame-l, 0px) + 8px); --room-t: max(calc(var(--frame-t, 0px) + 22px), var(--clear-top)); --room-r: calc(var(--frame-r, 0px) + 8px); --room-b: calc(var(--frame-b, 0px) + 8px); position: absolute; left: calc(var(--room-l) + var(--x) * (100% - var(--room-l) - var(--room-r))); top: calc(var(--room-t) + var(--y) * (100% - var(--room-t) - var(--room-b))); transform: translate(calc(var(--x) * -100%), calc(var(--y) * -100%)); z-index: 2; cursor: grab; touch-action: none; max-width: calc(100% - var(--room-l) - var(--room-r)); max-height: max(40%, 36px); overflow: hidden auto; scrollbar-width: thin; padding: 1px 6px; font: 10px/16px var(--font-data); font-variant-numeric: tabular-nums; background: color-mix(in oklch, var(--card) 85%, transparent); backdrop-filter: blur(2px); border: 1px solid var(--border); }
@@ -453,7 +453,7 @@ html, body { height: 100%; margin: 0; background: var(--background); color: var(
 .trace-chip .eye:hover { color: var(--foreground); }
 .trace-chip .eye[aria-pressed=false] { opacity: 0.6; }
 /* What the hints switch shows: key caps and shortcuts, while the root's
-   data-hints is on (prefs.svelte.js). */
+   data-hints is on (prefs.svelte.ts). */
 :root[data-hints=off] [data-hint] { display: none; }
 /* Every menu, dropdown and submenu has one look: rows that lead with an
    icon, muted beside the label, as the plot header's buttons show them, in
@@ -466,7 +466,7 @@ html, body { height: 100%; margin: 0; background: var(--background); color: var(
 [data-slot$=-menu-label] { display: flex; align-items: center; gap: 8px; padding: 10px 8px 3px; font-size: 10px; line-height: 14px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted-foreground); }
 [data-slot$=-menu-label]:first-child { padding-top: 4px; }
 [data-slot$=-menu-label]::after { content: ''; flex: 1; min-width: 12px; height: 1px; background: var(--border); }
-/* A menu whose copy fades in its place as a press closes it (overlay.svelte.js): gone at once, not over the menu's transition time. */
+/* A menu whose copy fades in its place as a press closes it (overlay.svelte.ts): gone at once, not over the menu's transition time. */
 [data-frozen] { visibility: hidden !important; transition: none !important; }
 /* A row's trailing column, on the row's right edge: its value, in
    fixed-width digits and at least a column wide, so the values of a menu
@@ -506,7 +506,7 @@ html, body { height: 100%; margin: 0; background: var(--background); color: var(
    their menus from the plot's. */
 .readout-layer, .legend-layer { display: contents; }
 .cursor-readout { position: absolute; left: calc(4px + var(--x) * (100% - 8px)); top: calc(4px + var(--y) * (100% - 8px)); transform: translate(calc(var(--x) * -100%), calc(var(--y) * -100%)); z-index: 2; cursor: grab; touch-action: none; max-width: calc(100% - 8px); max-height: calc(100% - 8px); overflow: auto; scrollbar-width: thin; background: color-mix(in oklch, var(--card) 88%, transparent); backdrop-filter: blur(2px); border: 1px solid var(--border); }
-/* Moved off a cursor's tag or tab, or left out where no place is clear of them (plot.js `placeReadout`). */
+/* Moved off a cursor's tag or tab, or left out where no place is clear of them (plot.ts `placeReadout`). */
 .plot-body[data-readout=moved] .cursor-readout { left: var(--readout-x); top: var(--readout-y); transform: none; }
 .plot-body[data-readout=moved][data-readout-from^=right] .cursor-readout { left: auto; right: var(--readout-x); }
 .plot-body[data-readout=moved][data-readout-from$=bottom] .cursor-readout { top: auto; bottom: var(--readout-y); }

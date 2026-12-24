@@ -12,14 +12,14 @@
 // whole call, and the others are skipped.
 import { afterEach, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { Session } from './session.svelte.js';
-import { DeviceWrites, NOTICE_MS, POINT_MS, REVERT_MS } from './writes.svelte.js';
-import { History } from './history.svelte.js';
-import { Workspace } from './workspace.svelte.js';
-import { Favorites } from './favorites.svelte.js';
-import { makeTab } from './tabs.js';
-import { UNDO_ACTION, UNDO_UNKNOWN, USE_REVERT, confirmAsk } from './words.js';
-import * as clock from './clock.js';
+import { Session } from './session.svelte.ts';
+import { DeviceWrites, NOTICE_MS, POINT_MS, REVERT_MS } from './writes.svelte.ts';
+import { History } from './history.svelte.ts';
+import { Workspace } from './workspace.svelte.ts';
+import { Favorites } from './favorites.svelte.ts';
+import { makeTab } from './tabs.ts';
+import { UNDO_ACTION, UNDO_UNKNOWN, USE_REVERT, confirmAsk } from './words.ts';
+import * as clock from './clock.ts';
 import { entry, message, outcome, reply } from '../../tests/fixtures/hub.js';
 
 /** The virtual clock a test runs on. */

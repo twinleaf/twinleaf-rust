@@ -25,14 +25,14 @@
 // maximized one, and tabs gone for good.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { GONE, IDLE_MS, ViewHistory } from './viewhistory.svelte.js';
-import { Views } from './views.js';
-import { Workspace } from './workspace.svelte.js';
-import { History } from './history.svelte.js';
-import { Favorites } from './favorites.svelte.js';
-import { presets } from './layout.js';
-import { makeTab, newPlot } from './tabs.js';
-import { CursorEdits, hasTimeX, withX, withXPair, withY, withoutX, xOf } from './cursors.js';
+import { GONE, IDLE_MS, ViewHistory } from './viewhistory.svelte.ts';
+import { Views } from './views.ts';
+import { Workspace } from './workspace.svelte.ts';
+import { History } from './history.svelte.ts';
+import { Favorites } from './favorites.svelte.ts';
+import { presets } from './layout.ts';
+import { makeTab, newPlot } from './tabs.ts';
+import { CursorEdits, hasTimeX, withX, withXPair, withY, withoutX, xOf } from './cursors.ts';
 
 /** How far back the hub holds, in seconds; it started at device time START. */
 const HELD_S = 120, START = 1000;

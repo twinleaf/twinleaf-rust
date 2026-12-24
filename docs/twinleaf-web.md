@@ -74,7 +74,7 @@ ends one way, `End::retire`, when a page mounts other devices or its
 connection's samples end; its sockets close and the next request opens
 the hub that takes its place.
 
-## The protocol (`protocol.rs`, mirrored by `ui/src/lib/protocol.js`)
+## The protocol (`protocol.rs`, mirrored by `ui/src/lib/protocol.ts`)
 
 The page holds one hub's state and comes to hold it one way, from a
 snapshot:
@@ -143,7 +143,7 @@ proxy's, if the proxy said it dropped packets of that stream; else as
 skipped. A device that restarts while its link is down sends rows that
 say no count, so `link.times` says what `streams` cannot.
 
-The page keeps its own counts from these (`lib/loss.svelte.js`), by
+The page keeps its own counts from these (`lib/loss.svelte.ts`), by
 device, since it opened: what each `loss` adds to the one before, so what
 a hub had lost before the page first heard it is not the page's. It counts
 four: a link's drops and their seconds, the samples skipped, the samples
@@ -267,7 +267,7 @@ line may reach a page in a snapshot and again as a change after it, as the
 snapshot's lines are read after the page subscribes: the page keeps a line
 only when its `n` is past the last it holds of that hub.
 
-**On the page** (`lib/log.svelte.js`, `lib/LogDrawer.svelte`). The status
+**On the page** (`lib/log.svelte.ts`, `lib/LogDrawer.svelte`). The status
 bar's Log item counts the warnings and errors that arrived while the
 drawer was closed; those of a hub's first snapshot were never unseen.
 The drawer opens under the docks and the plots, by the item, by `` ` ``
@@ -540,7 +540,7 @@ result with `log::info!` and `log::warn!`, naming the route and target.
 
 Every `/api` route takes the request type `protocol.rs` declares and
 answers its reply type. A request the server cannot serve answers a non-2xx
-status with `{"error": "..."}` (`Refusal`), which `protocol.js` throws as
+status with `{"error": "..."}` (`Refusal`), which `protocol.ts` throws as
 an Error. What a device made of a call is data in the reply, not a refusal.
 
 | Route | Does |
@@ -608,23 +608,26 @@ canvas and its WebGL layer.
 
 | File | What it is |
 |---|---|
-| `App.svelte` | the shell: toolbar, the resizable left and right docks, tab strip, tiles, dialogs |
-| `lib/docks.svelte.js`, `Dock.svelte` | the docks' panels: where each is, folded or open, dragged by its header or moved by its menu |
-| `lib/hub.svelte.js` | the socket, the current `Session`, sequence checks, what the page asks of the hub: spectra, the hold, captures |
-| `lib/session.svelte.js` | one hub's state: `Trace`s, `Detail` windows, `Capture`s, `Device`s, the clock |
-| `lib/loss.svelte.js` | what the page lost and where, since it opened and in the last minute, across hubs |
-| `lib/protocol.js` | the protocol mirror, `signalKey`, `captureKey`, `api` |
-| `lib/firmware.js`, `FirmwareDialog.svelte` | what the page says of a device's firmware and of an upgrade, and the dialog that asks the hub for one |
-| `lib/shots.js` | a capture's shots: calibration, the newest kept, and what a plot shows of them, the newest, an overlay or a mean |
-| `lib/tabs.js` | what a tab is, the default tab, saving, export and import |
-| `lib/workspace.svelte.js` | the tabs as the page edits them, focus, selection |
-| `lib/views.js` | each time plot's `View`, pruned with its plot |
-| `lib/plot.js` | `PlotView` (one plot's drawing and gestures), `View`, `lanesOf`, `monitorOf` |
-| `lib/gl.js` | the WebGL renderer behind every plot |
-| `lib/layout.js` | the tiling tree |
-| `lib/drag.svelte.js` | moving plots, dropping signals, the selection box |
-| `lib/keymap.js` | every key, which drives the handlers and the keys dialog |
-| `lib/properties.js`, `Properties.svelte` | the Properties data table (TanStack table-core) |
+| `App.svelte` | the page as it is drawn: toolbar, tab strip, tiles, dialogs, the log drawer's place, the frame loop |
+| `lib/page.svelte.ts` | the `Page`: the page's state and actions, its keys, and what it serves its plots; `main.ts` makes it, `App` starts it |
+| `lib/DockPanes.svelte` | the panes of the left dock, the tiles and the right dock: widths, rails, slides, handles |
+| `lib/docks.svelte.ts`, `Dock.svelte` | the docks' panels: where each is, folded or open, dragged by its header or moved by its menu |
+| `lib/hub.svelte.ts` | the socket, the current `Session`, sequence checks, what the page asks of the hub: spectra, the hold, captures |
+| `lib/session.svelte.ts` | one hub's state: `Trace`s, `Detail` windows, `Capture`s, `Device`s, the clock |
+| `lib/loss.svelte.ts` | what the page lost and where, since it opened and in the last minute, across hubs |
+| `lib/protocol.ts` | the protocol mirror, `signalKey`, `captureKey`, `api` |
+| `lib/firmware.ts`, `FirmwareDialog.svelte` | what the page says of a device's firmware and of an upgrade, and the dialog that asks the hub for one |
+| `lib/shots.ts` | a capture's shots: calibration, the newest kept, and what a plot shows of them, the newest, an overlay or a mean |
+| `lib/tabs.ts` | what a tab is, the default tab, saving, export and import |
+| `lib/workspace.svelte.ts` | the tabs as the page edits them, focus, selection |
+| `lib/views.ts` | each time plot's `View`, pruned with its plot |
+| `lib/plot.ts` | `PlotView` (one plot's drawing and gestures), `View`, `lanesOf`, `monitorOf` |
+| `lib/gl.ts` | the WebGL renderer behind every plot |
+| `lib/copy.ts` | what copying plots' data puts on the clipboard, and what it would hold |
+| `lib/layout.ts` | the tiling tree |
+| `lib/drag.svelte.ts` | moving plots, dropping signals, the selection box |
+| `lib/keymap.ts` | every key, which drives the handlers and the keys dialog |
+| `lib/properties.ts`, `Properties.svelte` | the Properties data table (TanStack table-core) |
 | `StatusBar.svelte`, `LossCounts.svelte` | the page's foot: connection, devices and lost ones, data rate, what was lost in the last minute with a popover of the counts since the page opened, the hub's raw history (`memory`), frame rate, the keys |
 | `PlotCard`, `Devices`, `DevicePicker`, `SignalList`, `TabStrip`, `CommandPalette`, `KeysDialog`, `DragOverlay`, `Tile` | the components |
 
@@ -654,7 +657,7 @@ canvas and its WebGL layer.
 4. Each animation frame, `App` ticks the session's clock (device time =
    page time + a smoothed offset to the newest point) and draws every
    `PlotView`. A time plot asks its `View` for its x range, uploads the new
-   points of each trace to that trace's GPU ring (`gl.js`, x relative to a
+   points of each trace to that trace's GPU ring (`gl.ts`, x relative to a
    base near the newest point), and draws one instanced quad per segment,
    split at breaks. Axes, cursors and readouts go on a 2D canvas above, the
    time axis counting from the session's first point (`t0`).
@@ -664,7 +667,7 @@ canvas and its WebGL layer.
    aborts a read the view has left or wants finer than
    (`Session.fetchWindow`). Each frame the plot draws from whichever of the
    two windows and its live points spans the most of the view, and of those
-   the one with the most points across it (`pickSource` in `plot.js`), so a
+   the one with the most points across it (`pickSource` in `plot.ts`), so a
    move is drawn from the best the page holds until its reply lands. The
    reply is the raw rows, decimated
    when they are more than two a pixel, and from 128 rows a point on the
@@ -682,7 +685,7 @@ canvas and its WebGL layer.
    that device's signals, headed Captures, each by the name its metadata
    gives, and they are picked, dragged and put on plots as signals are.
 2. A plot shows captures or the signals that stream, never both, as they
-   share no x axis (`tabs.js` `kindWith`): a capture given to an empty
+   share no x axis (`tabs.ts` `kindWith`): a capture given to an empty
    plot makes it a plot of kind `capture`, a plot that has signals of the
    other sort takes none and the page says so, and a capture plot can be
    switched to no other kind.
@@ -694,7 +697,7 @@ canvas and its WebGL layer.
    once. The hub drops every ask of a device it loses, so the page forgets
    what it asked and asks again when the device is alive again.
 4. A capture frame is decoded to its elements as a typed array over the
-   frame's bytes, calibrated once to 32-bit floats (`shots.js`; 32-bit
+   frame's bytes, calibrated once to 32-bit floats (`shots.ts`; 32-bit
    floats of calibration 1 are used as they are), and kept as the newest
    shot of its `Capture`, 64 at most.
 5. A capture plot is a slice, as a spectrum is, drawn by the same path
@@ -710,7 +713,7 @@ canvas and its WebGL layer.
    plot's lower left corner.
 6. In its Spectrum view (`captureView`, set by the `captureView` command
    from its menu or its x axis popover) a capture plot is drawn as a
-   spectrum (`constants.js` `drawnKind`): the hub's spectrum of each shot,
+   spectrum (`constants.ts` `drawnKind`): the hub's spectrum of each shot,
    in Hz and per √Hz where the capture's x is seconds, with a spectrum's
    log axes, scales, cursors and peaks. Of the newest, of each shot of an
    overlay, or the power average of the spectra of the newest alike, bin
@@ -718,7 +721,7 @@ canvas and its WebGL layer.
    x units that are no time has no Spectrum view.
 7. Export writes a capture plot's data as a CSV the page makes of the
    shots it held as the dialog opened, as the plot shows them, a header
-   naming what they are (`shots.js` `shotsCsv`); no HDF5 holds a capture.
+   naming what they are (`shots.ts` `shotsCsv`); no HDF5 holds a capture.
 
 A spectrum's processing settings, when it has them, belong beside a
 capture's: plot settings set by commands (`captureView`, `captureShots`,
@@ -730,7 +733,7 @@ capture's: plot settings set by commands (`captureView`, `captureShots`,
    `upgrade` messages. Its row in the Devices panel has one line under its
    name, in every state, so a row is one height and nothing under it
    moves: the build date of what it runs, and beside it what
-   `firmware.js` `rowState` makes of the two messages, nothing before the
+   `firmware.ts` `rowState` makes of the two messages, nothing before the
    catalog was checked or when it was not reached, a newer release's date
    to press, Up to date, None published or Development build. An upgrade
    takes the line in the version's place: its step, the percent uploaded
@@ -741,7 +744,7 @@ capture's: plot settings set by commands (`captureView`, `captureShots`,
    for firmware updates, or opening the dialog on a device whose catalog
    is unchecked or was not reached. `tio` has no background check, and
    the catalog is on the network.
-3. Upgrade firmware… is a command (`commands.js` `upgradeFirmware`, a row
+3. Upgrade firmware… is a command (`commands.ts` `upgradeFirmware`, a row
    per device), in a device row's menu, the Devices panel's menu and the
    Commands box, and what a row offers runs it. The dialog shows the
    device, takes the source as `tio upgrade` has it (the newest release,
@@ -796,8 +799,8 @@ gap.
 
 Tabs are kept in this browser's localStorage under `tl-plot-tabs-v2`, as
 `{tabs: [{id, name, plots: {id: {id, kind, mode, items: [{id, key}],
-legend?}}, layout}], activeId}`, `layout` the split tree of `layout.js`
-(`tabs.js`, `tabFromJson` reads it). File, Export writes the tabs to a
+legend?}}, layout}], activeId}`, `layout` the split tree of `layout.ts`
+(`tabs.ts`, `tabFromJson` reads it). File, Export writes the tabs to a
 `twinleaf-plot-layouts` JSON file, and Import reads one. The docks'
 widths are `tl-side-size` and `tl-right-size`, percentages, and their
 panels are `tl-docks-v1`, `{left: [{id, open}], right: [...]}`. A plot names its signals by
@@ -808,7 +811,7 @@ same devices give the same names whatever order they were picked in.
 
 ### How a plot becomes a monitor
 
-`monitorOf(size, mode, n)` in `plot.js`: a plot narrower than 360 px,
+`monitorOf(size, mode, n)` in `plot.ts`: a plot narrower than 360 px,
 shorter than 160 px, or whose lanes are shorter than 100 px is a monitor.
 Its lanes are `lanesOf(mode, n)`, one per trace stacked and one otherwise,
 `n` the plot's traces the hub has. A monitor shows only its lines, and its
@@ -825,7 +828,9 @@ header over them while hovered or focused.
   Without them the build warns and goes on with `ui/dist` as it was, and
   with none `/` says how to build the page, as it does for a debug build
   without `ui/dist`. `TWINLEAF_WEB_NO_UI_BUILD` skips the page's build.
-- `npm test` runs the page's vitest suite (`ui/test`).
+- `npm run check` checks the page's types, which a build does not.
+- `npm test` runs the page's tests: beside each module in `ui/src`, and in a
+  browser in `ui/tests`.
 - `cargo test -p twinleaf-web` and `cargo clippy -p twinleaf-web
   --all-targets`.
 

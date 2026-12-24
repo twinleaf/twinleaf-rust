@@ -1,6 +1,7 @@
-<script>
+<script lang="ts">
 	import { ScrollArea as ScrollAreaPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
+	import type { WithoutChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -8,6 +9,8 @@
 		orientation = "vertical",
 		children,
 		...restProps
+	}: WithoutChild<Omit<ScrollAreaPrimitive.ScrollbarProps, "orientation">> & {
+		orientation?: ScrollAreaPrimitive.ScrollbarProps["orientation"];
 	} = $props();
 </script>
 

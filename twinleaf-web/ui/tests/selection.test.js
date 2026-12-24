@@ -18,9 +18,9 @@ import { commands, page as browser } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, clickOn, closeAll, drag, dropped, focusPage, frames, leafOf, mountPage, pickItem, plotMenu, pressKey, settle, until, wait, withExamples } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
-import { DOUBLE_CLICK_MS } from '../src/lib/selection.svelte.js';
-import { colors } from '../src/lib/colors.svelte.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { DOUBLE_CLICK_MS } from '../src/lib/selection.svelte.ts';
+import { colors } from '../src/lib/colors.svelte.ts';
 
 /** Where VITE_TL_SHOTS names a folder, relative to this file, the screenshots go there. */
 const SHOTS = import.meta.env.VITE_TL_SHOTS;

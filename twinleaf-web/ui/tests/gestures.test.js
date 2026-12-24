@@ -21,9 +21,9 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { EMPTY, centre, drag, dropped, emptySpots, feed, focusPage, frames, glide, headerSpot, holding, leafOf, mountPage, pickItem, plotMenu, pressKey, quietApi, until, withExamples } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
-import { STEP } from '../src/lib/moves.js';
-import { lastKey } from '../src/lib/keyrouter.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { STEP } from '../src/lib/moves.ts';
+import { lastKey } from '../src/lib/keyrouter.ts';
 
 const KEYS = [['sine.sine'], ['aux.triangle'], ['sine.cosine'], ['aux.sawtooth']];
 /** Whether plot `id` is paused, as its header's button says. */

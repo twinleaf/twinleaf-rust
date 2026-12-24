@@ -1,5 +1,5 @@
 //! What the page and the server say to each other, in one place. The page
-//! reads it in `ui/src/lib/protocol.js`, and its tests read what the hub
+//! reads it in `ui/src/lib/protocol.ts`, and its tests read what the hub
 //! sends from the files `recorded` writes.
 //!
 //! # The socket

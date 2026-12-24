@@ -1,6 +1,6 @@
-<script>
+<script lang="ts">
   // The log drawer, under the docks and the plots: the hub's log
-  // (log.svelte.js), its newest line last.
+  // (log.svelte.ts), its newest line last.
   //
   // Its bar holds what chooses the lines shown: a toggle for each level
   // with how many lines the log holds of it, one that leaves only the lines
@@ -21,12 +21,12 @@
   // as the toolbar's Follow live is, counts the rows that came since, and
   // goes back to the newest; so does scrolling down to the end.
   //
-  // A row's button, and Enter on the row the arrows are on (keymap.js,
+  // A row's button, and Enter on the row the arrows are on (keymap.ts,
   // place 'log'), puts X1 at the line's moment on every time plot of the
-  // open tab (commands.js `x1At`). A line with no moment on the plots'
+  // open tab (commands.ts `x1At`). A line with no moment on the plots'
   // clock has no button to press.
   //
-  // Lines are picked as a sheet's rows are (pick.js), to copy: a click picks
+  // Lines are picked as a sheet's rows are (pick.ts), to copy: a click picks
   // one, Shift the run to it from the line a pick started at, Ctrl or ⌘ adds
   // or drops one, and a drag picks the run from the line pressed to the one
   // the pointer is over, the list scrolling as the pointer passes its edge.
@@ -36,27 +36,37 @@
   // shown. A line picked that a filter hides is not picked while it is
   // hidden. Escape lets go of them. The list holds still under a drag.
   import { getContext, onDestroy, tick } from 'svelte';
-  import * as clock from './clock.js';
-  import { claim } from './keyrouter.js';
-  import { escapeTyped } from './keys.js';
-  import { LEVELS, PART, matches } from './log.svelte.js';
-  import { pickBy } from './pick.js';
-  import { timeAxis } from './plot.js';
-  import { byRoute } from './properties.js';
-  import { toast } from './toast.svelte.js';
-  import * as words from './words.js';
+  import * as clock from './clock.ts';
+  import { claim } from './keyrouter.ts';
+  import { escapeTyped } from './keys.ts';
+  import { LEVELS, PART, matches } from './log.svelte.ts';
+  import { pickBy } from './pick.ts';
+  import { timeAxis } from './plot.ts';
+  import { byRoute } from './properties.ts';
+  import { toast } from './toast.svelte.ts';
+  import * as words from './words.ts';
   import Tip from './Tip.svelte';
   import IconButton from './IconButton.svelte';
-  import { Button } from '$lib/components/ui/button/index.js';
-  import { Input } from '$lib/components/ui/input/index.js';
-  import { ScrollArea } from '$lib/components/ui/scroll-area/index.js';
-  import * as Select from '$lib/components/ui/select/index.js';
+  import { Button } from '$lib/components/ui/button/index.ts';
+  import { Input } from '$lib/components/ui/input/index.ts';
+  import { ScrollArea } from '$lib/components/ui/scroll-area/index.ts';
+  import * as Select from '$lib/components/ui/select/index.ts';
   import RiFollow from '@lucide/svelte/icons/arrow-down-to-line';
   import RiCopy from '@lucide/svelte/icons/clipboard-copy';
+  import type { commands as commandsOf } from './commands.ts';
+  import type { Log, Row } from './log.svelte.ts';
+  import type { Mods } from './pick.ts';
+  import type { Session } from './session.svelte.ts';
 
-  /** `log` is the page's Log, and `session` the hub's, whose devices name the lines' sources. */
-  let { log, session } = $props();
-  const commands = getContext('commands');
+  interface Props {
+    /** The page's Log. */
+    log: Log;
+    /** The hub's, whose devices name the lines' sources. */
+    session: Pick<Session, 'devices'>;
+  }
+
+  let { log, session }: Props = $props();
+  const commands = getContext<ReturnType<typeof commandsOf>>('commands');
   const hide = $derived(commands.row('showLog'));
   /** How a row's button reads: the command's label and picture. */
   const show = commands.row('x1At');
@@ -71,13 +81,13 @@
   const ALL = 'all';
 
   /** How the page names the device at `route`. */
-  const named = (route) => words.device({ route, name: session.devices.get(route)?.name });
+  const named = (route: string) => words.device({ route, name: session.devices.get(route)?.name });
   const clockText = timeAxis('unix');
-  const timeOf = (row) => clockText.readout(row.wall);
-  const sourceOf = (row) => words.logSource(row, named);
-  const messageOf = (row) => words.logMessage(row, named);
+  const timeOf = (row: Row) => clockText.readout(row.wall);
+  const sourceOf = (row: Row) => words.logSource(row, named);
+  const messageOf = (row: Row) => words.logMessage(row, named);
   /** What a row says, which the filter's words are looked for in. */
-  const said = (row) => `${words.LEVEL_NAMES[row.level]} ${sourceOf(row)} ${messageOf(row)}`;
+  const said = (row: Row) => `${words.LEVEL_NAMES[row.level]} ${sourceOf(row)} ${messageOf(row)}`;
 
   // The sources the filter lists, each [value, name]: the hub's devices and
   // those the rows are of, by route, and the parts of the proxy the rows
@@ -85,13 +95,13 @@
   const chosenPart = $derived(log.source.startsWith(PART) ? [log.source.slice(PART.length)] : []);
   const chosenRoute = $derived(log.source && !chosenPart.length ? [log.source] : []);
   const devices = $derived(
-    [...new Set([...session.devices.keys(), ...log.rows.flatMap((row) => (row.route === null ? [] : [row.route])), ...chosenRoute])].sort((a, b) => byRoute({ route: a }, { route: b })).map((route) => [route, named(route)]),
+    [...new Set([...session.devices.keys(), ...log.rows.flatMap((row) => (row.route === null ? [] : [row.route])), ...chosenRoute])].sort((a, b) => byRoute({ route: a }, { route: b })).map((route): [string, string] => [route, named(route)]),
   );
-  const parts = $derived([...new Set([...log.rows.flatMap((row) => (row.part === null ? [] : [row.part])), ...chosenPart])].sort().map((part) => [PART + part, part]));
+  const parts = $derived([...new Set([...log.rows.flatMap((row) => (row.part === null ? [] : [row.part])), ...chosenPart])].sort().map((part): [string, string] => [PART + part, part]));
   const sourceName = $derived([...devices, ...parts].find(([value]) => value === log.source)?.[1] ?? words.LOG_ALL);
 
   /** Whether row `row`, the drop of a link, has its outage's divider under the source chosen: its device, or the part that said it. */
-  const cutShows = (row) => row.loss?.cause === 'link' && row.loss.seconds == null && (!log.source || row.route === log.source || PART + row.part === log.source);
+  const cutShows = (row: Row) => row.loss?.cause === 'link' && row.loss.seconds == null && (!log.source || row.route === log.source || PART + row.part === log.source);
   /** What the list draws, in order, each {row, line, cut}: whether the row itself shows, and whether its outage's divider does. */
   const items = $derived.by(() => {
     const filter = { levels: log.levels, lossOnly: log.lossOnly, source: log.source, query: log.query };
@@ -100,7 +110,7 @@
   const lines = $derived(items.filter((i) => i.line).map((i) => i.row));
 
   // Following: the list stays scrolled to its end as rows come.
-  let viewport = $state(null);
+  let viewport = $state<HTMLElement | null>(null);
   let following = $state(true);
   /** The number of the newest line as following stopped. */
   let stoppedAt = $state(0);
@@ -142,27 +152,27 @@
   }
 
   /** The row the arrows are on, by id, or null. */
-  let at = $state(null);
+  let at = $state<Row['id'] | null>(null);
   const current = $derived(lines.find((row) => row.id === at) ?? null);
-  let list = $state(null);
+  let list = $state<HTMLDivElement | null>(null);
 
   // The lines picked, by id, in the order picked, shown or not, and the
   // line a Shift pick runs from.
-  let picks = $state.raw([]);
-  let anchor = null;
+  let picks = $state.raw<readonly Row['id'][]>([]);
+  let anchor: Row['id'] | null = null;
   const order = $derived(lines.map((row) => row.id));
   /** The lines picked that the list shows. */
   const picked = $derived.by(() => {
     const shown = new Set(order);
     return new Set(picks.filter((id) => shown.has(id)));
   });
-  /** Picks line `id` as a click with `mods`' keys does (pick.js), and puts the arrows on it. */
-  function pick(id, mods) {
+  /** Picks line `id` as a click with `mods`' keys does (pick.ts), and puts the arrows on it. */
+  function pick(id: Row['id'], mods: Mods) {
     ({ picked: picks, anchor } = pickBy(order, { picked: [...picked], anchor }, id, mods));
     at = id;
   }
   /** Ends the drag under way, if one is. */
-  let endDrag = null;
+  let endDrag: ((ev?: PointerEvent) => void) | null = null;
   onDestroy(() => endDrag?.());
   /**
    * A press on line `row`: it picks the line as a click does, and a drag
@@ -170,28 +180,28 @@
    * nearest to it in view once the pointer is past the list's edge, which
    * scrolls the list that way.
    */
-  function press(row, e) {
-    if (e.button !== 0 || e.target.closest('.go')) return;
+  function press(row: Row, e: PointerEvent) {
+    if (e.button !== 0 || (e.target as Element).closest('.go')) return;
     pick(row.id, e);
-    let point = [e.clientX, e.clientY], frame = null;
+    let point = [e.clientX, e.clientY], frame: ReturnType<typeof clock.frame> | null = null;
     /** Picks the run to the line at the pointer, or at the point of the list nearest to it. */
     const reach = () => {
-      const box = viewport.getBoundingClientRect();
+      const box = viewport!.getBoundingClientRect();
       const x = Math.max(box.left + 1, Math.min(box.right - 1, point[0])), y = Math.max(box.top + 1, Math.min(box.bottom - 1, point[1]));
-      const over = document.elementFromPoint(x, y)?.closest?.('.log-row');
-      const to = over && list.contains(over) ? lines.find((line) => String(line.id) === over.dataset.id) : null;
+      const over = document.elementFromPoint(x, y)?.closest?.<HTMLElement>('.log-row');
+      const to = over && list!.contains(over) ? lines.find((line) => String(line.id) === over.dataset.id) : null;
       if (to && to.id !== at) pick(to.id, { shiftKey: true });
     };
     /** A frame of the drag: the list scrolls while the pointer is past its edge, and the pick reaches to the pointer. */
     const step = () => {
       frame = null;
-      const box = viewport.getBoundingClientRect();
+      const box = viewport!.getBoundingClientRect();
       const past = point[1] < box.top ? point[1] - box.top : point[1] > box.bottom ? point[1] - box.bottom : 0;
-      if (past) viewport.scrollTop += Math.sign(past) * Math.max(DRAG_SCROLL[0], Math.min(DRAG_SCROLL[1], Math.abs(past)));
+      if (past) viewport!.scrollTop += Math.sign(past) * Math.max(DRAG_SCROLL[0], Math.min(DRAG_SCROLL[1], Math.abs(past)));
       reach();
       if (past) frame = clock.frame(step);
     };
-    const move = (ev) => {
+    const move = (ev: PointerEvent) => {
       point = [ev.clientX, ev.clientY];
       frame ??= clock.frame(step);
     };
@@ -200,8 +210,8 @@
       if (ev?.type === 'pointerup' && frame !== null) reach();
       clock.cancel(frame);
       window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', endDrag);
-      window.removeEventListener('pointercancel', endDrag);
+      window.removeEventListener('pointerup', endDrag!);
+      window.removeEventListener('pointercancel', endDrag!);
       endDrag = null;
       dragging = false;
     };
@@ -211,47 +221,47 @@
     window.addEventListener('pointercancel', endDrag);
   }
   /** Puts X1 at `row`'s moment on the tab's time plots, or says why it cannot. */
-  function showOnPlots(row) {
+  function showOnPlots(row: Row) {
     if (row.time === null) return void toast.warning(words.NO_MOMENT);
     if (!commands.run('x1At', { from: 'button', how: { t: row.time } })) toast.warning(words.NO_TIME_PLOT);
   }
-  // The list's keys (keymap.js, place 'log'), pressed anywhere in it.
+  // The list's keys (keymap.ts, place 'log'), pressed anywhere in it.
   onDestroy(
     claim('log', {
-      when: (e, on) => !!list?.contains(on),
+      when: (e, on) => !!list?.contains(on as Node | null),
       on: {
-        move(e) {
-          const n = lines.length, i = lines.indexOf(current);
+        move(e: KeyboardEvent) {
+          const n = lines.length, i = lines.indexOf(current!);
           if (!n) return;
           // From no row, a move starts at the newest; Home at the oldest.
-          const steps = { ArrowDown: 1, ArrowUp: -1, PageDown: PAGE, PageUp: -PAGE };
+          const steps: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: PAGE, PageUp: -PAGE };
           const to = e.key === 'Home' ? 0 : e.key === 'End' || i < 0 ? n - 1 : i + steps[e.key];
           // The arrows pick the line they move to; with Shift they pick the run to it.
           pick(lines[Math.max(0, Math.min(n - 1, to))].id, { shiftKey: e.shiftKey });
           tick().then(() => document.getElementById(`log-row-${at}`)?.scrollIntoView({ block: 'nearest' }));
         },
         show: () => (current ? void showOnPlots(current) : false),
-        pickAll: () => (lines.length ? void ((picks = order), (at ??= order.at(-1))) : false),
+        pickAll: () => (lines.length ? void ((picks = order), (at ??= order.at(-1)!)) : false),
         copy: () => (picked.size ? void copy() : false),
       },
     }),
   );
   // Escape in the list lets go of the lines picked, before it goes out of the list.
-  onDestroy(claim('deselect', { when: (e, on) => picked.size > 0 && !!list?.contains(on), on: { escape: () => void (picks = []) } }));
+  onDestroy(claim('deselect', { when: (e, on) => picked.size > 0 && !!list?.contains(on as Node | null), on: { escape: () => void (picks = []) } }));
 
   /** Escape in the filter clears what is typed, before it does anything else. */
-  const filterKey = (e) => escapeTyped(e, log.query, '', () => log.setQuery(''));
+  const filterKey = (e: KeyboardEvent) => escapeTyped(e, log.query, '', () => log.setQuery(''));
 
   /** A line as a copy writes it: its parts as the list shows them, tabs between. */
-  const lineText = (row) => [timeOf(row), words.LEVEL_NAMES[row.level].toUpperCase(), sourceOf(row), messageOf(row), ...(row.count > 1 ? [`×${row.count}`] : [])].join('\t');
+  const lineText = (row: Row) => [timeOf(row), words.LEVEL_NAMES[row.level].toUpperCase(), sourceOf(row), messageOf(row), ...(row.count > 1 ? [`×${row.count}`] : [])].join('\t');
   /** Copies the lines picked, in the list's order, or with none picked every row shown, the dividers among them. */
   function copy() {
     const text = picked.size
       ? lines.filter((row) => picked.has(row.id)).map(lineText)
-      : items.flatMap(({ row, line, cut }) => [...(line ? [lineText(row)] : []), ...(cut ? [`— ${words.outageText(named(row.route), row.back)} —`] : [])]);
+      : items.flatMap(({ row, line, cut }) => [...(line ? [lineText(row)] : []), ...(cut ? [`— ${words.outageText(named(row.route!), row.back)} —`] : [])]);
     navigator.clipboard.writeText(`${text.join('\n')}\n`).then(
       () => toast.success(words.copiedLines(text.length)),
-      (error) => toast.error(`Could not copy: ${error.message}`),
+      (error: Error) => toast.error(`Could not copy: ${error.message}`),
     );
   }
 </script>
@@ -276,7 +286,7 @@
       <Select.Trigger size="sm" class="log-source text-xs" aria-label="Source">{sourceName}</Select.Trigger>
       <Select.Content>
         <Select.Item value={ALL} label={words.LOG_ALL} />
-        {#each [[words.LOG_DEVICES, devices], [words.LOG_PARTS, parts]] as [heading, group] (heading)}
+        {#each ([[words.LOG_DEVICES, devices], [words.LOG_PARTS, parts]] as [string, [string, string][]][]) as [heading, group] (heading)}
           {#if group.length}
             <Select.Group>
               <Select.Label>{heading}</Select.Label>
@@ -306,7 +316,7 @@
             <button class="go" tabindex="-1" data-command="x1At" disabled={row.time === null} aria-label={show.label} title={row.time === null ? words.NO_MOMENT : show.label} onclick={(e) => (e.stopPropagation(), showOnPlots(row))}><show.icon /></button>
           </div>
         {/if}
-        {#if cut}<div class="log-cut" role="separator" data-route={row.route}><span>{words.outageText(named(row.route), row.back)}</span></div>{/if}
+        {#if cut}<div class="log-cut" role="separator" data-route={row.route}><span>{words.outageText(named(row.route!), row.back)}</span></div>{/if}
       {:else}
         <div class="props-empty">{words.logEmpty(log.lossOnly, log.rows.length > 0)}</div>
       {/each}

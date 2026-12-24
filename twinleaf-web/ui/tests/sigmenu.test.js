@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import fc from 'fast-check';
 import { centre, dropped, frames, leafOf, mountPage, pressKey, settle, until, withExamples } from './harness/page.js';
-import { plotIds } from '../src/lib/layout.js';
+import { plotIds } from '../src/lib/layout.ts';
 
 const SIGNALS = Array.from({ length: 30 }, (_, i) => `vector.c${i}`);
 const KEYS = [SIGNALS.slice(0, 2), SIGNALS.slice(2, 4)];

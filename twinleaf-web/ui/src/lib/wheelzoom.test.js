@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { aimed, EASE_MS, eased, LADDERS, ladderOf, NOTCH_PX, RATE_MS, REST, STILL, stepped, turn } from './wheelzoom.js';
-import { FRAME_MS } from './clock.js';
-import { WINDOW_LIMITS } from './window.js';
+import { aimed, EASE_MS, eased, LADDERS, ladderOf, NOTCH_PX, RATE_MS, REST, STILL, stepped, turn } from './wheelzoom.ts';
+import { FRAME_MS } from './clock.ts';
+import { WINDOW_LIMITS } from './window.ts';
 
 const span = fc.double({ min: 0.01, max: 3600, noNaN: true });
 const ms = fc.integer({ min: 0, max: 20_000 }).map((k) => k / 20);

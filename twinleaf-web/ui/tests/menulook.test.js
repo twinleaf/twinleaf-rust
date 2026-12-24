@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { page as browser } from 'vitest/browser';
 import { MENUS, axisPopover, closeAll, menuPage, openMenu, row } from './harness/menus.js';
 import { centre, click, pressKey, settle, until, wait } from './harness/page.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
+import { prefs } from '../src/lib/prefs.svelte.ts';
 
 /** Whether `el` shows: it and every element it is in are displayed. */
 const shows = (el) => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { traceWidthOf } from './prefs.svelte.js';
+import { traceWidthOf } from './prefs.svelte.ts';
 
 describe('A trace width', () => {
   it('snaps to its steps and stays within its range', () => {

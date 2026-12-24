@@ -13,11 +13,11 @@ import { commands, page as browser } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import { centre, clearNotices, clickOn, closeAll, dropped, feed, frames, leafOf, mountPage, pickItem, pressKey, rightClick, settle, typeInto, until, wait } from './harness/page.js';
 import { FID_PEAK, asKind, fid, keyOf } from './harness/captures.js';
-import { plotIds } from '../src/lib/layout.js';
-import { APART, SAVE_KEY } from '../src/lib/tabs.js';
-import { SHOT_COUNTS } from '../src/lib/shots.js';
-import { CAPTURE_DELAY } from '../src/lib/constants.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
+import { plotIds } from '../src/lib/layout.ts';
+import { APART, SAVE_KEY } from '../src/lib/tabs.ts';
+import { SHOT_COUNTS } from '../src/lib/shots.ts';
+import { CAPTURE_DELAY } from '../src/lib/constants.ts';
+import { prefs } from '../src/lib/prefs.svelte.ts';
 
 /** Where VITE_TL_SHOTS names a folder, relative to this file, the screenshots go there. */
 const SHOTS = import.meta.env.VITE_TL_SHOTS;

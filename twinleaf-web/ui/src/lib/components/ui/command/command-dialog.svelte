@@ -1,7 +1,12 @@
-<script>
-	import * as Dialog from "$lib/components/ui/dialog/index.js";
-	import { cn } from "$lib/utils.js";
+<script lang="ts">
+	import * as Dialog from "$lib/components/ui/dialog/index.ts";
+	import { cn } from "$lib/utils.ts";
 	import Command from "./command.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { Snippet } from "svelte";
+	import type { Command as CommandPrimitive } from "bits-ui";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
+	import type { Dialog as DialogPrimitive } from "bits-ui";
 	let {
 		open = $bindable(false),
 		ref = $bindable(null),
@@ -14,7 +19,15 @@
 		children,
 		class: className,
 		...restProps
-	} = $props();
+	}: WithoutChildrenOrChild<DialogPrimitive.RootProps> &
+		WithoutChildrenOrChild<CommandPrimitive.RootProps> & {
+			title?: string;
+			description?: string;
+			showCloseButton?: boolean;
+			portalProps?: WithoutChildrenOrChild<ComponentProps<typeof Dialog.Portal>>;
+			onEscapeKeydown?: DialogPrimitive.ContentProps["onEscapeKeydown"];
+			children?: Snippet;
+		} = $props();
 </script>
 
 <Dialog.Root bind:open {...restProps}>

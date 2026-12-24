@@ -1,8 +1,10 @@
-<script>
+<script lang="ts">
 	import { DropdownMenu as DropdownMenuPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
-	import { overlayContent } from "$lib/overlay.svelte.js";
+	import { cn } from "$lib/utils.ts";
+	import { overlayContent } from "$lib/overlay.svelte.ts";
 	import DropdownMenuPortal from "./dropdown-menu-portal.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		sideOffset = 4,
@@ -16,8 +18,10 @@
 		onInteractOutside,
 		onCloseAutoFocus,
 		...restProps
+	}: DropdownMenuPrimitive.ContentProps & {
+		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof DropdownMenuPortal>>;
 	} = $props();
-	// A press outside, or another layer opening, leaves focus where it put it (overlay.svelte.js).
+	// A press outside, or another layer opening, leaves focus where it put it (overlay.svelte.ts).
 	const layer = overlayContent();
 </script>
 

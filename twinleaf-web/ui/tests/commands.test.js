@@ -1,4 +1,4 @@
-// Every plot command of the table (commands.js) does the same thing from
+// Every plot command of the table (commands.ts) does the same thing from
 // each origin that offers it: its row in a menu, a plot's button or an
 // axis's popover, its key, the toolbar and the command palette. The origins
 // are found on the page by the command each names (data-command), so a
@@ -23,10 +23,10 @@ import { commands } from 'vitest/browser';
 import fc from 'fast-check';
 import { MENUS, axisPopover, closeAll, openMenu } from './harness/menus.js';
 import { centre, click, clickOn, editCursors, feed, focusPage, leafOf, mountPage, pressKey, rightClick, settle, typeInto, until, wait, withExamples, withYPair } from './harness/page.js';
-import { COMMANDS, PLOTLESS } from '../src/lib/commands.js';
-import * as clock from '../src/lib/clock.js';
+import { COMMANDS, PLOTLESS } from '../src/lib/commands.ts';
+import * as clock from '../src/lib/clock.ts';
 import { installed, release, serveFirmware } from './harness/firmware.js';
-import { plotIds } from '../src/lib/layout.js';
+import { plotIds } from '../src/lib/layout.ts';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];
 

@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { clickOn, frames, mountPage, pressKey, typeInto, wait, withExamples } from './harness/page.js';
-import { KEY as DOCKS_KEY, PANELS } from '../src/lib/docks.svelte.js';
+import { KEY as DOCKS_KEY, PANELS } from '../src/lib/docks.svelte.ts';
 
 const ROUTES = ['/0', '/1'];
 const RPCS = [

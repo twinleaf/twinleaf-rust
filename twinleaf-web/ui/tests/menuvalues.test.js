@@ -17,10 +17,10 @@ import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { MENUS, OPEN, axisPopover, click, closeAll, menuPage, openMenu, rightClick, settle } from './harness/menus.js';
 import { MEMORY_EVERY_MS, centre, editCursors, feed, mountPage, stream, wait, withExamples, withYPair } from './harness/page.js';
-import { FRAME_MS } from '../src/lib/clock.js';
-import { MAX_COPY_ROWS } from '../src/lib/copy.js';
-import { plotIds } from '../src/lib/layout.js';
-import { prefs } from '../src/lib/prefs.svelte.js';
+import { FRAME_MS } from '../src/lib/clock.ts';
+import { MAX_COPY_ROWS } from '../src/lib/copy.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { prefs } from '../src/lib/prefs.svelte.ts';
 
 const UNITS = { 'sine.sine': 'V', 'aux.triangle': 'V', 'mag.x': 'nT' };
 

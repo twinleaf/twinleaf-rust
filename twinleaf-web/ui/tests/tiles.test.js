@@ -2,20 +2,20 @@
 // of its own, and runs of what a person does to the tiles (plot moves by the
 // grip onto a compass cell, gap drags, undo, redo, layout edits made in
 // code, pauses) are played with the real mouse. After every step each plot
-// of the layout is in one tile, at the box layout.js `rects` gives it, with
+// of the layout is in one tile, at the box layout.ts `rects` gives it, with
 // a gap for every split.
 import { describe, expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, drag, focusPage, frames, mountPage, pressKey, wait, withExamples } from './harness/page.js';
-import { GUTTER, dock, gutters, plotIds, rects } from '../src/lib/layout.js';
-import { OUTER_INSET, STEP } from '../src/lib/moves.js';
+import { GUTTER, dock, gutters, plotIds, rects } from '../src/lib/layout.ts';
+import { OUTER_INSET, STEP } from '../src/lib/moves.ts';
 
 const EDGES = ['left', 'right', 'top', 'bottom'];
 const setup = () => mountPage();
 
-/** Every plot whose tile on screen is more than a pixel from the box layout.js `rects` gives it. */
+/** Every plot whose tile on screen is more than a pixel from the box layout.ts `rects` gives it. */
 function misplaced(layout) {
   const r = document.querySelector('.tile-box').getBoundingClientRect();
   const want = rects(layout, { x: r.left, y: r.top, w: r.width, h: r.height }, GUTTER);

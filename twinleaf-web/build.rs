@@ -22,13 +22,14 @@ use std::time::SystemTime;
 const SKIP: &str = "TWINLEAF_WEB_NO_UI_BUILD";
 
 /// What the page is built from, within `ui`.
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 7] = [
     "src",
     "public",
     "index.html",
     "package.json",
     "package-lock.json",
     "vite.config.js",
+    "tsconfig.json",
 ];
 
 fn main() {

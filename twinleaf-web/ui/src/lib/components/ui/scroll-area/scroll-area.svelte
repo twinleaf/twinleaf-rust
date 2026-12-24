@@ -1,7 +1,8 @@
-<script>
+<script lang="ts">
 	import { ScrollArea as ScrollAreaPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { cn } from "$lib/utils.ts";
 	import Scrollbar from "./scroll-area-scrollbar.svelte";
+	import type { WithoutChild } from "$lib/utils.ts";
 
 	let {
 		ref = $bindable(null),
@@ -12,6 +13,12 @@
 		scrollbarYClasses = "",
 		children,
 		...restProps
+	}: WithoutChild<ScrollAreaPrimitive.RootProps> & {
+		viewportRef?: HTMLElement | null;
+		/** Which scrollbars it has. */
+		orientation?: "vertical" | "horizontal" | "both";
+		scrollbarXClasses?: string;
+		scrollbarYClasses?: string;
 	} = $props();
 </script>
 

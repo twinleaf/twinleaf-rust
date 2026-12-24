@@ -1,7 +1,8 @@
-<script>
+<script lang="ts">
 	import { AlertDialog as AlertDialogPrimitive } from "bits-ui";
-	import { buttonVariants } from "$lib/components/ui/button/index.js";
-	import { cn } from "$lib/utils.js";
+	import { buttonVariants } from "$lib/components/ui/button/index.ts";
+	import { cn } from "$lib/utils.ts";
+	import type { ButtonSize, ButtonVariant } from "$lib/components/ui/button/index.ts";
 
 	let {
 		ref = $bindable(null),
@@ -9,6 +10,9 @@
 		variant = "default",
 		size = "sm",
 		...restProps
+	}: AlertDialogPrimitive.ActionProps & {
+		variant?: ButtonVariant;
+		size?: ButtonSize;
 	} = $props();
 </script>
 

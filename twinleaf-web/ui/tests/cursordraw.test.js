@@ -22,9 +22,9 @@ import { flushSync } from 'svelte';
 import { commands, page as browser } from 'vitest/browser';
 import { editCursors, feed, frames, leafOf, mountPage, settle, until, wait, withExamples } from './harness/page.js';
 import { asKind } from './harness/captures.js';
-import { withXPair } from '../src/lib/cursors.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
+import { withXPair } from '../src/lib/cursors.ts';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
 
 const SIGNALS = ['sine.sine', 'aux.triangle'];
 /** Whether boxes `a` and `b`, each {x, y, w, h}, overlap. */
@@ -182,7 +182,7 @@ describe('the y numbers of a stacked plot’s lanes', () => {
   /**
    * A page with one plot of `lanes` signals in `mode`, paused, the y ranges
    * of its axes [lo, lo + span] each, every axis with settings `axes`
-   * (units.js axisFormat), and `at(h)`, which makes the plot's tile `h` px
+   * (units.ts axisFormat), and `at(h)`, which makes the plot's tile `h` px
    * high, draws it, and gives what it drew.
    */
   async function stacked(lanes, ranges = [], mode = 'stacked', axes = null) {

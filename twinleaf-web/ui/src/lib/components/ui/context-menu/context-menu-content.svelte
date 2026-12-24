@@ -1,8 +1,10 @@
-<script>
+<script lang="ts">
 	import { ContextMenu as ContextMenuPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
-	import { overlayContent } from "$lib/overlay.svelte.js";
+	import { cn } from "$lib/utils.ts";
+	import { overlayContent } from "$lib/overlay.svelte.ts";
 	import ContextMenuPortal from "./context-menu-portal.svelte";
+	import type { ComponentProps } from "svelte";
+	import type { WithoutChildrenOrChild } from "$lib/utils.ts";
 	let {
 		ref = $bindable(null),
 		portalProps,
@@ -14,8 +16,10 @@
 		onInteractOutside,
 		onCloseAutoFocus,
 		...restProps
+	}: ContextMenuPrimitive.ContentProps & {
+		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof ContextMenuPortal>>;
 	} = $props();
-	// A press outside, or another layer opening, leaves focus where it put it (overlay.svelte.js).
+	// A press outside, or another layer opening, leaves focus where it put it (overlay.svelte.ts).
 	const layer = overlayContent();
 </script>
 

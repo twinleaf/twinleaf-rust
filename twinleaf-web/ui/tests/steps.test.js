@@ -13,10 +13,10 @@ import { commands } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import fc from 'fast-check';
 import { centre, clickOn, drag, dropped, editCursors, feed, focusPage, frames, glide, leafOf, mountPage, pickItem, plotMenu, pressKey, settle, until, withExamples } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { xOf, yOf } from '../src/lib/cursors.js';
-import { plotIds } from '../src/lib/layout.js';
-import { STEP } from '../src/lib/moves.js';
+import * as clock from '../src/lib/clock.ts';
+import { xOf, yOf } from '../src/lib/cursors.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { STEP } from '../src/lib/moves.ts';
 import { entry, message } from './fixtures/hub.js';
 
 const KEYS = [['sine.sine', 'sine.cosine'], ['aux.triangle'], ['sine.cosine'], ['aux.sawtooth']];

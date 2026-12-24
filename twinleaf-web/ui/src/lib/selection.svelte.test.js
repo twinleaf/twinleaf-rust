@@ -10,8 +10,8 @@
 // origin and scope say.
 import { afterEach, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { DOUBLE_CLICK_MS, SIGNAL, Selection } from './selection.svelte.js';
-import * as clock from './clock.js';
+import { DOUBLE_CLICK_MS, SIGNAL, Selection } from './selection.svelte.ts';
+import * as clock from './clock.ts';
 
 /** The virtual clock a test runs on. */
 let time = null;

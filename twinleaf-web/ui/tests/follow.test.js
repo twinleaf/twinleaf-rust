@@ -1,6 +1,6 @@
 // What a live plot follows by itself, with nothing asked of it.
 //
-// Its y range fits itself to what the plot shows (plot.js `followY`): it
+// Its y range fits itself to what the plot shows (plot.ts `followY`): it
 // holds every value drawn, frame by frame, as the signal grows and shrinks,
 // and comes in only once the signal has stayed small for the settling time.
 // A range set by hand holds, whatever the signal does, until a fit, which
@@ -11,9 +11,9 @@
 // the new rows at their times, with no reload.
 import { describe, expect, it } from 'vitest';
 import { feed, frames, mountPage, pressKey, settle } from './harness/page.js';
-import * as clock from '../src/lib/clock.js';
-import { plotIds } from '../src/lib/layout.js';
-import { Y_FOLLOW } from '../src/lib/plot.js';
+import * as clock from '../src/lib/clock.ts';
+import { plotIds } from '../src/lib/layout.ts';
+import { Y_FOLLOW } from '../src/lib/plot.ts';
 import { message } from './fixtures/hub.js';
 
 const SIGNALS = ['sine.sine'];

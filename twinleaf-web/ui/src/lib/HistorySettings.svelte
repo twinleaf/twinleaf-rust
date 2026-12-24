@@ -1,4 +1,4 @@
-<script>
+<script lang="ts">
   // The raw history the hub keeps: a span of each stream's own time, or so
   // much memory across every stream, whichever comes first, as two rows of
   // a label and its control (plot.css, .set-grid). The caption names the
@@ -15,28 +15,33 @@
   //
   // A lower limit that drops history the hub holds asks first, in place of
   // the waterline: what it drops of the live history and of what paused
-  // plots hold (session.svelte.js `dropping`), with a button that drops it
+  // plots hold (session.svelte.ts `dropping`), with a button that drops it
   // and one that keeps the limit set, which has focus as it asks. Escape
   // while it asks keeps the limit and leaves the popover open; closing the
   // popover keeps it too, as the question goes with the component. Kept,
   // focus goes back to the control that asked. A higher limit, or a lower
   // one that drops nothing, is set at once.
-  import * as Select from '$lib/components/ui/select/index.js';
-  import { Button } from '$lib/components/ui/button/index.js';
+  import * as Select from '$lib/components/ui/select/index.ts';
+  import { Button } from '$lib/components/ui/button/index.ts';
   import RiArrow from '@lucide/svelte/icons/chevron-right';
   import RiInfo from '@lucide/svelte/icons/info';
   import RiMinus from '@lucide/svelte/icons/minus';
   import RiPlus from '@lucide/svelte/icons/plus';
   import Tip from './Tip.svelte';
-  import { api } from './protocol.js';
-  import { dropping } from './session.svelte.js';
-  import { escapeFirst } from './overlay.svelte.js';
-  import { HISTORY_BUDGETS, HISTORY_SPANS } from './constants.js';
-  import { bytesEstimate, bytesText, spanText } from './units.js';
-  import * as words from './words.js';
+  import { api } from './protocol.ts';
+  import { dropping } from './session.svelte.ts';
+  import type { Memory } from './session.svelte.ts';
+  import { escapeFirst } from './overlay.svelte.ts';
+  import { HISTORY_BUDGETS, HISTORY_SPANS } from './constants.ts';
+  import { bytesEstimate, bytesText, spanText } from './units.ts';
+  import * as words from './words.ts';
 
-  /** `memory` is the session's: {bytes, budget, seconds, maxAge, rate, held, paused}. */
-  let { memory } = $props();
+  interface Props {
+    /** The session's raw history. */
+    memory: Memory;
+  }
+
+  let { memory }: Props = $props();
 
   /**
    * The least history, in seconds, whose drop a lower limit asks about:
@@ -65,15 +70,15 @@
   /** Where the paused band ends, as a share of the budget, past 1 when the budget holds less; 0 while memory comes first. */
   const band = $derived(binding === 'time' && pause ? pause.need / memory.budget : 0);
 
-  /** The lower setting the question asks about, {maxAge, budget, limit}, `limit` the one lowered, `time` or `memory`; null while none is asked. */
-  let asking = $state(null);
+  /** The lower setting the question asks about, `limit` the one lowered; null while none is asked. */
+  let asking = $state<{ maxAge: number; budget: number; limit: 'time' | 'memory' } | null>(null);
   /** What the question says: of what `asking` drops by the hub's last `memory` message, and the limit set now. */
   const ask = $derived(
     asking && words.lowerAsk(dropping(memory, asking.maxAge, asking.budget), asking.limit === 'time' ? spanText(memory.maxAge) : bytesText(memory.budget)),
   );
 
   /** Sets History to `maxAge` seconds within `budget` bytes, `limit` the one changed, or asks first when that drops history held. */
-  function set(maxAge, budget, limit) {
+  function set(maxAge: number, budget: number, limit: 'time' | 'memory') {
     const raised = maxAge >= memory.maxAge && budget >= memory.budget;
     const drops = dropping(memory, maxAge, budget);
     if (!raised && (drops.live >= ASK_FROM || drops.paused >= ASK_FROM)) {
@@ -86,25 +91,25 @@
 
   /** Sets the setting the question asks about. */
   function drop() {
-    const { maxAge, budget } = asking;
+    const { maxAge, budget } = asking!;
     asking = null;
     api.setHistory(maxAge, budget);
   }
 
   // The controls that ask, and the question's Keep, which has focus while it asks.
-  let timeTrigger = $state(null), lessButton = $state(null), keepButton = $state(null);
+  let timeTrigger = $state<HTMLElement | null>(null), lessButton = $state<HTMLElement | null>(null), keepButton = $state<HTMLElement | null>(null);
   $effect(() => keepButton?.focus());
 
   /** Keeps the limit set, and gives focus back to the control that asked. */
   function keep() {
-    const from = asking.limit === 'time' ? timeTrigger : lessButton;
+    const from = asking!.limit === 'time' ? timeTrigger : lessButton;
     asking = null;
     from?.focus();
   }
   // Escape while it asks keeps the limit, and leaves the popover open.
   escapeFirst(() => !!asking && (keep(), true));
 
-  const setBudget = (i) => set(memory.maxAge, HISTORY_BUDGETS[i], 'memory');
+  const setBudget = (i: number) => set(memory.maxAge, HISTORY_BUDGETS[i], 'memory');
 </script>
 
 <div class="history-set">
@@ -157,7 +162,7 @@
           {#if binding === 'memory'}
             <span>Whichever first: <b class="short">memory</b>, at {spanText(lasts)}</span>
           {:else if binding === 'time'}
-            <span>Whichever first: <b>time</b>, at {bytesEstimate(pause.steady)}</span>
+            <span>Whichever first: <b>time</b>, at {bytesEstimate(pause!.steady)}</span>
           {:else}
             <span>Whichever comes first</span>
           {/if}

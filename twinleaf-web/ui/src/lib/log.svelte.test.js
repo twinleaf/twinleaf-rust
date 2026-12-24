@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { KEPT, KEY, LEVELS, Log, SIZE, matches } from './log.svelte.js';
-import { Hub } from './hub.svelte.js';
-import { lossLine, logMessage, logSource, outageText } from './words.js';
+import { KEPT, KEY, LEVELS, Log, SIZE, matches } from './log.svelte.ts';
+import { Hub } from './hub.svelte.ts';
+import { lossLine, logMessage, logSource, outageText } from './words.ts';
 import { message } from '../../tests/fixtures/hub.js';
 
 let n = 0;

@@ -1,59 +1,71 @@
-<script>
+<script lang="ts">
   // The layout tabs: drag to reorder, double-click or F2 to rename, and a
   // menu on right-click. The strip is one stop in the Tab order, on the open
-  // tab, and the arrows move focus along it (keymap.js, `tabs`). A tab's
-  // menu rows, its buttons and its keys run the tab commands (commands.js),
+  // tab, and the arrows move focus along it (keymap.ts, `tabs`). A tab's
+  // menu rows, its buttons and its keys run the tab commands (commands.ts),
   // made on that tab.
   import { getContext, onDestroy, tick } from 'svelte';
   import { flip } from 'svelte/animate';
   import { dndzone } from 'svelte-dnd-action';
-  import * as ContextMenu from '$lib/components/ui/context-menu/index.js';
+  import * as ContextMenu from '$lib/components/ui/context-menu/index.ts';
   import IconButton from './IconButton.svelte';
   import CommandItem from './CommandItem.svelte';
-  import { plotIds } from './layout.js';
-  import { claim } from './keyrouter.js';
-  import { prefs } from './prefs.svelte.js';
+  import { plotIds } from './layout.ts';
+  import { claim } from './keyrouter.ts';
+  import { prefs } from './prefs.svelte.ts';
+  import type { DndEvent } from 'svelte-dnd-action';
+  import type { CommandId, commands as commandsOf } from './commands.ts';
+  import type { Drags } from './drag.svelte.ts';
+  import type { History } from './history.svelte.ts';
+  import type { Tab } from './tabs.ts';
+  import type { Workspace } from './workspace.svelte.ts';
 
-  /** `onReorder(ids)` puts the tabs in the order of `ids`. */
-  let { ws, drags, onReorder } = $props();
-  const history = getContext('history');
-  const commands = getContext('commands');
+  interface Props {
+    ws: Workspace;
+    drags: Drags;
+    /** Puts the tabs in the order of `ids`. */
+    onReorder: (ids: string[]) => void;
+  }
+
+  let { ws, drags, onReorder }: Props = $props();
+  const history = getContext<History>('history');
+  const commands = getContext<ReturnType<typeof commandsOf>>('commands');
   /** Runs tab command `id`, made on tab `tab` from one of its buttons, or with no tab from the strip's. */
-  const runOn = (id, tab = null) => commands.run(id, { tab, from: 'button' });
+  const runOn = (id: CommandId, tab: string | null = null) => commands.run(id, { tab, from: 'button' });
   /** How New layout reads, for the strip's button. */
   const newRow = commands.row('newTab');
 
   const FLIP_MS = 150;
-  let renaming = $state(null);
+  let renaming = $state<string | null>(null);
   /** Opens tab `id`'s name for editing, the name selected: what the Rename command has the page do. */
-  export async function startRename(id) {
+  export async function startRename(id: string) {
     renaming = id;
     await tick();
-    document.querySelector(`[data-tab="${id}"] input`)?.select();
+    document.querySelector<HTMLInputElement>(`[data-tab="${id}"] input`)?.select();
   }
   /** Ends a rename, focus going back to the tab. */
-  async function endRename(id) {
+  async function endRename(id: string) {
     renaming = null;
     await tick();
-    document.querySelector(`[data-tab="${id}"]`)?.focus();
+    document.querySelector<HTMLElement>(`[data-tab="${id}"]`)?.focus();
   }
-  function commitRename(t, name) {
+  function commitRename(t: Tab, name: string) {
     // Escape ends the rename first, so the blur that follows keeps nothing.
     if (renaming !== t.id) return;
     if (name.trim()) history.group('Rename tab', () => ws.renameTab(t.id, name.trim()));
     renaming = null;
   }
-  let strip = $state(null);
+  let strip = $state<HTMLDivElement | null>(null);
   /** What the keys that move among the tabs do, by action. */
-  const moves = {
+  const moves: Partial<Record<string, (e: KeyboardEvent, at: HTMLElement) => void>> = {
     move(e, at) {
-      const all = [...strip.querySelectorAll('[role=tab]')], i = all.indexOf(at);
-      const to = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: all.length - 1 }[e.key];
+      const all = [...strip!.querySelectorAll<HTMLElement>('[role=tab]')], i = all.indexOf(at);
+      const to = ({ ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: all.length - 1 } as Record<string, number>)[e.key];
       all[Math.max(0, Math.min(all.length - 1, to))].focus();
     },
-    open: (e, at) => void ws.selectTab(at.dataset.tab),
+    open: (e, at) => void ws.selectTab(at.dataset.tab!),
   };
-  // The keys of the tab with focus (keymap.js, place 'tabs'): one that
+  // The keys of the tab with focus (keymap.ts, place 'tabs'): one that
   // moves among the tabs, or else a tab command's, made on that tab. The
   // router takes them before the drag library's listener on the tab's slot
   // hears Space or Enter, which it would take for a keyboard drag; the tabs
@@ -61,15 +73,15 @@
   onDestroy(
     claim('tabs', {
       when: (e, at) => at instanceof Element && at.matches('[role=tab]') && !!strip?.contains(at),
-      on: (action, e, at) => (moves[action] ? moves[action](e, at) : void commands.run(action, { tab: at.dataset.tab, from: 'key' })),
+      on: (action, e, at) => (moves[action!] ? moves[action!]!(e, at as HTMLElement) : void commands.run(action as CommandId, { tab: (at as HTMLElement).dataset.tab, from: 'key' })),
     }),
   );
   // While a tab is dragged, the strip shows the drag library's order, its
   // placeholder among the tabs; the tabs themselves change once, at the drop.
-  let dragged = $state.raw(null);
+  let dragged = $state.raw<Tab[] | null>(null);
   const shown = $derived(dragged ?? ws.tabs);
-  const consider = (e) => (dragged = e.detail.items);
-  function finalize(e) {
+  const consider = (e: CustomEvent<DndEvent<Tab>>) => (dragged = e.detail.items);
+  function finalize(e: CustomEvent<DndEvent<Tab>>) {
     dragged = null;
     onReorder(e.detail.items.map((t) => t.id));
   }
@@ -85,7 +97,7 @@
     tabindex="-1"
     data-focus="tablist"
     data-focus-own
-    use:dndzone={{ items: shown, type: 'tab', flipDurationMs: FLIP_MS, dropTargetStyle: {}, delayTouchStart: true, zoneTabIndex: -1, zoneItemTabIndex: -1, autoAriaDisabled: true }}
+    use:dndzone={{ items: shown as Tab[], type: 'tab', flipDurationMs: FLIP_MS, dropTargetStyle: {}, delayTouchStart: true, zoneTabIndex: -1, zoneItemTabIndex: -1, autoAriaDisabled: true }}
     onconsider={consider}
     onfinalize={finalize}
   >
@@ -125,8 +137,8 @@
                   <span title={prefs.hints ? 'Double-click to rename' : undefined}>{t.name}</span>
                   <span class="text-[11px] text-muted-foreground">{plotIds(t.layout).length}</span>
                 {/if}
-                <IconButton icon={duplicate.icon} label={duplicate.label} class="size-5" tabindex={-1} data-command="duplicateTab" onclick={(e) => (e.stopPropagation(), runOn('duplicateTab', t.id))} />
-                <IconButton icon={close.icon} label={close.label} class="size-5" tabindex={-1} data-command="closeTab" onclick={(e) => (e.stopPropagation(), runOn('closeTab', t.id))} />
+                <IconButton icon={duplicate.icon!} label={duplicate.label!} class="size-5" tabindex={-1} data-command="duplicateTab" onclick={(e) => (e.stopPropagation(), runOn('duplicateTab', t.id))} />
+                <IconButton icon={close.icon!} label={close.label!} class="size-5" tabindex={-1} data-command="closeTab" onclick={(e) => (e.stopPropagation(), runOn('closeTab', t.id))} />
               </div>
             {/snippet}
           </ContextMenu.Trigger>
@@ -140,5 +152,5 @@
       </div>
     {/each}
   </div>
-  <IconButton icon={newRow.icon} label={newRow.label} variant="outline" size="icon-sm" data-command="newTab" onclick={() => runOn('newTab')} />
+  <IconButton icon={newRow.icon!} label={newRow.label!} variant="outline" size="icon-sm" data-command="newTab" onclick={() => runOn('newTab')} />
 </div>
