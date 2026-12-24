@@ -119,6 +119,8 @@ export interface GroupInfo {
   depth: number;
   /** The entry that holds the group's conflict text. */
   conflict?: End;
+  /** What the source of the device's firmware says of it. */
+  about?: string;
 }
 
 /** One entry of an RPC table. A fact the device does not state is left out. */
@@ -162,6 +164,8 @@ export interface RpcInfo {
   bits?: string[];
   moves?: End[];
   follows?: End[];
+  /** What the source of the device's firmware says of it. */
+  about?: string;
 }
 
 /** A device's RPC table as it loaded, or why it did not. */
