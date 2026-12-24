@@ -1383,7 +1383,7 @@ pub(crate) mod tests {
     use crate::data::filter::Butterworth4;
     use crate::data::Params;
     use crate::data::{ColumnDef, DataStream, StreamDef};
-    use crate::declare::{self, Field, Has, Member, Place, Plan, Reach, Readout, Step};
+    use crate::declare::{self, Field, Member, Step};
     use crate::egress::{self, Route};
     use crate::rpc::{Edge, End, Facts, Relation, Role};
     use core::num::NonZeroU32;
@@ -1569,85 +1569,6 @@ pub(crate) mod tests {
         .relation(Relation::OwnedBy("board.secret"))
         .group(&BOARD);
     static SECRET: Facts = Facts::new(Role::Request).group(&LAB);
-
-    /// A board of the one plan `G`, beside the standard settings.
-    pub(crate) struct Alone<G>(pub(crate) G, Standard);
-
-    impl<G> Alone<G> {
-        pub(crate) fn new(group: G) -> Self {
-            Self(group, Standard::new())
-        }
-    }
-
-    /// Where a board of one plan keeps it.
-    pub(crate) enum Only {}
-
-    /// Where a board of one plan keeps its standard settings.
-    enum Kept {}
-
-    impl<G> declare::At<Alone<G>> for Only {
-        type Group = G;
-        fn at(s: &mut Alone<G>) -> &mut G {
-            &mut s.0
-        }
-    }
-
-    impl<G> declare::At<Alone<G>> for Kept {
-        type Group = Standard;
-        fn at(s: &mut Alone<G>) -> &mut Standard {
-            &mut s.1
-        }
-    }
-
-    impl<G> Has<Standard> for Alone<G> {
-        fn get(&mut self) -> &mut Standard {
-            &mut self.1
-        }
-    }
-
-    impl<G> Alone<G> {
-        /// The step a commit runs of its standard settings.
-        const STANDARD: Step<Self> = match <Standard as declare::Part<Self, Kept>>::MEMBER {
-            Member::Group(step) => step,
-            Member::Readout(_) => panic!("the standard settings are a group"),
-        };
-    }
-
-    impl<G> crate::rpc::Columns for Alone<G> {}
-
-    impl<G: declare::Part<Self, Only> + declare::Counted + 'static> declare::Board for Alone<G> {
-        const ORDER: &'static [Option<Step<Self>>] = match G::MEMBER {
-            Member::Group(step) => &[Some(Self::STANDARD), Some(step)],
-            Member::Readout(_) => &[Some(Self::STANDARD), None],
-        };
-        const UP: &'static [u64] = &[0, 0];
-        const PLANS: &'static [Reach<Self, dyn Plan>] = match G::MEMBER {
-            Member::Group(step) => &[Self::STANDARD.state, step.state],
-            Member::Readout(_) => &[Self::STANDARD.state],
-        };
-        const READOUTS: &'static [Reach<Self, dyn Readout>] = match G::MEMBER {
-            Member::Group(_) => &[],
-            Member::Readout(readout) => &[readout],
-        };
-
-        fn place(at: usize) -> Option<Place> {
-            let at = u8::try_from(at)
-                .ok()
-                .filter(|&at| usize::from(at) < G::ENTRIES)?;
-            Some(match G::MEMBER {
-                Member::Group(_) => Place::Group(1, at),
-                Member::Readout(_) => Place::Readout(0, at),
-            })
-        }
-
-        fn standard(&self) -> &Standard {
-            &self.1
-        }
-
-        fn groups(&self, visit: &mut dyn FnMut(&'static GroupFacts)) {
-            self.0.groups(visit)
-        }
-    }
 
     /// The names a board adds after the standard table.
     const BOARD_NAMES: &[&str] = &[

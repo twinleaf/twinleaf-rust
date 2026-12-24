@@ -1,1079 +1,698 @@
-//! One commit from any source, on a table of every kind of group in either order: what each step
-//! moves, announces, hands its tasks and answers is what the device's laws say of it.
+//! The bench under random steps, on a table listed as its shares flow and on one listed against
+//! them: what each step moves, announces, hands the tasks, owes and answers is what [`Model`] says.
 
-use core::fmt::Debug;
-use core::ops::RangeInclusive;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::vec::Vec;
 
 use proptest::prelude::*;
 use twinleaf_proto::rpc::RpcError;
 
-use super::{cell, taken, Draw, Drawn, Pool, Pooled};
-use crate::declare::{entry, Board, Found, Reached};
+use super::{serving, Backward, Bench, Forward, Held};
+use crate::declare::Board;
 use crate::device::tests::steps::{choices, near, reached, weighted, Choice, Taken, Targets};
-use crate::device::tests::{harnessed, identity, opened, table, Harness, Heard, BOOT, PASSWORD};
-use crate::device::{Reason, Refusal};
-use crate::device::{AUTOSAVE_INTERVAL, PRIVILEGED};
-use crate::rpc::{Access, Method, Publish, Reply, RpcSpec};
+use crate::device::tests::{image, Harness, Heard, BOOT, PASSWORD};
+use crate::device::{Reason, Refusal, Restart, AUTOSAVE_INTERVAL, PRIVILEGED};
+use crate::rpc::{Access, Kind, Method, Reply, Role, RpcSpec, STANDARD};
 
-/// A task that keeps, on this thread, each value it is handed.
-pub(super) struct Kept;
-
-impl<T: Send + 'static> Publish<T> for Kept {
-    fn publish(&self, value: T) {
-        cell::<Vec<T>>()
-            .lock()
-            .unwrap()
-            .get_or_insert_default()
-            .push(value);
+/// `number` as an entry of `kind` holds it, nothing for a kind that is no number.
+fn encoded(kind: Kind, number: f64) -> Vec<u8> {
+    match kind {
+        Kind::Float(_) => (number as f32).to_le_bytes().to_vec(),
+        Kind::Uint(size) => (number as u64).to_le_bytes()[..usize::from(size)].to_vec(),
+        Kind::Bool => vec![number as u8],
+        _ => Vec::new(),
     }
 }
 
-/// Every value the task of `T` was handed since it was last asked.
-pub(super) fn handed<T: Send + 'static>() -> Vec<T> {
-    taken::<Vec<T>>().unwrap_or_default()
+/// The number an entry of `kind` takes `bytes` for, if they are as many as it holds.
+pub(super) fn decoded(kind: Kind, bytes: &[u8]) -> Option<f64> {
+    let whole = (bytes.iter().rev()).fold(0, |whole: u64, &byte| whole << 8 | u64::from(byte));
+    let fits = !bytes.is_empty() && encoded(kind, 0.0).len() == bytes.len();
+    fits.then(|| match kind {
+        Kind::Float(_) => f32::from_bits(whole as u32).into(),
+        Kind::Bool => f64::from(whole != 0),
+        _ => whole as f64,
+    })
 }
 
-/// What [`Guarded`]'s task runs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Guard {
-    /// What the part and margin leave.
-    room: u32,
+/// Numbers by name: each request as a host reads it, each view, share and output as it runs, and
+/// each entry of a report as last sampled.
+type Numbers = BTreeMap<&'static str, f64>;
+
+/// Names in the bench.
+type Names = &'static [&'static str];
+
+/// The bench's groups in the order their shares flow, each with whether it holds what its rule
+/// refuses, the groups whose shares it reads, and what its tasks run.
+const GROUPS: [(&str, bool, Names, Names); 10] = [
+    ("pool", true, &[], &[]),
+    ("draw", true, &["pool"], &[]),
+    (
+        "guarded",
+        true,
+        &["pool", "draw"],
+        &["guarded.guard", "guarded.spent"],
+    ),
+    ("nudged", false, &[], &["nudged.run"]),
+    ("supply", false, &[], &["supply.supplied"]),
+    ("demand", false, &["supply"], &["demand.run"]),
+    ("limits", false, &[], &[]),
+    ("checked", false, &[], &[]),
+    ("raised", false, &[], &["raised.run"]),
+    ("bound", false, &[], &["bound.run"]),
+];
+
+/// The entries of the bench's report that each commit which hands a task something samples.
+const CONSEQUENCES: Names = &["pegged.level", "pegged.doubled", "pegged.reads"];
+
+/// What `part` leaves of `total`, or that it exceeds it for `why`, which reads a developer's
+/// request if `privileged`.
+fn left(total: f64, part: f64, privileged: bool, why: Reason) -> Result<f64, Refusal> {
+    let refusal = Refusal {
+        privileged,
+        ..why.into()
+    };
+    (part <= total).then_some(total - part).ok_or(refusal)
 }
 
-/// What [`Nudged`]'s task runs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Nudge {
-    /// What the part leaves.
-    room: u16,
+/// What follows from the requests of `group` and the shares it reads in `n`, the requests its
+/// bounds move among it, or why its rule refuses them.
+fn planned(group: &str, n: &Numbers) -> Result<Vec<(&'static str, f64)>, Refusal> {
+    Ok(match group {
+        "pool" => vec![("pool.pooled", n["pool.total"])],
+        "draw" => {
+            let why = "the part exceeds the pool".into();
+            let room = left(n["pool.pooled"], n["draw.part"], false, why)?;
+            vec![("draw.room", room), ("draw.drawn", room)]
+        }
+        "guarded" => {
+            let why = Reason::of(["guarded.margin", "guarded.part"], "exceed the total");
+            let (margin, drawn) = (n["guarded.margin"], n["draw.drawn"]);
+            let taken = n["guarded.part"] + margin;
+            let room = left(n["guarded.total"], taken, true, why)?;
+            vec![
+                ("guarded.margin.half", (margin / 2.0).floor()),
+                ("guarded.room", room.min(drawn)),
+                ("guarded.drew", (n["pool.pooled"] - drawn).max(0.0)),
+                ("guarded.guard", room),
+                ("guarded.spent", taken),
+            ]
+        }
+        "nudged" => {
+            let (total, part) = (n["nudged.total"], n["nudged.part"]);
+            let room = left(total, part, true, "the part exceeds nudged.total".into())?;
+            let ratio = f64::from(part as f32 / total as f32);
+            vec![
+                ("nudged.room", room),
+                ("nudged.ratio", ratio),
+                ("nudged.run", ratio),
+            ]
+        }
+        "supply" => vec![("supply.supplied", n["supply.total"])],
+        "demand" => {
+            let why = "the part exceeds the supply".into();
+            let room = left(n["supply.supplied"], n["demand.part"], false, why)?;
+            vec![("demand.run", room)]
+        }
+        "limits" => {
+            let most = n["limits.most"].min(n["limits.top"]);
+            let level = n["limits.level"].max(n["limits.least"]).min(most);
+            vec![
+                ("limits.most", most),
+                ("limits.level", level),
+                ("limits.room", most - level),
+            ]
+        }
+        "raised" => {
+            let level = n["raised.level"];
+            let under = level.max(n["raised.least"]);
+            left(n["raised.most"], under, false, "raised.most".into())?;
+            vec![("raised.run", level)]
+        }
+        "bound" => vec![("bound.run", n["bound.most"])],
+        _ => Vec::new(),
+    })
 }
 
-crate::plan! {
-    /// A part and a privileged margin inside a stored total, beside a privileged flag, leaving
-    /// at most what [`Draw`] leaves.
-    pub struct Guarded as "guarded" hold {
-        const drawn = Draw::drawn;
-        /// A flag, for developers.
-        request lock: bool = false, privileged;
-        /// The whole.
-        request total: u32 = 10, 1..=100, persistent;
-        /// The part.
-        request part: u32 = 4, 0..=8;
-        /// What is held back, for developers.
-        request margin: u32 = 2, 0..=8, privileged;
-        room = total
-            .checked_sub(part + margin)
-            .ok_or("guarded.margin and the part exceed the total")?;
-        /// The margin in halves; a write moves it.
-        view half as "margin.half": u32 = margin / 2, put margin = |half| half * 2;
-        /// What is left, at most what the draw leaves.
-        view left as "room": u32 = room.min(drawn.room);
-        /// What the task runs.
-        output guard: Guard { room } => &Kept;
-        /// Puts the margin back.
-        action rewind resets margin;
-        /// Puts the total back.
-        action restore resets total;
+/// The bench as its laws say it runs.
+#[derive(Clone)]
+struct Model {
+    /// The entries the bench adds to the standard ones.
+    table: &'static [RpcSpec],
+    /// What each request holds at first, and once an action resets it.
+    defaults: Numbers,
+    shown: Numbers,
+    /// The requests each group last planned.
+    ran: Numbers,
+    /// Why each group that holds one does.
+    conflicts: BTreeMap<&'static str, Refusal>,
+    held: Held,
+    unlocked: bool,
+    /// What the last step handed the tasks.
+    handed: Vec<(&'static str, f64)>,
+    /// Why the last load put each group back at its defaults that it did.
+    repaired: Vec<Refusal>,
+}
+
+impl Model {
+    fn spec(&self, name: &str) -> &'static RpcSpec {
+        let mut table = self.table.iter();
+        table.find(|spec| spec.name == name).expect("an entry")
     }
-}
 
-crate::plan! {
-    /// A stored part, refused past a privileged total, and their ratio.
-    pub struct Nudged as "nudged" refuse {
-        /// The whole, for developers.
-        request total: u16 = 10, privileged;
-        /// The part.
-        request part: u16 = 4, 0..=100, persistent;
-        room = total.checked_sub(part).ok_or("the part exceeds nudged.total")?;
-        /// What the part leaves.
-        view left as "room": u16 = room;
-        /// The part as a share of the total, no number when both are zero.
-        view ratio as "ratio": f32 = f32::from(part) / f32::from(total);
-        /// What the part's task runs.
-        output nudge: Nudge { room } => &Kept;
+    /// The requests of `group` in table order.
+    fn asks(&self, group: &'static str) -> impl Iterator<Item = &'static RpcSpec> {
+        self.table.iter().filter(move |spec| {
+            let named = spec.name.split_once('.');
+            spec.facts.role == Role::Request && named.is_some_and(|(of, _)| of == group)
+        })
     }
-}
 
-/// What [`Supply`] shares.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Supplied {
-    /// The whole.
-    total: u32,
-}
-
-crate::plan! {
-    /// A supply, shared with the group that refuses a demand past it.
-    pub struct Supply as "supply" refuse {
-        /// The whole.
-        request total: u32 = 10, 1..=100;
-        /// The total, as the demand reads it.
-        share supplied: Supplied { total };
+    /// Whether the session is listed `spec`.
+    fn hears(&self, spec: &RpcSpec) -> bool {
+        self.unlocked || !spec.access.is_privileged()
     }
-}
 
-crate::plan! {
-    /// A demand, refused past what [`Supply`] shares.
-    pub struct Demand as "demand" refuse {
-        const supplied = Supply::supplied;
-        /// The part.
-        request part: u32 = 4, 0..=100;
-        room = supplied.total.checked_sub(part).ok_or("the part exceeds the supply")?;
-        /// What the part leaves.
-        view left as "room": u32 = room;
-    }
-}
-
-crate::settings! {
-    /// The bench's groups in the order their shares flow.
-    pub struct Forward {
-        /// The pool.
-        pool: Pool = Pool::new(),
-        /// The part drawn from it.
-        draw: Draw = Draw::new(),
-        /// The guarded part, which reads what the draw leaves.
-        guarded: Guarded = Guarded::new(),
-        /// The refusing part.
-        nudged: Nudged = Nudged::new(),
-        /// The supply.
-        supply: Supply = Supply::new(),
-        /// The demand refused past it.
-        demand: Demand = Demand::new(),
-    }
-}
-
-crate::settings! {
-    /// The bench's groups against the order their shares flow.
-    pub struct Backward {
-        /// The demand refused past the supply.
-        demand: Demand = Demand::new(),
-        /// The supply.
-        supply: Supply = Supply::new(),
-        /// The refusing part.
-        nudged: Nudged = Nudged::new(),
-        /// The guarded part, which reads what the draw leaves.
-        guarded: Guarded = Guarded::new(),
-        /// The part drawn from the pool.
-        draw: Draw = Draw::new(),
-        /// The pool.
-        pool: Pool = Pool::new(),
-    }
-}
-
-/// A table of the bench's groups in one order.
-trait Table: Board + Default {
-    /// Whether a group is listed before one whose share it reads.
-    const READER_FIRST: bool;
-}
-
-impl Table for Forward {
-    const READER_FIRST: bool = false;
-}
-
-impl Table for Backward {
-    const READER_FIRST: bool = true;
-}
-
-/// A request, or the view a write moves one through, as a host names it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Name {
-    Lock,
-    Total,
-    Part,
-    Margin,
-    Half,
-    NudgedTotal,
-    NudgedPart,
-    Pool,
-    Draw,
-    Supply,
-    Demand,
-}
-
-impl Name {
-    /// Its entry's name.
-    fn rpc(self) -> &'static str {
-        match self {
-            Self::Lock => "guarded.lock",
-            Self::Total => "guarded.total",
-            Self::Part => "guarded.part",
-            Self::Margin => "guarded.margin",
-            Self::Half => "guarded.margin.half",
-            Self::NudgedTotal => "nudged.total",
-            Self::NudgedPart => "nudged.part",
-            Self::Pool => "pool.total",
-            Self::Draw => "draw.part",
-            Self::Supply => "supply.total",
-            Self::Demand => "demand.part",
+    /// `why` as the session reads it.
+    fn said(&self, why: Refusal) -> Vec<u8> {
+        match why.privileged && !self.unlocked {
+            true => PRIVILEGED.into(),
+            false => why.why.pieces().collect::<String>().into(),
         }
     }
 
-    /// `value` as its RPC takes it.
-    fn args(self, value: u32) -> Vec<u8> {
-        match self {
-            Self::Lock => vec![value as u8],
-            Self::NudgedTotal | Self::NudgedPart => (value as u16).to_le_bytes().to_vec(),
-            Self::Total
-            | Self::Part
-            | Self::Margin
-            | Self::Half
-            | Self::Pool
-            | Self::Draw
-            | Self::Supply
-            | Self::Demand => value.to_le_bytes().to_vec(),
+    /// What the session reads of `spec`, if it is an entry that reads.
+    fn bytes(&self, spec: &RpcSpec) -> Option<Vec<u8>> {
+        if let Some(group) = spec.name.strip_suffix(".conflict") {
+            let why = self.conflicts.get(group);
+            return Some(why.map_or(Vec::new(), |&why| self.said(why)));
         }
+        let number = self.shown.get(spec.name);
+        number.map(|&number| encoded(spec.kind, number))
+    }
+
+    /// Each entry the session reads anew since `was`, with what it reads: the ones a step moved, and
+    /// every privileged one an unlock shows.
+    fn announced(&self, was: &Self) -> Vec<(&'static str, Vec<u8>)> {
+        let unlocks = self.unlocked && !was.unlocked;
+        let heard = self.table.iter().filter(|spec| self.hears(spec));
+        let told = heard.filter_map(|spec| {
+            let (value, before) = (self.bytes(spec)?, was.bytes(spec)?);
+            let told = value != before || unlocks && spec.access.is_privileged();
+            told.then_some((spec.name, value))
+        });
+        told.collect()
+    }
+
+    /// Reads what the bench holds once for each entry of `names`.
+    fn sample(&mut self, names: &[&'static str]) {
+        self.held.reads += 1;
+        let Held { level, reads, .. } = self.held;
+        self.shown.extend(names.iter().map(|&name| match name {
+            "pegged.doubled" => (name, f64::from(2 * level)),
+            "pegged.reads" => (name, reads.into()),
+            _ => (name, level.into()),
+        }));
+    }
+
+    /// Plans `group` on its requests, or, if its rule refuses them, on those it last ran, keeping
+    /// what runs if it refuses those too.
+    fn settle(&mut self, group: &'static str) -> Option<Refusal> {
+        match planned(group, &self.shown) {
+            Ok(planned) => {
+                self.shown.extend(planned);
+                let ran = (self.asks(group)).map(|spec| (spec.name, self.shown[spec.name]));
+                self.ran.extend(ran);
+                None
+            }
+            Err(refused) => {
+                let mut last = self.shown.clone();
+                last.extend(&self.ran);
+                self.shown.extend(planned(group, &last).unwrap_or_default());
+                Some(refused)
+            }
+        }
+    }
+
+    /// Puts the requests of `group` back at their defaults.
+    fn reset(&mut self, group: &'static str) {
+        let back = (self.asks(group)).map(|spec| (spec.name, self.defaults[spec.name]));
+        self.shown.extend(back);
+    }
+
+    /// Plans every group in turn, one that refuses what a load restored back at its defaults, and
+    /// hands the tasks of each that runs anew what it runs, or says why a group refuses.
+    fn plan(&mut self, restoring: bool) -> Result<(), Refusal> {
+        let (mut moved, mut blocked) = (Vec::new(), None);
+        for (group, holds, after, runs) in GROUPS {
+            let ran = self.ran.clone();
+            let mut refused = self.settle(group);
+            if let Some(why) = refused.filter(|_| restoring) {
+                self.repaired.push(why);
+                self.reset(group);
+                refused = self.settle(group);
+            }
+            self.conflicts.remove(group);
+            match refused {
+                Some(why) if holds => drop(self.conflicts.insert(group, why)),
+                Some(why) => blocked = blocked.or(Some(why)),
+                None => {}
+            }
+            let upstream = after.iter().any(|group| moved.contains(group));
+            if restoring || upstream || ran != self.ran {
+                moved.push(group);
+                let handed = runs.iter().map(|&run| (run, self.shown[run]));
+                self.handed.extend(handed);
+            }
+        }
+        let (spare, other) = (self.shown["draw.drawn"], self.shown["supply.supplied"]);
+        let both = self.ran["draw.part"] + other;
+        let beside = [
+            ("pool.spare", spare),
+            ("draw.other", other),
+            ("draw.both", both),
+        ];
+        self.shown.extend(beside);
+        if moved.contains(&"bound") {
+            self.held.most = self.shown["bound.run"] as u32;
+            self.held.level = self.held.level.min(self.held.most);
+        }
+        if !self.handed.is_empty() {
+            self.sample(CONSEQUENCES);
+        }
+        blocked.map_or(Ok(()), Err)
+    }
+
+    /// The request that a write of `args` to `spec` moves, and what it gives it.
+    fn written(&self, spec: &RpcSpec, args: &[u8]) -> Result<(&'static str, f64), RpcError> {
+        let value = decoded(spec.kind, args).ok_or(RpcError::ArgsSize)?;
+        let (name, value) = match spec.name {
+            "guarded.margin.half" => ("guarded.margin", 2.0 * value),
+            "limits.room" => ("limits.level", (self.shown["limits.most"] - value).max(0.0)),
+            "checked.rate" if value <= 0.0 => return Err(RpcError::Invalid),
+            "checked.step" => ("checked.step", value - value % 10.0),
+            name => (name, value),
+        };
+        let range = self.spec(name).facts.range;
+        match range.is_some_and(|range| !range.holds_float(value)) {
+            true => Err(RpcError::Range),
+            false if self.shown[name] == value => Ok((name, self.shown[name])),
+            false => Ok((name, value)),
+        }
+    }
+
+    /// Answers a host that asks `name` with `args`.
+    fn ask(&mut self, name: &'static str, args: &[u8]) -> Result<Vec<u8>, Refusal> {
+        let spec = self.spec(name);
+        let written = spec.access.granted().contains(Access::WRITE);
+        let mut next = self.clone();
+        match (spec.method, args) {
+            _ if !self.hears(spec) => return Err(RpcError::NotFound.into()),
+            (Method::Action, [_, ..]) => return Err(RpcError::ArgsSize.into()),
+            (Method::Action, []) => {
+                let back = ("guarded.margin", self.defaults["guarded.margin"]);
+                match name {
+                    "guarded.rewind" => next.shown.extend([back]),
+                    _ => next.reset("guarded"),
+                }
+                next.plan(false)?;
+            }
+            (_, []) if name.starts_with("pegged.") => next.sample(&[name]),
+            (_, []) => {}
+            _ if !written => return Err(RpcError::ReadOnly.into()),
+            _ if name == "pegged.level" => {
+                let (_, level) = self.written(spec, args)?;
+                left(self.held.most.into(), level, true, "bound.most".into())?;
+                next.held.level = level.max(2.0) as u32;
+                next.sample(CONSEQUENCES);
+            }
+            _ => {
+                next.shown.extend([self.written(spec, args)?]);
+                next.plan(false)?;
+            }
+        }
+        *self = next;
+        Ok(self.bytes(spec).unwrap_or_default())
+    }
+
+    /// Takes what `stored` holds of each request the device stores, up to the first of a group it
+    /// cannot take, then at a boot the level that boot raises, and says whether it took them all.
+    /// It moves nothing if a group refuses its defaults too.
+    fn load(&mut self, stored: Stored, restart: Option<Restart>) -> Result<(), RpcError> {
+        let (mut next, mut outcome) = (self.clone(), Ok(()));
+        for (group, ..) in GROUPS {
+            let kept = (self.asks(group)).filter(|spec| spec.access.contains(Access::PERSISTENT));
+            let mut found = kept.filter_map(|spec| {
+                let &(_, value) = stored.iter().find(|(name, _)| *name == spec.name)?;
+                Some(self.written(spec, &encoded(spec.kind, value)))
+            });
+            let taken = found.try_for_each(|value| value.map(|value| next.shown.extend([value])));
+            outcome = outcome.and(taken.map_err(|_| RpcError::Load));
+        }
+        if let Some(Restart::Power | Restart::Software | Restart::Other) = restart {
+            let level = self.spec("raised.level");
+            let raised = self.written(
+                level,
+                &encoded(level.kind, next.shown["raised.least"] + 1.0),
+            );
+            outcome = outcome.and(raised.map(|raised| next.shown.extend([raised])));
+        }
+        match next.plan(true) {
+            Ok(()) => *self = next,
+            Err(_) => self.repaired = next.repaired,
+        }
+        outcome
     }
 }
 
-/// A request an action puts back at its default.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Reset {
-    Margin,
-    Total,
-}
+/// What the flash stores of the bench, by name.
+type Stored = &'static [(&'static str, f64)];
 
-impl Reset {
-    /// The action's name.
-    fn rpc(self) -> &'static str {
-        match self {
-            Self::Margin => "guarded.rewind",
-            Self::Total => "guarded.restore",
-        }
-    }
-
-    /// The request, and its default.
-    fn request(self) -> (Name, u32) {
-        let defaults = Guarding::default();
-        match self {
-            Self::Margin => (Name::Margin, defaults.margin),
-            Self::Total => (Name::Total, defaults.total),
-        }
-    }
-}
-
-/// What a host asks next.
+/// What happens to the bench next.
 #[derive(Debug, Clone)]
 enum Step {
-    /// A host writes this value to an entry.
-    Write(Name, u32),
-    /// A host reads an entry.
-    Read(&'static str),
-    /// A host puts a request back at its default.
-    Reset(Reset),
+    /// A host asks this entry with these argument bytes, a read with none.
+    Ask(&'static str, Vec<u8>),
     /// A host unlocks the session.
     Unlock,
     /// A host locks it.
     Lock,
+    /// The flash hands over what it stores, at a boot after a restart or for a `dev.conf.load`.
+    Load(Stored, Option<Restart>),
+    /// The bench's task moves the level it holds.
+    Move(u32),
 }
 
-/// What a host asked of the guarded group.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Guarding {
-    lock: bool,
-    total: u32,
-    part: u32,
-    margin: u32,
-}
-
-impl Default for Guarding {
-    fn default() -> Self {
-        Self {
-            lock: false,
-            total: 10,
-            part: 4,
-            margin: 2,
-        }
-    }
-}
-
-impl Guarding {
-    /// What its plan leaves, or why it holds.
-    fn room(&self) -> Result<u32, Reason> {
-        let room = self.total.checked_sub(self.part + self.margin);
-        room.ok_or("guarded.margin and the part exceed the total".into())
-    }
-}
-
-/// What a host asked of the refusing group.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Refusing {
-    total: u16,
-    part: u16,
-}
-
-impl Default for Refusing {
-    fn default() -> Self {
-        Self { total: 10, part: 4 }
-    }
-}
-
-impl Refusing {
-    /// What its plan leaves, or why it refuses.
-    fn room(&self) -> Result<u16, Reason> {
-        let room = self.total.checked_sub(self.part);
-        room.ok_or("the part exceeds nudged.total".into())
-    }
-
-    /// Its ratio view.
-    fn ratio(&self) -> f32 {
-        f32::from(self.part) / f32::from(self.total)
-    }
-}
-
-/// The pool and the part drawn from it, which holds while the part exceeds the pool.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Drawing {
-    pool: u32,
-    part: u32,
-}
-
-impl Default for Drawing {
-    fn default() -> Self {
-        Self { pool: 10, part: 4 }
-    }
-}
-
-impl Drawing {
-    fn held(&self) -> bool {
-        self.part > self.pool
-    }
-
-    /// What the draw's plan leaves, or why it holds.
-    fn room(&self) -> Result<u32, Reason> {
-        let room = self.pool.checked_sub(self.part);
-        room.ok_or("the part exceeds the pool".into())
-    }
-}
-
-/// The supply and the demand refused past it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Chaining {
-    supply: u32,
-    demand: u32,
-}
-
-impl Default for Chaining {
-    fn default() -> Self {
-        Self {
-            supply: 10,
-            demand: 4,
-        }
-    }
-}
-
-impl Chaining {
-    /// What the demand's plan leaves, or why it refuses.
-    fn room(&self) -> Result<u32, Reason> {
-        let room = self.supply.checked_sub(self.demand);
-        room.ok_or("the part exceeds the supply".into())
-    }
-}
-
-/// The requests and views a step writes but the lock.
-const WRITES: [Name; 10] = [
-    Name::Total,
-    Name::Part,
-    Name::Margin,
-    Name::Half,
-    Name::NudgedTotal,
-    Name::NudgedPart,
-    Name::Pool,
-    Name::Draw,
-    Name::Supply,
-    Name::Demand,
+/// What a load may bring, by what the bench makes of it.
+const IMAGES: [Stored; 8] = [
+    // The supply is not stored, so the demand passes it, and may do so at its default.
+    &[("demand.part", 40.0), ("supply.total", 50.0)],
+    // The pool holds less than the draw's default.
+    &[("pool.total", 3.0), ("guarded.total", 50.0)],
+    // A rule that reads a developer's request refuses it.
+    &[("guarded.total", 1.0), ("demand.part", 2.0)],
+    // The check rounds what passes the range into it.
+    &[("nudged.part", 12.0), ("checked.step", 107.0)],
+    // The check refuses the first, so the group takes neither.
+    &[("checked.rate", -1.0), ("checked.step", 50.0)],
+    // A boot raises the level to four, then past the most, then past its range.
+    &[("raised.least", 3.0), ("raised.level", 6.0)],
+    &[("raised.least", 5.0), ("raised.most", 5.0)],
+    &[("raised.least", 7.0), ("raised.most", 9.0)],
 ];
 
-/// The entries a step reads.
-const READS: [&str; 13] = [
-    "guarded.lock",
-    "guarded.total",
-    "guarded.margin",
-    "guarded.margin.half",
-    "guarded.room",
-    "guarded.conflict",
-    "nudged.total",
-    "nudged.part",
-    "nudged.room",
-    "nudged.ratio",
-    "pool.conflict",
-    "draw.room",
-    "draw.conflict",
-];
-
-/// Whether a session, `unlocked` or not, hears the entry `spec` declares.
-fn heard(spec: &RpcSpec, unlocked: bool) -> bool {
-    unlocked || !spec.access.is_privileged()
-}
-
-/// The name of every privileged entry of `table`.
-fn privileged(table: &[RpcSpec]) -> Vec<&'static str> {
-    table
-        .iter()
-        .filter(|spec| spec.access.is_privileged())
-        .map(|spec| spec.name)
-        .collect()
-}
-
-/// Whether `said` names one of the `privileged`.
-fn leaks(said: &[u8], privileged: &[&str]) -> bool {
-    privileged.iter().any(|name| {
-        said.windows(name.len())
-            .any(|window| window == name.as_bytes())
-    })
-}
-
-/// `why` as a reply or a log carries it.
-fn text(why: Reason) -> Vec<u8> {
-    why.pieces().collect::<String>().into_bytes()
-}
-
-/// An entry as an unlocked host reads it.
-#[derive(Debug, PartialEq)]
-struct Value {
-    spec: RpcSpec,
-    bytes: Vec<u8>,
-}
-
-/// What a host asked of each group, as the device holds it.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Asked {
-    guarding: Guarding,
-    refusing: Refusing,
-    drawing: Drawing,
-    chain: Chaining,
-}
-
-/// What runs, by the laws: the requests each group last planned, and what the draw leaves, which
-/// it keeps while neither its requests nor those it last ran plan.
-#[derive(Debug, Clone, Copy)]
-struct Runs {
-    ran: Asked,
-    drawn: u32,
-}
-
-impl Default for Runs {
-    fn default() -> Self {
-        let ran = Asked::default();
-        let drawn = ran.drawing.room().expect("the defaults plan");
-        Self { ran, drawn }
-    }
-}
-
-impl Runs {
-    /// What runs once a commit leaves `asked`: a holding group runs what plans of it, or what ran.
-    fn after(self, asked: Asked) -> Self {
-        let pool = asked.drawing.pool;
-        let part = [asked.drawing.part, self.ran.drawing.part]
-            .into_iter()
-            .find(|&part| part <= pool);
-        let guarding = match asked.guarding.room() {
-            Ok(_) => asked.guarding,
-            Err(_) => self.ran.guarding,
-        };
-        Self {
-            ran: Asked {
-                guarding,
-                drawing: Drawing {
-                    pool,
-                    part: part.unwrap_or(self.ran.drawing.part),
-                },
-                ..asked
-            },
-            drawn: part.map_or(self.drawn, |part| pool - part),
-        }
-    }
-}
-
-/// One group as its laws read it: whether its rule takes its requests, the plan of what last
-/// ran, what it shows and why it holds, and what its task was handed if it has one.
-struct Ran<V, O> {
-    asked: Result<(), Reason>,
-    ran: (V, O),
-    shown: V,
-    conflict: Option<Vec<u8>>,
-    handed: Option<Vec<O>>,
-}
-
-impl<V: Debug + PartialEq, O: Debug + PartialEq + Copy> Ran<V, O> {
-    /// It shows the plan it runs, says why it holds, and its task took that plan once if the
-    /// step moved what it runs, which a step that did not left as it was.
-    fn keeps(&self, before: &Self, published: bool, said: impl Fn(Vec<u8>) -> Vec<u8>) {
-        assert_eq!(self.shown, self.ran.0, "a group shows the plan it runs");
-        match (&self.asked, &self.conflict) {
-            (Ok(()), Some(conflict)) => {
-                assert_eq!(
-                    conflict,
-                    &Vec::<u8>::new(),
-                    "a group that plans holds nothing"
-                )
-            }
-            (Ok(()), None) => {}
-            (Err(why), Some(conflict)) => {
-                assert_eq!(conflict, &said(text(*why)), "a held group says why")
-            }
-            (Err(why), None) => panic!("a refusing group always plans, not {why:?}"),
-        }
-        if !published {
-            assert_eq!(
-                self.ran, before.ran,
-                "a group whose inputs stayed runs what it ran"
-            );
-        }
-        if let Some(handed) = &self.handed {
-            assert_eq!(
-                handed,
-                &Vec::from_iter(published.then_some(self.ran.1)),
-                "a task takes the plan once in a commit that moves what it runs"
-            );
-        }
-    }
-}
-
-/// What a step may move: the session's `rpc.hash`, every entry of the bench, and each group as
-/// its laws read it.
-struct Reading {
-    hash: u32,
-    entries: Vec<Value>,
-    guarded: Ran<(u32, u32), Guard>,
-    nudged: Ran<(u16, u32), Nudge>,
-    pool: Ran<(), Pooled>,
-    draw: Ran<u32, Drawn>,
-    asked: Asked,
-    ran: Asked,
-}
-
-impl Reading {
-    fn entry(&self, name: &str) -> &Value {
-        self.entries
-            .iter()
-            .find(|value| value.spec.name == name)
-            .expect("the bench lists every name a step does")
-    }
-}
-
-/// What a step's answer is, by its laws.
-#[derive(Debug)]
-enum Answer {
-    /// Nothing.
-    Empty,
-    /// What the entry holds after it.
-    Reads(&'static str),
-    /// This error, and this reason after it.
-    Refused(RpcError, Vec<u8>),
-}
-
-/// What the laws promise of a step from the state before it: its answer, and the value a request
-/// it writes holds after it.
-struct Promise {
-    answer: Answer,
-    kept: Option<(&'static str, Vec<u8>)>,
-}
-
-impl Promise {
-    /// Refused with `error` and `why`, moving nothing.
-    fn refused(error: RpcError, why: Reason) -> Self {
-        Self {
-            answer: Answer::Refused(error, text(why)),
-            kept: None,
-        }
-    }
-}
-
-/// A device serving a bench of table `B`, whether its session is unlocked, the number of its last
-/// announcement, and the steps it took.
-struct World<B: Table> {
+/// A device serving the bench on a table `B`, the model it is held to, and the steps it took.
+struct World<B: Board> {
     device: Harness<B>,
+    bench: Arc<Bench>,
+    model: Model,
     taken: Taken<Step>,
-    unlocked: bool,
+    /// The number of its last announcement.
     version: u32,
-    runs: Runs,
+    /// When its next step is, an hour after the last, so that a commit which reads more than it is
+    /// asked for announces `dev.lifetime`.
+    clock: u64,
 }
 
-impl<B: Table> World<B> {
-    /// A bench at its defaults, locked, on cells no earlier bench left anything in.
-    fn new() -> Self {
-        let _ = (handed::<Guard>(), handed::<Nudge>());
-        let mut device = harnessed(opened(
-            identity(),
-            table(B::default()),
-            B::default(),
-            PASSWORD,
-        ));
+impl<B: Board> World<B> {
+    /// The bench at its defaults, its session locked.
+    fn new(made: fn(Arc<Bench>) -> B) -> Self {
+        let bench = Arc::default();
+        let mut device = serving(&bench, made);
         let version = device.ask("settings.version", &[]).value().try_into();
         device.heard();
+        let table = device.device.table();
+        let requests = (STANDARD.len()..table.len()).filter_map(|at| {
+            let (spec, mut value) = (&table[at], Reply::new());
+            device.device.value(at, &mut value).ok()?;
+            let ours = spec.facts.role == Role::Request;
+            ours.then_some((spec.name, decoded(spec.kind, &value)?))
+        });
+        let defaults: Numbers = requests.collect();
+        let mut model = Model {
+            table: &table[STANDARD.len()..],
+            shown: defaults.clone(),
+            ran: defaults.clone(),
+            defaults,
+            conflicts: BTreeMap::new(),
+            held: Held::default(),
+            unlocked: false,
+            handed: Vec::new(),
+            repaired: Vec::new(),
+        };
+        let lines = [("line0.rate", 0.0), ("line1.rate", 1.0)];
+        model.shown.extend(lines);
+        model.sample(&[CONSEQUENCES, &["pegged.lazy"]].concat());
+        assert_eq!(model.plan(false), Ok(()), "the bench plans its defaults");
         Self {
             device,
+            bench,
+            model,
             taken: Taken(Vec::new()),
-            unlocked: false,
             version: u32::from_le_bytes(version.unwrap()),
-            runs: Runs::default(),
+            clock: BOOT,
         }
     }
 
-    fn read(&mut self) -> Reading {
-        let mut listed = Vec::new();
-        (self.device.device.settings_mut()).specs(&mut |spec| match spec.method {
-            Method::Action => {}
-            Method::Prop | Method::Std => listed.push(spec),
-        });
-        let table = self.device.device.table();
-        let entries: Vec<Value> = listed
-            .into_iter()
-            .map(|spec| {
-                let at = table
-                    .iter()
-                    .position(|listed| listed.name == spec.name)
-                    .unwrap();
-                let mut bytes = Reply::new();
-                self.device
-                    .device
-                    .value(at, &mut bytes)
-                    .expect("an entry reads");
-                Value {
-                    spec,
-                    bytes: bytes.to_vec(),
-                }
-            })
-            .collect();
-        let bytes = |name: &str| {
-            &entries
-                .iter()
-                .find(|value| value.spec.name == name)
-                .unwrap()
-                .bytes
-        };
-        let number = |name: &str| {
-            bytes(name)
-                .iter()
-                .rev()
-                .fold(0u32, |number, &byte| number << 8 | u32::from(byte))
-        };
-        let conflict = |name: &str| Some(bytes(name).clone());
-        let asked = Asked {
-            guarding: Guarding {
-                lock: number("guarded.lock") == 1,
-                total: number("guarded.total"),
-                part: number("guarded.part"),
-                margin: number("guarded.margin"),
-            },
-            refusing: Refusing {
-                total: number("nudged.total") as u16,
-                part: number("nudged.part") as u16,
-            },
-            drawing: Drawing {
-                pool: number("pool.total"),
-                part: number("draw.part"),
-            },
-            chain: Chaining {
-                supply: number("supply.total"),
-                demand: number("demand.part"),
-            },
-        };
-        self.runs = self.runs.after(asked);
-        let Runs { ran, drawn } = self.runs;
-        let room = ran.guarding.room().expect("a group runs a plan");
-        let left = ran.refusing.room().expect("a group runs a plan");
-        Reading {
-            hash: self.device.device.hash(),
-            guarded: Ran {
-                asked: asked.guarding.room().map(drop),
-                ran: ((ran.guarding.margin / 2, room.min(drawn)), Guard { room }),
-                shown: (number("guarded.margin.half"), number("guarded.room")),
-                conflict: conflict("guarded.conflict"),
-                handed: Some(handed()),
-            },
-            nudged: Ran {
-                asked: asked.refusing.room().map(drop),
-                ran: ((left, ran.refusing.ratio().to_bits()), Nudge { room: left }),
-                shown: (number("nudged.room") as u16, number("nudged.ratio")),
-                conflict: None,
-                handed: Some(handed()),
-            },
-            pool: Ran {
-                asked: Ok(()),
-                ran: (
-                    (),
-                    Pooled {
-                        total: ran.drawing.pool,
-                    },
-                ),
-                shown: (),
-                conflict: conflict("pool.conflict"),
-                handed: None,
-            },
-            draw: Ran {
-                asked: asked.drawing.room().map(drop),
-                ran: (drawn, Drawn { room: drawn }),
-                shown: number("draw.room"),
-                conflict: conflict("draw.conflict"),
-                handed: None,
-            },
-            asked,
-            ran,
-            entries,
-        }
-    }
-
-    /// The request a write of `value` to `name` moves, what it gives it, and what the facts and
-    /// the refusing rule refuse of that from `before`: a value past the request's range, or the rule's reason.
-    fn staged(
-        &mut self,
-        before: &Reading,
-        name: Name,
-        value: u32,
-    ) -> (&'static str, Vec<u8>, Option<Refusal>) {
-        let args = name.args(value);
-        let mut staged = None;
-        let board = self.device.device.settings_mut();
-        (0..).map_while(B::place).for_each(|place| {
-            entry(board, place, &mut |spec, found| match found {
-                Found::Field(parts, field) if spec.name == name.rpc() => {
-                    let mut put = Reply::new();
-                    let Ok(Reached::Written(request)) = parts.reach(field, &args, &mut put) else {
-                        panic!("a step writes through a request or a view");
-                    };
-                    staged = Some((request, put.to_vec()));
-                }
-                Found::Field(..) | Found::Value(_) => {}
-            })
-        });
-        let (request, staged) = staged.expect("the bench lists every name a step writes");
-        let table = self.device.device.table();
-        let request = table
-            .iter()
-            .find(|spec| spec.name == request)
-            .unwrap()
-            .clone();
-        let number = staged
-            .iter()
-            .rev()
-            .fold(0, |number, &byte| number << 8 | i64::from(byte));
-        let past = request
-            .facts
-            .range
-            .is_some_and(|range| !range.holds_int(number));
-        let range = past.then(|| Refusal::from(RpcError::Range));
-        let Asked {
-            refusing, chain, ..
-        } = before.asked;
-        let rule = match name {
-            Name::NudgedTotal => Refusing {
-                total: value as u16,
-                ..refusing
-            }
-            .room()
-            .err(),
-            Name::NudgedPart => Refusing {
-                part: value as u16,
-                ..refusing
-            }
-            .room()
-            .err(),
-            Name::Supply => Chaining {
-                supply: value,
-                ..chain
-            }
-            .room()
-            .err(),
-            Name::Demand => Chaining {
-                demand: value,
-                ..chain
-            }
-            .room()
-            .err(),
-            Name::Lock
-            | Name::Total
-            | Name::Part
-            | Name::Margin
-            | Name::Half
-            | Name::Pool
-            | Name::Draw => None,
-        };
-        (request.name, staged, range.or(rule.map(Refusal::from)))
-    }
-
-    /// What the laws promise of a write of `value` to `name` from `before`, answered with
-    /// `answer` once it is taken.
-    fn written(&mut self, before: &Reading, name: Name, value: u32, answer: Answer) -> Promise {
-        let (request, staged, refusal) = self.staged(before, name, value);
-        if !heard(&before.entry(name.rpc()).spec, self.unlocked) {
-            return Promise::refused(RpcError::NotFound, Reason::NONE);
-        }
-        match refusal {
-            Some(refusal) => Promise::refused(refusal.error, refusal.why),
-            None => Promise {
-                answer,
-                kept: Some((request, staged)),
-            },
-        }
-    }
-
-    /// What the laws promise of `step` from `before`, the state it starts from.
-    fn promise(&mut self, before: &Reading, step: &Step) -> Promise {
-        let unlocked = self.unlocked;
-        match *step {
-            Step::Write(name, value) => {
-                self.written(before, name, value, Answer::Reads(name.rpc()))
-            }
-            Step::Reset(reset) => {
-                let (name, value) = reset.request();
-                self.written(before, name, value, Answer::Empty)
-            }
-            Step::Read(name) => match heard(&before.entry(name).spec, unlocked) {
-                true => Promise {
-                    answer: Answer::Reads(name),
-                    kept: None,
-                },
-                false => Promise::refused(RpcError::NotFound, Reason::NONE),
-            },
-            Step::Lock if !unlocked => Promise::refused(RpcError::NotFound, Reason::NONE),
-            Step::Unlock | Step::Lock => Promise {
-                answer: Answer::Empty,
-                kept: None,
-            },
-        }
-    }
-
-    /// Take `step`.
-    fn take(&mut self, step: &Step) {
-        let (name, args) = match *step {
-            Step::Write(name, value) => (name.rpc(), name.args(value)),
-            Step::Read(name) => (name, Vec::new()),
-            Step::Reset(reset) => (reset.rpc(), Vec::new()),
-            Step::Unlock => {
-                self.unlocked = true;
-                ("dev.priv", PASSWORD.as_bytes().to_vec())
-            }
-            Step::Lock => {
-                self.unlocked = false;
-                ("dev.priv.lock", Vec::new())
-            }
-        };
-        self.device.ask(name, &args);
-    }
-
-    /// The step `choice` picks from the state `now`, drawn toward the targets it is near.
-    fn pick(&self, now: &Reading, [which, what, much, _]: Choice) -> Step {
-        let Asked {
-            guarding,
-            drawing,
-            refusing,
-            ..
-        } = now.asked;
-        let (defaults, unlocked) = (Guarding::default(), self.unlocked);
-        let held = guarding.room().is_err();
-        let moved = guarding.margin != defaults.margin;
-        let value = |range: RangeInclusive<u32>| {
-            range.start() + u32::from(much) % (range.end() - range.start() + 1)
-        };
-        let write = |name, range| Step::Write(name, value(range));
+    /// The step `choice` picks, drawn toward the targets the state is near.
+    fn pick(&self, [which, what, much, more]: Choice) -> Step {
+        let now = &self.model;
+        let (locked, unlocked) = (!now.unlocked, now.unlocked);
+        let holds = |group| now.conflicts.contains_key(group);
+        let readable = now.table.len() - 1;
+        let any = now.table[usize::from(what) % readable].name;
+        let small = f64::from(much % 12);
+        let write = |name, value| Step::Ask(name, encoded(now.spec(name).kind, value));
+        let raw = vec![much as u8 % 12; usize::from(more) % 6];
+        let restarts = [None, Some(Restart::Fault), Some(Restart::Watchdog)];
+        let power = Some(Restart::Power);
+        let restart = *(restarts.get(usize::from(more) % 6)).unwrap_or(&power);
+        let load = |image: usize| Step::Load(IMAGES[image], restart);
+        let scarce = now.shown["supply.total"] < 4.0;
+        let little = now.shown["demand.part"] < 3.0;
+        let empty = unlocked && now.shown["nudged.part"] == 0.0;
         let steps = [
-            (8, write(WRITES[usize::from(what) % WRITES.len()], 0..=11)),
-            (near(!held, 3), write(Name::Total, 1..=5)),
-            (near(held, 6), write(Name::Total, 6..=100)),
-            (near(drawing.held(), 6), write(Name::Pool, 4..=100)),
-            (near(unlocked, 3), write(Name::Lock, 0..=1)),
-            (
-                near(unlocked && refusing.part == 0, 4),
-                write(Name::NudgedTotal, 0..=0),
-            ),
-            (near(unlocked, 2), write(Name::NudgedPart, 0..=0)),
-            (near(!unlocked, 3), write(Name::NudgedPart, 11..=14)),
-            (near(unlocked && moved, 4), Step::Reset(Reset::Margin)),
-            (
-                near(guarding.total != defaults.total, 3),
-                Step::Reset(Reset::Total),
-            ),
-            (near(unlocked && !moved, 4), write(Name::Margin, 3..=8)),
-            (near(!unlocked, 3), Step::Unlock),
-            (near(unlocked && moved, 4), Step::Lock),
-            (2, Step::Read(READS[usize::from(what) % READS.len()])),
-            (3, write(Name::Supply, 0..=5)),
+            (10, write(any, small)),
+            (3, Step::Ask(any, Vec::new())),
+            (1, Step::Ask(any, raw)),
+            (near(locked, 4), Step::Unlock),
+            (near(unlocked, 2), Step::Lock),
+            (4, load(usize::from(what) % IMAGES.len())),
+            (near(scarce, 12), load(0)),
+            (2, Step::Move(u32::from(much % 12))),
+            (near(holds("guarded"), 6), write("guarded.total", 50.0)),
+            (near(locked, 3), write("guarded.total", 1.0)),
+            (near(holds("draw"), 6), write("pool.total", 1.0 + small)),
+            (near(locked, 3), write("nudged.part", 11.0)),
+            (near(unlocked, 3), write("nudged.part", 0.0)),
+            (near(empty, 5), write("nudged.total", 0.0)),
+            (near(little, 5), write("supply.total", 1.0 + small / 3.0)),
+            (2, write("demand.part", small / 4.0)),
+            (2, write("limits.top", small / 2.0)),
+            (near(unlocked, 3), write("bound.most", small / 2.0)),
+            (2, write("pegged.level", small)),
+            (1, write("checked.offset", -0.0)),
         ];
         weighted(&steps, which)
     }
 
-    /// Take the step `choice` picks, which keeps the laws of a commit, and the states at which one
-    /// is at risk, each with whether the step reached it.
-    fn step(&mut self, choice: Choice) -> Targets<8> {
-        let (before, unlocked) = (self.read(), self.unlocked);
-        let step = self.pick(&before, choice);
-        self.taken.0.push(step.clone());
-        let promise = self.promise(&before, &step);
-        self.take(&step);
-        let [asker, listener] = self.device.heard();
-        let after = self.read();
-        let owed = self.device.tick(BOOT + AUTOSAVE_INTERVAL).is_some();
-        let (locked, unlocking) = (!self.unlocked, !unlocked && self.unlocked);
-        let privileged = privileged(self.device.device.table());
-        let said = |said: Vec<u8>| match locked && leaks(&said, &privileged) {
-            true => PRIVILEGED.as_bytes().to_vec(),
-            false => said,
-        };
-        let Some((Heard::Answered(answered), everywhere)) = asker.split_last() else {
-            panic!("{step:?} is answered last");
-        };
-        assert_eq!(
-            everywhere, listener,
-            "every port hears what {step:?} announces and logs, in one order"
-        );
-        let reached: Vec<&Heard> = asker
-            .iter()
-            .filter(|heard| match heard {
-                Heard::Announced(name, value, _) => {
-                    privileged.contains(&name.as_str()) || leaks(value, &privileged)
-                }
-                Heard::Logged(said) | Heard::Answered(Ok(said) | Err((_, said))) => {
-                    leaks(said, &privileged)
-                }
-            })
-            .filter(|_| locked)
-            .collect();
-        assert_eq!(
-            reached,
-            Vec::<&Heard>::new(),
-            "a locked port hears nothing privileged of {step:?}"
-        );
-        let (announced, numbers): (Vec<_>, Vec<_>) = everywhere
-            .iter()
-            .map(|heard| match heard {
-                Heard::Announced(name, value, number) => ((name.clone(), value.clone()), *number),
-                Heard::Logged(_) | Heard::Answered(_) => panic!("{step:?} only announces"),
-            })
-            .unzip();
-        let pairs = || after.entries.iter().zip(&before.entries);
-        let moved = |which: fn(&Value) -> bool| {
-            pairs().any(|(now, was)| which(now) && now.bytes != was.bytes)
-        };
-        let hashed = (after.hash != before.hash)
-            .then(|| ("rpc.hash".to_owned(), after.hash.to_le_bytes().to_vec()));
-        let (hash, rest) = announced.split_at(usize::from(hashed.is_some()));
-        assert_eq!(
-            hash,
-            Vec::from_iter(hashed),
-            "{step:?} announces the rpc.hash it moves first"
-        );
-        let mut announced = rest.to_vec();
-        let mut expected: Vec<(String, Vec<u8>)> = pairs()
-            .filter(|(now, was)| {
-                heard(&now.spec, self.unlocked)
-                    && (now.bytes != was.bytes || unlocking && now.spec.access.is_privileged())
-            })
-            .map(|(now, _)| (now.spec.name.to_owned(), now.bytes.clone()))
-            .collect();
-        announced.sort();
-        expected.sort();
-        assert_eq!(
-            announced, expected,
-            "{step:?} announces what it moved, once"
-        );
-        let count = numbers.len() as u32;
-        assert!(
-            numbers
-                .into_iter()
-                .eq(self.version + 1..=self.version + count),
-            "{step:?} numbers its announcements in turn"
-        );
-        self.version += count;
-        let (was, now) = (before.ran, after.ran);
-        let pool = was.drawing.pool != now.drawing.pool;
-        let draw = pool || was.drawing.part != now.drawing.part;
-        after
-            .guarded
-            .keeps(&before.guarded, draw || was.guarding != now.guarding, said);
-        after
-            .nudged
-            .keeps(&before.nudged, was.refusing != now.refusing, said);
-        after.pool.keeps(&before.pool, pool, said);
-        after.draw.keeps(&before.draw, draw, said);
-        assert_eq!(
-            owed,
-            moved(|value| value.spec.access.contains(Access::PERSISTENT)),
-            "{step:?} owes a save if it moved a stored request"
-        );
-        let answer = match promise.answer {
-            Answer::Empty => Ok(Vec::new()),
-            Answer::Reads(name) => Ok(after.entry(name).bytes.clone()),
-            Answer::Refused(error, why) => {
-                assert_eq!(
-                    after.entries, before.entries,
-                    "{step:?} is refused and moves nothing"
-                );
-                Err((error, said(why)))
+    /// Takes `step`, on the device and in the model, and what the model answers it.
+    fn take(&mut self, step: &Step) -> Result<Vec<u8>, Refusal> {
+        let (device, model, clock) = (&mut self.device, &mut self.model, self.clock);
+        match step {
+            Step::Ask(name, args) => {
+                device.ask_at(name, args, clock);
+                model.ask(name, args)
             }
-        };
-        assert_eq!(answered, &answer, "{step:?} answers as its laws say");
-        if let Some((request, value)) = &promise.kept {
-            assert_eq!(
-                &after.entry(request).bytes,
-                value,
-                "{step:?} leaves {request} as its laws say"
-            );
+            Step::Unlock => {
+                device.ask_at("dev.priv", PASSWORD.as_bytes(), clock);
+                model.unlocked = true;
+                Ok(Vec::new())
+            }
+            Step::Lock => {
+                device.ask_at("dev.priv.lock", &[], clock);
+                match core::mem::take(&mut model.unlocked) {
+                    true => Ok(Vec::new()),
+                    false => Err(RpcError::NotFound.into()),
+                }
+            }
+            Step::Load(stored, restart) => {
+                let value = |&(name, value)| (name, encoded(model.spec(name).kind, value));
+                let values: Vec<_> = stored.iter().map(value).collect();
+                let entries: Vec<_> = values.iter().map(|(name, at)| (*name, &at[..])).collect();
+                let refused = device.load(*restart, Ok(&image(&entries)));
+                let answer = model.load(stored, *restart);
+                assert_eq!(refused, answer.err(), "{step:?}");
+                answer.map(|()| Vec::new()).map_err(Refusal::from)
+            }
+            Step::Move(level) => {
+                self.bench.held.lock().unwrap().level = *level;
+                model.held.level = *level;
+                Ok(Vec::new())
+            }
         }
-        let name = match step {
-            Step::Write(name, _) => Some(name),
-            Step::Read(_) | Step::Reset(_) | Step::Unlock | Step::Lock => None,
-        };
-        let held = |now: &Reading| [now.asked.guarding.room().is_err(), now.asked.drawing.held()];
-        let cleared = (held(&before).iter().zip(held(&after))).any(|(&was, now)| was && !now);
-        let past = matches!(answered, Err((RpcError::Range, why)) if why.is_empty());
-        let ruled = matches!(answered, Err((RpcError::Range, why)) if !why.is_empty());
-        let share = name == Some(Name::Supply);
-        let guarded = matches!(name, Some(Name::Total | Name::Part));
-        let pooled = before.asked.drawing.pool != after.asked.drawing.pool;
-        let Refusing { total, part } = after.asked.refusing;
+    }
+
+    /// Takes the step `choice` picks, which does what the model says of it, and the states at
+    /// which a law is at risk, each with whether the step reached it.
+    fn step(&mut self, choice: Choice) -> Targets<12> {
+        let step = self.pick(choice);
+        self.taken.0.push(step.clone());
+        self.clock += 3_600_000_000_000;
+        self.model.handed.clear();
+        self.model.repaired.clear();
+        let was = self.model.clone();
+        let answer = self.take(&step);
+        let now = &self.model;
+
+        let ends = self.device.lanes.events.ends();
+        let [mut asker, heard] = self.device.heard();
+        match step {
+            Step::Ask(..) | Step::Unlock | Step::Lock => {
+                let answer = answer.clone().map_err(|why| (why.error, now.said(why)));
+                let last = asker.pop();
+                assert_eq!(last, Some(Heard::Answered(answer)), "{step:?} is answered");
+            }
+            Step::Load(..) => {
+                let (_, said) = self.device.logged.pop().expect("a load says what it did");
+                let mut repaired = now.repaired.iter().map(|&why| now.said(why));
+                let named = repaired.any(|why| why.starts_with(said.as_bytes()));
+                let back = answer.is_ok() && !now.repaired.is_empty();
+                assert_eq!(named, back, "{step:?} says why a group is back, not {said}");
+            }
+            Step::Move(_) => {}
+        }
+        assert_eq!(asker, heard, "every port hears the same of {step:?}");
+
+        let hash = self.device.device.hash().to_le_bytes().to_vec();
+        let hash = (now.unlocked != was.unlocked).then_some(("rpc.hash", hash));
+        let announced: Vec<Heard> = (hash.into_iter().chain(now.announced(&was)))
+            .zip(self.version + 1..)
+            .map(|((name, value), at)| Heard::Announced(name.to_owned(), value, at))
+            .collect();
+        assert_eq!(
+            heard, announced,
+            "{step:?} announces the rpc.hash it moves, then each entry it moves once at the value \
+             it leaves, in table order and numbered in turn"
+        );
+        self.version += heard.len() as u32;
+        let last: Vec<bool> = (1..=heard.len()).map(|at| at == heard.len()).collect();
+        assert_eq!(ends, last, "the last announcement of {step:?} ends it");
+
+        let mut handed = core::mem::take(&mut *self.bench.handed.lock().unwrap());
+        let demanded = self.bench.demanded.lock().unwrap().take();
+        handed.extend(demanded.map(|room| ("demand.run", room.into())));
+        let [handed, planned] = [&handed, &now.handed].map(|handed| {
+            let bits = handed.iter().map(|(name, value)| (*name, value.to_bits()));
+            let mut bits: Vec<_> = bits.collect();
+            bits.sort();
+            bits
+        });
+        assert_eq!(
+            handed, planned,
+            "{step:?} hands each plan it moves over once"
+        );
+        let loaded = matches!(step, Step::Load(..));
+        let owed = (self.device.device).autosave(self.clock + AUTOSAVE_INTERVAL);
+        let mut stored = now
+            .table
+            .iter()
+            .filter(|spec| spec.access.contains(Access::PERSISTENT));
+        let moved = stored.any(|spec| now.bytes(spec) != was.bytes(spec));
+        assert_eq!(
+            owed.is_some(),
+            moved && !loaded,
+            "{step:?} owes a save of what it moves"
+        );
+        for (at, spec) in (STANDARD.len()..).zip(now.table) {
+            let mut value = Reply::new();
+            let read = self.device.device.value(at, &mut value).ok();
+            let read = read.map(|()| value.to_vec());
+            assert_eq!(read, now.bytes(spec), "{} after {step:?}", spec.name);
+        }
+
+        let asked = |name: &str| matches!(&step, Step::Ask(asked, _) if *asked == name);
+        let ruled = answer.err().filter(|refusal| refusal.why != Reason::NONE);
+        let holds = |group| now.conflicts.contains_key(group);
+        let cleared = was.conflicts.len() > now.conflicts.len();
+        let [level, raised] =
+            ["limits.level", "raised.level"].map(|name| now.shown[name] != was.shown[name]);
+        let hidden = |refusal: &Refusal| refusal.privileged && !now.unlocked;
+        let past = |refusal: &Refusal| refusal.why == "raised.most".into();
         [
-            ("a write clears a hold", name.is_some() && cleared),
-            ("a write the refusing rule breaks", ruled && !share),
+            ("a write clears a hold", cleared && !loaded),
             (
-                "a refusal that names a privileged request, while locked",
-                ruled && locked && name == Some(Name::NudgedPart),
-            ),
-            ("a write past a request's range", past),
-            (
-                "a write while locked holds the group whose conflict names a privileged request",
-                guarded && locked && held(&after)[0],
-            ),
-            ("a view that is no number", total == 0 && part == 0),
-            (
-                "a write of a share a refusing group reads, which its rule breaks",
-                ruled && share,
+                "a refusal reads a hidden request",
+                ruled.as_ref().is_some_and(hidden),
             ),
             (
-                "a write of a share a group listed before it reads",
-                B::READER_FIRST && pooled,
+                "a conflict reads a hidden request",
+                holds("guarded") && !now.unlocked,
+            ),
+            (
+                "a group holds what its rule refuses, and what it last ran",
+                holds("draw") && now.ran["draw.part"] > now.shown["pool.total"],
+            ),
+            (
+                "a commit runs beside an output that is no number",
+                !loaded && was.shown["nudged.run"].is_nan() && !now.handed.is_empty(),
+            ),
+            (
+                "a group refuses a share",
+                ruled.is_some() && asked("supply.total"),
+            ),
+            (
+                "a bound moves a request two below it",
+                asked("limits.top") && level,
+            ),
+            (
+                "a lower most pegs a level",
+                asked("bound.most") && was.held.level > now.held.level,
+            ),
+            (
+                "a repair reads a hidden request",
+                now.repaired.iter().any(hidden),
+            ),
+            (
+                "a group refuses its defaults",
+                loaded && now.handed.is_empty(),
+            ),
+            (
+                "a boot raises a level",
+                loaded && raised && now.repaired.is_empty(),
+            ),
+            (
+                "a boot raises a level past the most",
+                now.repaired.iter().any(past),
             ),
         ]
     }
 }
 
-/// A bench of table `B` takes the steps `choices` pick; the targets each reached.
-fn run<B: Table>(choices: Vec<Choice>) -> Vec<Targets<8>> {
-    let mut world = World::<B>::new();
-    (choices.into_iter())
-        .map(|choice| world.step(choice))
-        .collect()
+/// The bench on the table `made` takes the steps `choices` pick, and the targets each reached.
+fn run<B: Board>(made: fn(Arc<Bench>) -> B, choices: Vec<Choice>) -> Vec<Targets<12>> {
+    let mut world = World::new(made);
+    let steps = choices.into_iter().map(|choice| world.step(choice));
+    steps.collect()
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// Every commit keeps its laws with groups listed in the order their shares flow.
+    /// Every step does what the model says of it, with the groups listed in the order their shares
+    /// flow and with each listed before the one whose share it reads.
     #[test]
-    fn a_commit_keeps_its_laws_on_a_table_listed_as_its_shares_flow(choices in choices(40)) {
-        run::<Forward>(choices);
-    }
-
-    /// And with every group listed before the one whose share it reads.
-    #[test]
-    fn a_commit_keeps_its_laws_on_a_table_listed_against_its_shares(choices in choices(40)) {
-        run::<Backward>(choices);
+    fn every_step_does_what_the_laws_of_a_commit_say(choices in choices(40)) {
+        run(Forward::new, choices.clone());
+        run(Backward::new, choices);
     }
 }
 
-/// Each target is reached in a tenth of the runs or more, by the tables that can reach it.
+/// Each target is reached in a tenth of the runs or more.
 #[test]
 fn every_target_is_reached() {
-    let (forward, backward) = (reached(40, run::<Forward>), reached(40, run::<Backward>));
-    let reached = [&forward[..7], &backward].concat();
+    let reached = reached(40, |choices| run(Forward::new, choices));
     assert!(
         reached.iter().all(|&(_, runs)| runs >= 20),
         "runs of 200 per target: {reached:?}"
