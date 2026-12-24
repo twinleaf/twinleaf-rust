@@ -33,7 +33,7 @@ pub enum RpcRegistryError {
     /// A call during the walk failed.
     #[error("RPC error: {0}")]
     DeviceRpcError(#[from] CallError),
-    /// `rpc.hash` changed during every walk, as `dev.priv` and `dev.priv.lock`
+    /// The table changed during every walk, as `dev.priv` and `dev.priv.lock`
     /// change it on firmware that lists a different table once unlocked.
     /// Loading again once it settles succeeds.
     #[error("the RPC table changed during the walk")]
@@ -263,9 +263,11 @@ impl RpcRegistry {
     /// timeout of one descriptor fails the load. A table that lists
     /// `rpc.description` has as many bytes of it read after the walk as the
     /// device says it holds, and a read of it that fails fails the load. A
-    /// walk counts only when `rpc.hash` reads the same after it, and only
-    /// then is it cached. Otherwise the table is walked again under the new
-    /// hash, up to [`WALK_ATTEMPTS`] times.
+    /// walk counts only when `rpc.hash` and then the number of entries read
+    /// the same after it, and only then is it cached. A device unlocked again
+    /// after it was locked meanwhile has the hash it had, though the walk may
+    /// have read the shorter table of the locked one. Otherwise the table is
+    /// walked again under the hash it has now, up to [`WALK_ATTEMPTS`] times.
     pub(crate) async fn load_with(
         submit: impl Fn(&str, &[u8]) -> PendingReply,
     ) -> Result<Self, RpcRegistryError> {
@@ -310,11 +312,13 @@ impl RpcRegistry {
                 description.extend(block);
             }
             let after: u32 = decode(submit("rpc.hash", &[]).await?)?;
-            if let Some(path) = path.as_deref().filter(|_| after == before) {
+            let held =
+                after == before && total == decode::<u16>(submit("rpc.listinfo", &[]).await?)?;
+            if let Some(path) = path.as_deref().filter(|_| held) {
                 cache::store(path, &entries, &description);
             }
-            if after == before || walks == WALK_ATTEMPTS {
-                break ((entries, description), after == before);
+            if held || walks == WALK_ATTEMPTS {
+                break ((entries, description), held);
             }
             (before, walks) = (after, walks + 1);
         };
@@ -549,7 +553,7 @@ mod tests {
     }
 
     /// The replies of a device called `name` whose table of `dev.name` alone
-    /// keeps the hash `hash` through the walk.
+    /// keeps the hash `hash` and its length through the walk.
     fn finished_walk(name: &str, hash: u32) -> Vec<Vec<u8>> {
         vec![
             name.as_bytes().to_vec(),
@@ -558,6 +562,7 @@ mod tests {
             1u16.to_le_bytes().to_vec(),
             descriptor("dev.name"),
             hash.to_le_bytes().to_vec(),
+            1u16.to_le_bytes().to_vec(),
         ]
     }
 
@@ -782,8 +787,9 @@ mod tests {
         let (first, second) = description.split_at(description.len() / 2);
         let length = (description.len() as u32).to_le_bytes().to_vec();
         let blocks = [length, first.to_vec(), second.to_vec()];
-        let replies = head.iter().cloned().chain([4u16.to_le_bytes().to_vec()]);
-        let replies = replies.chain(listed).chain(blocks).chain([hash]);
+        let count = 4u16.to_le_bytes().to_vec();
+        let replies = head.iter().cloned().chain([count.clone()]);
+        let replies = replies.chain(listed).chain(blocks).chain([hash, count]);
 
         let (asked, walked) = load_recording(replies.collect());
         let walked = walked.expect("the walk finishes");
@@ -829,38 +835,29 @@ mod tests {
     }
 
     /// After `dev.priv` mid-walk, the descriptors came partly from each table,
-    /// so the walk is neither cached nor returned, and the new table is walked.
+    /// and one that locks and unlocks again leaves the hash as it was and the
+    /// count of the locked table. Neither walk is cached or returned, and the
+    /// table is walked again.
     #[test]
-    fn a_hash_that_moves_during_the_walk_walks_the_new_table() {
+    fn a_table_that_changes_during_the_walk_is_walked_again() {
         let _cache = cache::Scratch::new();
-        let (before, after) = (0x0bad_c0deu32, 0x0bad_c0dfu32);
-        let (asked, error) = walk_recording(vec![
-            b"test-device".to_vec(),
-            before.to_le_bytes().to_vec(),
-            7u32.to_le_bytes().to_vec(),
-            1u16.to_le_bytes().to_vec(),
-            descriptor("dev.name"),
-            after.to_le_bytes().to_vec(),
-        ]);
+        let (before, moved) = (0x0bad_c0deu32, 0x0bad_c0dfu32);
+        for (after, count) in [(moved, None), (before, Some(2u16.to_le_bytes().to_vec()))] {
+            let counts = 1 + usize::from(count.is_some());
+            let walk = finished_walk("test-device", before).into_iter().take(5);
+            let ends = [after.to_le_bytes().to_vec()].into_iter().chain(count);
+            let (asked, error) = walk_recording(walk.chain(ends).collect());
 
-        assert_eq!(
-            asked,
-            [
-                ("dev.name".to_string(), Vec::new()),
-                ("rpc.hash".to_string(), Vec::new()),
-                (SESSION.to_string(), Vec::new()),
-                ("rpc.listinfo".to_string(), Vec::new()),
-                ("rpc.listinfo".to_string(), vec![0, 0]),
-                ("rpc.hash".to_string(), Vec::new()),
-                ("rpc.listinfo".to_string(), Vec::new()),
-            ]
-        );
-        assert!(matches!(
-            error,
-            RpcRegistryError::DeviceRpcError(CallError::ResponseLost)
-        ));
-        let stale = cache::path("test-device", before).expect("the scratch directory");
-        assert!(!stale.exists(), "the mixed walk was cached");
+            let count = ("rpc.listinfo".to_string(), Vec::new());
+            assert_eq!(asked[5], ("rpc.hash".to_string(), Vec::new()));
+            assert_eq!(asked[6..], vec![count; counts]);
+            assert!(matches!(
+                error,
+                RpcRegistryError::DeviceRpcError(CallError::ResponseLost)
+            ));
+            let stale = cache::path("test-device", before).expect("the scratch directory");
+            assert!(!stale.exists(), "the mixed walk was cached");
+        }
     }
 
     /// An entry whose read times out once is asked again, and the walk
