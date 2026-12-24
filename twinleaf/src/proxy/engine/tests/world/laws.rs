@@ -208,7 +208,7 @@ impl World {
         // A table that failed has no settings to wait for.
         let shows = |told: &&Watched| {
             let once = told.held.1 != Of::default() && !matches!(told.loaded, Some(Err(_)));
-            told.device == Some(call.device) && once && !call.stale
+            told.device == Some(call.device) && once
         };
         if let Ok(value) = reply {
             for told in client.watches.values().filter(shows) {
@@ -254,7 +254,7 @@ impl World {
             }
             let failed = device.failed == Some(now + RELOAD_DELAY);
             let calls = self.waiting.values();
-            for call in calls.filter(|call| call.device == at && !call.stale) {
+            for call in calls.filter(|call| call.device == at) {
                 let covers = |newest| its().any(|told| device.covers(told, newest));
                 let due = |(_, newest, _)| failed || covers(newest);
                 let due = call.replied.is_some_and(due);

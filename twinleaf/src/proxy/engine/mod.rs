@@ -386,12 +386,8 @@ impl Engine {
             packet::Payload::Setting(setting) => setting.seq,
             _ => None,
         };
-        self.tracked(route, |tracker, shared| {
-            if reconnected {
-                tracker.fail_replies(shared);
-                tracker.newest = None;
-            }
-            tracker.newest = numbered.or(tracker.newest);
+        self.tracked(route, |tracker, _| {
+            tracker.newest = numbered.or(tracker.newest)
         });
         match packet.payload() {
             packet::Payload::Heartbeat(beat) => self.tell(

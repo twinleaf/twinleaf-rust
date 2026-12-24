@@ -110,9 +110,6 @@ struct Waiting {
     /// Once its reply came up, when, the device's count as heard then, and its session and count
     /// as it replied.
     replied: Option<(Instant, Option<u32>, Of)>,
-    /// Whether the link said its device is back while the engine held the reply, or one ahead of
-    /// it. The engine holds such a reply until its time is up, whatever the settings cover.
-    stale: bool,
 }
 
 /// What a device or its link said of its presence.
@@ -555,7 +552,6 @@ impl World {
                 device: at,
                 name,
                 replied: None,
-                stale: false,
             };
             self.waiting.insert(id, waiting);
             let packet = Packet::rpc_request(name, &args, id, at).unwrap();
@@ -741,12 +737,9 @@ impl World {
             }
             Caller::Client(id) => id,
         };
-        let calls = self.waiting.values().filter(|call| call.stale);
-        let stale: Vec<_> = calls.map(|call| call.device).collect();
         let Some(call) = self.waiting.get_mut(&id) else {
             return;
         };
-        call.stale = stale.contains(&call.device);
         let newest = self.devices[&call.device].newest;
         call.replied = (outcome.is_ok()).then_some((Instant::now(), newest, sent));
         let answer = packet.with_rpc_id(id).with_route(call.device);
@@ -885,9 +878,6 @@ impl World {
                     device.said = Some((now, Said::Back));
                     device.connect(now);
                     device.loads += 1;
-                    let held = self.waiting.values_mut();
-                    held.filter(|call| call.device == at && call.replied.is_some())
-                        .for_each(|call| call.stale = true);
                 }
                 (None, _) => {}
             }

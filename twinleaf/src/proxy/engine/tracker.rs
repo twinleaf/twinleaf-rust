@@ -101,10 +101,12 @@ impl Tracker {
     }
 
     /// Loads the table again at once, which takes the table it has out of
-    /// force, and drops the events held back, as the device reconnected and
-    /// what it said before says nothing of it now.
+    /// force, fails the replies held and drops the events held back, as the
+    /// device reconnected and what it said before says nothing of it now.
     pub(super) fn reload(&mut self, shared: &mut Shared) {
         self.held.clear();
+        self.newest = None;
+        self.fail_replies(shared);
         self.load_again(shared);
     }
 

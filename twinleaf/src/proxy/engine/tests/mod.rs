@@ -144,8 +144,16 @@ fn each_case_that_the_laws_are_about_comes_up() {
         vec![silent, Wait(2900), Unwatch(0, 0), Wait(300), table],
         vec![unlock, client("load.current"), vain],
         vec![Fail(Loss, 3), reboot, unlock],
-        // A reply does not wait for the count of a session that is over.
+        // A reply does not wait for the count of a session that is over, as the device or its link
+        // tells.
         vec![one, cut(3450), reboot, Wait(3460), Stray(AT), read],
+        vec![
+            one,
+            Wait(80),
+            Ask("/", "dev.reboot", None),
+            Wait(21),
+            client("dev.reboot"),
+        ],
         // One that is held goes with the settings, or fails as its device connects again, as its
         // last watch ends or as its time is up.
         vec![unlock, client("load.current"), two],
