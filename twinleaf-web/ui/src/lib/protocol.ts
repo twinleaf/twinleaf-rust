@@ -158,6 +158,8 @@ export interface RpcInfo {
   confirm?: 'true' | 'false' | 'always';
   /** The names of its values, the value being a name's position. */
   choices?: string[];
+  /** The names of its value's bits, from bit zero. */
+  bits?: string[];
   moves?: End[];
   follows?: End[];
 }

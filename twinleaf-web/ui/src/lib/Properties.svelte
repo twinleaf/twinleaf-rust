@@ -45,7 +45,8 @@
   // the edit bar offers a ranged request a slider (properties.ts
   // `sliderOf`) and a choice its names. The field holds what is typed: the
   // thumb shows the nearest place to the number there, or hides for none,
-  // and only moving the thumb changes the field. A write or a run the
+  // and only moving the thumb changes the field, or Up and Down in the field
+  // of an entry with a stated step, which move its number by one (`stepped`). A write or a run the
   // device marks to confirm asks first, as every write does
   // (writes.svelte.ts).
   import { getContext, onDestroy, tick, untrack } from 'svelte';
@@ -56,7 +57,7 @@
   import { Button } from '$lib/components/ui/button/index.ts';
   import { Input } from '$lib/components/ui/input/index.ts';
   import Tip from './Tip.svelte';
-  import { controlOf, deviceLabel, isButtons, isFavorites, lockedOn, mergeRows, newGroups, panelRows, sameShown, sliderOf, valueText, writersOf } from './properties.ts';
+  import { controlOf, deviceLabel, isButtons, isFavorites, lockedOn, mergeRows, newGroups, panelRows, sameShown, sliderOf, stepped, valueText, writersOf } from './properties.ts';
   import { Slider } from '$lib/components/ui/slider/index.ts';
   import RiLock from '@lucide/svelte/icons/lock';
   import { checkValue, editBar, kindOf } from './editbar.ts';
@@ -254,7 +255,12 @@
    * the table, on the row edited (`gridId`).
    */
   function editorKey(e: KeyboardEvent) {
-    if (e.key === 'Enter' && bar && draft.trim() !== '') {
+    const step = bar?.rows[0].rpc.step, way = ({ ArrowUp: 1, ArrowDown: -1 } as const)[e.key as 'ArrowUp' | 'ArrowDown'];
+    if (slider && step && way) {
+      e.preventDefault();
+      sliding = false;
+      draft = String(stepped(slider, step, typedNumber ?? slider.lo, way));
+    } else if (e.key === 'Enter' && bar && draft.trim() !== '') {
       e.preventDefault();
       if (!problem) writeBar(draft.trim());
     } else escapeTyped(e, draft, filled(), () => (draft = filled()));
@@ -285,7 +291,7 @@
 {#snippet valueCell(row: Row, device: Device)}
   {@const entry = row.entries.get(device.route)}
   {@const out = outcomeOf(device, row.name)}
-  <span class="cell {out?.state ?? ''}" title={out && out.state !== 'busy' && out.state !== 'ok' ? words.outcome(out.state, out.error) : show(valueOf(device, row.name))}>
+  <span class="cell {out?.state ?? ''}" title={out && out.state !== 'busy' && out.state !== 'ok' ? words.outcome(out.state, out.error) : entry?.bits ? valueText(entry, valueOf(device, row.name)) : show(valueOf(device, row.name))}>
     {#if !entry}<span class="absent" title="This device has no {row.name}">—</span>
     {:else if controlOf(entry) === 'action'}<span class="absent">action</span>
     {:else}{#if lockedOn(row, device, valueOf)}<span class="lock" title={words.lockedWhile(entry.owned_by!)}><RiLock /></span>{/if}{valueText(entry, valueOf(device, row.name))}{/if}

@@ -110,8 +110,14 @@ function groupPath(table: Partial<DeviceTable>, index: number | undefined): Path
 /** The groups of `row` whose heading goes above it, under `before`, the row above it, or none: those it does not share with that row. */
 export const newGroups = (row: Row, before: Row | null | undefined) => row.path.filter((g, k) => before?.path[k]?.key !== g.key);
 
-/** Value `v` of entry `rpc` as a cell shows it: a choice by its name, with the entry's unit. */
-export const valueText = (rpc: RpcInfo, v: unknown) => (v === undefined ? '' : v === null ? '·' : `${rpc.choices?.[v as number] ?? v}${rpc.unit ? ` ${rpc.unit}` : ''}`);
+/** Value `v` of entry `rpc` as a cell shows it: a choice by its name, bits by the names of those set, with the entry's unit. */
+export const valueText = (rpc: RpcInfo, v: unknown) => (v === undefined ? '' : v === null ? '·' : `${rpc.bits ? bitsText(rpc.bits, v) : (rpc.choices?.[v as number] ?? v)}${rpc.unit ? ` ${rpc.unit}` : ''}`);
+
+/** The names of the bits set in `v`, from bit zero, a set bit with no name by its number, or none. */
+function bitsText(names: string[], v: unknown) {
+  const set = [...Number(v).toString(2)].reverse().flatMap((bit, k) => (bit === '1' ? [names[k] ?? `bit ${k}`] : []));
+  return set.join(', ') || 'none';
+}
 
 /** Whether `row` is locked on device `d`, whose values `valueOf(d, name)` gives: its owner's value there is true. */
 export const lockedOn = <D extends TableDevice>(row: Row, d: D, valueOf: ValueOf<D>) => {
@@ -141,6 +147,13 @@ export function sliderOf<D extends TableDevice>(row: Row, devices: readonly D[],
   const step = rpc.step !== undefined ? Number(rpc.step) : rpc.class === 'int' ? 1 : (hi - lo) / 100;
   if (![lo, hi, step].every(Number.isFinite) || !(lo < hi) || !(step > 0)) return null;
   return { lo, hi, step: step * Math.max(1, Math.ceil((hi - lo) / step / SLIDER_POSITIONS)) };
+}
+
+/** The number one stated `step` of a slider's entry above the number `from`, or below it for a `way` of -1, within the slider's ends. */
+export function stepped(slider: Slider, step: string, from: number, way: 1 | -1) {
+  // Rounded to the decimals of the two, as a binary sum of them is not their decimal one.
+  const places = Math.max(...[step, String(from)].map((text) => text.split('.')[1]?.length ?? 0));
+  return Math.max(slider.lo, Math.min(slider.hi, Number((from + way * Number(step)).toFixed(places))));
 }
 
 /** Whether a write of `text` to entry `rpc`, or a run of it for none, asks a person first, as its confirm mark says. */
