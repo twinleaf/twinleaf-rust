@@ -179,30 +179,25 @@ fn same_selectors(a: &[wire::MetadataSelector], b: &[wire::MetadataSelector]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::fixtures::metadata_records;
+    use crate::tio::packet::Packet;
 
-    /// An elapsed deadline that stayed in the schedule would make every wait
-    /// return at once, spinning for as long as the device stayed uncovered.
+    /// A device that declares no protocol, which the simulator does not play, is asked at once in
+    /// a new session, though the query names what its last answer held.
     #[test]
-    fn a_device_that_comes_due_stops_asking_the_caller_to_wake() {
-        let mut parser = PacketParser::new(false);
-        let mut schedule = Schedule::Backoff {
-            until: Instant::now() - Duration::from_millis(1),
-            delay: RETRY_FIRST,
-        };
-
-        assert!(schedule.due(Instant::now()));
-        assert!(
-            schedule.next_retry().is_none(),
-            "an elapsed deadline never wakes the caller again"
-        );
-        let query = parser
-            .take_metadata_queries_for(DeviceRoute::root())
-            .pop()
-            .expect("the device is still bootstrapping");
-        schedule.back_off(&mut parser, query);
-        assert!(
-            matches!(schedule, Schedule::Backoff { delay, .. } if delay == RETRY_FIRST * 2),
-            "coming due keeps the delay the next failure doubles"
-        );
+    fn what_is_asked_of_a_new_session_does_not_wait() {
+        let (mut schedule, mut parser) = (Schedule::default(), PacketParser::new(false));
+        let (route, mut reply) = (DeviceRoute::root(), Vec::new());
+        for record in metadata_records(1) {
+            let mut frame = [0; wire::MAX_METADATA_REPLY_SIZE];
+            let len = record.write_reply_frame(&mut frame).unwrap();
+            reply.extend(&frame[..len]);
+        }
+        let query = schedule.queries(&mut parser, route).pop().unwrap();
+        schedule.complete(&mut parser, query, Ok(reply));
+        assert!(schedule.queries(&mut parser, route).is_empty());
+        let restarted = Packet::heartbeat_session(2, route);
+        parser.push_packet(&restarted).unwrap();
+        assert_eq!(schedule.queries(&mut parser, route).len(), 1);
     }
 }

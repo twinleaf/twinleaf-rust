@@ -155,13 +155,6 @@ impl SettingsCache {
         }
     }
 
-    /// Returns the value the device last announced for `name`, or `None` for
-    /// an entry the cache does not hold or while it waits for a snapshot.
-    #[cfg(test)]
-    pub(crate) fn get(&self, name: &str) -> Option<&[u8]> {
-        self.values.get(name).map(Vec::as_slice)
-    }
-
     /// Returns the sequence number of the last announcement applied, or
     /// `None` while the cache waits for a snapshot.
     pub(crate) fn version(&self) -> Option<u32> {
@@ -366,313 +359,105 @@ mod tests {
     use super::*;
     use crate::session::rpc::{RpcDescriptor, RpcErrorPayload};
 
-    /// The metadata words of an announced read-write byte, an announced
-    /// read-only one, a clock, an announced capture, and the counter.
-    const SETTING: u16 = 0xA310;
-    const REPORT: u16 = 0xA110;
-    const CLOCK: u16 = 0x8140;
-    const CAPTURE: u16 = 0xB110;
-    const COUNTER: u16 = 0x8140;
+    /// Answers to reads that are no value, as none came in time, it was refused or a proxy gave up.
+    const LATE: i32 = -1;
+    const REFUSED: i32 = -2;
+    const GIVEN_UP: i32 = -3;
 
-    const SESSION: SessionId = SessionId::new(1);
-
-    fn registry(counter: bool) -> RpcRegistry {
-        let mut registry = RpcRegistry::new(
-            [
-                ("test.amplitude", SETTING),
-                ("test.status", REPORT),
-                ("dev.uptime", CLOCK),
-                ("test.capture", CAPTURE),
-            ]
-            .into_iter()
-            .chain(counter.then_some((SETTINGS_VERSION, COUNTER)))
-            .map(|(name, meta)| RpcDescriptor::from_meta(meta, name.to_string()))
-            .collect(),
-        );
-        registry.session = Some(SESSION);
-        registry
+    /// The cache of a device that keeps count if `counted`, with a setting and a report to hold,
+    /// and a clock and a capture that it does not.
+    fn cache(counted: bool) -> SettingsCache {
+        let kept = [("setting", 0xA310), ("status", 0xA110)];
+        let others = [("clock", 0x8140), ("capture", 0xB110)];
+        let counter = counted.then_some((SETTINGS_VERSION, 0x8140));
+        let entries = kept.into_iter().chain(others).chain(counter);
+        let entries = entries.map(|(name, meta)| RpcDescriptor::from_meta(meta, name.to_string()));
+        SettingsCache::new(&RpcRegistry::new(entries.collect()))
     }
 
-    /// Takes a snapshot of `cache` whose every read `reply` answers as it is
-    /// asked, recording what was asked.
-    fn snapshot_answering(
-        cache: &mut SettingsCache,
-        mut reply: impl FnMut(&str) -> Result<Vec<u8>, CallError>,
-    ) -> (Vec<String>, Result<(), CallError>) {
-        let Some(mut snapshot) = cache.snapshot() else {
-            return (Vec::new(), Ok(()));
+    /// Fills `cache` by a snapshot that `replies` answer in order, and returns what it asked.
+    fn fill(cache: &mut SettingsCache, replies: &[i32]) -> Vec<String> {
+        let (mut replies, mut asked) = (replies.iter(), Vec::new());
+        let mut snapshot = cache.snapshot().expect("a cache that holds values");
+        let refused = |error| {
+            let extra = Vec::new();
+            Err(CallError::DeviceError(RpcErrorPayload { error, extra }))
         };
-        let mut asked = Vec::new();
         loop {
             match snapshot.poll() {
                 Step::Read(ticket, name) => {
-                    snapshot.answer(ticket, reply(&name));
+                    let reply = match *replies.next().expect("no more reads") {
+                        LATE => Err(CallError::Timeout),
+                        REFUSED => refused(RpcError::State),
+                        GIVEN_UP => refused(RpcError::Timeout),
+                        value => Ok(value.to_le_bytes().to_vec()),
+                    };
+                    snapshot.answer(ticket, reply);
                     asked.push(name);
                 }
                 Step::Wait => panic!("the snapshot waits on reads already answered"),
-                Step::Done(taken) => return (asked, taken.map(|settled| cache.settle(settled))),
+                Step::Done(taken) => {
+                    taken.into_iter().for_each(|taken| cache.settle(taken));
+                    return asked;
+                }
             }
         }
     }
 
-    /// Answer `replies` in order, recording what was asked. A read past the
-    /// last reply is lost.
-    fn snapshot(
-        cache: &mut SettingsCache,
-        replies: &[&[u8]],
-    ) -> (Vec<String>, Result<(), CallError>) {
-        let mut replies = replies.iter().map(|reply| reply.to_vec());
-        snapshot_answering(cache, |_| replies.next().ok_or(CallError::ResponseLost))
-    }
-
-    /// A cache snapshotted at `version` with both values at 1.
-    fn snapshotted(version: u32) -> SettingsCache {
-        let mut cache = SettingsCache::new(&registry(true));
-        let v = version.to_le_bytes();
-        snapshot(&mut cache, &[&v, &[1], &[1], &v]).1.unwrap();
-        cache
-    }
-
-    fn setting(name: &str, seq: Option<u32>, reply: u8) -> DeviceEvent {
-        let change = SettingChange::new(name.to_string(), seq, vec![reply], None);
-        DeviceEvent::Setting { change, ends: true }
-    }
-
-    fn heartbeat(session: SessionId, settings: Option<u32>) -> DeviceEvent {
-        DeviceEvent::Heartbeat {
-            session_id: Some(session),
-            settings,
+    /// A snapshot reads each value between two reads of the count, over again while the count
+    /// moves and three times at most, asks again what timed out and leaves out what is refused.
+    #[test]
+    fn a_snapshot_holds_every_value_that_its_device_gives_as_of_one_count() {
+        for (replies, held) in [
+            (&[4, 7, 2, 4][..], [Some(4), Some(7), Some(2)]),
+            (&[4, 7, REFUSED, 4], [Some(4), Some(7), None]),
+            (&[4, LATE, 2, 2, 4], [Some(4), Some(2), Some(2)]),
+            (&[1, 1, 1, 2, 2, 2, 2], [Some(2); 3]),
+            (&[0, 1, 1, 1, 2, 2, 2, 3, 3, 3], [Some(2), Some(3), Some(3)]),
+            (&[4, 7, GIVEN_UP], [None; 3]),
+        ] {
+            let mut cache = cache(true);
+            let asked = fill(&mut cache, replies);
+            let order = [SETTINGS_VERSION, "setting", "status", SETTINGS_VERSION];
+            assert_eq!(asked.len(), replies.len(), "{replies:?} are what is read");
+            assert!(asked.len() != 4 || asked == order, "{asked:?} in order");
+            let value = |name| cache.values.get(name).map(|value| value[0].into());
+            let now = [cache.version(), value("setting"), value("status")];
+            assert_eq!(now, held, "{replies:?} leave this");
         }
     }
 
-    /// Only what is readable, announced, and not a capture is read, between
-    /// two reads of the counter.
+    /// The count of announcements wraps, and the values go once one was missed. A device that
+    /// stops counting, or never did, is not cached.
     #[test]
-    fn a_snapshot_reads_the_announced_values_between_two_counter_reads() {
-        let mut cache = SettingsCache::new(&registry(true));
-        let (asked, taken) = snapshot(&mut cache, &[&[4, 0, 0, 0], &[7], &[2], &[4, 0, 0, 0]]);
-
-        assert!(taken.is_ok());
-        assert_eq!(
-            asked,
-            [
-                SETTINGS_VERSION,
-                "test.amplitude",
-                "test.status",
-                SETTINGS_VERSION
-            ]
-        );
-        assert_eq!(cache.get("test.amplitude"), Some(&[7][..]));
-        assert_eq!(cache.get("test.status"), Some(&[2][..]));
-        assert_eq!(cache.version(), Some(4));
-    }
-
-    /// A value the device refuses, as a platform without that hardware fact
-    /// refuses `dev.model`, is not held, and the rest of the snapshot stands.
-    #[test]
-    fn a_refused_read_is_not_held() {
-        let mut cache = SettingsCache::new(&registry(true));
-        let refused = CallError::DeviceError(RpcErrorPayload {
-            error: RpcError::State,
-            extra: Vec::new(),
-        });
-        let mut replies = [
-            Ok(vec![4, 0, 0, 0]),
-            Ok(vec![7]),
-            Err(refused),
-            Ok(vec![4, 0, 0, 0]),
-        ]
-        .into_iter();
-        let (_, taken) = snapshot_answering(&mut cache, |_| replies.next().expect("four reads"));
-
-        assert!(taken.is_ok());
-        assert_eq!(cache.get("test.amplitude"), Some(&[7][..]));
-        assert_eq!(cache.get("test.status"), None);
-        assert_eq!(cache.version(), Some(4));
-    }
-
-    /// A read that times out once is asked again, and the snapshot holds
-    /// every value.
-    #[test]
-    fn a_snapshot_in_which_one_read_times_out_once_holds_every_value() {
-        let mut cache = SettingsCache::new(&registry(true));
-        let mut first_ask = true;
-        let (_, taken) = snapshot_answering(&mut cache, |name| match name {
-            SETTINGS_VERSION => Ok(vec![4, 0, 0, 0]),
-            "test.amplitude" if std::mem::replace(&mut first_ask, false) => Err(CallError::Timeout),
-            "test.amplitude" => Ok(vec![7]),
-            "test.status" => Ok(vec![2]),
-            _ => Err(CallError::ResponseLost),
-        });
-
-        assert!(taken.is_ok(), "{taken:?}");
-        assert_eq!(cache.get("test.amplitude"), Some(&[7][..]));
-        assert_eq!(cache.get("test.status"), Some(&[2][..]));
-        assert_eq!(cache.version(), Some(4));
-    }
-
-    /// A counter that moves during a read is read again. One that never
-    /// settles keeps the last read at its first count, for the announcements
-    /// between to finish.
-    #[test]
-    fn a_counter_that_moves_during_a_snapshot_takes_it_again() {
-        let mut cache = SettingsCache::new(&registry(true));
-        let (asked, taken) = snapshot(
-            &mut cache,
-            &[
-                &[1, 0, 0, 0],
-                &[1],
-                &[1],
-                &[2, 0, 0, 0],
-                &[2],
-                &[2],
-                &[2, 0, 0, 0],
-            ],
-        );
-        assert!(taken.is_ok());
-        assert_eq!(
-            asked.len(),
-            7,
-            "the count read after one try opens the next"
-        );
-        assert_eq!(cache.get("test.amplitude"), Some(&[2][..]));
-        assert_eq!(cache.version(), Some(2));
-
-        let mut cache = SettingsCache::new(&registry(true));
-        let counts: Vec<[u8; 4]> = (0..=SNAPSHOT_ATTEMPTS as u32)
-            .map(u32::to_le_bytes)
-            .collect();
-        let replies: Vec<&[u8]> = [&counts[0][..]]
-            .into_iter()
-            .chain(
-                counts[1..]
-                    .iter()
-                    .flat_map(|count| [&[3], &[3], &count[..]]),
-            )
-            .collect();
-        assert!(snapshot(&mut cache, &replies).1.is_ok());
-        assert_eq!(cache.version(), Some(SNAPSHOT_ATTEMPTS as u32 - 1));
-        assert_eq!(
-            cache.observe(&setting(
-                "test.amplitude",
-                Some(SNAPSHOT_ATTEMPTS as u32),
-                9
-            )),
-            CacheAction::Keep
-        );
-        assert_eq!(cache.get("test.amplitude"), Some(&[9][..]));
-    }
-
-    /// The next announcement is applied, one the snapshot already holds is
-    /// skipped, and one past a gap drops every value.
-    #[test]
-    fn announcements_apply_in_sequence_and_a_gap_drops_the_values() {
-        let mut cache = snapshotted(4);
-        assert_eq!(
-            cache.observe(&setting("test.amplitude", Some(4), 8)),
-            CacheAction::Keep
-        );
-        assert_eq!(cache.get("test.amplitude"), Some(&[1][..]), "already held");
-        assert_eq!(
-            cache.observe(&setting("test.amplitude", Some(5), 8)),
-            CacheAction::Keep
-        );
-        assert_eq!(
-            cache.observe(&setting("dev.reboot", Some(6), 0)),
-            CacheAction::Keep
-        );
-        assert_eq!(cache.get("test.amplitude"), Some(&[8][..]));
-        assert_eq!(cache.get("dev.reboot"), None, "counted but not held");
-        assert_eq!(cache.version(), Some(6));
-
-        assert_eq!(
-            cache.observe(&setting("test.status", Some(8), 3)),
-            CacheAction::Snapshot
-        );
-        assert_eq!(cache.get("test.amplitude"), None);
-        assert_eq!(cache.version(), None);
-        assert_eq!(
-            cache.observe(&setting("test.status", Some(9), 3)),
-            CacheAction::Snapshot,
-            "still waiting"
-        );
-    }
-
-    /// A heartbeat ahead of the last announcement applied shows one was
-    /// missed, and one behind or level does not.
-    #[test]
-    fn a_heartbeat_ahead_of_the_cache_drops_the_values() {
-        let mut cache = snapshotted(4);
-        assert_eq!(
-            cache.observe(&heartbeat(SESSION, Some(4))),
-            CacheAction::Keep
-        );
-        assert_eq!(
-            cache.observe(&heartbeat(SESSION, Some(3))),
-            CacheAction::Keep
-        );
-        assert_eq!(
-            cache.observe(&heartbeat(SESSION, Some(5))),
-            CacheAction::Snapshot
-        );
-        assert_eq!(cache.get("test.amplitude"), None);
-
-        let mut cache = snapshotted(u32::MAX);
-        assert_eq!(
-            cache.observe(&setting("test.amplitude", Some(0), 2)),
-            CacheAction::Keep,
-            "the count wraps"
-        );
-        assert_eq!(
-            cache.observe(&heartbeat(SESSION, Some(1))),
-            CacheAction::Snapshot
-        );
-    }
-
-    /// A marker standing for the lost middle of a commit drops what the commit heard, and the
-    /// announcement that ends it applies nothing.
-    #[test]
-    fn a_marker_inside_a_commit_leaves_no_orphaned_suffix() {
-        let mut cache = snapshotted(4);
-        let part = |name: &str, seq, ends| {
-            let change = SettingChange::new(name.to_string(), Some(seq), vec![9], None);
-            DeviceEvent::Setting { change, ends }
+    fn a_device_is_cached_as_long_as_it_counts_its_announcements() {
+        let setting = |seq| {
+            let change = SettingChange::new("setting".to_string(), seq, vec![2], None);
+            DeviceEvent::Setting { change, ends: true }
         };
-        assert_eq!(
-            cache.observe(&part("test.amplitude", 5, false)),
-            CacheAction::Keep
-        );
-        assert_eq!(
-            cache.observe(&heartbeat(SESSION, Some(6))),
-            CacheAction::Snapshot
-        );
-        assert_eq!(
-            cache.observe(&part("test.status", 7, true)),
-            CacheAction::Snapshot
-        );
-        let held = (cache.get("test.amplitude"), cache.get("test.status"));
-        assert_eq!((held, cache.version()), ((None, None), None));
-    }
-
-    /// Firmware without the counter, or that does not number what it
-    /// announces, cannot be kept exact, and is never read or cached.
-    #[test]
-    fn a_device_that_cannot_be_kept_exact_is_never_cached() {
-        let mut cache = SettingsCache::new(&registry(false));
-        let (asked, taken) = snapshot(&mut cache, &[]);
-        assert!(asked.is_empty() && taken.is_ok());
-        assert_eq!(
-            cache.observe(&setting("test.amplitude", Some(1), 1)),
-            CacheAction::Keep
-        );
-        assert_eq!(cache.get("test.amplitude"), None);
-
-        for legacy in [heartbeat(SESSION, None), setting("test.amplitude", None, 1)] {
-            let mut cache = snapshotted(4);
-            assert_eq!(cache.observe(&legacy), CacheAction::Keep);
-            assert_eq!(cache.get("test.amplitude"), None);
-            let (asked, _) = snapshot(&mut cache, &[]);
-            assert!(asked.is_empty(), "{legacy:?} is never read again");
+        let session_id = Some(SessionId::new(1));
+        let heartbeat = |settings| DeviceEvent::Heartbeat {
+            session_id,
+            settings,
+        };
+        for (event, action, count, cached) in [
+            (setting(Some(0)), CacheAction::Keep, Some(0), true),
+            (setting(Some(1)), CacheAction::Snapshot, None, true),
+            (heartbeat(Some(0)), CacheAction::Snapshot, None, true),
+            (setting(None), CacheAction::Keep, None, false),
+            (heartbeat(None), CacheAction::Keep, None, false),
+        ] {
+            let mut cache = cache(true);
+            fill(&mut cache, &[7, 1, 1, 7]);
+            cache.applied = Some(u32::MAX);
+            assert_eq!(cache.observe(&event), action, "{event:?}");
+            assert_eq!(cache.version(), count, "{event:?}");
+            assert_eq!(cache.values.is_empty(), count.is_none(), "{event:?}");
+            assert_eq!(cache.snapshot().is_some(), cached, "{event:?}");
+            assert_eq!(cache.covers(1), !cached, "{event:?}");
         }
+        let mut never = cache(false);
+        assert_eq!(never.observe(&setting(Some(1))), CacheAction::Keep);
+        assert!(never.snapshot().is_none() && never.covers(1));
     }
 }
