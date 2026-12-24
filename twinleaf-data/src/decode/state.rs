@@ -114,8 +114,10 @@ pub enum StreamDataError {
 /// parser keeps the record of that one slot.
 #[derive(Debug, Clone)]
 enum Slot {
-    /// The parser holds no record of slot `slot`, and asks for one.
-    Unknown { slot: SegmentId },
+    /// The parser holds no record of slot `slot`, and asks for one. While
+    /// nothing has named a slot since the stream's records were dropped, it
+    /// asks for the record of the segment the device is in.
+    Unknown { slot: Option<SegmentId> },
     /// The device said it holds nothing in the slot. The record is kept for
     /// the snapshot, and rows of the slot wait for a populated record.
     Unpopulated(SegmentRecord),
@@ -134,11 +136,11 @@ impl Slot {
         }
     }
 
-    /// The number of the slot.
-    fn id(&self) -> SegmentId {
+    /// The number of the slot, once something has named one.
+    fn id(&self) -> Option<SegmentId> {
         match self {
             Slot::Unknown { slot } => *slot,
-            Slot::Unpopulated(record) | Slot::Held(record) => record.get().segment_id(),
+            Slot::Unpopulated(record) | Slot::Held(record) => Some(record.get().segment_id()),
         }
     }
 
@@ -230,7 +232,7 @@ struct StreamTracker {
     /// The slot rows are expected in, and what is known of it. It is the
     /// slot rows or a broadcast populated record named last, or one a
     /// bootstrap reply or an unpopulated broadcast named while it was
-    /// unknown.
+    /// unknown, or the first any reply named.
     slot: Slot,
     /// The last accepted rows. They survive metadata being dropped, so the
     /// first rows under new metadata are told against them.
@@ -245,9 +247,7 @@ impl StreamTracker {
         Self {
             key,
             described: Described::default(),
-            slot: Slot::Unknown {
-                slot: SegmentId::new(0),
-            },
+            slot: Slot::Unknown { slot: None },
             last: None,
             breaks: 0,
         }
@@ -313,7 +313,8 @@ impl StreamTracker {
             }
         }
         if let Slot::Unknown { slot } = self.slot {
-            missing.push(wire::MetadataSelector::segment(stream_id, slot.value()));
+            let index = slot.map_or(wire::CURRENT_SEGMENT, SegmentId::value);
+            missing.push(wire::MetadataSelector::segment(stream_id, index));
         }
         missing
     }
@@ -324,16 +325,17 @@ impl StreamTracker {
     /// An unpopulated record of the expected slot fills it only while the
     /// slot is unknown. A record of another slot moves the expected slot
     /// when it is a broadcast populated record, or a bootstrap record or an
-    /// unpopulated broadcast while the slot is unknown. Any other record is
-    /// dropped whole. Returns whether a complete snapshot may have changed.
+    /// unpopulated broadcast while the slot is unknown, or any record while
+    /// nothing has named a slot. Any other record is dropped whole. Returns
+    /// whether a complete snapshot may have changed.
     fn take_segment(&mut self, incoming: SegmentRecord, source: MetadataSource) -> bool {
         let segment_id = incoming.get().segment_id();
         let unknown = matches!(self.slot, Slot::Unknown { .. });
-        if segment_id != self.slot.id() {
+        if Some(segment_id) != self.slot.id() {
             let moves = match (source, incoming.get().is_populated()) {
                 (MetadataSource::Broadcast, true) => true,
                 (MetadataSource::Broadcast | MetadataSource::Bootstrap, _) => unknown,
-                (MetadataSource::Reply, _) => false,
+                (MetadataSource::Reply, _) => self.slot.id().is_none(),
             };
             if !moves {
                 return false;
@@ -548,7 +550,7 @@ impl StreamTracker {
         // record has not come, as rows of a slot the device did not announce
         // are.
         let unpopulated = matches!(self.slot, Slot::Unpopulated(_));
-        let announced = self.slot.id() == data.segment_id && !behind && !unpopulated;
+        let announced = self.slot.id() == Some(data.segment_id) && !behind && !unpopulated;
         // A device sends a segment's record before the segment's first
         // sample, so the record of the segment rows arrive in is announced.
         // Rows in a segment the device did not announce drop the record the
@@ -557,7 +559,7 @@ impl StreamTracker {
         // stands.
         if !announced {
             self.slot = Slot::Unknown {
-                slot: data.segment_id,
+                slot: Some(data.segment_id),
             };
             *metadata_revision = metadata_revision.wrapping_add(1);
         }
@@ -692,22 +694,19 @@ impl StreamTracker {
         }))
     }
 
-    /// Drops the stream's records to learn them again. Its expected slot
-    /// keeps its number. Its last rows stay, so the rows under the new
-    /// records are told against them.
+    /// Drops the stream's records and its expected slot to learn them again,
+    /// as a device that restarted may hold nothing in that slot. Its last rows
+    /// stay, so the rows under the new records are told against them.
     fn relearn(&mut self) {
         self.described = Described::default();
-        self.slot = Slot::Unknown {
-            slot: self.slot.id(),
-        };
+        self.slot = Slot::Unknown { slot: None };
         if let Some(last) = &mut self.last {
             last.since.lost_track = true;
         }
     }
 
-    /// Forgets metadata and ends the current run. The expected slot keeps
-    /// its number. The break counter is kept, and the rebuilt stream numbers
-    /// its runs after it.
+    /// Forgets metadata and ends the current run. The break counter is kept,
+    /// and the rebuilt stream numbers its runs after it.
     fn reset(&mut self) {
         self.relearn();
         self.last = None;
@@ -725,7 +724,8 @@ impl StreamTracker {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MetadataSource {
     /// A reply to a query that names its records may describe an older ring
-    /// segment. A record it holds never moves the expected slot.
+    /// segment. A record it holds never moves the expected slot, and only
+    /// names it while nothing has.
     Reply,
     /// Broadcasts describe the current output segment.
     Broadcast,

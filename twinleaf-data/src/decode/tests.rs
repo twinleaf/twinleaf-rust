@@ -204,8 +204,9 @@ struct Lane {
     /// The schema its stream record is of, and how many column records came in their turn.
     schema: Option<Arc<StreamSchema>>,
     columns: usize,
-    /// The slot of the ring that rows are expected in, and its record if the parser holds one.
-    slot: u8,
+    /// The slot of the ring that rows are expected in, once something named one, and its record if
+    /// the parser holds one.
+    slot: Option<u8>,
     held: Option<SegmentRecord>,
     /// The last rows out, and the device session they came out in.
     last: Option<(Rows, SessionId)>,
@@ -416,7 +417,7 @@ impl Device {
         self.known.held = false;
         self.known.turns += 1;
         for lane in &mut self.lanes {
-            (lane.schema, lane.columns, lane.held) = (None, 0, None);
+            (lane.schema, lane.columns, lane.slot, lane.held) = (None, 0, None, None);
             lane.since.relearned = true;
         }
     }
@@ -471,8 +472,8 @@ impl Device {
                 let (news, unknown) = (full && reply.is_none(), lane.held.is_none());
                 let empty = |held: &SegmentRecord| !held.get().is_populated();
                 let fills = unknown || full && lane.held.as_ref().is_some_and(empty);
-                let moves = unknown && reply != Some(false);
-                if !(news || [moves, fills][usize::from(slot == lane.slot)]) {
+                let moves = unknown && (reply != Some(false) || lane.slot.is_none());
+                if !(news || [moves, fills][usize::from(lane.slot == Some(slot))]) {
                     return false;
                 }
                 if full {
@@ -487,7 +488,7 @@ impl Device {
                     // A reply can come before older broadcasts, which then tell of a segment again.
                     self.known.changed();
                 }
-                (lane.slot, lane.held) = (slot, Some(record));
+                (lane.slot, lane.held) = (Some(slot), Some(record));
             }
         }
         false
@@ -506,7 +507,8 @@ impl Device {
                 lacks.insert(MetadataSelector::stream(id).encode());
             }
             if lane.held.is_none() {
-                lacks.insert(MetadataSelector::segment(id, lane.slot).encode());
+                let index = lane.slot.unwrap_or(wire::CURRENT_SEGMENT);
+                lacks.insert(MetadataSelector::segment(id, index).encode());
             }
         }
         lacks
@@ -885,9 +887,9 @@ impl World {
         let count = scanned.as_ref().map_or(0, |scanned| scanned.len());
         law(SAME, count, outcome.row_count());
         let Some(scanned) = scanned else {
-            if named && !holds && (lane.slot != id || lane.held.is_some()) {
+            if named && !holds && (lane.slot != Some(id) || lane.held.is_some()) {
                 // The rows name their slot, whose record is then missing.
-                (lane.slot, lane.held) = (id, None);
+                (lane.slot, lane.held) = (Some(id), None);
                 let now = self.parser.metadata_revision(packet.route());
                 law(REVISED, now == revision, false);
                 known.changed();
@@ -1092,13 +1094,6 @@ impl World {
                 sim.reference = Timeref::new(Epoch::UNIX, 4000, SessionId::new(7), "clock");
                 _ = sim.acquire(SyncRequest::Start, self.now);
             }
-        }
-        // A query names the slot rows came in last, which a device that booted since refuses, and
-        // all else with it, until it streams.
-        let mut waits = 0..20;
-        let streams = |device: &Device| device.sim.started().is_some();
-        while !self.devices.iter().all(streams) && waits.next().is_some() {
-            self.run(10);
         }
         // Enough for the records after a refusal, and for more columns than one query asks for.
         for _ in 0..8 {
