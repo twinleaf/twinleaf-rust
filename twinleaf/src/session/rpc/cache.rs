@@ -1,19 +1,21 @@
-//! The on-disk cache of RPC registries, the RPC layer's only file access.
+//! The RPC layer's only file access, the on-disk cache of RPC registries and the folder
+//! `twinleaf/sentences` of the user's data directory, where a person puts `Sentences` files.
 //!
-//! A file holds one table. Its first line is the device's description in hex, each line after
-//! it an entry's metadata word and name, and the last the checksum of the lines before.
+//! A file of the cache holds one table. Its first line is the device's description in hex, each
+//! line after it an entry's metadata word and name, and the last the checksum of the lines before.
 //!
-//! The crate's own tests have no cache directory, so none of them reads or
-//! writes the user's. A test of the cache holds a `Scratch` directory.
+//! A build with `test-util`, as the crate's own tests are, has neither directory, so no test reads
+//! or writes the user's. A test of either holds a `Scratch` directory.
 
 use crc::{Crc, CRC_32_ISO_HDLC};
+use directories::BaseDirs;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(test)]
-pub(crate) use scratch::Scratch;
+#[cfg(any(test, feature = "test-util"))]
+pub use scratch::Scratch;
 
 pub(super) type Entries = Vec<(String, u16)>;
 
@@ -24,7 +26,7 @@ static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 /// cache directory exists.
 // TODO: evict stale cache files from old firmware versions (<dev_name>.*.table)
 pub(crate) fn path(dev_name: &str, hash: u32) -> Option<PathBuf> {
-    let dir = dir()?;
+    let dir = dir(BaseDirs::cache_dir)?;
     if let Err(error) = fs::create_dir_all(&dir) {
         log::warn!(
             "could not create RPC cache directory {}: {error}",
@@ -35,24 +37,38 @@ pub(crate) fn path(dev_name: &str, hash: u32) -> Option<PathBuf> {
     Some(dir.join(format!("{}.{hash:x}.table", stem(dev_name))))
 }
 
-/// Returns the `twinleaf` directory in the user's cache directory.
-#[cfg(not(test))]
-fn dir() -> Option<PathBuf> {
-    let Some(dirs) = directories::BaseDirs::new() else {
-        log::debug!("no cache directory, so RPC tables are not cached");
-        return None;
-    };
-    Some(dirs.cache_dir().join("twinleaf"))
+/// Returns the path and the text of each file in the folder of sentences files, by name.
+#[cfg(feature = "json")]
+pub(super) fn sentences() -> impl Iterator<Item = (PathBuf, io::Result<String>)> {
+    let folder = dir(BaseDirs::data_dir).map(|dir| dir.join("sentences"));
+    let files = folder.and_then(|folder| fs::read_dir(folder).ok());
+    let files = files.into_iter().flatten().flatten();
+    let mut paths: Vec<PathBuf> = files.map(|file| file.path()).collect();
+    paths.sort();
+    paths.into_iter().map(|path| {
+        let text = fs::read_to_string(&path);
+        (path, text)
+    })
 }
 
-/// Returns the [`Scratch`] directory this thread holds, or `None`, which
-/// leaves the test without a cache.
-#[cfg(test)]
-fn dir() -> Option<PathBuf> {
+/// Returns the `twinleaf` directory in the user's directory `of` gives.
+#[cfg(not(any(test, feature = "test-util")))]
+fn dir(of: fn(&BaseDirs) -> &Path) -> Option<PathBuf> {
+    let Some(dirs) = BaseDirs::new() else {
+        log::debug!("no home directory, so RPC tables are not cached and have no sentences");
+        return None;
+    };
+    Some(of(&dirs).join("twinleaf"))
+}
+
+/// Returns the [`Scratch`] directory this thread holds, in place of each of the user's, or
+/// `None`, which leaves the test without any.
+#[cfg(any(test, feature = "test-util"))]
+fn dir(_: fn(&BaseDirs) -> &Path) -> Option<PathBuf> {
     scratch::current()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 mod scratch {
     use std::cell::RefCell;
     use std::marker::PhantomData;
@@ -66,10 +82,11 @@ mod scratch {
         CURRENT.with(|current| current.borrow().clone())
     }
 
-    /// A fresh cache directory, in force on the thread that made it until it
-    /// drops. Dropping it removes the directory and puts back the one the
-    /// thread held before, which outside another `Scratch` is none.
-    pub(crate) struct Scratch {
+    /// A fresh directory for the cache of RPC tables and for sentences files, in force on the
+    /// thread that made it until it drops. Dropping it removes the directory and puts back the
+    /// one the thread held before, if any.
+    #[derive(Debug)]
+    pub struct Scratch {
         dir: tempfile::TempDir,
         previous: Option<PathBuf>,
         /// The directory is in force on one thread, so the guard stays there.
@@ -77,7 +94,13 @@ mod scratch {
     }
 
     impl Scratch {
-        pub(crate) fn new() -> Scratch {
+        /// Creates the directory and puts it in force.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the directory cannot be created.
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Scratch {
             let dir = tempfile::tempdir().expect("a temporary directory");
             let held = Some(dir.path().to_path_buf());
             let previous = CURRENT.with(|current| current.replace(held));
@@ -89,8 +112,20 @@ mod scratch {
         }
 
         /// Returns the directory.
-        pub(crate) fn path(&self) -> &Path {
+        pub fn path(&self) -> &Path {
             self.dir.path()
+        }
+
+        /// Puts a sentences file that holds `text` in the folder of them.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the file cannot be written.
+        #[cfg(feature = "json")]
+        pub fn put_sentences(&self, text: &str) {
+            let folder = self.path().join("sentences");
+            std::fs::create_dir_all(&folder).expect("a folder in the directory");
+            std::fs::write(folder.join("board.json"), text).expect("a file in the folder");
         }
     }
 

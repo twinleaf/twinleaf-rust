@@ -202,7 +202,19 @@ pub(super) async fn rpcs(live: &Live, args: ListRpcs) -> Result<String, Failed> 
         return Ok(format!("{route} has no RPC whose name holds {filter:?}"));
     }
     let mut text = String::new();
+    let mut groups: Vec<_> = (table.groups().iter())
+        .filter_map(|group| Some((&group.name, table.sentences().of_group(&group.name)?)))
+        .collect();
     for rpc in matching.iter().take(RPCS) {
+        // A group's sentence goes ahead of the first entry in it.
+        groups.retain(|(group, about)| {
+            let rest = rpc.name.strip_prefix(group.as_str());
+            let holds = rest.is_some_and(|rest| rest.starts_with('.'));
+            if holds {
+                text += &format!("{group:?} group, {about:?}\n");
+            }
+            !holds
+        });
         let kind = rpc.kind.as_deref().unwrap_or("none");
         let access = match rpc.access {
             [] => "action",

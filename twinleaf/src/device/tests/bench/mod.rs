@@ -1,6 +1,7 @@
 //! The app's API against layouts served in this process, through a proxy in this process.
 
 mod connection;
+#[cfg(feature = "json")]
 mod description;
 
 use super::fixtures::each_at_its_own_prefix;

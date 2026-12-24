@@ -47,6 +47,8 @@ mod info;
 mod outcome;
 mod registry;
 mod reply;
+#[cfg(feature = "json")]
+mod sentences;
 mod value;
 
 #[doc(no_inline)]
@@ -55,6 +57,9 @@ pub use crate::proto::description::{Kind as RpcKind, Marks as RpcMarks, Range as
 pub use crate::proto::rpc::{RpcAccess, RpcMeta, RpcMetaFlags, RpcStringLen, RpcValueType};
 #[doc(inline)]
 pub use crate::tio::rpc::{RpcArgs, RpcDecodeError, RpcReply, RpcReplyFixedSize};
+#[cfg(feature = "test-util")]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+pub use cache::Scratch;
 pub use error::{CallError, RpcErrorPayload};
 #[cfg(feature = "json")]
 pub use info::RpcInfo;
@@ -65,6 +70,9 @@ pub use registry::{
 };
 pub use reply::{pipelined, PendingReply, ReplyFuture, READ_WINDOW};
 pub(crate) use reply::{Next, ReadWindow};
+#[cfg(feature = "json")]
+#[cfg_attr(docsrs, doc(cfg(feature = "json")))]
+pub use sentences::{Listing, Sentences};
 #[doc(no_inline)]
 pub use twinleaf_device::rpc::{Channel, Std, STANDARD};
 pub use value::{RpcMetaExt, RpcValue, RpcValueDecodeError, RpcValueEncodeError, RpcValueTypeExt};

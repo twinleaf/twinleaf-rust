@@ -30,17 +30,19 @@ hdf5 = ["twinleaf-data/hdf5"]
 # The core firmware plumbing (types, update check, flashing) is always
 # available; this feature only adds `firmware::github`.
 firmware-update = ["dep:ureq", "dep:serde_json"]
-# `RpcValue::to_json`, the JSON a host writes a value as, and `RpcInfo`, an RPC
-# as JSON and in words.
-json = ["dep:serde", "dep:serde_json"]
+# `RpcValue::to_json`, the JSON a host writes a value as, `RpcInfo`, an RPC as
+# JSON and in words, and `Sentences`, the file of what a device's source says of
+# its RPCs. It brings `ring`, so a crate that turns it on ships cryptography.
+json = ["dep:serde", "dep:serde_json", "dep:base64", "dep:ring"]
 # mDNS/DNS-SD discovery of networked devices advertising `_twinleaf._tcp`,
 # and mDNS resolution of `.local` host names.
 mdns = ["dep:mdns-sd", "dep:if-addrs"]
 # Signal processing ops over a column: decimation and spectral estimates.
 processing = ["twinleaf-data/processing"]
 # `data::fixtures`, the records, packet bytes and expected values for tests
-# of code that uses `data`.
-test-util = ["twinleaf-data/test-util"]
+# of code that uses `data`, and `device::rpc::Scratch`, a test's own directory
+# in place of the user's, which a build with this never reads or writes.
+test-util = ["twinleaf-data/test-util", "dep:tempfile"]
 # `sim`, the simulated device `tio simulate` serves, to test a host against.
 sim = ["twinleaf-device/sim"]
 
@@ -55,6 +57,9 @@ log = "0.4"
 ureq = { version = "3", default-features = false, features = ["json", "gzip"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+base64 = { version = "0.23", default-features = false, features = ["alloc"], optional = true }
+ring = { version = "0.17", optional = true }
+tempfile = { version = "3", optional = true }
 mdns-sd = { version = "0.21", optional = true }
 if-addrs = { version = "0.15", optional = true }
 directories = "6.0"
@@ -112,8 +117,9 @@ windows-sys = { version = "0.61", features = [
 
 # The firmware catalog's HTTPS. Apple platforms use the operating system's TLS
 # (Security.framework, through native-tls) so that an app embedding this crate
-# ships no cryptography of its own, which keeps it exempt from App Store export
-# compliance documentation. Everywhere else rustls avoids an OpenSSL dependency.
+# without `json` ships no cryptography of its own, which keeps it exempt from App
+# Store export compliance documentation. Everywhere else rustls avoids an OpenSSL
+# dependency.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 ureq = { version = "3", default-features = false, features = ["native-tls"], optional = true }
 

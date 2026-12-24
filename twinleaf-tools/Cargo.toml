@@ -67,5 +67,9 @@ dialoguer = "0.12"
 gethostname = { version = "1", optional = true }
 mdns-sd = { version = "0.21", optional = true }
 
+[dev-dependencies]
+# Keeps the tests out of the user's directories.
+twinleaf = { path = "../twinleaf", default-features = false, features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

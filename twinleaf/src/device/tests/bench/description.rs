@@ -1,14 +1,22 @@
 //! The description a client reads of a device, through a proxy in this process.
 
 use super::*;
-use crate::session::rpc::{RpcEnd, RpcKind, RpcRange, RpcRelation, RpcTarget};
+use crate::session::rpc::{
+    cache, RpcEnd, RpcInfo, RpcKind, RpcRange, RpcRelation, RpcTarget, Sentences,
+};
+use crate::sim::SimDevice;
 use twinleaf_device::sim::simulated::PASSWORD;
 
 /// Through a proxy, a client's table states each fact the board declares, its groups, roles,
 /// units, ranges, relations, confirms, choices, an output and edges. A locked client is listed
 /// no privileged entry and reads an edge from one as hidden, named in the table an unlock brings.
+/// With the board's sentences file in its folder, a public entry has its sentence in each table,
+/// and a privileged one from an unlock until the next lock.
 #[test]
 fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
+    let folder = cache::Scratch::new();
+    let board = SimDevice::new(&Default::default(), DeviceRoute::root(), 0, 0);
+    folder.put_sentences(&Sentences::write_for(board.sim.device()).unwrap());
     let (_served, proxy) = proxied();
     let connection = Connection::open(&proxy.endpoint()).unwrap();
     let device = connection.device(DeviceRoute::root());
@@ -22,8 +30,23 @@ fn a_client_reads_every_fact_the_board_declares_locked_and_unlocked() {
     let unlocked = std::iter::repeat_with(&mut next)
         .find(|table| table.hash != locked.hash)
         .unwrap();
+    device.raw_rpc("dev.priv.lock", &[]).unwrap();
+    let relocked = std::iter::repeat_with(&mut next)
+        .find(|table| table.hash == locked.hash)
+        .unwrap();
     drop(connection);
     drop(proxy);
+
+    let about = |name| {
+        [&locked, &unlocked, &relocked].map(|table| {
+            let about = table.find(name).map(|desc| RpcInfo::new(table, desc).about);
+            assert_eq!(about.flatten().as_deref(), table.sentences().of_entry(name));
+            table.sentences().of_entry(name).unwrap_or_default()
+        })
+    };
+    assert_eq!(about("load.current"), ["The current through it."; 3]);
+    let gap = "The clocks between the pulses, for developers.";
+    assert_eq!(about("shot.gap"), ["", gap, ""]);
 
     let entry = |name: &str| RpcTarget::Entry(name.to_string());
     let end = |name: &str| RpcEnd::Entry(name.to_string());

@@ -149,6 +149,13 @@ tio rpc dump {name}             # read a large RPC value
 tio capture {name}              # trigger a capture RPC and read its data
 ```
 
+A sentences file says what each RPC of a firmware build is for. Put it in the
+folder `twinleaf/sentences` of your data directory (`%APPDATA%` on Windows,
+`~/Library/Application Support` on macOS, `~/.local/share` on Linux), and
+`tio rpc list` and the tools an agent calls show it, for the developer RPCs only
+while the device is unlocked. `tio simulate --sentences {file}` writes the one
+of the simulated device.
+
 ## Firmware
 
 ```sh

@@ -233,6 +233,7 @@ fn table_message(route: DeviceRoute, update: &RegistryState) -> Message {
                     parent: group.parent,
                     depth: path(index).len() - 1,
                     conflict: group.reason.as_ref().map(RpcEnd::from),
+                    about: (registry.sentences().of_group(&group.name)).map(str::to_string),
                 })
                 .collect();
             TableState::Loaded(TableInfo { rpcs, groups })

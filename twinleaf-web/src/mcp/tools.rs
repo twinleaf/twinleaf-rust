@@ -145,7 +145,7 @@ impl Door {
     }
 
     #[tool(
-        description = "Lists the RPCs of the device at `route` whose names hold `filter` (all when absent, at most 200), each with its type, whether it can be read (r) and written (w), the value the device last announced where it announces one, and what the device states of it: its unit, its range or the names of its values, what bounds it, what locks it, what it moves, and whether to ask a person before a write."
+        description = "Lists the RPCs of the device at `route` whose names hold `filter` (all when absent, at most 200), each with its type, whether it can be read (r) and written (w), the value the device last announced where it announces one, and what the device states of it: its unit, its range or the names of its values, what bounds it, what locks it, what it moves, and whether to ask a person before a write. Where this computer holds the sentences file of the device's firmware, each line ends with the sentence its source says of that RPC, and a group of RPCs has a line with its own sentence ahead of its first RPC. A developer RPC has its sentence only while the device is unlocked."
     )]
     async fn list_rpcs(
         &self,

@@ -4491,6 +4491,7 @@ dependencies = [
 name = "twinleaf"
 version = "2.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "crc",
  "directories",
@@ -4506,6 +4507,7 @@ dependencies = [
  "proc-macro2",
  "proptest",
  "proptest-state-machine",
+ "ring",
  "serde",
  "serde_json",
  "serialport",

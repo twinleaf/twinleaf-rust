@@ -219,6 +219,9 @@ pub struct RpcRegistry {
     edges: Vec<(RpcEnd, RpcEnd)>,
     outputs: Vec<String>,
     columns: Vec<ColumnNames>,
+    /// What its file says of it, looked for once.
+    #[cfg(feature = "json")]
+    sentences: std::sync::OnceLock<super::Sentences>,
     /// The device's `rpc.hash`, when the table came from a device.
     pub hash: Option<u32>,
     /// The session the table was read in, `None` where the firmware has no
@@ -244,6 +247,8 @@ impl RpcRegistry {
             edges: Vec::new(),
             outputs: Vec::new(),
             columns: Vec::new(),
+            #[cfg(feature = "json")]
+            sentences: Default::default(),
             hash: None,
             session: None,
         }
@@ -462,6 +467,23 @@ impl RpcRegistry {
     /// Returns the stream columns whose values the device names.
     pub fn columns(&self) -> &[ColumnNames] {
         &self.columns
+    }
+
+    /// Returns what the source of the device's firmware says of the entries and groups. The first
+    /// call looks for the table's [`Sentences`](super::Sentences) file in the folder
+    /// `twinleaf/sentences` of the user's data directory, and without one nothing is said.
+    #[cfg(feature = "json")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "json")))]
+    pub fn sentences(&self) -> &super::Sentences {
+        let find = |hash| {
+            super::Sentences::find(super::Listing {
+                hash,
+                entries: &self.listed,
+                description: &self.description,
+            })
+        };
+        let find = || self.hash.map(find).unwrap_or_default();
+        self.sentences.get_or_init(find)
     }
 
     /// Returns the name and metadata word of each RPC in the order the

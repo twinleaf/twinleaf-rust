@@ -21,6 +21,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use twinleaf::device::rpc::Sentences;
 use twinleaf::proto::DeviceRoute;
 use twinleaf::sim::{self, Bench, Served, Watch};
 use twinleaf::tio::packet::Packet;
@@ -71,22 +72,12 @@ pub fn run_simulate(cli: SimulateCli) -> eyre::Result<()> {
     }
 }
 
-/// Writes the [`simulated::sentences`] of `config` to `file`.
+/// Writes the [`Sentences`] file of the device at the root of `config`'s layout to `file`.
 fn write_sentences(config: &sim::Config, file: &Path) -> eyre::Result<()> {
-    let sentences = simulated::sentences(config).map_err(|name| {
+    let device = sim::SimDevice::new(config, DeviceRoute::root(), 0, 0);
+    let text = Sentences::write_for(device.sim.device()).map_err(|name| {
         eyre::eyre!("the sentence of {name} names a developer entry, so reword it")
     })?;
-    let named = |said: &[(&str, &str)]| {
-        (said.iter())
-            .map(|&(name, sentence)| (name.to_string(), sentence.into()))
-            .collect::<serde_json::Map<_, _>>()
-    };
-    let json = serde_json::json!({
-        "tables": sentences.tables.map(|hash| format!("{hash:08x}")),
-        "groups": named(&sentences.groups),
-        "settings": named(&sentences.settings),
-    });
-    let text = serde_json::to_string_pretty(&json)? + "\n";
     std::fs::write(file, text).wrap_err_with(|| format!("cannot write {}", file.display()))
 }
 

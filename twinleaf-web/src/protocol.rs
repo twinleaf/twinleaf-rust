@@ -721,6 +721,9 @@ pub(crate) struct GroupInfo {
     /// leaves empty while the group holds no write.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) conflict: Option<RpcEnd>,
+    /// What the source of the device's firmware says of it, where a file of that is found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) about: Option<String>,
 }
 
 /// `POST /api/call`. Calls one RPC on several devices with one argument.

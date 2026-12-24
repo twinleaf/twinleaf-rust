@@ -8,7 +8,8 @@ use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
-use twinleaf::sim::{Config, Listen};
+use twinleaf::device::rpc::{Scratch, Sentences};
+use twinleaf::sim::{Config, Listen, SimDevice};
 use twinleaf::DeviceRoute;
 
 /// How long a test waits for the simulated device's rows, on a machine
@@ -196,13 +197,16 @@ async fn a_device_is_listed_with_its_streams_and_its_words_quoted() {
 /// refuses one of them, and a call with none, or an empty one, reads each. An
 /// action runs only when the call says run, and a value the device wants a
 /// person asked about is written only when the call says one agreed. Each call
-/// is a line of the log.
+/// is a line of the log. The list gives the sentences of the firmware's file.
 #[tokio::test]
 async fn a_call_reads_and_writes_the_devices_it_names() {
     let config = Config {
         layout: vec![DeviceRoute::root(), "/0".parse().unwrap()],
         ..Config::default()
     };
+    let folder = Scratch::new();
+    let device = SimDevice::new(&config, DeviceRoute::root(), 0, 0);
+    folder.put_sentences(&Sentences::write_for(device.sim.device()).unwrap());
     let bench = Bench::start(config, 0.0).await;
     let mut ear = Ear::join(&bench.fed.live).await;
     let of = |routes: &[&str]| json!({ "name": "test.amplitude", "routes": routes });
@@ -233,17 +237,21 @@ async fn a_call_reads_and_writes_the_devices_it_names() {
     let announced = |told: &Value| told["route"] == "/" && told["values"]["test.amplitude"] == 2.5;
     ear.next("settings", announced).await;
     let rpcs = bench.text("list_rpcs", json!({ "route": "/", "filter": "test.amp" }));
-    assert_eq!(rpcs.await, "\"test.amplitude\" f64 rw = 2.5");
+    assert_eq!(
+        rpcs.await,
+        r#""test.amplitude" f64 rw = 2.5, "Volts at the crest.""#
+    );
     let all = bench.text("list_rpcs", json!({ "route": "/" })).await;
     let stated = [
         r#""dev.reboot" none action, ask a person before a run"#,
-        r#""ramp.turns" u32 r = 0"#,
-        r#""ramp.enable" bool rw = false, ask a person before a write of true, moves "ramp.sweep""#,
-        r#""ramp.level" u32 rw = 2, in "V", 0 to 10, at most "ramp.most", at least "ramp.least", refuses a write while "ramp.enable" is true"#,
-        r#""ramp.pace" u8 rw = 1, 0 is "still", 1 is "slow", 2 is "fast", moves "ramp.sweep""#,
+        r#""ramp.turns" u32 r = 0, "Times the sweep it runs has turned round at a limit, none at rest.""#,
+        r#""ramp" group, "The limits and pace of a level a task sweeps while it is enabled.""#,
+        r#""ramp.enable" bool rw = false, ask a person before a write of true, moves "ramp.sweep", "Whether the task sweeps the level.""#,
+        r#""ramp.level" u32 rw = 2, in "V", 0 to 10, at most "ramp.most", at least "ramp.least", refuses a write while "ramp.enable" is true, "The level, the task's while the sweep is enabled.""#,
+        r#""ramp.pace" u8 rw = 1, 0 is "still", 1 is "slow", 2 is "fast", moves "ramp.sweep", "How fast the task steps it.""#,
     ];
     for line in stated {
-        assert!(all.lines().any(|said| said == line), "{all}");
+        assert_eq!(all.lines().filter(|said| *said == line).count(), 1, "{all}");
     }
     let mut enable = json!({ "name": "ramp.enable", "value": "true", "routes": ["/"] });
     let refused = bench.text("call", enable.clone()).await;

@@ -89,7 +89,8 @@ pub struct SimulateCli {
     #[arg(long = "upload", value_enum, default_value_t = UploadKind::Image)]
     pub(crate) upload: UploadKind,
 
-    /// Write the doc comment over each of the simulated board's settings to FILE, as JSON, and exit
+    /// Write the doc comment over each of the simulated board's settings to FILE, as JSON with the
+    /// developer ones sealed, and exit
     #[arg(long = "sentences", value_name = "FILE")]
     pub(crate) sentences: Option<PathBuf>,
 

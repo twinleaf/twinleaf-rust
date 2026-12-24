@@ -579,7 +579,8 @@ stream's own. Each reads what the hub offers its readers:
   `Live::signals`, grouped by device and stream.
 - `list_rpcs`: the core's table through `Device::rpc_registry_async`, as a
   call reads it, the settings the hub last heard, and `RpcInfo::facts`, what
-  the device states of each.
+  the device states of each and the sentence its file in `twinleaf/sentences`
+  has of it. A group's sentence goes ahead of the first entry in it.
 - `call`: `devices::call`, which is `DeviceTree::call_each`. A call with no
   value reads each device, every reply decoded by its own table. Of an RPC
   that cannot be read it runs an action, and the door refuses it unless

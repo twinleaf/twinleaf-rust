@@ -32,7 +32,6 @@ use twinleaf_proto::{
 use super::board::{Board, Decay, Ramping, DEVICES};
 use super::{Call, Link, Profile, Sim, Slot};
 use crate::data::{filter, ColumnDef, DataStream, Params, StreamDef};
-use crate::declare::{Counted, Subject};
 use crate::device::{Identity, Restart, SyncRequest};
 use crate::rpc::{Access, Capture, Kind, Named, Reply, RpcSpec, STANDARD};
 use crate::storage::update::{Package, Upload};
@@ -226,65 +225,6 @@ fn table(config: &Config, ports: u8) -> &'static [RpcSpec] {
     }
     // Each device makes its table once and keeps it for the whole run.
     Box::leak(specs.into_boxed_slice())
-}
-
-/// What the source of a simulated device's board says of what a locked session is listed, which
-/// tells of no developer entry.
-pub struct Sentences {
-    /// The `rpc.hash` of the locked table and of the unlocked one.
-    pub tables: [u32; 2],
-    /// Each group's name and sentence, in the board's order.
-    pub groups: Vec<(&'static str, &'static str)>,
-    /// Each entry's full name and sentence, in the board's order.
-    pub settings: Vec<(&'static str, &'static str)>,
-}
-
-/// The sentences of the device at the root of `config`'s layout, or the name of the public entry
-/// or group whose sentence holds a developer entry's full name.
-pub fn sentences(config: &Config) -> Result<Sentences, &'static str> {
-    let device = SimDevice::new(config, DeviceRoute::root(), 0, 0);
-    let device = device.sim.device();
-    let tables = [false, true].map(|unlocked| device.hash_as(unlocked));
-    let said = <Board as Counted>::sentences;
-    public_sentences(tables, device.table(), said)
-}
-
-/// What `said` hands of `table`'s public entries and of the groups that hold one.
-pub fn public_sentences(
-    tables: [u32; 2],
-    table: &[RpcSpec],
-    said: impl FnOnce(&mut dyn FnMut(Subject, &'static str)),
-) -> Result<Sentences, &'static str> {
-    let (developer, public): (Vec<&RpcSpec>, Vec<&RpcSpec>) =
-        (table.iter()).partition(|spec| spec.access.is_privileged());
-    let mut sentences = Sentences {
-        tables,
-        groups: Vec::new(),
-        settings: Vec::new(),
-    };
-    let mut naming = None;
-    said(&mut |about, sentence| {
-        let (name, kept) = match about {
-            Subject::Group(group) => {
-                let held = public.iter().any(|spec| {
-                    let rest = spec.name.strip_prefix(group);
-                    rest.is_some_and(|rest| rest.starts_with('.'))
-                });
-                (group, held.then_some(&mut sentences.groups))
-            }
-            Subject::Entry(name) => {
-                let held = public.iter().any(|spec| spec.name == name);
-                (name, held.then_some(&mut sentences.settings))
-            }
-        };
-        if let Some(kept) = kept {
-            kept.push((name, sentence));
-            if developer.iter().any(|spec| sentence.contains(spec.name)) {
-                naming = naming.or(Some(name));
-            }
-        }
-    });
-    naming.map_or(Ok(sentences), Err)
 }
 
 /// The entries a test reaches the board's faults through, each answered in [`SimDevice::answer`].

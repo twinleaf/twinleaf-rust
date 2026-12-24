@@ -87,6 +87,10 @@ pub struct RpcInfo {
     /// What moves it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub follows: Vec<RpcEnd>,
+    /// What the source of the device's firmware says of it, where
+    /// [`RpcRegistry::sentences`] finds that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 impl RpcInfo {
@@ -214,12 +218,14 @@ impl RpcInfo {
                 .filter(|(_, to)| *to == end)
                 .map(|(from, _)| from.clone())
                 .collect(),
+            about: (table.sentences().of_entry(&desc.full_name)).map(str::to_string),
         }
     }
 
     /// Returns what the device states of the entry beyond its type, each fact
-    /// a short phrase, such as `0 to 10` or `at most "ramp.most"`. A name or a unit the device gives is quoted and escaped, as it
-    /// is the device's text.
+    /// a short phrase, such as `0 to 10` or `at most "ramp.most"`, and then
+    /// what its source says of it. A name or a unit the device gives and that
+    /// sentence are quoted and escaped, as they are not the host's text.
     pub fn facts(&self) -> Vec<String> {
         let all = |ends: &[RpcEnd]| {
             let names: Vec<String> = ends.iter().map(RpcEnd::to_string).collect();
@@ -251,6 +257,7 @@ impl RpcInfo {
             }),
             all(&self.moves).map(|ends| format!("moves {ends}")),
             all(&self.follows).map(|ends| format!("follows {ends}")),
+            self.about.as_ref().map(|about| format!("{about:?}")),
         ];
         choices
             .chain(bits)
