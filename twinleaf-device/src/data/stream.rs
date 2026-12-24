@@ -53,7 +53,7 @@ impl StreamDef {
         float_columns(self.columns)
     }
 
-    /// Columns that name their values, `None` past [`MAX_NAMED`] or if one is not an unsigned
+    /// Columns that name their values, `None` past `MAX_NAMED` or if one is not an unsigned
     /// integer of at most 64 bits, which a decimated stream could not reduce.
     pub const fn named(&self) -> Option<usize> {
         let (mut count, mut index) = (0, 0);

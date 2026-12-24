@@ -47,6 +47,10 @@ const MAX_STEPS_REMOVED: u8 = 32;
 /// How long a time source's clock outlives its last label.
 const LABEL_TIMEOUT_NS: u64 = 3_000_000_000;
 
+/// The position of `unknown` among the names of `sync.accuracy` and `sync.error`, which
+/// follows the classes of IEEE 1588 in the order of their codes.
+const UNKNOWN_CLASS: u8 = 18;
+
 /// Work for the runtime after one [`Synchronizer`] call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Actions {
@@ -197,6 +201,8 @@ pub struct Status {
     /// Estimated RMS time error against the pulse train, 1σ, where a root announces
     /// [`PhaseEstimate::accuracy_ns`]; absent while no outside train is established.
     pub time_error_ns: Option<u64>,
+    /// Seconds since the last pulse of a train that went away, 0 while pulses arrive.
+    pub holdover_seconds: u32,
     /// `None` on a board with no frequency actuator, so a held zero can never
     /// be mistaken for active discipline.
     pub correction_ppm: Option<f32>,
@@ -220,6 +226,83 @@ pub struct Status {
     pub superseded_plans: u32,
     /// Timestamps that preceded the previous one.
     pub backward_time: u32,
+}
+
+impl Status {
+    /// What the `sync.*` reports say of it.
+    pub fn report(&self) -> TimeReport {
+        let clock = self.active.clock;
+        TimeReport {
+            status: self.announced.code(),
+            source: match clock.time_source {
+                TimeSource::Unlisted(_) => 0,
+                TimeSource::AtomicClock => 1,
+                TimeSource::Gnss => 2,
+                TimeSource::TerrestrialRadio => 3,
+                TimeSource::Ptp => 4,
+                TimeSource::Ntp => 5,
+                TimeSource::HandSet => 6,
+                TimeSource::Other => 7,
+                TimeSource::InternalOscillator => 8,
+            },
+            steps: clock.steps_removed,
+            accuracy: class(clock.accuracy),
+            error: self
+                .time_error_ns
+                .map_or(UNKNOWN_CLASS, |ns| class(ClockAccuracy::within_ns(ns))),
+            holdover_minutes: self.holdover_seconds / 60,
+        }
+    }
+}
+
+/// The position of `accuracy` among the names of `sync.accuracy`.
+fn class(accuracy: ClockAccuracy) -> u8 {
+    accuracy
+        .code()
+        .checked_sub(ClockAccuracy::WITHIN_25_NS.code())
+        .filter(|&class| class < UNKNOWN_CLASS)
+        .unwrap_or(UNKNOWN_CLASS)
+}
+
+/// What a host is told of a device's time, each field as its `sync.*` entry carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeReport {
+    /// `sync.status`, a [`TimeStatus::code`].
+    pub status: u8,
+    /// `sync.source`, what the root of the chain gets its time from, as a position in the
+    /// entry's names.
+    pub source: u8,
+    /// `sync.steps`, the devices between this one and the root, 0 at the root.
+    pub steps: u8,
+    /// `sync.accuracy`, how far the root's clock may be from true time, as a position in the
+    /// entry's names.
+    pub accuracy: u8,
+    /// `sync.error`, how far this device's second is estimated to be from the pulse it
+    /// follows, as a position in the same names.
+    pub error: u8,
+    /// `sync.holdover`, whole minutes without the pulse it had.
+    pub holdover_minutes: u32,
+}
+
+impl TimeReport {
+    /// What is said before a synchronizer has stated anything.
+    pub const UNSTATED: Self = Self {
+        status: TimeStatus::Legacy.code(),
+        source: 0,
+        steps: 0,
+        accuracy: UNKNOWN_CLASS,
+        error: UNKNOWN_CLASS,
+        holdover_minutes: 0,
+    };
+}
+
+/// A root's accuracy, the bound its source states and its own together, unknown where either is.
+fn root_accuracy(source: ClockAccuracy, own_ns: Option<u64>) -> ClockAccuracy {
+    match (source.bound_ns(), own_ns) {
+        (Some(source), Some(own)) => ClockAccuracy::within_ns(source.saturating_add(own)),
+        (None, Some(_)) if source == ClockAccuracy::BEYOND_10_S => source,
+        (Some(_) | None, Some(_) | None) => ClockAccuracy::UNKNOWN,
+    }
 }
 
 /// One wrapping counter period. The math is unitless: the period may be timer
@@ -494,10 +577,6 @@ impl ReferenceTracker {
 
     pub(crate) const fn active(&self) -> Reference {
         self.active
-    }
-
-    pub(crate) const fn own(&self) -> Clock {
-        self.own
     }
 
     pub(crate) fn state(&self) -> ReferenceState {
@@ -1000,14 +1079,14 @@ struct Sequence {
     seconds: u32,
 }
 
-/// The coarse state a change of status is reported for. Holdover's missing
+/// The coarse state a change of status is reported for. A count of missing
 /// pulses and a candidate's confirmations move every second and are not it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Summary {
     pulse: Discriminant<PulseState>,
     reference: Discriminant<ReferenceState>,
     acquisition: AcquisitionState,
-    announced: TimeStatus,
+    report: TimeReport,
 }
 
 /// What the log last said of the status, so each change of it is said once.
@@ -1096,6 +1175,8 @@ pub struct Synchronizer {
     /// Monotonic stamp of the last second event, which the arrival window for
     /// a SYNC packet is measured from.
     last_second_ns: Option<u64>,
+    /// What the time source states of its time, the internal oscillator while it states none.
+    source: Clock,
     /// When the time source last labelled a second; its clock lapses [`LABEL_TIMEOUT_NS`] later.
     labelled_ns: Option<u64>,
     /// The runtime's monotonic clock, which every time here is repaired from.
@@ -1133,6 +1214,7 @@ impl Synchronizer {
             },
             seconds: 0,
             last_second_ns: None,
+            source: local.clock,
             labelled_ns: None,
             monotonic: Monotonic::new(pulses.monotonic_wrap_ns),
         }
@@ -1152,6 +1234,7 @@ impl Synchronizer {
                 .pulses
                 .estimate()
                 .map(|estimate| estimate.time_error_ns),
+            holdover_seconds: self.pulses.holdover_seconds(),
             correction_ppm: self.servo.map(|servo| servo.output_ppm()),
             correction_saturated: self.servo.is_some_and(|servo| servo.saturated()),
             announced: self.announced(),
@@ -1245,7 +1328,8 @@ impl Synchronizer {
         monotonic_ns: u64,
     ) {
         self.labelled_ns = Some(self.monotonic.repaired(monotonic_ns));
-        self.references.set_own(clock);
+        self.source = clock;
+        self.set_own(self.pulses.estimate());
         match self.pulses.state().is_locked() {
             true => self.references.observe_time_source(second, epoch),
             false => self.references.discard_candidate(),
@@ -1372,7 +1456,7 @@ impl Synchronizer {
             pulse: discriminant(&status.pulse),
             reference: discriminant(&status.reference),
             acquisition: status.acquisition,
-            announced: status.announced,
+            report: status.report(),
         };
         if self.stated.replace(summary) != Some(summary) {
             return Some(Effect::Status(status));
@@ -1453,8 +1537,7 @@ impl Synchronizer {
             .is_some_and(|at| monotonic_ns.saturating_sub(at) > LABEL_TIMEOUT_NS)
         {
             self.labelled_ns = None;
-            self.references
-                .set_own(Clock::root(TimeSource::InternalOscillator));
+            self.source = Clock::root(TimeSource::InternalOscillator);
         }
         for _ in 1..steps {
             self.references.on_edge(false);
@@ -1480,12 +1563,7 @@ impl Synchronizer {
         self.acquisition.advance_autostart(self.seconds);
 
         let estimate = self.pulses.estimate();
-        self.references.set_own(Clock {
-            accuracy: estimate.map_or(ClockAccuracy::UNKNOWN, |estimate| {
-                ClockAccuracy::within_ns(estimate.accuracy_ns)
-            }),
-            ..self.references.own()
-        });
+        self.set_own(estimate);
         let correction_ppm = self.servo.as_mut().map(|servo| servo.observe(estimate));
         if let Some(correction_ppm) = correction_ppm {
             self.pulses.steer(correction_ppm, monotonic_ns);
@@ -1499,6 +1577,16 @@ impl Synchronizer {
             }),
             set_edge: self.anchor.filter(|edge| Some(*edge) != anchored_at),
         }
+    }
+
+    /// Name this device's own time, for while it is the root, by its source's clock and how
+    /// closely `estimate` says it follows the pulse.
+    fn set_own(&mut self, estimate: Option<PhaseEstimate>) {
+        let own_ns = estimate.map(|estimate| estimate.accuracy_ns);
+        self.references.set_own(Clock {
+            accuracy: root_accuracy(self.source.accuracy, own_ns),
+            ..self.source
+        });
     }
 
     /// What this device announces its time is worth: the poorer of what its
@@ -1780,26 +1868,36 @@ mod synchronizer_tests {
         assert_eq!(status.generation, 1);
     }
 
-    /// A root announces its own estimate as its clock accuracy, unknown before
-    /// it has a train; a follower announces its root's, as PTP forwards it.
+    /// A root announces the bound its source states and its own together, unknown until it has
+    /// both, and a follower announces its root's, as PTP forwards it.
     #[test]
-    fn a_root_announces_its_estimate_and_a_follower_its_roots_accuracy() {
+    fn a_root_adds_its_bound_to_its_sources_and_a_follower_passes_it_on() {
         let mut sync = synchronizer();
         let booted = sync.wake(EDGE, 0).announce.unwrap();
         assert_eq!(booted.timeref.clock.accuracy, ClockAccuracy::UNKNOWN);
 
         run(&mut sync, 10);
-        let now = 10 * NANOS_PER_SECOND;
-        sync.poll(now);
-        let root = sync.capture(EDGE, now).announce.unwrap().timeref.clock;
-        let estimate = sync.pulses.estimate().unwrap().accuracy_ns;
-        assert_eq!(root.accuracy, ClockAccuracy::within_ns(estimate));
+        let announced = |sync: &mut Synchronizer, second: u64| {
+            let now = second * NANOS_PER_SECOND;
+            sync.poll(now);
+            sync.capture(EDGE, now).announce.unwrap().timeref.clock
+        };
+        assert_eq!(announced(&mut sync, 10).accuracy, ClockAccuracy::UNKNOWN);
+        let microsecond = Clock {
+            accuracy: ClockAccuracy::within_ns(1_000),
+            ..GNSS
+        };
+        let labelled = 10 * NANOS_PER_SECOND;
+        sync.observe_time_source(1_700_000_000, Epoch::UNIX, microsecond, labelled);
+        let root = announced(&mut sync, 11);
+        let own = sync.pulses.estimate().unwrap().accuracy_ns;
+        assert_eq!(root.accuracy, ClockAccuracy::within_ns(1_000 + own));
 
         let upstream = Clock {
             accuracy: ClockAccuracy::new(0x29),
             ..Clock::root(TimeSource::Gnss)
         };
-        let followed = (11..16u64)
+        let followed = (12..17u64)
             .filter_map(|second| {
                 let now = second * NANOS_PER_SECOND;
                 sync.poll(now);
@@ -2448,7 +2546,10 @@ mod synchronizer_tests {
             .expect("holdover is a status change");
         assert_eq!(lost.announced, TimeStatus::Holdover);
         assert_eq!(lost.pulse, PulseState::Holdover { missed_pulses: 1 });
-        assert!((8..12u64).all(|second| stated(&mut sync, second * NANOS_PER_SECOND).is_empty()));
+        // Later seconds restate at most how far off it now is.
+        assert!((8..12u64)
+            .flat_map(|second| stated(&mut sync, second * NANOS_PER_SECOND))
+            .all(|later| later.announced == TimeStatus::Holdover));
     }
 
     /// D8: pulses that come back are not a reference until they qualify, so a
@@ -2817,17 +2918,32 @@ mod synchronizer_tests {
         (0..40).for_each(|second| {
             tick(&mut hubs, |index| index.checked_sub(1), second);
             let labelled = second * NANOS_PER_SECOND + 300_000_000;
-            hubs[0].observe_time_source(1_700_000_000 + second as u32, Epoch::UNIX, GNSS, labelled);
+            let stated = Clock {
+                accuracy: ClockAccuracy::within_ns(1_000),
+                ..GNSS
+            };
+            hubs[0].observe_time_source(
+                1_700_000_000 + second as u32,
+                Epoch::UNIX,
+                stated,
+                labelled,
+            );
         });
+        let root = hubs[0].status().report();
+        assert_ne!(root.accuracy, UNKNOWN_CLASS);
+        for (steps, hub) in hubs.iter().enumerate() {
+            let report = hub.status().report();
+            assert_eq!(
+                (report.source, report.accuracy, report.steps),
+                (2, root.accuracy, steps as u8)
+            );
+        }
         assert_eq!(
             roots(&hubs),
             (0..5)
                 .map(|steps| (b"h0".to_vec(), steps))
                 .collect::<Vec<_>>()
         );
-        assert!(hubs
-            .iter()
-            .all(|hub| hub.status().active.clock.time_source == TimeSource::Gnss));
         assert!(hubs.iter().all(|hub| hub.status().refused_references == 0));
     }
 
@@ -3425,7 +3541,7 @@ mod synchronizer_tests {
         prop_oneof![
             2 => request.prop_map(Op::Ask),
             12 => second.prop_map(|(pulse, parent, late)| Op::Second { pulse, parent, late }),
-            1 => (1..4u64).prop_map(Op::Sleep),
+            1 => prop_oneof![3 => 1..4u64, 1 => 60..200u64].prop_map(Op::Sleep),
             1 => Just(Op::Jump),
         ]
     }
@@ -3516,8 +3632,8 @@ mod synchronizer_tests {
             assert_eq!(self.unsaid, [false; 3]);
             assert_eq!(self.held, status.announced == TimeStatus::Holdover);
             assert_eq!(
-                (stated.acquisition, stated.announced, adopted(&stated)),
-                (status.acquisition, status.announced, adopted(&status))
+                (stated.acquisition, stated.report(), adopted(&stated)),
+                (status.acquisition, status.report(), adopted(&status))
             );
             assert_eq!(
                 (self.armed, self.running.is_some()),
@@ -3554,7 +3670,7 @@ mod synchronizer_tests {
             let edge_ns = |second: u64| second * NANOS_PER_SECOND + EDGE as u64 * 1_000;
             sync.bootstrap(EDGE, edge_ns(0));
             board.take(&mut sync, edge_ns(0));
-            let (mut second, mut base) = (0u64, 500u32);
+            let (mut second, mut base, mut pulsed) = (0u64, 500u32, 0u64);
             for op in ops {
                 match op {
                     Op::Ask(request) => {
@@ -3567,6 +3683,7 @@ mod synchronizer_tests {
                         sync.poll(at);
                         if pulse {
                             sync.capture(EDGE, at);
+                            pulsed = second;
                         }
                         if parent {
                             let timeref = packet(base.wrapping_add(second as u32));
@@ -3585,6 +3702,15 @@ mod synchronizer_tests {
                     }
                     Op::Jump => base = base.wrapping_add(1_000),
                 }
+                let status = sync.status();
+                let without = match status.pulse {
+                    PulseState::Holdover { .. } => second - pulsed,
+                    PulseState::FreeRunning
+                    | PulseState::Acquiring { .. }
+                    | PulseState::Locked => 0,
+                };
+                let minutes = u64::from(status.report().holdover_minutes);
+                prop_assert!((without.saturating_sub(1) / 60..=without / 60).contains(&minutes));
             }
         }
     }

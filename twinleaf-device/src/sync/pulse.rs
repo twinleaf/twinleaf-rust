@@ -533,6 +533,14 @@ impl PulseTracker {
         )
     }
 
+    /// Seconds since the last pulse of a train that went away, 0 while pulses arrive.
+    pub(crate) fn holdover_seconds(&self) -> u32 {
+        match self.state() {
+            PulseState::Holdover { .. } => self.main.unclosed(),
+            PulseState::FreeRunning | PulseState::Acquiring { .. } | PulseState::Locked => 0,
+        }
+    }
+
     /// The measured phase, or `None` while no pulse is closing the second.
     pub(crate) fn phase_error_ns(&self) -> Option<f32> {
         matches!(self.main.mode, Mode::Fresh | Mode::Tracking)
@@ -548,8 +556,9 @@ impl PulseTracker {
             PhaseEstimate {
                 phase_ns: x[0] as f32,
                 frequency_ppb: (x[1] + x[2] / 2.0) as f32,
-                time_error_ns: ((x[0] * x[0] + p[0][0]) as u64).isqrt(),
-                accuracy_ns: x[0].abs() as u64 + 2 * (p[0][0] as u64).isqrt(),
+                time_error_ns: ((x[0] * x[0] + p[0][0]) as u128).isqrt() as u64,
+                accuracy_ns: (x[0].abs() as u64)
+                    .saturating_add(((p[0][0] as u128).isqrt() as u64).saturating_mul(2)),
             }
         })
     }
@@ -758,6 +767,9 @@ pub(super) mod tests {
         assert_eq!(tracker.main.phase_error, 20);
         assert_eq!(tracker.target_edge(), Some(100));
         assert!((tracker.phase_error_ns().unwrap() - 20_000.0).abs() < 0.1);
+        // Centuries without a pulse leave the estimate past every class, not at a ceiling.
+        tracker.main.mode = Mode::Lapsed { missed: u32::MAX };
+        assert!(tracker.estimate().unwrap().time_error_ns > 10_000_000_000);
     }
 
     /// An input delay comes off every edge, and moving it moves the estimate

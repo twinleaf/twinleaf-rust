@@ -329,6 +329,41 @@ static BROADCAST_PERIOD: Facts = Facts::new(Role::Request).unit("ms");
 /// The codes of `sync.status`, each at the position of its value.
 static SYNC_STATUS: Facts =
     Facts::new(Role::Report).names(Named::Choice(&["legacy", "free run", "holdover", "locked"]));
+/// What a root gets its time from, each at the position `sync.source` reports.
+static SYNC_SOURCE: Facts = Facts::new(Role::Report).names(Named::Choice(&[
+    "unknown",
+    "atomic clock",
+    "GNSS",
+    "radio",
+    "PTP",
+    "NTP",
+    "hand set",
+    "other",
+    "internal oscillator",
+]));
+/// The classes of IEEE 1588's clockAccuracy, which `sync.accuracy` and `sync.error` report.
+static SYNC_ACCURACY: Facts = Facts::new(Role::Report).names(Named::Choice(&[
+    "within 25 ns",
+    "within 100 ns",
+    "within 250 ns",
+    "within 1 us",
+    "within 2.5 us",
+    "within 10 us",
+    "within 25 us",
+    "within 100 us",
+    "within 250 us",
+    "within 1 ms",
+    "within 2.5 ms",
+    "within 10 ms",
+    "within 25 ms",
+    "within 100 ms",
+    "within 250 ms",
+    "within 1 s",
+    "within 10 s",
+    "beyond 10 s",
+    "unknown",
+]));
+static SYNC_HOLDOVER: Facts = Facts::new(Role::Report).unit("min");
 
 standard! {
     Metadata "dev.metadata" Protocol std(Access::RW),
@@ -380,6 +415,13 @@ standard! {
     AnnounceDrops "dev.egress.announce.drops" Report
         prop(Kind::Uint(4), Access::READ).announced(),
     ReplyDrops "dev.egress.reply.drops" Report prop(Kind::Uint(4), Access::READ).announced(),
+    SyncSource "sync.source" Report prop(Kind::Uint(1), Access::READ).announced() [&SYNC_SOURCE],
+    SyncSteps "sync.steps" Report prop(Kind::Uint(1), Access::READ).announced(),
+    SyncAccuracy "sync.accuracy" Report
+        prop(Kind::Uint(1), Access::READ).announced() [&SYNC_ACCURACY],
+    SyncError "sync.error" Report prop(Kind::Uint(1), Access::READ).announced() [&SYNC_ACCURACY],
+    SyncHoldover "sync.holdover" Report
+        prop(Kind::Uint(4), Access::READ).announced() [&SYNC_HOLDOVER],
 }
 
 /// The entries a session sees, numbered by their wire id: the public ones in
@@ -574,7 +616,7 @@ mod tests {
     use super::*;
 
     /// What [`STANDARD`] hashes to unlocked, its privileged entries last.
-    const HASH: u32 = 0xe8d5_9022;
+    const HASH: u32 = 0xecd2_258f;
 
     fn table() -> [RpcSpec; 3] {
         [
@@ -625,9 +667,9 @@ mod tests {
 
     #[test]
     fn the_standard_table_order_is_pinned() {
-        assert_eq!(STANDARD.len(), 44);
+        assert_eq!(STANDARD.len(), 49);
         assert_eq!(STANDARD.first().unwrap().name, "dev.metadata");
-        assert_eq!(STANDARD.last().unwrap().name, "dev.egress.reply.drops");
+        assert_eq!(STANDARD.last().unwrap().name, "sync.holdover");
         assert_eq!(hash(STANDARD, true), HASH);
     }
 
@@ -683,7 +725,7 @@ mod tests {
     #[test]
     fn every_position_of_the_standard_table_names_an_entry() {
         assert_eq!(Std::at(0), Some(Std::Metadata));
-        assert_eq!(Std::at(STANDARD.len() - 1), Some(Std::ReplyDrops));
+        assert_eq!(Std::at(STANDARD.len() - 1), Some(Std::SyncHoldover));
         assert_eq!(Std::at(STANDARD.len()), None);
     }
 

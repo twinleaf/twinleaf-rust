@@ -18,6 +18,7 @@ use crate::egress::{
     Route,
 };
 use crate::rpc::{Reply, RpcSpec};
+use crate::sync::TimeReport;
 use crate::{Device, Sink};
 
 #[cfg(test)]
@@ -62,8 +63,8 @@ pub enum Input<'p> {
         /// The answer.
         result: Result<&'p [u8], RpcError>,
     },
-    /// The time status the synchronization stored, for `sync.status`.
-    Status(u8),
+    /// What the synchronization stated of the device's time, for the `sync.*` reports.
+    Status(TimeReport),
     /// A host holds `port`, hearing its logs if `listening`.
     Connected {
         /// The port.
@@ -603,7 +604,7 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
             Input::Answered { port, id, result } => {
                 device::answer(Pending::local(id), result, &mut self.wires.asked(port));
             }
-            Input::Status(code) => self.device.set_time_status(code),
+            Input::Status(report) => self.device.set_time_report(report),
             Input::Connected { port, listening } => self.wires.ports[port].connect(listening),
             Input::Disconnected(port) => {
                 self.wires.ports[port].disconnect(self.wires.buffers.replies(port))

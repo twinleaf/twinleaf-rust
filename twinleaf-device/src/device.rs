@@ -31,6 +31,7 @@ use crate::rpc::{self as table, put, read, Access, Kind, Reply, RpcSpec, Std, ST
 use crate::rpc::{describe, finite, hash_with, GroupFacts};
 use crate::rpc::{Scalar, Text, REPLY_MAX, UID_SIZE};
 use crate::storage::conf::{self, Image};
+use crate::sync::TimeReport;
 use crate::Sink;
 
 /// Nanoseconds between heartbeats, and so the longest a setting or report that moved takes
@@ -288,10 +289,10 @@ pub struct Device<S: Board> {
     dirty_since: Option<u64>,
     /// The persistent entries a host moved since boot.
     stores: Moved,
-    /// What the platform last published for `sync.status`.
-    time_status: u8,
-    /// `sync.status`, moved to what the platform published at each refresh.
-    sync_status: u8,
+    /// What the platform last published of its time.
+    stated: TimeReport,
+    /// The `sync.*` reports, moved to what the platform published at each refresh.
+    sync: TimeReport,
     /// What its host last counted its ports lost.
     lost: Losses,
     /// `dev.egress.*`, moved to what the host counted at each refresh.
@@ -342,8 +343,8 @@ impl<S: Board> Device<S> {
             settings_version: 0,
             dirty_since: None,
             stores: [0; TABLE_MAX / 32],
-            time_status: 0,
-            sync_status: 0,
+            stated: TimeReport::UNSTATED,
+            sync: TimeReport::UNSTATED,
             lost: Losses::default(),
             egress: Losses::default(),
         };
@@ -453,10 +454,10 @@ impl<S: Board> Device<S> {
         self.settings.standard().sync_delay()
     }
 
-    /// Publish what this device's own time is now worth, for `sync.status`
-    /// to announce at the next refresh.
-    pub fn set_time_status(&mut self, code: u8) {
-        self.time_status = code;
+    /// Publish what this device's time is now worth, for the `sync.*` reports to announce at
+    /// the next refresh.
+    pub fn set_time_report(&mut self, report: TimeReport) {
+        self.stated = report;
     }
 
     /// Records what the host counts its ports lost, which `dev.egress.*` reports at the next
@@ -661,7 +662,17 @@ impl<S: Board> Device<S> {
                 self.end(commit, now_ns);
                 read(&mut reply, args, &self.settings_version.to_le_bytes())
             }
-            Some(Std::SyncStatus) => read(&mut reply, args, &[self.sync_status]),
+            Some(
+                Std::SyncStatus
+                | Std::SyncSource
+                | Std::SyncSteps
+                | Std::SyncAccuracy
+                | Std::SyncError
+                | Std::SyncHoldover,
+            ) => match args {
+                [] => self.value(index, &mut reply),
+                _ => Err(RpcError::ReadOnly),
+            },
             Some(Std::Priv) => self.unlock(args, &mut reply, commit),
             Some(Std::PrivLock) => {
                 self.privilege(false, commit);
@@ -902,8 +913,8 @@ impl<S: Board> Device<S> {
     /// board's readouts, marking each that moved.
     fn sample(&mut self, which: Sample<'_>, now_ns: u64, commit: &mut Announcer<'_>) {
         let picked = |std: Std| which.picks(STANDARD[std as usize].name, false);
-        let (hours, status, lost) = (self.lifetime(now_ns), self.time_status, self.lost);
-        let egress = &mut self.egress;
+        let (hours, stated, lost) = (self.lifetime(now_ns), self.stated, self.lost);
+        let (sync, egress) = (&mut self.sync, &mut self.egress);
         [
             (
                 Std::Lifetime,
@@ -912,7 +923,33 @@ impl<S: Board> Device<S> {
             (
                 Std::SyncStatus,
                 picked(Std::SyncStatus)
-                    && core::mem::replace(&mut self.sync_status, status) != status,
+                    && core::mem::replace(&mut sync.status, stated.status) != stated.status,
+            ),
+            (
+                Std::SyncSource,
+                picked(Std::SyncSource)
+                    && core::mem::replace(&mut sync.source, stated.source) != stated.source,
+            ),
+            (
+                Std::SyncSteps,
+                picked(Std::SyncSteps)
+                    && core::mem::replace(&mut sync.steps, stated.steps) != stated.steps,
+            ),
+            (
+                Std::SyncAccuracy,
+                picked(Std::SyncAccuracy)
+                    && core::mem::replace(&mut sync.accuracy, stated.accuracy) != stated.accuracy,
+            ),
+            (
+                Std::SyncError,
+                picked(Std::SyncError)
+                    && core::mem::replace(&mut sync.error, stated.error) != stated.error,
+            ),
+            (
+                Std::SyncHoldover,
+                picked(Std::SyncHoldover)
+                    && core::mem::replace(&mut sync.holdover_minutes, stated.holdover_minutes)
+                        != stated.holdover_minutes,
             ),
             (
                 Std::AnnounceDrops,
@@ -1016,7 +1053,12 @@ impl<S: Board> Device<S> {
         match Std::at(at) {
             Some(Std::RpcHash) => return put(out, &self.hash().to_le_bytes()),
             Some(Std::Lifetime) => return self.lifetime.encode(out),
-            Some(Std::SyncStatus) => return self.sync_status.encode(out),
+            Some(Std::SyncStatus) => return self.sync.status.encode(out),
+            Some(Std::SyncSource) => return self.sync.source.encode(out),
+            Some(Std::SyncSteps) => return self.sync.steps.encode(out),
+            Some(Std::SyncAccuracy) => return self.sync.accuracy.encode(out),
+            Some(Std::SyncError) => return self.sync.error.encode(out),
+            Some(Std::SyncHoldover) => return self.sync.holdover_minutes.encode(out),
             Some(Std::AnnounceDrops) => return self.egress.announcements.encode(out),
             Some(Std::EventDrops) => return self.egress.events.encode(out),
             Some(Std::DataLag) => return self.egress.data.encode(out),
@@ -2369,7 +2411,7 @@ pub(crate) mod tests {
         let device = harness();
         let names: Vec<&str> = device.table().iter().map(|spec| spec.name).collect();
         assert_eq!(names[0], "dev.metadata", "the standard table comes first");
-        assert_eq!(names[STANDARD.len() - 1], "dev.egress.reply.drops");
+        assert_eq!(names[STANDARD.len() - 1], "sync.holdover");
         assert_eq!(&names[STANDARD.len()..], BOARD_NAMES);
     }
 
@@ -2459,7 +2501,12 @@ pub(crate) mod tests {
     #[test]
     fn a_moving_standard_report_is_announced_at_the_next_refresh() {
         let mut device = harness();
-        device.device.set_time_status(3);
+        device.device.set_time_report(TimeReport {
+            status: 3,
+            source: 2,
+            holdover_minutes: 1,
+            ..TimeReport::UNSTATED
+        });
         device.device.set_losses(Losses {
             events: 2,
             replies: 1,
@@ -2482,11 +2529,13 @@ pub(crate) mod tests {
                     "dev.egress.reply.drops".to_owned(),
                     1u32.to_le_bytes().to_vec()
                 ),
+                ("sync.source".to_owned(), vec![2]),
+                ("sync.holdover".to_owned(), 1u32.to_le_bytes().to_vec()),
             ]
         );
         assert_eq!(
-            Heartbeat::parse(sent.views()[4].payload).and_then(|beat| beat.settings()),
-            Some(4),
+            Heartbeat::parse(sent.views()[6].payload).and_then(|beat| beat.settings()),
+            Some(6),
             "the heartbeat after them counts them"
         );
         assert_eq!(
@@ -3631,18 +3680,27 @@ pub(crate) mod tests {
             }
         }
 
-        /// A device's `sync.status` is the time status its synchronizer last stated.
+        /// A device's `sync.*` reports are what its synchronizer last stated, here locked on the
+        /// pulses it simulates, one step below a parent that sends no clock.
         #[test]
         fn sync_status_reads_what_the_synchronizer_stated() {
             let mut world = World::alone(Link::Tcp);
             world.take(&Step::Wait(5 * SECOND));
-            world.take(&Step::Ask(0, 0, "sync.status", Vec::new()));
-            let views = world.views();
-            let replied = views.last().unwrap();
+            let mut read = |name| {
+                world.take(&Step::Ask(0, 0, name, Vec::new()));
+                let views = world.views();
+                let replied = views.last().unwrap();
+                rpc::Reply::parse(replied.payload).unwrap().value.to_vec()
+            };
             assert_eq!(
-                rpc::Reply::parse(replied.payload).map(|reply| reply.value),
-                Some(&[crate::sync::TimeStatus::Locked.code()][..])
+                read("sync.status"),
+                [crate::sync::TimeStatus::Locked.code()]
             );
+            assert_eq!(read("sync.source"), [7]);
+            assert_eq!(read("sync.steps"), [1]);
+            assert_eq!(read("sync.accuracy"), [18]);
+            assert!(read("sync.error")[0] < 17, "an estimate against the pulses");
+            assert_eq!(read("sync.holdover"), 0u32.to_le_bytes());
         }
     }
 }

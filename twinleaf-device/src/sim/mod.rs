@@ -184,14 +184,24 @@ pub enum Profile {
     #[default]
     Current,
     /// Firmware of protocol 0, which numbers nothing, announces only `rpc.hash`, sends a device
-    /// head with no protocol byte and lacks `settings.version` and `rpc.description`.
+    /// head with no protocol byte and lacks `settings.version`, `rpc.description` and the
+    /// `sync.*` reports beyond `sync.status`.
     C,
 }
 
 impl Profile {
     /// Whether a device of this profile lacks the entry `name`.
     pub fn lacks(self, name: &str) -> bool {
-        self == Profile::C && ["settings.version", "rpc.description"].contains(&name)
+        const LACKED: [&str; 7] = [
+            "settings.version",
+            "rpc.description",
+            "sync.source",
+            "sync.steps",
+            "sync.accuracy",
+            "sync.error",
+            "sync.holdover",
+        ];
+        self == Profile::C && LACKED.contains(&name)
     }
 }
 
@@ -687,8 +697,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                     .iter_mut()
                     .for_each(|stream| stream.relabel(from, to.clone(), data)),
                 Effect::Status(status) => {
-                    let code = status.announced.code();
-                    data.handle(Input::Status(code), at);
+                    data.handle(Input::Status(status.report()), at);
                 }
                 Effect::Holdover(held) => self
                     .streams
