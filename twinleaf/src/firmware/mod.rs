@@ -38,6 +38,8 @@ const MAX_CHUNKS_IN_FLIGHT: usize = 2;
 const MAX_STALLS: u32 = 3;
 /// How much longer each stalled resumption waits than the last, so a device
 /// that refuses uploads while it starts up is ready before the upload gives up.
+/// [`flash`] also waits this long between reads of a device back from the
+/// commit.
 #[cfg(not(test))]
 const STALL_BACKOFF: Duration = Duration::from_secs(1);
 #[cfg(test)]
@@ -243,7 +245,8 @@ pub enum FlashEvent {
 pub struct Flashed {
     /// The firmware it ran before the commit.
     pub before: InstalledFirmware,
-    /// The firmware it runs once back, or `None` if it was not back in time.
+    /// The firmware it runs once back, or `None` if the upgrade was sent and
+    /// what the device runs then was not read in time.
     pub after: Option<InstalledFirmware>,
 }
 
@@ -537,14 +540,16 @@ pub fn download(
 /// It gives up after three resumptions in a row that leave the cursor where
 /// it was, each waiting longer than the last. After committing, it waits up
 /// to a minute for the device to come back in a new session, and reads what
-/// it runs then. A commit the proxy answers with a timeout counts as taken
-/// once the device is lost or back, as the proxy answers so the calls a lost
-/// or restarted device left.
+/// it runs then, again until it answers or the minute ends. A commit that
+/// goes unanswered counts as sent. One the proxy answers with a timeout does
+/// too once the device is lost or back, as the proxy answers so the calls a
+/// lost or restarted device left. A sent upgrade whose result cannot be seen
+/// is no error, and leaves [`Flashed::after`] empty.
 ///
 /// # Errors
 ///
-/// Returns [`FirmwareError::Rpc`] if `dev.stop`, the commit, or a read of
-/// `dev.desc` fails, or the connection ends while the device restarts,
+/// Returns [`FirmwareError::Rpc`] if `dev.stop`, the read of `dev.desc`
+/// before the commit, or the commit fails,
 /// [`FirmwareError::Refused`] if the image is empty, the device takes the
 /// other kind of image or refuses a package's header, and
 /// [`FirmwareError::Upload`] if an upload stalls or the device's cursor is
@@ -599,8 +604,9 @@ pub fn flash(
         Presence::Alive { session } => session,
         Presence::Connecting | Presence::Lost { .. } => None,
     };
+    // An unanswered commit may have been taken, as a device restarts first.
     let given_up = match device.action("dev.firmware.upgrade") {
-        Ok(()) => None,
+        Ok(()) | Err(CallError::Timeout | CallError::ResponseLost) => None,
         Err(CallError::DeviceError(refusal)) if refusal.error == wire_rpc::RpcError::Timeout => {
             Some(refusal)
         }
@@ -616,7 +622,8 @@ pub fn flash(
             Err(RecvError::Lagged(_)) => continue,
             Err(RecvError::Timeout) => break false,
             Err(RecvError::Disconnected | RecvError::Stopped | RecvError::Closed) => {
-                return Err(CallError::ResponseLost.into())
+                lost = true;
+                break false;
             }
         };
         match now {
@@ -626,7 +633,8 @@ pub fn flash(
                 let restarted = match (session, now) {
                     (Some(old), Some(new)) => new != old,
                     (Some(_), None) | (None, Some(_)) => true,
-                    (None, None) => false,
+                    // With no session, a device lost and back counts as restarted.
+                    (None, None) => lost,
                 };
                 if restarted {
                     break true;
@@ -640,7 +648,13 @@ pub fn flash(
     let after = match back {
         true => {
             on_event(FlashEvent::Restarted);
-            Some(query_installed(device)?)
+            loop {
+                match query_installed(device) {
+                    Ok(installed) => break Some(installed),
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(STALL_BACKOFF),
+                    Err(_) => break None,
+                }
+            }
         }
         false => None,
     };
@@ -1135,6 +1149,16 @@ mod tests {
         /// Takes it and goes silent, so the proxy answers it with a timeout
         /// and loses the device, which comes back if `back`.
         Lost { back: bool },
+        /// Takes it and answers nothing, and restarts if `back`.
+        Silent { back: bool },
+        /// Restarts, and answers that many reads of `dev.desc` with a timeout.
+        Slow(usize),
+        /// Restarts, and still says the old build.
+        Stale,
+        /// States no session, and is lost and back.
+        Sessionless,
+        /// Takes it, and the connection ends.
+        Drops,
     }
 
     /// What the fake device takes, and how far an upload of it is.
@@ -1210,9 +1234,11 @@ mod tests {
             let booted = Instant::now();
             let mut sent = Vec::new();
             let (mut watches, mut session) = (Watches::default(), 1);
+            let states = !matches!(commit, Commit::Sessionless);
+            let mut late = 0;
             // The session's socket closes once the device is dropped.
             while let Ok(request) = proxy.sent.recv_timeout(Duration::from_secs(5)) {
-                if watches.take(&proxy, &request, Some(session)) {
+                if watches.take(&proxy, &request, states.then_some(session)) {
                     continue;
                 }
                 let now = booted.elapsed().as_nanos() as u64;
@@ -1244,19 +1270,41 @@ mod tests {
                             upload.upgrade(now).unwrap();
                             upload.armed();
                         }
-                        if let Commit::Lost { .. } = commit {
-                            answer(Err(wire_rpc::RpcError::Timeout));
-                            watches.tell(&proxy, Err(Some(0)), LostCause::Disconnected.code());
-                        } else {
-                            answer(Ok(Vec::new()));
+                        match commit {
+                            Commit::Drops => break,
+                            Commit::Silent { .. } => {}
+                            Commit::Lost { .. } | Commit::Sessionless => {
+                                answer(Err(wire_rpc::RpcError::Timeout));
+                                watches.tell(&proxy, Err(Some(0)), LostCause::Disconnected.code());
+                            }
+                            _ => answer(Ok(Vec::new())),
                         }
-                        if !matches!(commit, Commit::Lost { back: false }) {
+                        if let Commit::Slow(reads) = commit {
+                            late = reads;
+                        }
+                        if !matches!(
+                            commit,
+                            Commit::Lost { back: false } | Commit::Silent { back: false }
+                        ) {
                             session += 1;
-                            watches.tell(&proxy, Ok(Some(session)), None);
+                            // Presence keeps the newest, so the loss is read first.
+                            if !states {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            watches.tell(&proxy, Ok(states.then_some(session)), None);
                         }
                     }
+                    (b"dev.desc", _) if late > 0 => {
+                        late -= 1;
+                        answer(Err(wire_rpc::RpcError::Timeout));
+                    }
                     (b"dev.desc", _) => {
-                        let build = format!("2026-11-24/{session:06}-DEV");
+                        let run = if let Commit::Stale = commit {
+                            1
+                        } else {
+                            session
+                        };
+                        let build = format!("2026-11-24/{run:06}-DEV");
                         answer(Ok(format!("Twinleaf TEST R1 ((null)) [{build}]").into()));
                     }
                     (b"dev.firmware.upload", takes) if args.is_empty() => {
@@ -1443,11 +1491,11 @@ mod tests {
         }
     }
 
-    /// A commit answered, or one the device went silent on and the proxy
-    /// answered with a timeout, is followed to the device back in a new
-    /// session, and what it ran before and runs after are read. A device that
-    /// never comes back leaves nothing read after. One that refuses the commit
-    /// and stays reports its refusal, a timeout among them.
+    /// A commit answered, unanswered or answered by the proxy with a timeout
+    /// is followed to the device back, and what it ran before and runs after
+    /// are read, however late. A device never seen back or never read leaves
+    /// nothing read after and no error. One that refuses the commit and stays
+    /// reports its refusal, a timeout among them.
     #[test]
     fn a_commit_is_followed_to_the_device_back_in_a_new_session() {
         use wire_rpc::RpcError::{Invalid, Timeout};
@@ -1457,6 +1505,13 @@ mod tests {
             (Commit::Restart, Ok(back), Restarted),
             (Commit::Lost { back: true }, Ok(back), Restarted),
             (Commit::Lost { back: false }, Ok(None), Restarting),
+            (Commit::Silent { back: true }, Ok(back), Restarted),
+            (Commit::Silent { back: false }, Ok(None), Restarting),
+            (Commit::Slow(2), Ok(back), Restarted),
+            (Commit::Slow(usize::MAX), Ok(None), Restarted),
+            (Commit::Stale, Ok(Some("000001-DEV")), Restarted),
+            (Commit::Sessionless, Ok(back), Restarted),
+            (Commit::Drops, Ok(None), Restarting),
             (Commit::Refuse(Invalid), Err(Invalid), Committing),
             (Commit::Refuse(Timeout), Err(Timeout), Restarting),
         ] {

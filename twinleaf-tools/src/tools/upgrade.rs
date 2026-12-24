@@ -505,9 +505,9 @@ fn flash_with_progress(device: &Device, firmware_data: &[u8]) -> eyre::Result<()
         }
         Some(_) => println!(" {upgrade} Restarted, still running {was}"),
         None => {
-            let warning = "committed, but the device did not come back within a minute";
-            println!(" {upgrade} {}", style(warning).yellow());
-            println!(" {} {power_cycle_hint}", label("Suggestion:"));
+            println!(" {upgrade} Sent. The device has not said what it runs yet");
+            let next = "ask it with tio rpc dev.desc, and power cycle it if it stays silent";
+            println!(" {} {next}", label("Suggestion:"));
         }
     }
     Ok(())

@@ -338,10 +338,24 @@ impl Firmware {
     }
 
     /// Keeps `installed` as what the device at `route` runs, and compares it
-    /// with the releases the hub holds for it.
+    /// with the releases the hub holds for it. An upgrade of the device that
+    /// was done before it said what it runs learns it here.
     fn installed(&self, route: DeviceRoute, installed: InstalledFirmware) {
         let mut state = self.state.lock().unwrap();
         let entry = state.entries.entry(route).or_default();
+        if let Some(UpgradeState::Done {
+            source,
+            target,
+            installed: None,
+        }) = &entry.upgrade
+        {
+            let done = UpgradeState::Done {
+                source: *source,
+                target: target.clone(),
+                installed: Some(info(&installed)),
+            };
+            self.tell_upgrade(route, entry, done);
+        }
         entry.catalog = evaluated(entry, &installed);
         entry.installed = Some(installed);
         self.board.say(firmware_message(route, entry));
@@ -1237,6 +1251,21 @@ pub(crate) mod tests {
         page.cancel("/").unwrap();
         let idle = bench.ear.next("upgrade", |_| true).await;
         assert_eq!((&idle["state"], idle.get("source")), (&json!("idle"), None));
+
+        // One done before the device said what it runs learns it once it does.
+        let (live, runtime) = (&bench.fed.live, tokio::runtime::Handle::current());
+        let catalog = Catalog::new(bench.catalog.clone(), None);
+        let firmware = Firmware::new(live.board.clone(), &live.tree, &runtime, catalog);
+        let done = UpgradeState::Done {
+            source: SourceKind::Latest,
+            target: String::new(),
+            installed: None,
+        };
+        assert!(firmware.tell(DeviceRoute::root(), 0, done));
+        firmware.installed(DeviceRoute::root(), installed(UPGRADED_DESC));
+        let said = |told: &Value| !told["installed"].is_null();
+        let done = bench.ear.next("upgrade", said).await;
+        assert_eq!(done["installed"]["build"], "000002");
     }
 
     /// An upgrade taken back while it downloads stands idle at once, and
