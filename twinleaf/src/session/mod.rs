@@ -1027,6 +1027,7 @@ pub(crate) mod tests {
 
     /// Takes items until one matches and returns it, or panics rather than
     /// block forever.
+    #[cfg(not(turmoil))]
     pub(crate) fn wait_for<T>(items: &Receiver<T>, wanted: impl Fn(&T) -> bool) -> T {
         let deadline = std::time::Instant::now() + WAIT;
         while let Ok(item) = items.recv_deadline(deadline) {

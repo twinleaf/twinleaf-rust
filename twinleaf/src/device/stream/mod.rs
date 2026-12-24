@@ -38,7 +38,7 @@ const BATCH_QUEUE_LEN: usize = 1024;
 
 /// How many packets a raw tap's queue holds, enough for a recorder's disk
 /// stall.
-pub(super) const PACKET_QUEUE_LEN: usize = 8192;
+const PACKET_QUEUE_LEN: usize = 8192;
 
 /// How many packets the inlet holds, as many as a socket's own queue.
 const INLET_LEN: usize = transport::DEFAULT_RX_CHANNEL_SIZE;

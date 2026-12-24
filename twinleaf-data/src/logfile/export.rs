@@ -809,6 +809,7 @@ fn hdf_name_component(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csv::StreamTable;
     use crate::fixtures;
     use crate::model::continuity::{Change, Loss};
     use crate::model::sample::{BatchContext, ColumnData, SampleBatchBuilder};
@@ -1091,6 +1092,64 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A device that names the values of a column in turn as nothing, one way and another is
+    /// exported by the names of each session. A CSV has one header for all, and an HDF5 file has
+    /// a table for each set of names.
+    #[test]
+    fn each_session_is_exported_by_its_own_names() {
+        let route = DeviceRoute::root();
+        let names: [&[&str]; 3] = [&[], &["off", "on"], &["idle", "busy"]];
+        let mut dictionary = Dictionary::default();
+        let batches = [0, 1, 2].map(|session| {
+            let device = wire::Device {
+                session: crate::proto::SessionId::new(session),
+                ..fixtures::device()
+            };
+            let columns = [fixtures::column(1, 0, DataType::U32)];
+            let (stream, segment) = (fixtures::stream(1), fixtures::segment(1));
+            let metadata = fixtures::metadata(route, device, stream, segment, &columns);
+            let named = ColumnNames {
+                stream: 1,
+                column: 0,
+                choice: true,
+                names: (names[session as usize].iter().map(ToString::to_string)).collect(),
+            };
+            if !named.names.is_empty() {
+                let record = named.record(route, metadata.device(), session).unwrap();
+                dictionary.learn(&fixtures::checked(&record));
+            }
+            let context = BatchContext {
+                metadata,
+                boundary: None,
+                generations: generations(1),
+            };
+            let mut builder = SampleBatchBuilder::new(context, 1);
+            builder.push_row(SampleNumber::new(0), [ColumnData::U32(1)]);
+            builder.finish()
+        });
+
+        let mut csv = Vec::new();
+        let mut rows = StreamTable::new(&batches[0], dictionary.clone(), &mut csv).unwrap();
+        (batches.iter()).for_each(|batch| rows.write_batch(batch).unwrap());
+        drop(rows);
+        let header = "time,col_0,col_0_name";
+        let expected = format!("{header}\n1.000000,1,\n1.000000,1,on\n1.000000,1,busy\n");
+        assert_eq!(String::from_utf8(csv).unwrap(), expected);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.h5");
+        let mut writer = appender(&path).with_names(dictionary);
+        (batches.into_iter()).for_each(|batch| writer.write_batch(batch).unwrap());
+        writer.finish().unwrap();
+        let file = File::open(&path).unwrap();
+        let meanings = ["", "_names000001", "_names000002"].map(|table| {
+            let table = file.dataset(&format!("test-stream{table}")).unwrap();
+            table.attrs().unwrap().remove("col_0.flag_meanings")
+        });
+        let expected = [None, Some("off on"), Some("idle busy")];
+        assert_eq!(meanings, expected.map(|named| named.map(string_attr)));
     }
 
     mod read_back {

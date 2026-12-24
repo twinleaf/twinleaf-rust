@@ -39,50 +39,6 @@ pub fn loss(
     }
 }
 
-/// Returns a function that hands each batch to the table numbering of an
-/// HDF5 export at `level` that splits where continuity breaks. The function
-/// returns how many tables the batch moved its stream on.
-///
-/// # Panics
-///
-/// The function panics if `level` does not split runs.
-#[cfg(feature = "hdf5")]
-pub fn table_steps(
-    level: crate::export::RunSplitLevel,
-) -> Box<dyn FnMut(&crate::SampleBatch) -> u64> {
-    use crate::logfile::export::{RunTables, SplitPolicy};
-    let mut tables = RunTables::new(SplitPolicy::Continuous, level);
-    Box::new(move |batch| {
-        let key = batch.stream_key();
-        let before = tables.index(key).expect("tables split by run");
-        tables.observe(key, batch.generations(), batch.boundary());
-        let after = tables.index(key).expect("tables split by run");
-        after - before
-    })
-}
-
-/// The `flag_meanings` of each field of the table `table` of the HDF5 file at `path`, by field
-/// name, or `None` if the file holds no such table.
-#[cfg(feature = "hdf5")]
-pub fn flag_meanings(path: &std::path::Path, table: &str) -> Option<Vec<(String, String)>> {
-    let attributes = hdf5_pure::File::open(path)
-        .ok()?
-        .dataset(table)
-        .ok()?
-        .attrs()
-        .ok()?;
-    let mut meanings: Vec<(String, String)> = (attributes.into_iter())
-        .filter_map(|(name, value)| {
-            let hdf5_pure::AttrValue::VarLenString(meanings) = value else {
-                return None;
-            };
-            Some((name.strip_suffix(".flag_meanings")?.to_string(), meanings))
-        })
-        .collect();
-    meanings.sort();
-    Some(meanings)
-}
-
 /// Retains the records of one routed stream as the parser would, with the
 /// stream's schema built from `stream` and `columns`.
 ///

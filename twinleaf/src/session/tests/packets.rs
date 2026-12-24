@@ -14,6 +14,7 @@ fn packet_of(bytes: Vec<u8>) -> Packet {
 }
 
 /// A packet of one f32 sample of stream 1 at `route`, numbered `first`.
+#[cfg(not(turmoil))]
 pub(crate) fn samples(first: u32, route: DeviceRoute) -> Packet {
     packet_of(packet::samples(1, 0, first, &[0; 4], route))
 }
