@@ -9,16 +9,18 @@
 //! # Laws
 //!
 //! 1. The settings an app holds at a version are those the device held at
-//!    it, with every entry a host may cache and no other. The version ends a
-//!    commit. An entry may hold a later value, as the host keeps a read of a
-//!    device that never held still at the version the read began at.
+//!    it, with every entry a host may cache that their table lists and no
+//!    other. The version ends a commit. An entry may hold a later value, as
+//!    the host keeps a read of a device that never held still at the version
+//!    the read began at.
 //! 2. The version an app holds never goes back within a session.
 //! 3. Each change an app hears is one the device announced.
 //! 4. Over a link that keeps every packet and their order, an app whose
 //!    write returns holds settings as new as the write, and the reply is
 //!    their value of the entry.
 //! 5. Once the link is whole, each app comes to hold what the device holds,
-//!    and stream metadata of the device's session.
+//!    read with the table the device has now, and stream metadata of the
+//!    device's session.
 //! 6. What the device and the proxy say to each other keeps the contract of
 //!    [`contract::check`].
 //!
@@ -35,6 +37,7 @@ use crate::tio::packet::{Packet, Payload};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use twinleaf_device::sim::simulated::PASSWORD;
 use twinleaf_proto::contract::{self, Observed, Sender};
 
 /// How many cases a run takes unless `TWINLEAF_TURMOIL_CASES` says.
@@ -153,16 +156,20 @@ async fn device(truth: Arc<Truth>) -> ::turmoil::Result {
         let flags = RpcMetaFlags::from_meta(bits);
         flags.contains(RpcMetaFlags::READABLE | RpcMetaFlags::ANNOUNCED)
             && !flags.contains(RpcMetaFlags::CAPTURE)
-            && !flags.contains(RpcMetaFlags::PRIVILEGED)
     };
     let table = board.sim.device().table().iter();
     let names = table.filter(|spec| cached(spec.metadata()));
     let names: Vec<&str> = names.map(|spec| spec.name).collect();
-    let mut read = |name: &str| bench.call(DeviceRoute::root(), name, &[]).ok();
+    let mut call = |name: &str, args: &[u8]| bench.call(DeviceRoute::root(), name, args).ok();
+    call("dev.priv", PASSWORD.as_bytes()).expect("an unlock");
+    let mut read = |name: &str| call(name, &[]);
     let held = names
         .iter()
         .filter_map(|name| Some((name.to_string(), read(name)?)));
-    let held = held.collect();
+    let mut held: Values = held.collect();
+    call("dev.priv.lock", &[]).expect("a lock");
+    let mut read = |name: &str| call(name, &[]);
+    held.insert("rpc.hash".to_string(), read("rpc.hash").expect("a hash"));
     let version = read("settings.version").expect("a count");
     let version = version.try_into().expect("four bytes");
     bench.up.clear();
@@ -260,11 +267,15 @@ enum Step {
     /// An app writes.
     Write {
         app: usize,
-        both: bool,
+        which: u8,
     },
     /// The device's own board, or another host, writes.
     Board {
-        both: bool,
+        which: u8,
+    },
+    /// Another host unlocks the device, or locks it again.
+    Privilege {
+        unlock: bool,
     },
     /// It writes `count` times at once.
     Burst {
@@ -290,8 +301,9 @@ struct Case {
 fn case() -> impl Strategy<Value = Case> {
     let gap = prop_oneof![6 => 0..30u64, 1 => 300..3_000u64];
     let step = prop_oneof![
-        4 => (0..2usize, any::<bool>()).prop_map(|(app, both)| Step::Write { app, both }),
-        3 => any::<bool>().prop_map(|both| Step::Board { both }),
+        4 => (0..2usize, 0..3u8).prop_map(|(app, which)| Step::Write { app, which }),
+        3 => (0..3u8).prop_map(|which| Step::Board { which }),
+        2 => any::<bool>().prop_map(|unlock| Step::Privilege { unlock }),
         1 => (2..40u8).prop_map(|count| Step::Burst { count }),
         3 => (any::<bool>(), 1..60u64).prop_map(|(up, ms)| Step::Lose { up, ms }),
         1 => Just(Step::Reboot),
@@ -361,17 +373,20 @@ fn run(case: &Case) -> (Arc<Truth>, [Arc<Client>; 2]) {
     };
     for (number, (gap, step)) in (1u8..).zip(&case.steps) {
         driver.advance(*gap);
-        let write = |both| match both {
-            true => ("load.current", f32::from(number).to_le_bytes().to_vec()),
-            false => ("test.amplitude", f64::from(number).to_le_bytes().to_vec()),
+        let write = |which| match which {
+            0 => ("test.amplitude", f64::from(number).to_le_bytes().to_vec()),
+            1 => ("load.current", f32::from(number).to_le_bytes().to_vec()),
+            _ => ("shot.gap", i32::from(number).to_le_bytes().to_vec()),
         };
         let ask = |name: &str, value: &[u8]| truth.asks.ask(DeviceRoute::root(), name, value);
         match *step {
-            Step::Write { app, both } => crate::chan::lock(&apps[app].writes).push(write(both)),
-            Step::Board { both } => {
-                let (name, value) = write(both);
+            Step::Write { app, which } => crate::chan::lock(&apps[app].writes).push(write(which)),
+            Step::Board { which } => {
+                let (name, value) = write(which);
                 ask(name, &value);
             }
+            Step::Privilege { unlock: true } => ask("dev.priv", PASSWORD.as_bytes()),
+            Step::Privilege { unlock: false } => ask("dev.priv.lock", &[]),
             Step::Burst { count } => ask("test.burst", &[count]),
             Step::Lose { up, ms } => {
                 let way = if up {
@@ -399,7 +414,15 @@ fn run(case: &Case) -> (Arc<Truth>, [Arc<Client>; 2]) {
         described
             && app.holds().is_some_and(|held| {
                 let session = held.rpc_registry().session.map(|session| session.value());
+                let hash = held
+                    .rpc_registry()
+                    .hash
+                    .map(|hash| hash.to_le_bytes().to_vec());
                 (session, held.version()) == (Some(boot.session), Some(boot.latest()))
+                    && hash
+                        == boot
+                            .at(boot.latest())
+                            .and_then(|held| held.get("rpc.hash").cloned())
             })
     };
     let end = driver.now() + CATCH_UP;
@@ -430,13 +453,14 @@ fn judge(app: &Client, boots: &[Boot], orderly: bool) -> Result<(), TestCaseErro
                     prop_assert!(held.is_empty(), "law 1, values at no version");
                     continue;
                 };
-                let Some(truth) = boot.at(version) else {
+                let Some(mut truth) = boot.at(version) else {
                     let latest = boot.latest();
                     return Err(TestCaseError::fail(format!(
                         "law 1, no commit of session {} ended at {version} of {latest}",
                         boot.session
                     )));
                 };
+                truth.retain(|name, _| settings.rpc_registry().find(name).is_some());
                 let later = |name: &str| {
                     let mut later = boot.announced.iter().filter(|sent| sent.version > version);
                     later.any(|sent| sent.name == name && Some(&sent.value) == held.get(name))
@@ -469,7 +493,8 @@ fn judge(app: &Client, boots: &[Boot], orderly: bool) -> Result<(), TestCaseErro
                 prop_assert!(announced, "law 3, {change:?}");
             }
             Seen::Wrote { name, value, reply } => {
-                let Some((boot, held)) = last.filter(|_| orderly) else {
+                let listed = |held: &Settings| held.rpc_registry().find(name).is_some();
+                let Some((boot, held)) = last.filter(|(_, held)| orderly && listed(held)) else {
                     continue;
                 };
                 let mut announced = boot.announced.iter();

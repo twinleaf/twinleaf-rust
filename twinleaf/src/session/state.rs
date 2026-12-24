@@ -220,8 +220,9 @@ pub enum SettingValueError {
 
 /// The values of a device's announced settings, read with one RPC table.
 ///
-/// It holds every readable, announced entry of the table that is neither a
-/// capture nor privileged. Three numbers place the values. The table's
+/// It holds every readable, announced entry of the table that is not a
+/// capture, so privileged ones once the table of an unlocked device lists
+/// them. Three numbers place the values. The table's
 /// `rpc.hash` identifies the table's contents. The table's session is the
 /// one boot of the device the values were read in. The `settings.version`
 /// orders the device's announcements within that session, and the values

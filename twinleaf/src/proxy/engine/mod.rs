@@ -63,7 +63,7 @@ use crate::session::{Update, Watch};
 use crate::tio::packet::{self, LinkStatus, Packet};
 use metadata::{Completed, Schedule};
 pub(super) use mounts::{Follow, ListPart, Mount, Place};
-use settings::DeviceEvent;
+use settings::{rpc_hash, DeviceEvent};
 use shared::Shared;
 pub(super) use shared::{Asker, Request};
 use std::collections::{BTreeMap, BTreeSet};
@@ -575,13 +575,6 @@ impl Drop for Engine {
             mount.end(error.clone());
         }
     }
-}
-
-/// Returns the RPC table hash an announcement of `name` with `reply` gives,
-/// a little endian `u32` from `rpc.hash`, or `None` for any other setting.
-fn rpc_hash(name: &[u8], reply: &[u8]) -> Option<u32> {
-    let value = reply.get(..4).filter(|_| name == b"rpc.hash")?;
-    Some(u32::from_le_bytes(value.try_into().ok()?))
 }
 
 /// Whether `demand` names the device at `route`, or its table.

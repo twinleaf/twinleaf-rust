@@ -1,7 +1,7 @@
 //! The [`Tracker`] that keeps the RPC table and settings of one device
 //! current.
 
-use super::settings::{CacheAction, DeviceEvent, SettingsCache, Snapshot, Step, Ticket};
+use super::settings::{rpc_hash, CacheAction, DeviceEvent, SettingsCache, Snapshot, Step, Ticket};
 use super::shared::{Asker, Request, Shared};
 use crate::proto::rpc::RpcError;
 use crate::proto::{DeviceRoute, SessionId};
@@ -105,6 +105,12 @@ impl Tracker {
     /// what it said before says nothing of it now.
     pub(super) fn reload(&mut self, shared: &mut Shared) {
         self.held.clear();
+        self.load_again(shared);
+    }
+
+    /// Takes the table it has out of force and loads it again, keeping the
+    /// events held back.
+    fn load_again(&mut self, shared: &mut Shared) {
         (self.outdated, self.announced) = (true, None);
         shared.load(self.route);
         self.state = Tracking::Loading;
@@ -132,11 +138,13 @@ impl Tracker {
         self.tell(shared, DeviceEvent::NewHash(hash));
     }
 
-    /// Returns the updates of the table and the settings it last published.
+    /// Returns the updates of the table and, while that is in force, the
+    /// settings it last published.
     pub(super) fn published(&self) -> [Option<Update>; 2] {
+        let settings = self.settings.as_ref().filter(|_| self.in_force().is_some());
         [
             self.table.as_ref().map(Update::table),
-            self.settings.as_ref().map(Update::settings),
+            settings.map(Update::settings),
         ]
     }
 
@@ -212,10 +220,7 @@ impl Tracker {
         (self.table, self.settings) = (Some(registry.clone()), None);
         self.outdated = false;
         if self.restarted(session) {
-            (self.outdated, self.announced) = (true, None);
-            shared.load(route);
-            self.state = Tracking::Loading;
-            return;
+            return self.load_again(shared);
         }
         match registry {
             Ok(registry) => {
@@ -319,13 +324,15 @@ impl Tracker {
     /// Sends each read the snapshot asks for, until it waits or ends. Once it
     /// ends, settles the cache with what it read, or logs why it failed and
     /// leaves the cache to ask for another at the next heartbeat, then
-    /// publishes the settings and takes the events held back meanwhile.
+    /// publishes the settings and takes the events held back meanwhile. A read
+    /// of another `rpc.hash` than the table's shows that the device has another
+    /// table, which loads in place of all that.
     fn take_snapshot(&mut self, shared: &mut Shared) {
         let route = self.route;
         let Tracking::Loaded {
+            registry,
             cache,
             snapshot: taking,
-            ..
         } = &mut self.state
         else {
             return;
@@ -350,7 +357,14 @@ impl Tracker {
         };
         *taking = None;
         match taken {
-            Ok(settled) => cache.settle(settled),
+            Ok(settled) => {
+                let read = settled.1.get("rpc.hash");
+                let read = read.and_then(|reply| rpc_hash(b"rpc.hash", reply));
+                if read.is_some_and(|hash| Some(hash) != registry.hash) {
+                    return self.load_again(shared);
+                }
+                cache.settle(settled);
+            }
             Err(error) => log::warn!("could not read the settings of {route}: {error}"),
         }
         self.publish(shared);

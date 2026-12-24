@@ -53,18 +53,17 @@ pub(crate) enum CacheAction {
 /// The values of a device's announced settings and reports, exactly as the
 /// device announced them.
 ///
-/// It holds every readable, announced entry that is neither a capture nor
-/// privileged, as the registry describes them, read in one snapshot and kept
-/// by the numbered announcements after it, each commit's applied together
-/// at the one that ends it. An announcement numbered at or before the last
-/// one heard is already held and changes nothing. One numbered past the
-/// next, or a heartbeat ahead of the last one applied, drops every value
-/// and the commit heard so far until the next snapshot. While it waits for
-/// a snapshot, every numbered announcement and every heartbeat that carries
-/// the count asks for one. A
-/// value it holds is at most one heartbeat old. A device without
-/// `settings.version`, or one that does not number its announcements, is
-/// never cached.
+/// It holds every readable, announced entry that is not a capture, as the
+/// registry describes them, read in one snapshot and kept by the numbered
+/// announcements after it, each commit's applied together at the one that
+/// ends it. An announcement numbered at or before the last one heard is
+/// already held and changes nothing. One numbered past the next, or a
+/// heartbeat ahead of the last one applied, drops every value and the commit
+/// heard so far until the next snapshot. While it waits for a snapshot, every
+/// numbered announcement and every heartbeat that carries the count asks for
+/// one. A value it holds is at most one heartbeat old. A device without
+/// `settings.version`, or one that does not number its announcements, is never
+/// cached.
 #[derive(Debug)]
 pub(crate) struct SettingsCache {
     cached: BTreeSet<String>,
@@ -87,7 +86,6 @@ impl SettingsCache {
                     let flags = rpc.meta.flags();
                     flags.contains(RpcMetaFlags::READABLE | RpcMetaFlags::ANNOUNCED)
                         && !flags.contains(RpcMetaFlags::CAPTURE)
-                        && !flags.contains(RpcMetaFlags::PRIVILEGED)
                 })
                 .map(|rpc| rpc.full_name.clone())
                 .collect(),
@@ -346,6 +344,13 @@ impl Snapshot {
     }
 }
 
+/// Returns the RPC table hash an announcement of `name` with `reply` gives,
+/// a little endian `u32` from `rpc.hash`, or `None` for any other setting.
+pub(super) fn rpc_hash(name: &[u8], reply: &[u8]) -> Option<u32> {
+    let value = reply.get(..4).filter(|_| name == b"rpc.hash")?;
+    Some(u32::from_le_bytes(value.try_into().ok()?))
+}
+
 /// Decodes the reply to a read of `settings.version`.
 fn version(reply: Result<Vec<u8>, CallError>) -> Result<u32, CallError> {
     u32::decode_reply(&reply?).map_err(|error| CallError::InvalidReply(error.into()))
@@ -362,12 +367,10 @@ mod tests {
     use crate::session::rpc::{RpcDescriptor, RpcErrorPayload};
 
     /// The metadata words of an announced read-write byte, an announced
-    /// read-only one, a clock, a privileged announced byte, an announced
-    /// capture, and the counter.
+    /// read-only one, a clock, an announced capture, and the counter.
     const SETTING: u16 = 0xA310;
     const REPORT: u16 = 0xA110;
     const CLOCK: u16 = 0x8140;
-    const PRIVILEGED: u16 = 0xE310;
     const CAPTURE: u16 = 0xB110;
     const COUNTER: u16 = 0x8140;
 
@@ -379,7 +382,6 @@ mod tests {
                 ("test.amplitude", SETTING),
                 ("test.status", REPORT),
                 ("dev.uptime", CLOCK),
-                ("test.secret", PRIVILEGED),
                 ("test.capture", CAPTURE),
             ]
             .into_iter()
@@ -443,8 +445,8 @@ mod tests {
         }
     }
 
-    /// Only what is readable, announced, and neither privileged nor a
-    /// capture is read, between two reads of the counter.
+    /// Only what is readable, announced, and not a capture is read, between
+    /// two reads of the counter.
     #[test]
     fn a_snapshot_reads_the_announced_values_between_two_counter_reads() {
         let mut cache = SettingsCache::new(&registry(true));
