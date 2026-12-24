@@ -335,12 +335,13 @@ impl Health {
     }
 
     fn log_event(&mut self, text: &str, severity: Severity) {
+        let shown = self.shown_events().count();
         self.events.push_front(LoggedEvent::now(text, severity));
-        self.events.truncate(self.cli.event_log_size as usize);
-        // A scrolled-back view stays anchored as new events push in at the front.
+        // A scrolled-back view stays anchored as lines that show push in at the front.
         if self.event_scroll > 0 {
-            self.event_scroll += 1;
+            self.event_scroll += self.shown_events().count() - shown;
         }
+        self.events.truncate(self.cli.event_log_size as usize);
     }
 
     /// Returns `true` if the event log panel is on screen, which it is when
@@ -400,7 +401,8 @@ impl Health {
     }
 
     fn scroll_events(&mut self, key: KeyCode) {
-        let page = usize::from(self.cli.event_display_lines);
+        // A page is the rows the log was drawn in, inside its border.
+        let page = usize::from(self.lower_area.height.saturating_sub(2));
         let last = self.shown_events().count().saturating_sub(page);
         self.event_scroll = scrolled(key, self.event_scroll, page, last);
     }
@@ -706,7 +708,7 @@ impl Health {
     fn render_lower(&mut self, f: &mut Frame, area: Rect) {
         self.lower_area = area;
         let mut lines = Vec::new();
-        let mut view = usize::from(self.cli.event_display_lines);
+        let mut view = usize::from(area.height.saturating_sub(2));
         let (mut title, hint, events, scroll): (String, &str, Vec<&LoggedEvent>, usize);
         if let Some(key) = &self.selected {
             let st = &self.streams[key];
@@ -718,6 +720,10 @@ impl Health {
             title = format!(" {}/{name} (sid {})", key.route, key.stream_id);
             (hint, scroll) = ("", self.detail_scroll);
         } else if self.events_visible() {
+            // The position stays within the lines that show, as their number and the
+            // rows change.
+            let last = self.shown_events().count().saturating_sub(view);
+            self.event_scroll = self.event_scroll.min(last);
             events = self.shown_events().collect();
             (title, hint, scroll) = (" Events".to_string(), " (↑/↓)", self.event_scroll);
         } else {
@@ -958,4 +964,75 @@ pub fn run_health(cli: HealthCli) -> eyre::Result<()> {
     let fps = cli.fps;
     let mut health = Health::new(cli, RpcConsole::new(tree.clone()));
     tui::run(&tree, fps, &mut health)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Args, FromArgMatches};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// Draws the screen and returns its rows, without the column of the scrollbar.
+    fn draw(health: &mut Health, terminal: &mut Terminal<TestBackend>) -> Vec<String> {
+        terminal.draw(|f| health.render(f)).unwrap();
+        let rows = terminal.backend().buffer().content.chunks(100);
+        rows.map(|row| row.iter().take(99).map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    /// Through random events, keys and sizes the log stays within the lines that show and keeps
+    /// its top line as events come, and Home and End reach the newest and the oldest.
+    #[test]
+    fn the_log_reaches_both_ends_and_stays_where_it_is_read() {
+        let (_served, proxy) = crate::tools::capture::tests::simulated();
+        let connection = Connection::open(&proxy.endpoint()).unwrap();
+        let command = HealthCli::augment_args(clap::Command::new("health"));
+        let matches = command.get_matches_from(["health", "-n40", "-w"]);
+        let cli = HealthCli::from_arg_matches(&matches).unwrap();
+        let console = RpcConsole::new(connection.tree(cli.tio.route));
+        let mut health = Health::new(cli, console);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut seed = 1u32;
+        for step in 0..2000 {
+            seed = seed.wrapping_mul(48271) % 0x7fff_ffff;
+            let screen = draw(&mut health, &mut terminal);
+            let rows = usize::from(health.lower_area.height.saturating_sub(2));
+            let last = health.shown_events().count().saturating_sub(rows);
+            assert!(health.event_scroll <= last, "past the end at step {step}");
+            let pick = seed as usize / 16;
+            match seed % 16 {
+                0..=5 => {
+                    let read = health.event_scroll > 0 && health.events.len() < 40;
+                    let severity = [Severity::Info, Severity::Warning][pick % 2];
+                    health.log_event(&format!("event {step}."), severity);
+                    let after = draw(&mut health, &mut terminal);
+                    let top = usize::from(health.lower_area.y) + 1;
+                    assert!(
+                        !read || screen.get(top) == after.get(top),
+                        "moved at step {step}"
+                    );
+                }
+                6 => terminal.backend_mut().resize(100, 8 + (pick % 22) as u16),
+                7 if pick.is_multiple_of(8) => _ = health.on_key(KeyCode::Char('c').into()),
+                8 if rows > 0 && health.shown_events().next().is_some() => {
+                    for (key, at) in [(KeyCode::Home, 0), (KeyCode::End, usize::MAX)] {
+                        health.on_key(key.into());
+                        let screen = draw(&mut health, &mut terminal).concat();
+                        let shown: Vec<_> = health.shown_events().collect();
+                        let event = shown[at.min(shown.len() - 1)];
+                        assert!(screen.contains(&event.text), "{key:?} at step {step}");
+                    }
+                }
+                _ => {
+                    let keys = [
+                        KeyCode::Up,
+                        KeyCode::Down,
+                        KeyCode::PageUp,
+                        KeyCode::PageDown,
+                    ];
+                    _ = health.on_key(keys[pick % 4].into());
+                }
+            }
+        }
+    }
 }
