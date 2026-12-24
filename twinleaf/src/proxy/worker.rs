@@ -1,6 +1,6 @@
-//! The link worker, a task that owns one device's port and shares it among
-//! many ports of clients. [`new`] creates it, and it reports its state in a
-//! [`Readiness`].
+//! The link worker, the one task of a link. It owns the device's port and the
+//! link's [`Engine`], and shares the port among many ports of clients.
+//! [`new`] creates it, and it reports its state in a [`Readiness`].
 //!
 //! The worker reopens a device whose port closes, fails with an I/O error,
 //! or goes quiet. A serial or UDP device that has answered goes quiet after
@@ -28,16 +28,21 @@
 //! flight on a blocking thread runs to its end first. A TCP open in flight is
 //! dropped.
 //!
-//! The worker negotiates the serial rate and hands what arrives to the link's
-//! engine, the one port that hears every packet. Each other port takes what
-//! one client's mount sends, and the answers to that client's requests go to
-//! the engine with the mount, in order with every packet of the device, and
-//! the engine queues them on the client's urgent queue.
-//! The worker renumbers the RPCs the ports make and gives each reply back its
-//! original id. A request the device does not
-//! answer in time, or that a lost or restarted device leaves, is answered
-//! with an RPC error. Control packets a port sends go to the proxy and never
-//! reach the device.
+//! The worker negotiates the serial rate, and hands the engine what arrives,
+//! in the order the device sent it. Each port takes what one client's mount
+//! sends, and the engine hears the answers to that client's requests with the
+//! mount, and queues them on the client's urgent queue. The worker sends the
+//! requests of the ports, of the engine and of its own rate negotiation under
+//! ids of its own, and gives each port's reply back its original id. It fails
+//! a request that the device does not answer in time, that a lost or
+//! restarted device leaves, or that finds the queue to the device full, and a
+//! port hears the failure as an RPC error. Control packets a port sends go to
+//! the proxy and never reach the device.
+//!
+//! The worker never waits for a write to the device, so a device that takes
+//! its packets slowly holds up neither its own samples nor the clients. Each
+//! turn handles at most what the device's port held as the turn began, so a
+//! device that sends faster than the worker handles leaves the ports theirs.
 //!
 //! The worker logs its device's events under the target `proxy::<url>`, and
 //! those that say a link status it also announces to the engine, which the
@@ -45,7 +50,7 @@
 //! logs the device's own log packets under `device::<route>` at their own
 //! level, and the traffic [`DumpFlags`] asks for.
 
-use super::engine::{self, Heard, Mount};
+use super::engine::{self, Engine, Follow, Mount};
 use super::DumpFlags;
 use crate::chan::StreamMap;
 use crate::proto::heartbeat::{self, Heartbeat};
@@ -53,9 +58,10 @@ use crate::proto::log::LogLevel;
 use crate::proto::rpc::{Method, RpcError};
 use crate::proto::{DeviceRoute, PacketType};
 use crate::rt::{finish, sleep_until_some, BoxFuture, Supervisor};
+use crate::session::rpc::CallError;
 use crate::session::{
-    decode, older_build, Calls, Introduction, Layout, Request, AUTO, CLIENT_KEEPALIVE,
-    HELLO_TIMEOUT, MAX_RPC_TIMEOUT,
+    call_outcome, decode, older_build, Calls, Introduction, Layout, RawCallResult, Request, AUTO,
+    CLIENT_KEEPALIVE, DEFAULT_RPC_TIMEOUT, HELLO_TIMEOUT, MAX_RPC_TIMEOUT,
 };
 use crate::tio::packet::{self, Packet};
 use crate::tio::transport;
@@ -69,8 +75,6 @@ use std::io;
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-
-use std::collections::BTreeMap;
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -106,22 +110,13 @@ pub(super) enum Readiness {
 
 /// What a link asks of its worker, to adopt the port of a client's mount.
 pub(super) struct OpenPort {
-    /// Where the answers to the client's requests go.
-    pub(super) mount: Arc<Mount>,
-    /// What the client sends, at the device's routes.
+    /// The mount, which the engine feeds until the port closes.
+    pub(super) mount: Mount,
+    /// The client's packets for the device, at their routes on the link.
     pub(super) from_client: mpsc::Receiver<Packet>,
-}
-
-/// The port of the link's engine. It hears every packet of the device, the
-/// answers to the engine's own requests, and those to each client's.
-const ENGINE: u64 = 0;
-
-/// The two ends of the engine's port that the worker holds.
-struct EnginePort {
-    /// Hears every packet of the device, and every answer, without limit.
-    to_engine: mpsc::UnboundedSender<Heard>,
-    /// What the engine sends.
-    from_engine: mpsc::Receiver<Packet>,
+    /// What each watch of the client, by its id, follows of the link from
+    /// then on. The port closes once this ends.
+    pub(super) watches: mpsc::Receiver<(u16, Follow)>,
 }
 
 /// A worker [`new`] created, and what its link holds of it.
@@ -131,8 +126,6 @@ pub(super) struct Started {
     pub(super) commands: mpsc::Sender<OpenPort>,
     /// The worker's readiness.
     pub(super) readiness: watch::Receiver<Readiness>,
-    /// The engine's end of its port.
-    pub(super) engine: engine::Port,
     /// Runs the worker, as its link's task.
     pub(super) run: BoxFuture<'static, ()>,
 }
@@ -403,39 +396,31 @@ const COMMAND_LANE: usize = 64;
 /// Creates the worker of the device at `url`, which `open` opens. A lost
 /// device is retried for `reconnect_timeout`, or forever with `None`. The
 /// worker logs the traffic `dump` asks for, and names the device's routes as
-/// the proxy's `default` layout shows them. The queue of what the engine
-/// hears has no limit.
+/// the proxy's `default` layout shows them. It hands `engine` every packet of
+/// the device, and sends what the engine asks.
 pub(super) fn new(
     url: &str,
     reconnect_timeout: Option<Duration>,
     dump: DumpFlags,
     default: watch::Receiver<Option<Layout>>,
     open: Opener,
+    engine: Engine,
 ) -> Started {
     let (commands, command_queue) = mpsc::channel(COMMAND_LANE);
     let (readiness, watched) = watch::channel(Readiness::Pending);
-    let (to_engine, heard) = mpsc::unbounded_channel();
-    let (sent, from_engine) = mpsc::channel(client_tx_channel_size());
-    let engine = engine::Port { heard, sent };
-    let worker = Worker {
-        default: Some(default),
-        ..Worker::new(
-            url.to_string(),
-            reconnect_timeout,
-            command_queue,
-            dump,
-            readiness,
-            open,
-            EnginePort {
-                to_engine,
-                from_engine,
-            },
-        )
-    };
+    let mut worker = Worker::new(
+        url.to_string(),
+        reconnect_timeout,
+        command_queue,
+        dump,
+        readiness,
+        open,
+        engine,
+    );
+    worker.default = Some(default);
     Started {
         commands,
         readiness: watched,
-        engine,
         run: Box::pin(worker.run()),
     }
 }
@@ -489,7 +474,9 @@ enum RateChange {
     WaitingDeviceRate,
     SetDeviceRate,
     WaitingNewRate,
+    SettingPort,
     RateChanged,
+    ResettingPort,
     GaveUp,
 }
 
@@ -501,6 +488,8 @@ struct Device {
     /// What the port receives.
     results: crate::chan::RecvStream<'static, ReceiveResult>,
     rate_change_state: RateChange,
+    /// The change of the port's own rate under way.
+    setting_rate: Option<BoxFuture<'static, io::Result<()>>>,
     /// When the port last received a packet or text. Before it has received
     /// either, it is when a proxy's open of its `auto` answered, or for any
     /// other peer when the attempt that opened the port started.
@@ -540,6 +529,7 @@ impl Device {
             peer,
             results: results.into_stream(),
             rate_change_state,
+            setting_rate: None,
             last_rx,
             seen_since_connect: false,
             last_session: None,
@@ -552,22 +542,41 @@ impl Device {
         matches!(self.rate_change_state, RateChange::DoNothing)
     }
 
-    /// Returns `true` while the rate negotiation runs. It stays `true` after
-    /// the higher rate is negotiated, while the new rate is on trial.
-    fn needs_autonegotiation(&self) -> bool {
-        !matches!(
-            self.rate_change_state,
-            RateChange::DoNothing | RateChange::GaveUp
-        )
-    }
-
     /// Returns `false` while the device's rate is changing. Packets for the
     /// device are held back until it returns `true`.
     fn safe_to_forward(&self) -> bool {
         !matches!(
             self.rate_change_state,
-            RateChange::SetDeviceRate | RateChange::WaitingNewRate
+            RateChange::SetDeviceRate
+                | RateChange::WaitingNewRate
+                | RateChange::SettingPort
+                | RateChange::ResettingPort
         )
+    }
+
+    /// Changes the port's own rate to `bps` once what is queued to the
+    /// device is written, and moves the negotiation to `state` meanwhile.
+    fn set_rate(&mut self, bps: u32, state: RateChange) {
+        self.setting_rate = Some(Box::pin(self.port.set_rate(bps)));
+        self.rate_change_state = state;
+    }
+
+    /// Waits for what comes of the port next. What the port receives while
+    /// its rate changes comes after the change.
+    async fn next(&mut self) -> FromPort {
+        if self.setting_rate.is_some() {
+            return FromPort::RateSet(finish(&mut self.setting_rate).await);
+        }
+        let result = self.results.next().await;
+        FromPort::Received(result.unwrap_or(Err(transport::RecvError::Disconnected)))
+    }
+
+    /// Returns how many results the port holds that are due.
+    fn held(&self) -> usize {
+        match self.setting_rate {
+            Some(_) => 0,
+            None => self.results.len(),
+        }
     }
 
     /// Returns how long the device may stay silent before the watchdog tears
@@ -586,10 +595,12 @@ impl Device {
     /// Returns when the device counts as lost if nothing more arrives. A TCP
     /// port's clock runs from the moment [`Device::new`] sets, so a
     /// connection nothing ever answers on is lost too. Any other port has no
-    /// deadline, and returns `None`, before the device has answered.
+    /// deadline, and returns `None`, before the device has answered. Nor has
+    /// a port whose rate changes, as what it receives then is not read yet.
     fn liveness_deadline(&self) -> Option<Instant> {
         let tcp = matches!(self.port.kind(), transport::TransportKind::Tcp);
-        (tcp || self.seen_since_connect).then(|| self.last_rx + self.liveness_timeout())
+        let counts = self.setting_rate.is_none() && (tcp || self.seen_since_connect);
+        counts.then(|| self.last_rx + self.liveness_timeout())
     }
 
     /// Returns when the port goes back to its default rate if nothing
@@ -636,6 +647,13 @@ impl Device {
     }
 }
 
+/// What comes of a device's port.
+enum FromPort {
+    Received(ReceiveResult),
+    /// How the change of the port's own rate ended.
+    RateSet(io::Result<()>),
+}
+
 /// A request the device was sent, and who waits for its answer.
 struct Call {
     /// The route the request went to, the only one its answer comes from.
@@ -654,6 +672,21 @@ enum Asker {
     },
     /// The rate negotiation, by its step.
     Rate(RateStep),
+    /// The link's engine.
+    Engine(engine::Asker),
+}
+
+impl Asker {
+    /// Returns how long the asker waits for the answer. A port's own deadline
+    /// comes first, and this one only frees the id of a request never
+    /// answered.
+    fn timeout(&self) -> Duration {
+        match self {
+            Asker::Port { .. } => MAX_RPC_TIMEOUT,
+            Asker::Rate(_) => RATE_TIMEOUT,
+            Asker::Engine(_) => DEFAULT_RPC_TIMEOUT,
+        }
+    }
 }
 
 /// A request of the rate negotiation.
@@ -686,10 +719,11 @@ struct Worker {
     default: Option<watch::Receiver<Option<Layout>>>,
 
     device: Option<Device>,
-    /// The attempt in flight to reopen the device.
+    /// The attempt in flight to open the device.
     attempt: Option<BoxFuture<'static, io::Result<Device>>>,
-
-    ever_connected: bool,
+    /// Whether an attempt has opened the device. The worker stops if the
+    /// first one fails.
+    opened: bool,
     /// When reconnecting gives up, counted from when the device was lost. It
     /// is cleared once the device answers again. `None` while the device is
     /// not being reconnected, or if it is retried forever.
@@ -699,12 +733,15 @@ struct Worker {
 
     /// The number to give the next port.
     next_port: u64,
-    /// Hears every packet of the device, and every answer.
-    to_engine: mpsc::UnboundedSender<Heard>,
-    /// The mount of each client's port.
-    mounts: BTreeMap<u64, Arc<Mount>>,
-    /// Packet sources report their port ID and notify when the port closes.
-    inputs: StreamMap<u64, StreamNotifyClose<ReceiverStream<Packet>>>,
+    /// The state of the link's devices and the mount of each client's port.
+    /// It hears every packet and answer, and lets the clients go as it drops.
+    engine: Engine,
+    /// The packets of each port, which wait while the device cannot be sent
+    /// any.
+    inputs: StreamMap<u64, ReceiverStream<Packet>>,
+    /// The watches of each port, which never wait for the device. Each
+    /// notifies when its port closes.
+    watches: StreamMap<u64, StreamNotifyClose<ReceiverStream<(u16, Follow)>>>,
 
     /// The requests the device has not answered yet.
     calls: Calls<Call>,
@@ -746,10 +783,9 @@ const RATE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Worker {
     /// Creates the worker of the device at `url`, which `open` opens. It
-    /// hands the engine every packet of the device, and the answers to the
-    /// engine's requests, through `engine`. It adopts the ports
-    /// `command_queue` brings, reports its state in `readiness`, and stops
-    /// once every command sender has dropped.
+    /// hands `engine` every packet of the device, and sends what the engine
+    /// asks. It adopts the ports `command_queue` brings, reports its
+    /// state in `readiness`, and stops once every command sender has dropped.
     fn new(
         url: String,
         reconnect_timeout: Option<Duration>,
@@ -757,11 +793,8 @@ impl Worker {
         dump: DumpFlags,
         readiness: watch::Sender<Readiness>,
         open: Opener,
-        engine: EnginePort,
+        engine: Engine,
     ) -> Worker {
-        let mut inputs = StreamMap::new();
-        let from_engine = StreamNotifyClose::new(ReceiverStream::new(engine.from_engine));
-        inputs.insert(ENGINE, from_engine);
         Worker {
             log_target: format!("proxy::{url}"),
             status_target: format!("status::{url}"),
@@ -773,14 +806,13 @@ impl Worker {
             open,
             device: None,
             attempt: None,
-            ever_connected: false,
+            opened: false,
             reconnect_deadline: None,
             next_attempt: Instant::now(),
-            // Start from port 1, as 0 is the engine's.
-            next_port: 1,
-            to_engine: engine.to_engine,
-            mounts: BTreeMap::new(),
-            inputs,
+            next_port: 0,
+            engine,
+            inputs: StreamMap::new(),
+            watches: StreamMap::new(),
             calls: Calls::new(),
             default: None,
         }
@@ -831,7 +863,7 @@ impl Worker {
         }
         if device.seen_since_connect {
             log::warn!(target: &self.status_target, "Sensor disconnected");
-            self.status_to_engine(packet::LinkStatus::SensorDisconnected);
+            self.tell(packet::LinkStatus::SensorDisconnected);
         } else {
             log::debug!("lost {} before it answered", self.url);
             self.next_attempt = now + RECONNECT_INTERVAL;
@@ -842,35 +874,23 @@ impl Worker {
     fn adopt(&mut self, open: OpenPort) {
         let port = self.next_port;
         self.next_port += 1;
-        let from_client = ReceiverStream::new(open.from_client);
         self.inputs
-            .insert(port, StreamNotifyClose::new(from_client));
-        self.mounts.insert(port, open.mount);
+            .insert(port, ReceiverStream::new(open.from_client));
+        let watches = StreamNotifyClose::new(ReceiverStream::new(open.watches));
+        self.watches.insert(port, watches);
+        self.engine.open(port, open.mount);
         log::trace!(target: &self.log_target, "Port {port} opened");
     }
 
-    /// Hands `pkt`, the answer to a request of `port`, to the engine, which
-    /// takes it in order with every packet of the device. It queues the
-    /// answer to a client's request ahead of the client's stream, as the
-    /// client matches an answer by its id.
-    fn answer(&self, port: u64, pkt: Packet, name: Option<String>) {
-        match self.mounts.get(&port) {
-            Some(mount) => self.to_engine(Heard::Answer(Arc::clone(mount), pkt, name)),
-            None if port == ENGINE => self.to_engine(Heard::Packet(pkt)),
-            None => log::trace!(target: &self.log_target, "Port {port} left before its answer"),
-        }
-    }
-
-    /// Hands `pkt` to the link's engine, which takes every packet of the
-    /// device in the order the worker hands them over.
-    fn to_engine(&self, heard: Heard) {
-        let _ = self.to_engine.send(heard);
+    /// Tells the engine, and through it the clients, the link's `status`.
+    fn tell(&mut self, status: packet::LinkStatus) {
+        self.engine.hear(&Packet::link(status));
     }
 
     /// Forwards a packet from port `port` to the device. Drops a control
-    /// packet, and answers a request the device cannot be sent with the RPC
-    /// error its forwarding failed with.
-    async fn port_packet(&mut self, port: u64, pkt: Packet) {
+    /// packet, and answers a request the device cannot be sent with an RPC
+    /// error.
+    fn port_packet(&mut self, port: u64, pkt: Packet) {
         // A control packet talks to the proxy itself, never to a device.
         // Only PROXY_TX and PROXY_RX talk to the proxy, so a packet of type
         // 64 from a port is forwarded like any other packet.
@@ -879,9 +899,8 @@ impl Worker {
             return;
         }
         let packet::Payload::RpcRequest(request) = pkt.payload() else {
-            if let Some(device) = &self.device {
-                // A fault of the device shows in the main loop.
-                let _ = device.port.send_async(pkt).await;
+            if let Some(Err(error)) = self.device.as_ref().map(|device| device.port.try_send(pkt)) {
+                log::debug!("dropping a packet from port {port}: {error}");
             }
             return;
         };
@@ -890,72 +909,51 @@ impl Worker {
             Method::ByName(name) => String::from_utf8(name.to_vec()).ok(),
             Method::ById(_) => None,
         };
-        let route = pkt.route();
-        // The port's own deadline comes first. This one only frees the id of
-        // a request never answered.
-        let sent = self.call(pkt, MAX_RPC_TIMEOUT, Asker::Port { port, id, name });
-        match sent.await {
-            Ok(sent) => log::trace!(
-                target: &self.log_target,
-                "RPC {id} of port {port} went out as {sent}"
-            ),
-            Err(error) => self.answer(port, Packet::rpc_error(id, error, route), None),
-        }
+        self.call(&pkt, Asker::Port { port, id, name });
     }
 
     /// Sends `request` to the device, and keeps `asker` until its answer or
-    /// `timeout`. Returns the id the request went out with.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if every id is taken or there is no device to send to.
-    async fn call(
-        &mut self,
-        request: Packet,
-        timeout: Duration,
-        asker: Asker,
-    ) -> Result<u16, RpcError> {
+    /// its timeout. Fails the call at once if every id is taken, the port's
+    /// queue is full or there is no device to send to.
+    fn call(&mut self, request: &Packet, asker: Asker) {
         let route = request.route();
-        let id = self
-            .calls
-            .keep(Call { route, asker }, Instant::now() + timeout)
-            .map_err(|_| RpcError::NoBufs)?;
-        if let Some(device) = &self.device {
-            if device
-                .port
-                .send_async(request.with_rpc_id(id))
-                .await
-                .is_ok()
-            {
-                return Ok(id);
-            }
+        let deadline = Instant::now() + asker.timeout();
+        let sent = (self.calls).send(request, deadline, Call { route, asker }, |request| {
+            let Some(device) = &self.device else {
+                return Err(CallError::ResponseLost);
+            };
+            // A fault of the device shows in the main loop.
+            device.port.try_send(request).map_err(|error| match error {
+                transport::SendError::Full => CallError::RequestNotSubmitted,
+                transport::SendError::Disconnected => CallError::ResponseLost,
+            })
+        });
+        if let Err((call, error)) = sent {
+            let unsent = match error {
+                CallError::RequestNotSubmitted => RpcError::NoBufs,
+                _ => RpcError::Undefined,
+            };
+            self.fail(call, error, unsent);
         }
-        // A fault of the device shows in the main loop, so the worker
-        // carries on here.
-        self.calls.answer(id);
-        Err(RpcError::Undefined)
-    }
-
-    fn status_to_engine(&self, status: packet::LinkStatus) {
-        self.to_engine(Heard::Packet(Packet::link(status)));
     }
 
     /// Handles what the device's port holds now, without waiting. What
     /// arrives meanwhile waits for the next turn, so a device that sends
     /// faster than the worker handles leaves the ports theirs.
     async fn receive_device(&mut self) {
-        let held = (self.device.as_ref()).map_or(0, |device| device.results.len());
+        let held = self.device.as_ref().map_or(0, Device::held);
         for _ in 0..held {
             let device = self.device.as_mut();
             let next = device.and_then(|device| device.results.next().now_or_never().flatten());
             let Some(result) = next else { return };
-            self.device_received(result).await;
+            self.device_received(result);
+            crate::chan::work().await;
         }
     }
 
     /// Handles `result`, which the device's port received. An I/O error or
     /// a disconnect loses the device.
-    async fn device_received(&mut self, result: ReceiveResult) {
+    fn device_received(&mut self, result: ReceiveResult) {
         let Some(device) = self.device.as_mut() else {
             return;
         };
@@ -973,19 +971,17 @@ impl Worker {
                 let first_packet = !std::mem::replace(&mut device.seen_since_connect, true);
                 if first_packet {
                     self.reconnect_deadline = None;
-                    if self.ever_connected {
+                    if *self.readiness.borrow() == Readiness::Ready {
                         log::info!(target: &self.status_target, "Sensor reconnected");
-                        self.status_to_engine(packet::LinkStatus::SensorReconnected);
+                        self.tell(packet::LinkStatus::SensorReconnected);
                     } else {
                         // Initial connect needs no wire status.
-                        self.ever_connected = true;
                         log::trace!(target: &self.log_target, "Sensor connected");
                         self.readiness.send_replace(Readiness::Ready);
                     }
                 }
                 log_device_packet(&pkt, self.dump, || self.shown(pkt.route()));
-                self.dispatch_device_packet(pkt).await;
-                crate::chan::work().await;
+                self.dispatch_device_packet(pkt);
             }
             Ok(TransportEvent::Text(text)) => {
                 log::info!(target: &self.log_target, "Text: {text}");
@@ -1002,212 +998,163 @@ impl Worker {
         }
     }
 
-    async fn dispatch_device_packet(&mut self, pkt: Packet) {
-        let route = pkt.route();
-        let Some(wire_id) = (match pkt.payload() {
-            packet::Payload::RpcReply(reply) => Some(reply.req_id.value()),
-            packet::Payload::RpcError(error) => Some(error.req_id.value()),
-            _ => None,
-        }) else {
-            return self.to_engine(Heard::Packet(pkt));
+    /// Hands `pkt`, which the device sent, to the engine, or the answer of a
+    /// request to who asked it.
+    fn dispatch_device_packet(&mut self, pkt: Packet) {
+        let Some((wire_id, outcome)) = call_outcome(&pkt) else {
+            return self.engine.hear(&pkt);
         };
-
+        let route = pkt.route();
         let Some(call) = self.calls.answer_if(wire_id, |call| call.route == route) else {
             log::trace!(target: &self.log_target, "No request waits for reply {wire_id}");
             return;
         };
-        match (call.asker, pkt.payload()) {
-            (Asker::Port { port, id, name }, _) => {
+        match call.asker {
+            Asker::Port { port, id, name } => {
                 log::trace!(
                     target: &self.log_target,
                     "Reply {wire_id} goes to port {port} as {id}"
                 );
-                self.answer(port, pkt.with_rpc_id(id), name);
+                self.engine.answer(port, pkt.with_rpc_id(id), name);
             }
-            (Asker::Rate(step), packet::Payload::RpcReply(reply)) => {
-                self.rate_answered(step, reply.value).await
-            }
-            (Asker::Rate(_), packet::Payload::RpcError(error)) => {
-                self.rate_failed(RpcError::from(error.code))
-            }
-            (Asker::Rate(_), _) => unreachable!("only a reply or an error has the id of a call"),
+            Asker::Rate(step) => self.rate_answered(step, outcome),
+            Asker::Engine(asker) => self.engine.complete(asker, outcome),
         }
     }
 
-    /// Fails `calls`, which the device will not answer, for the reason
-    /// `error`. Each port gets the RPC error `Timeout` in place of its reply,
-    /// as the request was sent and may have taken effect.
-    fn fail(&mut self, calls: Vec<Call>, error: RpcError) {
-        for Call { route, asker } in calls {
-            match asker {
-                Asker::Port { port, id, .. } => {
-                    log::trace!(target: &self.log_target, "RPC {id} of port {port} failed: {error}");
-                    self.answer(port, Packet::rpc_error(id, RpcError::Timeout, route), None);
-                }
-                Asker::Rate(_) => self.rate_failed(error),
+    /// Fails `call` for the reason `error`, which a port hears as the RPC
+    /// error `code` in place of its reply.
+    fn fail(&mut self, call: Call, error: CallError, code: RpcError) {
+        let Call { route, asker } = call;
+        match asker {
+            Asker::Port { port, id, .. } => {
+                log::trace!(target: &self.log_target, "RPC {id} of port {port} failed: {error}");
+                (self.engine).answer(port, Packet::rpc_error(id, code, route), None);
             }
+            Asker::Rate(step) => self.rate_answered(step, Err(error)),
+            Asker::Engine(asker) => self.engine.complete(asker, Err(error)),
         }
     }
 
     /// Fails every request whose timeout has come at `now`.
     fn fail_late(&mut self, now: Instant) {
-        let late = self.calls.expire(now);
-        self.fail(late, RpcError::Timeout);
+        for call in self.calls.expire(now) {
+            self.fail(call, CallError::Timeout, RpcError::Timeout);
+        }
     }
 
     /// Fails every request in flight, as the device is lost or restarted or
-    /// the worker stops.
+    /// the worker stops. A port hears a timeout, as the request was sent and
+    /// may have taken effect.
     fn fail_all(&mut self) {
-        let calls = self.calls.drain().collect();
-        self.fail(calls, RpcError::Undefined);
+        for call in self.calls.drain().collect::<Vec<_>>() {
+            self.fail(call, CallError::ResponseLost, RpcError::Timeout);
+        }
     }
 
-    /// Sends the device the request of `step` for the `target` rate.
-    async fn ask_rate(&mut self, step: RateStep, target: u32) -> Result<(), RpcError> {
+    /// Sends the device the request of `step` for the `target` rate, and moves
+    /// the negotiation to `state`.
+    fn ask_rate(&mut self, step: RateStep, target: u32, state: RateChange) {
         let method = match step {
             RateStep::Query => "dev.port.rate.near",
             RateStep::Set => "dev.port.rate",
         };
         let request = Packet::rpc_request(method, &target.to_le_bytes(), 0, DeviceRoute::root())
-            .map_err(|_| RpcError::ArgsSize)?;
-        self.call(request, RATE_TIMEOUT, Asker::Rate(step)).await?;
-        Ok(())
+            .expect("the request fits a packet");
+        if let Some(device) = self.device.as_mut() {
+            device.rate_change_state = state;
+        }
+        log::trace!(target: &self.log_target, "Asking the device for {target} bps: {step:?}");
+        self.call(&request, Asker::Rate(step));
     }
 
-    /// Moves the rate negotiation on by `value`, the device's reply to the
-    /// request of `step`.
-    async fn rate_answered(&mut self, step: RateStep, value: &[u8]) {
+    /// Moves the rate negotiation on by `outcome`, that of the request of
+    /// `step`. A request that failed ends it, and the device keeps its default
+    /// rate until its port opens again.
+    fn rate_answered(&mut self, step: RateStep, outcome: RawCallResult) {
         let Some(device) = self.device.as_mut() else {
             return;
         };
         let Some(target) = device.port.rate_info().map(|rates| rates.target_bps) else {
             return;
         };
-        device.rate_change_state = match (step, &device.rate_change_state) {
-            (RateStep::Query, RateChange::WaitingDeviceRate) => {
-                match <[u8; 4]>::try_from(value).map(u32::from_le_bytes) {
-                    Ok(offered) if close_to(offered, target) => {
-                        log::trace!(target: &self.log_target, "The device supports {offered} bps");
-                        RateChange::SetDeviceRate
-                    }
-                    Ok(offered) => {
-                        log::trace!(
-                            target: &self.log_target,
-                            "The device offers {offered} bps for {target}, so the rate stays"
-                        );
-                        RateChange::GaveUp
-                    }
-                    Err(_) => {
-                        log::trace!(
-                            target: &self.log_target,
-                            "The device's rate reply did not decode"
-                        );
-                        RateChange::GaveUp
-                    }
-                }
-            }
-            (RateStep::Set, RateChange::WaitingNewRate) => {
-                log::trace!(target: &self.log_target, "Setting the port to {target} bps");
-                match device.port.set_rate(target).await {
-                    Ok(_) => RateChange::RateChanged,
-                    Err(error) => {
-                        log::trace!(target: &self.log_target, "The port refused the rate: {error}");
-                        RateChange::GaveUp
-                    }
-                }
-            }
-            (step, state) => {
-                log::debug!("Unexpected reply to the rate step {step:?} in state {state:?}");
+        let value = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                log::trace!(target: &self.log_target, "The rate change failed: {error}");
+                device.rate_change_state = RateChange::GaveUp;
                 return;
             }
         };
-    }
-
-    /// Ends the rate negotiation after a request of it failed. The device
-    /// keeps its default rate until its port opens again.
-    fn rate_failed(&mut self, error: RpcError) {
-        log::trace!(target: &self.log_target, "The rate change failed: {error}");
-        if let Some(device) = self.device.as_mut() {
-            device.rate_change_state = RateChange::GaveUp;
+        match (step, &device.rate_change_state) {
+            (RateStep::Query, RateChange::WaitingDeviceRate) => {
+                let offered = <[u8; 4]>::try_from(value).map(u32::from_le_bytes);
+                log::trace!(target: &self.log_target, "The device offers {offered:?} bps for {target}");
+                device.rate_change_state = match offered {
+                    Ok(offered) if close_to(offered, target) => RateChange::SetDeviceRate,
+                    Ok(_) | Err(_) => RateChange::GaveUp,
+                };
+            }
+            (RateStep::Set, RateChange::WaitingNewRate) => {
+                log::trace!(target: &self.log_target, "Setting the port to {target} bps");
+                device.set_rate(target, RateChange::SettingPort);
+            }
+            (step, state) => {
+                log::debug!("Unexpected reply to the rate step {step:?} in state {state:?}");
+            }
         }
     }
 
-    async fn autonegotiation(&mut self) {
-        // When this is called, device will be Some, and it does not change
-        // from any of the called methods, except where a failed port is lost
-        // and this returns at once
-        fn device(worker: &mut Worker) -> &mut Device {
-            worker
-                .device
-                .as_mut()
-                .expect("No device but in autonegotiation")
-        }
-        let next_state = match device(self).rate_change_state.clone() {
-            RateChange::QueryDeviceRate => {
-                let target = device(self).rates().target_bps;
-                if let Err(rpc_error) = self.ask_rate(RateStep::Query, target).await {
-                    log::trace!(target: &self.log_target, "Could not ask for a rate: {rpc_error}");
-                    RateChange::GaveUp
-                } else {
-                    log::trace!(target: &self.log_target, "Asked the device for {target} bps");
-                    RateChange::WaitingDeviceRate
-                }
-            }
-            RateChange::SetDeviceRate => {
-                if self.calls.is_empty() {
-                    let target = device(self).rates().target_bps;
-                    if let Err(rpc_error) = self.ask_rate(RateStep::Set, target).await {
-                        log::trace!(
-                            target: &self.log_target,
-                            "Could not set the rate: {rpc_error}"
-                        );
-                        RateChange::GaveUp
-                    } else {
-                        log::trace!(
-                            target: &self.log_target,
-                            "Told the device to use {target} bps"
-                        );
-                        RateChange::WaitingNewRate
-                    }
-                } else {
-                    log::trace!(target: &self.log_target, "Waiting for requests to finish");
-                    RateChange::SetDeviceRate
-                }
-            }
-            RateChange::RateChanged => {
-                let trial_over = device(self)
-                    .rate_trial_deadline()
-                    .is_some_and(|deadline| Instant::now() >= deadline);
-                if trial_over {
-                    let dev = device(self);
-                    let default_bps = dev.rates().default_bps;
-                    if let Err(error) = dev.port.set_rate(default_bps).await {
-                        log::debug!(
-                            target: &self.log_target,
-                            "The port could not go back to {default_bps} bps: {error}"
-                        );
-                        // The worker opens the device again, at the default rate.
-                        self.lose_device();
-                        return;
-                    }
-                    log::trace!(
-                        target: &self.log_target,
-                        "Nothing arrived at the new rate, so the port is back at {default_bps} bps"
-                    );
-                    RateChange::GaveUp
-                } else {
-                    RateChange::RateChanged
-                }
-            }
-            // In any other case, do nothing
-            current_state => current_state,
+    /// Moves the rate negotiation on by how the change of the port's own
+    /// rate ended. A port that cannot go back to its default rate is lost, and
+    /// opens again at that rate.
+    fn rate_set(&mut self, set: io::Result<()>) {
+        let Some(device) = self.device.as_mut() else {
+            return;
         };
-        device(self).rate_change_state = next_state;
+        let resetting = matches!(device.rate_change_state, RateChange::ResettingPort);
+        device.rate_change_state = match (&set, resetting) {
+            (Ok(()), false) => RateChange::RateChanged,
+            (Ok(()), true) | (Err(_), false) => RateChange::GaveUp,
+            (Err(_), true) => return self.lose_device(),
+        };
+        log::trace!(target: &self.log_target, "The port's rate changed: {set:?}");
+    }
+
+    /// Takes the step of the rate negotiation that is due, if one is.
+    fn autonegotiation(&mut self) {
+        let Some(device) = self.device.as_mut() else {
+            return;
+        };
+        match device.rate_change_state {
+            RateChange::QueryDeviceRate => {
+                let target = device.rates().target_bps;
+                self.ask_rate(RateStep::Query, target, RateChange::WaitingDeviceRate);
+            }
+            // The device answers what it was sent at the old rate first.
+            RateChange::SetDeviceRate if self.calls.is_empty() => {
+                let target = device.rates().target_bps;
+                self.ask_rate(RateStep::Set, target, RateChange::WaitingNewRate);
+            }
+            RateChange::RateChanged
+                if (device.rate_trial_deadline())
+                    .is_some_and(|deadline| Instant::now() >= deadline) =>
+            {
+                let default_bps = device.rates().default_bps;
+                log::trace!(
+                    target: &self.log_target,
+                    "Nothing arrived at the new rate, so the port goes back to {default_bps} bps"
+                );
+                device.set_rate(default_bps, RateChange::ResettingPort);
+            }
+            _ => {}
+        }
     }
 
     /// Returns the earliest deadline the worker keeps. It is the first RPC
-    /// timeout, the reconnect deadline, when the device counts as lost, or
-    /// when the next attempt to reopen it is due.
+    /// timeout, the reconnect deadline, when the device counts as lost, when
+    /// the trial of a new rate ends, or when the next attempt to reopen it is
+    /// due.
     fn next_deadline(&self) -> Option<Instant> {
         let reopen = self.device.is_none() && self.attempt.is_none();
         [
@@ -1222,37 +1169,9 @@ impl Worker {
         .min()
     }
 
-    /// Opens the device, then runs the worker until it stops, and shuts it
-    /// down. A stop during an open that the opener lets the worker drop
-    /// shuts the worker down at once.
+    /// Runs the worker until it stops, and shuts it down. Its first turn
+    /// starts to open the device.
     async fn run(mut self) {
-        let mut opening = self.open_device();
-        let opened = match self.open.droppable {
-            true => loop {
-                tokio::select! {
-                    opened = &mut opening => break opened,
-                    command = self.command_queue.recv() => match command {
-                        Some(open) => self.adopt(open),
-                        None => {
-                            log::trace!(target: &self.log_target, "The link closed while it opened");
-                            self.shutdown().await;
-                            return;
-                        }
-                    },
-                }
-            },
-            false => opening.await,
-        };
-        match opened {
-            Ok(device) => self.device = Some(device),
-            Err(error) => {
-                log::debug!(target: &self.log_target, "Failed to connect: {error}");
-                let failed = Readiness::Failed("failed to connect".to_string());
-                self.readiness.send_replace(failed);
-                self.shutdown().await;
-                return;
-            }
-        }
         while self.turn().await.is_continue() {}
         self.shutdown().await;
     }
@@ -1285,7 +1204,7 @@ impl Worker {
                 target: &self.status_target,
                 "Stopping reconnection attempts due to timeout"
             );
-            self.status_to_engine(packet::LinkStatus::FailedToReconnect);
+            self.tell(packet::LinkStatus::FailedToReconnect);
             return ControlFlow::Break(());
         }
         let liveness = self.device.as_ref().and_then(Device::liveness_deadline);
@@ -1304,18 +1223,15 @@ impl Worker {
         // A step falls due when what the device sent was just handled, or
         // when the trial of a new rate runs out, which `next_deadline` wakes
         // for. A step that is not due does nothing.
-        if self
-            .device
-            .as_ref()
-            .is_some_and(Device::needs_autonegotiation)
-        {
-            self.autonegotiation().await;
-        }
+        self.autonegotiation();
+        self.engine.discover();
         let wake = self.next_deadline();
 
-        // The ports' packets wait in their queues while the device's rate
-        // changes. Without a device, forwarding answers requests with errors.
-        let forwarding = self.device.as_ref().is_none_or(Device::safe_to_forward);
+        // The packets of the ports and the engine wait in their queues until
+        // the device first opens, and while its rate changes. Without a device
+        // after that, their requests fail. The watches ask the device nothing.
+        let device = self.device.as_ref();
+        let forwarding = device.map_or(self.opened, Device::safe_to_forward);
         let connected = self.device.is_some();
         tokio::select! {
             command = self.command_queue.recv() => match command {
@@ -1325,23 +1241,39 @@ impl Worker {
                     return ControlFlow::Break(());
                 }
             },
-            Some((port, sent)) = self.inputs.next(), if forwarding && !self.inputs.is_empty() => {
-                match sent {
-                    Some(pkt) => self.port_packet(port, pkt).await,
-                    None => {
-                        self.mounts.remove(&port);
-                        log::trace!(target: &self.log_target, "Port {port} terminated");
-                    }
+            Some((port, pkt)) = self.inputs.next(), if forwarding && !self.inputs.is_empty() => {
+                self.port_packet(port, pkt);
+            }
+            Some((port, watch)) = self.watches.next(), if !self.watches.is_empty() => match watch {
+                Some((id, follow)) => self.engine.watch(port, id, follow),
+                None => {
+                    self.engine.close(port);
+                    log::trace!(target: &self.log_target, "Port {port} terminated");
+                }
+            },
+            asked = self.engine.work(forwarding) => {
+                if let Some(engine::Request { packet, asker }) = asked {
+                    self.call(&packet, Asker::Engine(asker));
                 }
             }
-            received = async { self.device.as_mut().expect("a device is present").results.next().await }, if connected => {
-                let received = received.unwrap_or(Err(transport::RecvError::Disconnected));
-                self.device_received(received).await;
+            next = async { self.device.as_mut().expect("a device is present").next().await }, if connected => {
+                match next {
+                    FromPort::Received(received) => {
+                        self.device_received(received);
+                        crate::chan::work().await;
+                    }
+                    FromPort::RateSet(set) => self.rate_set(set),
+                }
             }
             opened = finish(&mut self.attempt) => match opened {
-                Ok(device) => self.device = Some(device),
+                Ok(device) => (self.device, self.opened) = (Some(device), true),
                 Err(error) => {
-                    log::debug!("failed to reopen {}: {error}", self.url);
+                    log::debug!(target: &self.log_target, "Failed to open the device: {error}");
+                    if !self.opened {
+                        let failed = Readiness::Failed("failed to connect".to_string());
+                        self.readiness.send_replace(failed);
+                        return ControlFlow::Break(());
+                    }
                     self.next_attempt = Instant::now() + RECONNECT_INTERVAL;
                 }
             },
@@ -1351,7 +1283,7 @@ impl Worker {
     }
 
     /// Refuses new ports and fails every request still waiting. Waits for an
-    /// attempt in flight to reopen the device, or drops it if the opener
+    /// attempt in flight to open the device, or drops it if the opener
     /// allows. Closes the device's port and waits until it has let go of the
     /// device, for at most [`transport::CLOSE_TIMEOUT`]. Then drops the ports.
     async fn shutdown(&mut self) {
@@ -1364,7 +1296,9 @@ impl Worker {
                 self.device = attempt.await.ok();
             }
         }
-        if let Some(device) = self.device.take() {
+        if let Some(mut device) = self.device.take() {
+            // A change of the rate under way holds the port open.
+            device.setting_rate = None;
             if !device.port.close(transport::CLOSE_TIMEOUT).await {
                 log::warn!(
                     target: &self.log_target,
@@ -1374,7 +1308,18 @@ impl Worker {
             }
         }
         self.inputs.clear();
-        self.mounts.clear();
+        self.watches.clear();
+    }
+}
+
+/// Has the engine take each port the worker never adopted, so that as it
+/// drops it lets the client of every port go.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.command_queue.close();
+        while let Ok(open) = self.command_queue.try_recv() {
+            self.adopt(open);
+        }
     }
 }
 
@@ -1493,14 +1438,16 @@ fn usb_identity(_path: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::chan::{JoinHandle, Notify};
+    use crate::proxy::engine::Place;
     use crate::proxy::outbox::Outbox;
     use crate::rt;
+    use crate::session::Watch;
     use crate::tio::tests::{assert_took, PAUSED_WAIT, UNREACHABLE, WAIT};
     use crate::tio::transport::tests::fake::{self, FakeEnd};
     use crate::tio::transport::{RateInfo, TransportKind};
+    use std::collections::VecDeque;
     use std::future::{self, Future};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::time::timeout;
 
     /// An opener that never opens anything.
@@ -1519,16 +1466,8 @@ mod tests {
             dump,
             readiness,
             never(),
-            unheard(),
+            Engine::new("a test link", &Supervisor::new()),
         )
-    }
-
-    /// An engine's port that nobody hears.
-    fn unheard() -> EnginePort {
-        EnginePort {
-            to_engine: mpsc::unbounded_channel().0,
-            from_engine: mpsc::channel(1).1,
-        }
     }
 
     /// A device's routes are logged where the proxy's default layout mounts
@@ -1549,11 +1488,9 @@ mod tests {
             ],
         };
         let (_default, watched) = watch::channel(Some(layout));
-        let worker = Worker {
-            url: "udp://a".into(),
-            default: Some(watched),
-            ..idle_worker()
-        };
+        let mut worker = idle_worker();
+        worker.url = "udp://a".into();
+        worker.default = Some(watched);
 
         assert_eq!(worker.shown(route("/")), "/2");
         assert_eq!(worker.shown(route("/0/3")), "/2/0/3");
@@ -1563,37 +1500,22 @@ mod tests {
             "the deepest mount names it"
         );
 
-        let alone = Worker {
-            url: "udp://c".into(),
-            ..idle_worker()
-        };
+        let mut alone = idle_worker();
+        alone.url = "udp://c".into();
         assert_eq!(alone.shown(route("/1")), "udp://c /1");
     }
 
     /// A client's mount of the subtree at `source`, seen at the root, and
     /// its outbox.
-    fn mount(source: &str) -> (Arc<Mount>, Arc<Outbox>) {
+    fn mount(source: &str) -> (Mount, Arc<Outbox>) {
         let outbox = Arc::default();
-        let root = DeviceRoute::root();
-        let mount = Mount::new(source.parse().unwrap(), root, &outbox, &Arc::default());
-        (mount, outbox)
+        let (source, prefix) = (source.parse().unwrap(), DeviceRoute::root());
+        (Mount::new(Place { source, prefix }, &outbox), outbox)
     }
 
     /// What `outbox` holds.
     fn answers(outbox: &Outbox) -> Vec<Packet> {
         outbox.take().packets.into()
-    }
-
-    /// Delivers each answer `heard` holds to its mount, as the engine does,
-    /// up to the next packet for the engine itself, which it returns.
-    fn relay(heard: &mut mpsc::UnboundedReceiver<Heard>) -> Option<Packet> {
-        loop {
-            match heard.try_recv() {
-                Ok(Heard::Answer(mount, pkt, _)) => mount.urgent(&pkt),
-                Ok(Heard::Packet(pkt)) => return Some(pkt),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
-            }
-        }
     }
 
     /// Puts a request of `port`, which it sent as `id`, in flight to `route`.
@@ -1642,12 +1564,22 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("tcp://{}", listener.local_addr().unwrap());
-        let dump = DumpFlags::default();
         let tasks = Supervisor::new();
         let open = opener(&tasks, &url);
-        let default = crate::proxy::link::no_default();
-        let started = new(&url, None, dump, default, open);
-        let (commands, engine) = (started.commands, started.engine);
+        let (layout, default) = watch::channel(None);
+        let engine = Engine::new(&url, &tasks);
+        let started = new(&url, None, DumpFlags::default(), default, open, engine);
+        assert!(!layout.is_closed(), "the worker reads the default layout");
+        let commands = started.commands;
+        let (mount, _) = mount("/");
+        let (port, from_client) = mpsc::channel(4);
+        let (_follows, watches) = mpsc::channel(1);
+        let open = OpenPort {
+            mount,
+            from_client,
+            watches,
+        };
+        commands.try_send(open).unwrap();
         let worker = tasks.spawn("a test worker", started.run);
         let (mut device, _) = listener.accept().unwrap();
 
@@ -1658,7 +1590,7 @@ mod tests {
             Packet::link(packet::LinkStatus::SensorReconnected),
             user.clone(),
         ] {
-            engine.sent.try_send(pkt).unwrap();
+            port.try_send(pkt).unwrap();
         }
 
         // The link's own hello comes first, as it asks whether a proxy is at
@@ -1687,7 +1619,7 @@ mod tests {
             device.read(&mut [0; 1]).is_err(),
             "the device was sent more"
         );
-        drop((commands, engine));
+        drop(commands);
         join(worker);
     }
 
@@ -1713,9 +1645,11 @@ mod tests {
             };
 
             let (mount, outbox) = mount("/1");
-            mount.urgent(&status("/"));
-            mount.urgent(&status("/1/3"));
-            mount.urgent(&status("/2"));
+            let mut engine = Engine::new("a test link", &Supervisor::new());
+            engine.open(1, mount);
+            for route in ["/", "/1/3", "/2"] {
+                engine.hear(&status(route));
+            }
             assert_eq!(
                 delivered_routes(&outbox),
                 [DeviceRoute::root(), "/3".parse().unwrap()],
@@ -1727,17 +1661,13 @@ mod tests {
     /// A reply goes to the port that asked, under the id it asked with, in
     /// whatever order the device replies. One from a route the request did
     /// not go to answers nobody, and the request stays in flight.
-    #[tokio::test]
-    async fn each_reply_goes_to_the_port_that_asked_the_route_it_comes_from() {
-        let (to_engine, mut heard) = mpsc::unbounded_channel();
-        let mut worker = Worker {
-            to_engine,
-            ..idle_worker()
-        };
+    #[test]
+    fn each_reply_goes_to_the_port_that_asked_the_route_it_comes_from() {
+        let mut worker = idle_worker();
         let deadline = Instant::now() + Duration::from_secs(3);
         let asked = [(1, 100, "/1"), (2, 100, "/2")].map(|(port, id, route)| {
             let (mount, outbox) = mount("/");
-            worker.mounts.insert(port, mount);
+            worker.engine.open(port, mount);
             let route = route.parse().unwrap();
             (
                 ask(&mut worker, port, id, route, deadline),
@@ -1751,12 +1681,11 @@ mod tests {
             Packet::rpc_reply(id, route.to_string().as_bytes(), route).unwrap()
         };
         let stray = reply(asked[0].0, asked[1].2);
-        worker.dispatch_device_packet(stray).await;
+        worker.dispatch_device_packet(stray);
         for (sent, _, route, _) in asked.iter().rev() {
-            worker.dispatch_device_packet(reply(*sent, *route)).await;
+            worker.dispatch_device_packet(reply(*sent, *route));
         }
 
-        assert!(relay(&mut heard).is_none());
         for (_, id, route, outbox) in asked {
             let heard: Vec<_> = answers(&outbox)
                 .iter()
@@ -1767,90 +1696,39 @@ mod tests {
         assert!(worker.calls.is_empty());
     }
 
-    #[test]
-    fn rpc_timeout_is_delivered_with_the_ports_request_id() {
-        let (to_engine, mut heard) = mpsc::unbounded_channel();
-        let mut worker = Worker {
-            to_engine,
-            ..idle_worker()
-        };
+    /// Whatever ends the wait, each port with a request waiting hears once
+    /// that it failed, with the RPC error `Timeout` under the id it asked
+    /// with, at the request's route.
+    #[tokio::test(start_paused = true)]
+    async fn each_request_left_unanswered_fails_once_as_it_was_sent() {
+        for end in ["a timeout", "a disconnect", "a shutdown"] {
+            let mut worker = idle_worker();
+            let route: DeviceRoute = "/3".parse().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let asked = [(1, 100), (2, 200)].map(|(port, id)| {
+                let (mount, outbox) = mount("/");
+                worker.engine.open(port, mount);
+                ask(&mut worker, port, id, route, deadline);
+                (outbox, id)
+            });
 
-        let (mount, outbox) = mount("/");
-        let port = 1;
-        worker.adopt(OpenPort {
-            mount,
-            from_client: mpsc::channel(1).1,
-        });
+            match end {
+                "a timeout" => {
+                    crate::chan::sleep_until(deadline).await;
+                    worker.fail_late(Instant::now());
+                }
+                "a disconnect" => worker.fail_all(),
+                _ => worker.shutdown().await,
+            }
 
-        let original_id = 7855;
-        let timeout = Instant::now() - Duration::from_millis(1);
-        ask(&mut worker, port, original_id, DeviceRoute::root(), timeout);
-
-        worker.fail_late(Instant::now());
-
-        assert!(relay(&mut heard).is_none());
-        let packet = answers(&outbox).remove(0);
-        assert_eq!(rpc_error(&packet), (original_id, RpcError::Timeout));
-        assert!(worker.calls.is_empty());
-    }
-
-    /// A device that goes away answers nobody, so every port with a request
-    /// waiting hears that it failed, under the id it asked with, and nothing
-    /// is replayed.
-    #[test]
-    fn a_disconnect_fails_every_ports_request_without_replaying_it() {
-        let (to_engine, mut heard) = mpsc::unbounded_channel();
-        let mut worker = Worker {
-            to_engine,
-            ..idle_worker()
-        };
-        let (first, first_delivered) = mount("/");
-        let (second, second_delivered) = mount("/");
-        worker.mounts.insert(1, first);
-        worker.mounts.insert(2, second);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        ask(&mut worker, 1, 100, DeviceRoute::root(), deadline);
-        ask(&mut worker, 2, 200, DeviceRoute::root(), deadline);
-
-        worker.fail_all();
-
-        assert!(relay(&mut heard).is_none());
-        for (delivered, id) in [(first_delivered, 100), (second_delivered, 200)] {
-            let failed = answers(&delivered);
-            assert_eq!(failed.len(), 1, "a request was failed twice");
-            assert_eq!(rpc_error(&failed[0]), (id, RpcError::Timeout));
+            for (outbox, id) in asked {
+                let failed = answers(&outbox);
+                assert_eq!(failed.len(), 1, "{end}");
+                assert_eq!(rpc_error(&failed[0]), (id, RpcError::Timeout), "{end}");
+                assert_eq!(failed[0].route(), route, "{end}");
+            }
+            assert!(worker.calls.is_empty());
         }
-        assert!(worker.calls.is_empty());
-    }
-
-    /// A worker that shuts down answers every port with a request waiting
-    /// with the RPC error `Timeout`, under the id it asked with, at the
-    /// request's route.
-    #[tokio::test]
-    async fn a_shutdown_fails_every_ports_request_as_sent() {
-        let (to_engine, mut heard) = mpsc::unbounded_channel();
-        let mut worker = Worker {
-            to_engine,
-            ..idle_worker()
-        };
-        let (port, delivered) = mount("/");
-        worker.mounts.insert(1, port);
-        let at: DeviceRoute = "/3".parse().unwrap();
-        ask(
-            &mut worker,
-            1,
-            100,
-            at,
-            Instant::now() + Duration::from_secs(3),
-        );
-
-        worker.shutdown().await;
-
-        assert!(relay(&mut heard).is_none());
-        let failed = answers(&delivered);
-        assert_eq!(failed.len(), 1);
-        assert_eq!(rpc_error(&failed[0]), (100, RpcError::Timeout));
-        assert_eq!(failed[0].route(), at);
     }
 
     /// A restart of the root device fails the calls waiting on it at once,
@@ -1859,17 +1737,14 @@ mod tests {
     async fn a_restart_fails_the_calls_in_flight_on_a_link_with_a_fixed_rate() {
         let (open, mut ends) = fakes(TransportKind::Tcp);
         let (_commands, command_queue) = mpsc::channel(1);
-        let (to_engine, mut heard) = mpsc::unbounded_channel();
-        let mut worker = Worker {
-            open,
-            command_queue,
-            to_engine,
-            ..idle_worker()
-        };
+        let mut worker = idle_worker();
+        worker.open = open;
+        worker.command_queue = command_queue;
         worker.device = Some(worker.open_device().await.unwrap());
         let mut device = opened(&mut ends).await;
-        let (port, delivered) = mount("/");
-        worker.mounts.insert(1, port);
+        let (port, outbox) = mount("/");
+        let mut client = Client::of(outbox);
+        worker.engine.open(1, port);
         let deadline = Instant::now() + MAX_RPC_TIMEOUT;
         ask(&mut worker, 1, 100, DeviceRoute::root(), deadline);
         let began = Instant::now();
@@ -1877,8 +1752,7 @@ mod tests {
         device.send(&session(1)).await;
         device.send(&session(2)).await;
         let turns = async { while worker.turn().await.is_continue() {} };
-        let failed =
-            tokio::select! { pkt = answered(&mut heard, &delivered) => pkt, _ = turns => panic!() };
+        let failed = tokio::select! { pkt = client.next() => pkt, _ = turns => panic!() };
         assert_eq!(rpc_error(&failed), (100, RpcError::Timeout));
         assert_eq!(began.elapsed(), Duration::ZERO, "the call waited");
     }
@@ -1926,15 +1800,93 @@ mod tests {
         opened.expect("the worker stopped")
     }
 
-    /// A worker running as a task on the test's runtime, with its engine's
-    /// port.
+    /// What one client of a worker hears.
+    struct Client {
+        outbox: Arc<Outbox>,
+        taken: VecDeque<Packet>,
+        /// Whether the link has let the client go.
+        let_go: bool,
+    }
+
+    impl Client {
+        fn of(outbox: Arc<Outbox>) -> Client {
+            let (taken, let_go) = (VecDeque::new(), false);
+            Client {
+                outbox,
+                taken,
+                let_go,
+            }
+        }
+
+        /// Takes what the outbox holds.
+        fn take(&mut self) {
+            let taken = self.outbox.take();
+            self.taken.extend(taken.packets);
+            self.let_go |= taken.end.is_some();
+        }
+
+        /// Waits for the next packet for the client. Lets the other tasks run
+        /// before it lets time pass, a millisecond at a time.
+        async fn next(&mut self) -> Packet {
+            let deadline = Instant::now() + WAIT;
+            for polls in 0.. {
+                self.take();
+                if let Some(pkt) = self.taken.pop_front() {
+                    return pkt;
+                }
+                assert!(Instant::now() < deadline, "nothing was delivered");
+                if polls < 10 {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            unreachable!()
+        }
+
+        /// Waits for the next `count` packets for the client, and returns
+        /// each one's link status or packet type.
+        async fn delivered(&mut self, count: usize) -> Vec<String> {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let pkt = self.next().await;
+                seen.push(match pkt.link_status() {
+                    Some(status) => format!("{status:?}"),
+                    None => format!("{:?}", pkt.ptype()),
+                });
+            }
+            seen
+        }
+
+        /// Returns `true` once the link has let the client go. The client has
+        /// heard everything by then.
+        fn let_go(&mut self) -> bool {
+            self.take();
+            assert!(self.taken.is_empty(), "more was delivered");
+            self.let_go
+        }
+    }
+
+    /// Where a client of a worker sends its packets, and its watches.
+    struct Input {
+        packets: mpsc::Sender<Packet>,
+        /// Its port closes once this drops.
+        _follows: mpsc::Sender<(u16, Follow)>,
+    }
+
+    impl Input {
+        fn send(&self, packet: Packet) {
+            let sent = self.packets.try_send(packet);
+            sent.expect("the worker takes packets");
+        }
+    }
+
+    /// A worker running as a task on the test's runtime, with a client that
+    /// hears all of its link and asks nothing.
     struct Running {
         commands: mpsc::Sender<OpenPort>,
         readiness: watch::Receiver<Readiness>,
-        /// Sends what the engine sends to the device.
-        to_device: mpsc::Sender<Packet>,
-        /// What the engine hears.
-        port: mpsc::UnboundedReceiver<Heard>,
+        client: Client,
         task: JoinHandle<Option<()>>,
     }
 
@@ -1942,30 +1894,33 @@ mod tests {
         /// Runs a worker that opens its device with `open`, and gives up a
         /// lost device after `reconnect_timeout`.
         fn start(open: Opener, reconnect_timeout: Option<Duration>) -> Running {
-            let (commands, command_queue) = mpsc::channel(4);
-            let (readiness, watched) = watch::channel(Readiness::Pending);
-            let (to_engine, port) = mpsc::unbounded_channel();
-            let (to_device, from_engine) = mpsc::channel(4);
-            let worker = Worker::new(
-                "fake".to_string(),
-                reconnect_timeout,
-                command_queue,
-                DumpFlags::default(),
-                readiness,
-                open,
-                EnginePort {
-                    to_engine,
-                    from_engine,
-                },
-            );
-            let task = Supervisor::current().spawn("a test worker", worker.run());
+            let (_, default) = watch::channel(None);
+            let (dump, tasks) = (DumpFlags::default(), Supervisor::current());
+            let (mount, outbox) = mount("/");
+            let mut engine = Engine::new("fake", &tasks);
+            engine.open(u64::MAX, mount);
+            let started = new("fake", reconnect_timeout, dump, default, open, engine);
             Running {
-                commands,
-                readiness: watched,
-                to_device,
-                port,
-                task,
+                commands: started.commands,
+                readiness: started.readiness,
+                client: Client::of(outbox),
+                task: tasks.spawn("a test worker", started.run),
             }
+        }
+
+        /// Gives the worker the port of a client of the subtree at `source`.
+        /// Returns where the client sends, and what it is answered.
+        fn port(&self, source: &str) -> (Input, Client) {
+            let (mount, outbox) = mount(source);
+            let ((packets, from_client), (_follows, watches)) =
+                (mpsc::channel(4), mpsc::channel(4));
+            let adopted = (self.commands).try_send(OpenPort {
+                mount,
+                from_client,
+                watches,
+            });
+            adopted.expect("the worker takes ports");
+            (Input { packets, _follows }, Client::of(outbox))
         }
 
         /// Waits until the worker's readiness is no longer `from`, and
@@ -1990,57 +1945,6 @@ mod tests {
         assert!(matches!(ended, Ok(Some(()))), "the worker panicked");
     }
 
-    /// Waits for the next packet delivered to `port`. Lets the other tasks
-    /// run before it lets time pass, a millisecond at a time.
-    async fn next(port: &mut mpsc::UnboundedReceiver<Heard>) -> Packet {
-        let deadline = Instant::now() + WAIT;
-        for polls in 0.. {
-            if let Some(pkt) = relay(port) {
-                return pkt;
-            }
-            assert!(Instant::now() < deadline, "nothing was delivered");
-            if polls < 10 {
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-        unreachable!()
-    }
-
-    /// Waits for the first packet queued in `outbox`, as [`next`] does, with
-    /// the answers `port` hears delivered to their mounts.
-    async fn answered(port: &mut mpsc::UnboundedReceiver<Heard>, outbox: &Outbox) -> Packet {
-        let deadline = Instant::now() + WAIT;
-        for polls in 0.. {
-            while relay(port).is_some() {}
-            if let Some(pkt) = answers(outbox).into_iter().next() {
-                return pkt;
-            }
-            assert!(Instant::now() < deadline, "nothing was answered");
-            if polls < 10 {
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-        unreachable!()
-    }
-
-    /// Waits for the next `count` packets delivered to `port`, and returns
-    /// each one's link status or packet type.
-    async fn delivered(port: &mut mpsc::UnboundedReceiver<Heard>, count: usize) -> Vec<String> {
-        let mut seen = Vec::new();
-        for _ in 0..count {
-            let pkt = next(port).await;
-            seen.push(match pkt.link_status() {
-                Some(status) => format!("{status:?}"),
-                None => format!("{:?}", pkt.ptype()),
-            });
-        }
-        seen
-    }
-
     /// Returns the id and error of `pkt`, an RPC error.
     fn rpc_error(pkt: &Packet) -> (u16, RpcError) {
         let packet::Payload::RpcError(error) = pkt.payload() else {
@@ -2053,7 +1957,7 @@ mod tests {
         Packet::heartbeat(DeviceRoute::root())
     }
 
-    /// The type of [`heartbeat`], as [`delivered`] gives it.
+    /// The type of [`heartbeat`], as [`Client::delivered`] gives it.
     fn beat() -> String {
         format!("{:?}", heartbeat().ptype())
     }
@@ -2069,22 +1973,13 @@ mod tests {
         device.send(&heartbeat()).await;
         assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
 
-        let (first, _) = mount("/1");
-        let (second, second_outbox) = mount("/2");
-        let (first_input, first_rx) = mpsc::channel(4);
-        let (second_input, second_rx) = mpsc::channel(4);
-        for (mount, rx) in [(&first, first_rx), (&second, second_rx)] {
-            let command = OpenPort {
-                mount: Arc::clone(mount),
-                from_client: rx,
-            };
-            worker.commands.send(command).await.unwrap();
-        }
+        let (first_input, first) = worker.port("/1");
+        let (second_input, mut second) = worker.port("/2");
         let at = |route: &str| heartbeat().with_route(route.parse().unwrap());
-        first_input.send(at("/1")).await.unwrap();
-        first_input.send(at("/1/3")).await.unwrap();
+        first_input.send(at("/1"));
+        first_input.send(at("/1/3"));
         drop(first_input);
-        second_input.send(at("/2/4")).await.unwrap();
+        second_input.send(at("/2/4"));
 
         let mut routes = Vec::new();
         for _ in 0..3 {
@@ -2093,12 +1988,12 @@ mod tests {
         }
         routes.sort();
         assert_eq!(routes, ["/1", "/1/3", "/2/4"]);
-        while Arc::strong_count(&first) > 1 {
+        while Arc::strong_count(&first.outbox) > 1 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
 
         let request = Packet::rpc_request("dev.name", &[], 9, "/2/5".parse().unwrap());
-        second_input.send(request.unwrap()).await.unwrap();
+        second_input.send(request.unwrap());
         let sent = timeout(WAIT, device.recv()).await.unwrap().unwrap();
         assert_eq!(sent.route(), "/2/5".parse().unwrap());
         let packet::Payload::RpcRequest(request) = sent.payload() else {
@@ -2106,7 +2001,7 @@ mod tests {
         };
         let reply = Packet::rpc_reply(request.id.value(), b"d", sent.route()).unwrap();
         device.send(&reply).await;
-        let answer = answered(&mut worker.port, &second_outbox).await;
+        let answer = second.next().await;
         assert_eq!(answer.route(), "/5".parse().unwrap());
         let packet::Payload::RpcReply(reply) = answer.payload() else {
             panic!("expected the reply, got {:?}", answer.payload());
@@ -2124,17 +2019,8 @@ mod tests {
         let mut device = opened(&mut ends).await;
         device.send(&heartbeat()).await;
         assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
-        let (mount, outbox) = mount("/");
-        let (input, from_client) = mpsc::channel(1);
-        worker
-            .commands
-            .send(OpenPort { mount, from_client })
-            .await
-            .unwrap();
-        input
-            .send(Packet::rpc_request("dev.name", &[], 9, DeviceRoute::root()).unwrap())
-            .await
-            .unwrap();
+        let (input, mut client) = worker.port("/");
+        input.send(Packet::rpc_request("dev.name", &[], 9, DeviceRoute::root()).unwrap());
         let sent = timeout(WAIT, device.recv()).await.unwrap().unwrap();
         let packet::Payload::RpcRequest(request) = sent.payload() else {
             panic!("expected the request, got {:?}", sent.payload());
@@ -2143,7 +2029,7 @@ mod tests {
         device
             .send(&Packet::rpc_reply(request.id.value(), b"d", sent.route()).unwrap())
             .await;
-        let answer = answered(&mut worker.port, &outbox).await;
+        let answer = client.next().await;
         let packet::Payload::RpcReply(reply) = answer.payload() else {
             panic!("expected the reply, got {:?}", answer.payload());
         };
@@ -2151,104 +2037,54 @@ mod tests {
         worker.stop().await;
     }
 
-    /// A port that fails with an I/O error loses the device as one that
-    /// closes does, so the worker reconnects instead of stopping. The port it
-    /// had stays, and hears the device drop out, come back, and send again.
-    /// The link is ready from the first packet on.
-    #[tokio::test(start_paused = true)]
-    async fn an_io_error_is_a_disconnect_and_the_worker_reconnects() {
-        let (open, mut ends) = fakes(TransportKind::Tcp);
-        let mut worker = Running::start(open, None);
-        let mut first = opened(&mut ends).await;
-        first.send(&heartbeat()).await;
-        assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
-
-        first.fail(io::ErrorKind::ConnectionReset);
-
-        let mut second = opened(&mut ends).await;
-        second.send(&heartbeat()).await;
-        assert_eq!(
-            delivered(&mut worker.port, 4).await,
-            [
-                beat(),
-                "SensorDisconnected".to_string(),
-                "SensorReconnected".to_string(),
-                beat(),
-            ]
-        );
-        assert!(!worker.task.is_finished());
-        assert_eq!(*worker.readiness.borrow(), Readiness::Ready);
-        worker.stop().await;
-    }
-
-    /// A device lost for good ends the worker once the reconnect timeout
-    /// passes, and its port hears that reconnecting failed before it closes.
-    /// The link's readiness stays as it was.
+    /// An attempt that is refused, or whose port closes before its device
+    /// answers on it, is a failed attempt, and the next one waits the
+    /// reconnect interval. A device lost for good ends the worker once the
+    /// reconnect timeout passes, however readily its port opens. The worker's
+    /// port hears only that reconnecting failed before it closes, and the
+    /// link's readiness stays as it was.
     #[tokio::test(start_paused = true)]
     async fn a_device_that_never_comes_back_ends_the_worker_with_failed_to_reconnect() {
-        let (ends, mut opened_ends) = mpsc::unbounded_channel();
-        let open = scripted(move |attempt, results| {
-            future::ready(match attempt {
-                0 => fake(TransportKind::Tcp, results, &ends),
-                _ => Err(io::ErrorKind::ConnectionRefused.into()),
-            })
-        });
-        let reconnect_timeout = Duration::from_millis(200);
-        let mut worker = Running::start(open, Some(reconnect_timeout));
-        let mut first = opened(&mut opened_ends).await;
-        first.send(&heartbeat()).await;
-        assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
+        for refused in [true, false] {
+            let (ends, mut opened_ends) = mpsc::unbounded_channel();
+            let open = scripted(move |attempt, results| {
+                future::ready(match attempt {
+                    1.. if refused => Err(io::ErrorKind::ConnectionRefused.into()),
+                    _ => fake(TransportKind::Tcp, results, &ends),
+                })
+            });
+            let reconnect_timeout = Duration::from_millis(200);
+            let mut worker = Running::start(open, Some(reconnect_timeout));
+            let mut first = opened(&mut opened_ends).await;
+            first.send(&heartbeat()).await;
+            assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
 
-        first.fail(io::ErrorKind::ConnectionReset);
-        let lost = Instant::now();
+            first.fail(io::ErrorKind::ConnectionReset);
+            let lost = Instant::now();
 
-        ended(worker.task).await;
-        assert_took(lost.elapsed(), reconnect_timeout, "giving up");
-        assert_eq!(*worker.readiness.borrow(), Readiness::Ready);
-        assert_eq!(
-            delivered(&mut worker.port, 3).await[1..],
-            ["SensorDisconnected", "FailedToReconnect"]
-        );
-        assert!(matches!(
-            worker.port.try_recv(),
-            Err(TryRecvError::Disconnected)
-        ));
-    }
-
-    /// A port lost before its device answers on it is a failed attempt. The
-    /// ports hear nothing more of it, the next attempt waits the reconnect
-    /// interval, and the reconnect timeout still ends the worker however
-    /// readily the port opens.
-    #[tokio::test(start_paused = true)]
-    async fn a_transport_lost_before_its_device_answers_is_a_failed_attempt() {
-        let (open, mut ends) = fakes(TransportKind::Tcp);
-        let mut worker = Running::start(open, Some(Duration::from_millis(200)));
-        let mut first = opened(&mut ends).await;
-        first.send(&heartbeat()).await;
-        assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
-
-        first.fail(io::ErrorKind::ConnectionReset);
-
-        // Each attempt opens a port, which closes before the device says
-        // anything. The ends stop once the worker has stopped.
-        let mut attempts = 0;
-        while let Some(end) = timeout(WAIT, ends.recv()).await.expect("never gave up") {
-            attempts += 1;
-            assert_eq!(attempts, 1, "an attempt came before the interval");
-            drop(end);
+            // Each port that opens closes at once. The ends stop once the
+            // worker has stopped.
+            let mut reopened = 0;
+            while let Some(end) = timeout(WAIT, opened_ends.recv()).await.unwrap() {
+                reopened += 1;
+                drop(end);
+            }
+            assert_eq!(reopened, usize::from(!refused), "the attempts");
+            ended(worker.task).await;
+            assert_took(lost.elapsed(), reconnect_timeout, "giving up");
+            assert_eq!(*worker.readiness.borrow(), Readiness::Ready);
+            assert_eq!(
+                worker.client.delivered(3).await[1..],
+                ["SensorDisconnected", "FailedToReconnect"]
+            );
+            assert!(worker.client.let_go());
         }
-        assert_eq!(attempts, 1);
-        assert_eq!(
-            delivered(&mut worker.port, 3).await[1..],
-            ["SensorDisconnected", "FailedToReconnect"],
-            "a failed attempt was reported to the port"
-        );
-        ended(worker.task).await;
-        assert_eq!(*worker.readiness.borrow(), Readiness::Ready);
     }
 
-    /// A device that answers again clears the reconnect timeout, so the
-    /// worker keeps it once the timeout has passed.
+    /// A device lost to an I/O error is opened again. The port the worker
+    /// had hears the device drop out, come back, and send again. The answer
+    /// clears the reconnect timeout, so the worker keeps the device once the
+    /// timeout has passed.
     #[tokio::test(start_paused = true)]
     async fn a_device_that_answers_again_outlasts_the_reconnect_timeout() {
         let (open, mut ends) = fakes(TransportKind::Tcp);
@@ -2260,8 +2096,8 @@ mod tests {
         let mut second = opened(&mut ends).await;
         second.send(&heartbeat()).await;
         assert_eq!(
-            delivered(&mut worker.port, 3).await[1..],
-            ["SensorDisconnected", "SensorReconnected"]
+            worker.client.delivered(4).await[1..],
+            ["SensorDisconnected", "SensorReconnected", &beat()]
         );
 
         // Well within how long a TCP device may stay silent.
@@ -2291,158 +2127,74 @@ mod tests {
 
             assert_took(answered.elapsed(), silence, kind);
             assert_eq!(
-                delivered(&mut worker.port, 2).await,
+                worker.client.delivered(2).await,
                 [beat(), "SensorDisconnected".to_string()]
             );
             worker.stop().await;
         }
     }
 
-    /// How long each attempt after the first takes to open its port, unless
-    /// a test says otherwise.
-    const CONNECT: Duration = Duration::from_millis(1200);
-
-    /// Runs a worker of fake ports of `kind`, at whose other end `peer`
-    /// answers. The device answers on the first port and then loses it.
-    /// Each later attempt takes `connect` to open its port. Returns the
-    /// worker, the receiver of when each later attempt starts, the end of the
-    /// port the second attempt opens, and when the second attempt started.
-    async fn reopened(
-        kind: TransportKind,
-        peer: PeerKind,
-        connect: Duration,
-    ) -> (Running, mpsc::UnboundedReceiver<Instant>, FakeEnd, Instant) {
-        let (ends, mut opened_ends) = mpsc::unbounded_channel();
-        let (starts, mut started) = mpsc::unbounded_channel();
-        let open = scripted(move |attempt, results| {
-            let _ = starts.send(Instant::now());
-            let port = fake(kind, results, &ends);
-            async move {
-                if attempt > 0 {
-                    tokio::time::sleep(connect).await;
-                }
-                port.map(|port| Reached { port, peer })
-            }
-        });
-        let mut worker = Running::start(open, None);
-        let mut first = opened(&mut opened_ends).await;
-        first.send(&heartbeat()).await;
-        assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
-        first.fail(io::ErrorKind::ConnectionReset);
-        let silent = opened(&mut opened_ends).await;
-        started.recv().await.expect("the first attempt");
-        let second = started.recv().await.expect("the second attempt");
-        (worker, started, silent, second)
-    }
-
-    /// A TCP connection reopened after the device was lost, on which nothing
-    /// ever arrives, is a failed attempt once `LIVENESS_TIMEOUT_TCP` has
-    /// passed from the start of the attempt, the connect included. The ports
-    /// hear nothing of it, and the next attempt waits the reconnect interval.
+    /// A port reopened after the device was lost, on which nothing ever
+    /// arrives, is a failed attempt after its time, and the next attempt
+    /// waits the reconnect interval. A device's time over TCP counts from the
+    /// start of the attempt, the connect included. A proxy's counts from its
+    /// answer to the open, as it may wait for its own device before that. A
+    /// serial port has no such time, and is kept. The ports hear nothing of
+    /// it.
     #[tokio::test(start_paused = true)]
-    async fn a_tcp_reconnection_the_device_never_answers_on_is_given_up() {
-        let (mut worker, mut started, silent, second) =
-            reopened(TransportKind::Tcp, PeerKind::Device, CONNECT).await;
-
-        let third = timeout(WAIT, started.recv()).await.expect("never given up");
-        let third = third.expect("the worker stopped");
-
-        assert!(silent.released(), "the silent connection was kept");
-        assert_took(
-            third - second,
-            LIVENESS_TIMEOUT_TCP + RECONNECT_INTERVAL,
-            "giving up the silent connection and trying again",
-        );
-        assert_eq!(
-            delivered(&mut worker.port, 2).await,
-            [beat(), "SensorDisconnected".to_string()]
-        );
-        assert!(
-            matches!(worker.port.try_recv(), Err(TryRecvError::Empty)),
-            "a failed attempt was reported to the port"
-        );
-        worker.stop().await;
-    }
-
-    /// A serial port reopened after the device was lost, on which nothing
-    /// ever arrives, is kept, as a serial port has no deadline before the
-    /// device answers on it.
-    #[tokio::test(start_paused = true)]
-    async fn a_serial_port_the_device_never_answers_on_is_kept() {
-        let (mut worker, mut started, silent, _) =
-            reopened(TransportKind::Serial, PeerKind::Device, CONNECT).await;
-
-        tokio::time::sleep(10 * LIVENESS_TIMEOUT_TCP).await;
-
-        assert!(!silent.released(), "the silent port was given up");
-        assert!(started.try_recv().is_err(), "the worker tried again");
-        assert!(!worker.task.is_finished(), "the worker stopped");
-        assert_eq!(
-            delivered(&mut worker.port, 2).await,
-            [beat(), "SensorDisconnected".to_string()]
-        );
-        worker.stop().await;
-    }
-
-    /// A proxy reopened after its device was lost, from which nothing more
-    /// arrives, is kept until `LIVENESS_TIMEOUT_PROXY` has passed from its
-    /// answer to the open, and is then a failed attempt. The ports hear
-    /// nothing of it, and the next attempt waits the reconnect interval.
-    #[tokio::test(start_paused = true)]
-    async fn a_reopened_proxy_is_given_up_once_silent_for_its_timeout_from_its_open() {
-        let (mut worker, mut started, silent, second) =
-            reopened(TransportKind::Tcp, PeerKind::Proxy, CONNECT).await;
-        let answered = second + CONNECT;
-
-        crate::chan::sleep_until(answered + LIVENESS_TIMEOUT_PROXY - Duration::from_millis(1))
-            .await;
-        assert!(!silent.released(), "the proxy was given up before its time");
-        assert!(started.try_recv().is_err(), "the worker tried again");
-
-        let third = timeout(PAUSED_WAIT, started.recv()).await;
-        let third = third.expect("never given up").expect("the worker stopped");
-        assert!(silent.released(), "the silent proxy was kept");
-        assert_took(
-            third - answered,
-            LIVENESS_TIMEOUT_PROXY + RECONNECT_INTERVAL,
-            "giving up the silent proxy and trying again",
-        );
-        assert_eq!(
-            delivered(&mut worker.port, 2).await,
-            [beat(), "SensorDisconnected".to_string()]
-        );
-        assert!(
-            matches!(worker.port.try_recv(), Err(TryRecvError::Empty)),
-            "a failed attempt was reported to the port"
-        );
-        worker.stop().await;
-    }
-
-    /// A proxy whose open took nearly as long as an open may, as it waited
-    /// for its own device, is kept once the open ends, for longer than
-    /// `LIVENESS_TIMEOUT_TCP`. Its silence counts from its answer to the
-    /// open, not from the start of the attempt.
-    #[tokio::test(start_paused = true)]
-    async fn a_proxy_whose_open_outlasts_the_tcp_timeout_is_not_given_up_at_once() {
+    async fn a_reopened_port_that_stays_silent_is_given_up_after_its_time() {
+        let soon = Duration::from_millis(1200);
         let slow = READY_TIMEOUT - Duration::from_secs(1);
-        let (mut worker, mut started, silent, second) =
-            reopened(TransportKind::Tcp, PeerKind::Proxy, slow).await;
+        let quiet = LIVENESS_TIMEOUT_PROXY;
+        let (tcp, serial) = (TransportKind::Tcp, TransportKind::Serial);
+        for (kind, peer, connect, time) in [
+            (tcp, PeerKind::Device, soon, Some(LIVENESS_TIMEOUT_TCP)),
+            (tcp, PeerKind::Proxy, soon, Some(soon + quiet)),
+            (tcp, PeerKind::Proxy, slow, Some(slow + quiet)),
+            (serial, PeerKind::Device, soon, None),
+        ] {
+            let (ends, mut opened_ends) = mpsc::unbounded_channel();
+            let (starts, mut started) = mpsc::unbounded_channel();
+            let open = scripted(move |attempt, results| {
+                let _ = starts.send(Instant::now());
+                let port = fake(kind, results, &ends);
+                async move {
+                    if attempt > 0 {
+                        tokio::time::sleep(connect).await;
+                    }
+                    port.map(|port| Reached { port, peer })
+                }
+            });
+            let mut worker = Running::start(open, None);
+            let mut first = opened(&mut opened_ends).await;
+            first.send(&heartbeat()).await;
+            assert_eq!(worker.settled(Readiness::Pending).await, Readiness::Ready);
+            first.fail(io::ErrorKind::ConnectionReset);
+            let silent = opened(&mut opened_ends).await;
+            started.recv().await.expect("the first attempt");
+            let second = started.recv().await.expect("the second attempt");
 
-        crate::chan::sleep_until(second + slow + 2 * LIVENESS_TIMEOUT_TCP).await;
+            let third = timeout(PAUSED_WAIT, started.recv()).await;
 
-        assert!(!silent.released(), "the proxy was given up as it opened");
-        assert!(started.try_recv().is_err(), "the worker tried again");
-        assert!(!worker.task.is_finished(), "the worker stopped");
-        assert_eq!(
-            delivered(&mut worker.port, 2).await,
-            [beat(), "SensorDisconnected".to_string()]
-        );
-        worker.stop().await;
+            assert_eq!(silent.released(), time.is_some(), "{kind:?}");
+            assert_eq!(third.is_ok(), time.is_some(), "{kind:?}");
+            if let (Ok(third), Some(time)) = (third, time) {
+                let took = third.expect("the worker stopped") - second;
+                assert_took(took, time + RECONNECT_INTERVAL, (kind, connect));
+            }
+            assert_eq!(
+                worker.client.delivered(2).await,
+                [beat(), "SensorDisconnected".to_string()]
+            );
+            assert!(!worker.client.let_go());
+            assert!(!worker.task.is_finished(), "the worker stopped");
+        }
     }
 
     /// While an attempt to reopen the device hangs, a port that joins is
-    /// adopted at once. A port's request fails at once, as does the request
-    /// the device took before it was lost.
+    /// adopted at once, and hears first that the device is lost. A port's
+    /// request fails at once, as does the request the device took before it was
+    /// lost.
     #[tokio::test(start_paused = true)]
     async fn a_hung_reopen_delays_neither_a_new_port_nor_a_ports_rpc_errors() {
         let (ends, mut opened_ends) = mpsc::unbounded_channel();
@@ -2459,7 +2211,8 @@ mod tests {
         let mut device = opened(&mut opened_ends).await;
         device.send(&heartbeat()).await;
         let request = |id| Packet::rpc_request("dev.name", &[], id, DeviceRoute::root()).unwrap();
-        worker.to_device.send(request(7)).await.unwrap();
+        let (first, mut asked) = worker.port("/");
+        first.send(request(7));
         let taken = timeout(WAIT, device.recv()).await.unwrap().unwrap();
         assert!(matches!(taken.payload(), packet::Payload::RpcRequest(_)));
 
@@ -2467,27 +2220,14 @@ mod tests {
         let lost = Instant::now();
 
         assert_eq!(
-            delivered(&mut worker.port, 2).await,
+            worker.client.delivered(2).await,
             [beat(), "SensorDisconnected".to_string()]
         );
-        assert_eq!(
-            rpc_error(&next(&mut worker.port).await),
-            (7, RpcError::Timeout)
-        );
-        let (mount, joined) = mount("/");
-        let (to_device, rx) = mpsc::channel(1);
-        worker
-            .commands
-            .try_send(OpenPort {
-                mount,
-                from_client: rx,
-            })
-            .unwrap();
-        to_device.try_send(request(8)).unwrap();
-        assert_eq!(
-            rpc_error(&answered(&mut worker.port, &joined).await),
-            (8, RpcError::Undefined)
-        );
+        assert_eq!(rpc_error(&asked.next().await), (7, RpcError::Timeout));
+        let (joined, mut refused) = worker.port("/");
+        joined.send(request(8));
+        assert_eq!(refused.delivered(1).await, ["SensorDisconnected"]);
+        assert_eq!(rpc_error(&refused.next().await), (8, RpcError::Undefined));
         assert_eq!(
             lost.elapsed(),
             Duration::ZERO,
@@ -2519,12 +2259,12 @@ mod tests {
         first.send(&heartbeat()).await;
         first.fail(io::ErrorKind::ConnectionReset);
         assert_eq!(
-            delivered(&mut worker.port, 2).await,
+            worker.client.delivered(2).await,
             [beat(), "SensorDisconnected".to_string()]
         );
         let Running {
             commands,
-            mut port,
+            mut client,
             task,
             ..
         } = worker;
@@ -2533,7 +2273,7 @@ mod tests {
         tokio::time::sleep(WAIT).await;
 
         assert!(!task.is_finished(), "the worker left an attempt in flight");
-        assert!(matches!(port.try_recv(), Err(TryRecvError::Empty)));
+        assert!(!client.let_go());
         gate.notify_one();
         let reopened = opened(&mut opened_ends).await;
         ended(task).await;
@@ -2541,7 +2281,7 @@ mod tests {
             reopened.released(),
             "the reopened port still holds the device"
         );
-        assert!(matches!(port.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(client.let_go());
     }
 
     /// Returns a droppable opener whose first open is a fake TCP port, handed
@@ -2570,99 +2310,58 @@ mod tests {
     }
 
     /// A worker whose opener lets it drop an open in flight, as a TCP opener
-    /// does, ends at once when its link closes during the first open. The
-    /// open is dropped, and the link never became ready.
+    /// does, ends at once when its link closes during the first open or a
+    /// reopen, and drops the open.
     #[tokio::test(start_paused = true)]
-    async fn a_link_closed_during_a_droppable_first_open_ends_at_once() {
-        let (ends, _opened_ends) = mpsc::unbounded_channel();
-        let (open, mut dropped) = droppable_hang(false, ends);
-        let Running {
-            commands,
-            readiness,
-            task,
-            ..
-        } = Running::start(open, None);
-        tokio::time::sleep(WAIT).await;
+    async fn a_link_closed_during_a_droppable_open_ends_at_once() {
+        use crate::chan::oneshot::error::TryRecvError;
+        for (first_opens, readiness) in [(false, Readiness::Pending), (true, Readiness::Ready)] {
+            let (ends, mut opened_ends) = mpsc::unbounded_channel();
+            let (open, mut dropped) = droppable_hang(first_opens, ends);
+            let worker = Running::start(open, None);
+            if first_opens {
+                let mut first = opened(&mut opened_ends).await;
+                first.send(&heartbeat()).await;
+                first.fail(io::ErrorKind::ConnectionReset);
+            }
+            tokio::time::sleep(WAIT).await;
+            assert_eq!(dropped.try_recv(), Err(TryRecvError::Empty));
 
-        drop(commands);
-        let closed = Instant::now();
+            drop(worker.commands);
+            let closed = Instant::now();
 
-        ended(task).await;
-        assert_eq!(
-            closed.elapsed(),
-            Duration::ZERO,
-            "the worker waited for the open"
-        );
-        assert_eq!(*readiness.borrow(), Readiness::Pending);
-        assert!(dropped.try_recv().is_err(), "the open in flight was kept");
+            ended(worker.task).await;
+            assert_eq!(closed.elapsed(), Duration::ZERO, "the worker waited");
+            assert_eq!(*worker.readiness.borrow(), readiness);
+            assert_eq!(dropped.try_recv(), Err(TryRecvError::Closed));
+        }
     }
 
-    /// A worker whose opener lets it drop an open in flight ends at once when
-    /// its link closes while it reopens the device, and drops the open.
-    #[tokio::test(start_paused = true)]
-    async fn a_link_closed_during_a_droppable_reopen_ends_at_once() {
-        let (ends, mut opened_ends) = mpsc::unbounded_channel();
-        let (open, mut dropped) = droppable_hang(true, ends);
-        let mut worker = Running::start(open, None);
-        let mut first = opened(&mut opened_ends).await;
-        first.send(&heartbeat()).await;
-        first.fail(io::ErrorKind::ConnectionReset);
-        assert_eq!(
-            delivered(&mut worker.port, 2).await,
-            [beat(), "SensorDisconnected".to_string()]
-        );
-        tokio::time::sleep(WAIT).await;
-        assert!(
-            dropped
-                .try_recv()
-                .is_err_and(|error| error == crate::chan::oneshot::error::TryRecvError::Empty),
-            "no reopen is in flight"
-        );
-
-        drop(worker.commands);
-        let closed = Instant::now();
-
-        ended(worker.task).await;
-        assert_eq!(
-            closed.elapsed(),
-            Duration::ZERO,
-            "the worker waited for the reopen"
-        );
-        assert!(
-            dropped
-                .try_recv()
-                .is_err_and(|error| error == crate::chan::oneshot::error::TryRecvError::Closed),
-            "the reopen in flight was kept"
-        );
+    /// Returns an opener of fake serial ports whose device may switch from
+    /// 115200 to 230400 baud, and the receiver of their ends.
+    fn two_rates() -> (Opener, mpsc::UnboundedReceiver<FakeEnd>) {
+        let (ends, opened) = mpsc::unbounded_channel();
+        let open = scripted(move |_, results| {
+            let rates = RateInfo {
+                default_bps: 115200,
+                target_bps: 230400,
+            };
+            let (port, end) = fake::port(TransportKind::Serial, Some(rates), results);
+            let _ = ends.send(end);
+            future::ready(Ok(port))
+        });
+        (open, opened)
     }
 
     /// The rate negotiation gives up as soon as the device turns the target
     /// rate down, and then wakes the worker no more.
     #[tokio::test(start_paused = true)]
     async fn the_rate_negotiation_gives_up_at_once_and_wakes_no_more() {
-        let rates = RateInfo {
-            default_bps: 115200,
-            target_bps: 230400,
-        };
-        let (ends, mut opened_ends) = mpsc::unbounded_channel();
-        let open = scripted(move |_, results| {
-            let kind = TransportKind::Serial;
-            let (port, end) = fake::port(kind, Some(rates.clone()), results);
-            let _ = ends.send(end);
-            future::ready(Ok(port))
-        });
+        let (open, mut opened_ends) = two_rates();
         let (_commands, command_queue) = mpsc::channel(1);
-        let (readiness, _readiness) = watch::channel(Readiness::Pending);
-        let dump = DumpFlags::default();
-        let mut worker = Worker::new(
-            "fake".to_string(),
-            None,
-            command_queue,
-            dump,
-            readiness,
-            open,
-            unheard(),
-        );
+        let mut worker = idle_worker();
+        worker.open = open;
+        worker.command_queue = command_queue;
         worker.device = Some(worker.open_device().await.unwrap());
         // The device starts a session, and offers its default rate when it
         // is asked for the target.
@@ -2708,17 +2407,7 @@ mod tests {
     async fn each_step_of_the_rate_negotiation_goes_out_at_once() {
         use crate::proto::rpc::Method;
 
-        let rates = RateInfo {
-            default_bps: 115200,
-            target_bps: 230400,
-        };
-        let (ends, mut opened_ends) = mpsc::unbounded_channel();
-        let open = scripted(move |_, results| {
-            let kind = TransportKind::Serial;
-            let (port, end) = fake::port(kind, Some(rates.clone()), results);
-            let _ = ends.send(end);
-            future::ready(Ok(port))
-        });
+        let (open, mut opened_ends) = two_rates();
         let _worker = Running::start(open, None);
         let mut device = opened(&mut opened_ends).await;
         let began = Instant::now();
@@ -2748,33 +2437,60 @@ mod tests {
         );
     }
 
+    /// While the port's rate changes, a client's watch is answered, the
+    /// device is not lost, as what it sent is not read yet, and the worker
+    /// stops at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_of_the_ports_rate_holds_up_no_watch_and_no_stop() {
+        let (open, _ends) = two_rates();
+        let (commands, command_queue) = mpsc::channel(1);
+        let mut worker = idle_worker();
+        (worker.open, worker.command_queue) = (open, command_queue);
+        let mut device = worker.open_device().await.unwrap();
+        device.seen_since_connect = true;
+        // The change holds the port, as every change does, and never ends.
+        let change = device.port.set_rate(230400);
+        device.setting_rate = Some(Box::pin(async move {
+            future::pending::<()>().await;
+            change.await
+        }));
+        device.rate_change_state = RateChange::SettingPort;
+        worker.device = Some(device);
+        let (mount, outbox) = mount("/");
+        let ((_input, from_client), (follows, watches)) = (mpsc::channel(1), mpsc::channel(1));
+        let open = OpenPort {
+            mount,
+            from_client,
+            watches,
+        };
+        commands.try_send(open).unwrap();
+        let (route, table) = (DeviceRoute::root(), false);
+        let device = Some(Watch { route, table });
+        let follow = Follow {
+            device,
+            ..Follow::default()
+        };
+        follows.try_send((1, follow)).unwrap();
+
+        let turns = async { while worker.turn().await.is_continue() {} };
+        let stopped = timeout(2 * LIVENESS_TIMEOUT, turns).await;
+        assert!(stopped.is_err(), "the worker stopped");
+        let changing = |device: &Device| device.setting_rate.is_some();
+        assert!(worker.device.as_ref().is_some_and(changing), "it was lost");
+        assert!(!answers(&outbox).is_empty(), "the watch waited");
+
+        let stopping = Instant::now();
+        worker.shutdown().await;
+        assert_eq!(stopping.elapsed(), Duration::ZERO, "the stop waited");
+    }
+
     /// A port that fails as it goes back to the default rate loses the
     /// device, and the worker runs on to open it again.
     #[tokio::test(start_paused = true)]
     async fn a_port_that_cannot_go_back_to_the_default_rate_loses_the_device() {
-        let rates = RateInfo {
-            default_bps: 115200,
-            target_bps: 230400,
-        };
-        let (ends, mut opened_ends) = mpsc::unbounded_channel();
-        let open = scripted(move |_, results| {
-            let kind = TransportKind::Serial;
-            let (port, end) = fake::port(kind, Some(rates.clone()), results);
-            let _ = ends.send(end);
-            future::ready(Ok(port))
-        });
-        let (_commands, command_queue) = mpsc::channel(1);
-        let (readiness, _readiness) = watch::channel(Readiness::Pending);
-        let dump = DumpFlags::default();
-        let mut worker = Worker::new(
-            "fake".to_string(),
-            None,
-            command_queue,
-            dump,
-            readiness,
-            open,
-            unheard(),
-        );
+        let (open, mut opened_ends) = two_rates();
+        let mut worker = idle_worker();
+        worker.open = open;
         worker.device = Some(worker.open_device().await.unwrap());
         worker.device.as_mut().unwrap().rate_change_state = RateChange::RateChanged;
 
@@ -2782,9 +2498,11 @@ mod tests {
         // the new rate.
         drop(opened(&mut opened_ends).await);
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        worker.autonegotiation().await;
-
-        assert!(worker.device.is_none(), "the worker kept a failed port");
+        worker.autonegotiation();
+        while worker.device.is_some() {
+            let turned = timeout(WAIT, worker.turn()).await;
+            assert!(turned.is_ok(), "the worker kept a failed port");
+        }
     }
 
     /// A port that opens again is no reconnect until its device answers on
@@ -2820,7 +2538,7 @@ mod tests {
             first.fail(io::ErrorKind::ConnectionReset);
 
             assert_eq!(
-                delivered(&mut worker.port, 3).await[1..],
+                worker.client.delivered(3).await[1..],
                 ["SensorDisconnected", "FailedToReconnect"],
                 "{url}"
             );
@@ -2831,25 +2549,12 @@ mod tests {
     /// A worker whose first open fails stops, and the link learns why.
     #[tokio::test]
     async fn a_first_open_that_fails_ends_the_worker_and_says_so() {
-        let (_commands, command_queue) = mpsc::channel(1);
-        let (readiness, watched) = watch::channel(Readiness::Pending);
-        let dump = DumpFlags::default();
         let open = opener(&Supervisor::current(), UNREACHABLE);
-
-        Worker::new(
-            UNREACHABLE.to_string(),
-            None,
-            command_queue,
-            dump,
-            readiness,
-            open,
-            unheard(),
-        )
-        .run()
-        .await;
+        let worker = Running::start(open, None);
+        ended(worker.task).await;
 
         assert_eq!(
-            *watched.borrow(),
+            *worker.readiness.borrow(),
             Readiness::Failed("failed to connect".to_string())
         );
     }

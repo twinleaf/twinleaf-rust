@@ -183,9 +183,7 @@ impl Proxy {
     /// tasks of the clients and links that still run, and returns. So it
     /// blocks for at most 1.5 s and the moment the aborts take. An open of a
     /// serial device in flight on a blocking thread runs to its end after
-    /// that. The engine that keeps a link's state, and the tasks that read
-    /// its devices' settings, end once their link has ended, and the stop
-    /// does not wait for them.
+    /// that.
     ///
     /// Calling it again does nothing. It may be called from inside an
     /// application's tokio runtime, and blocks that thread as it would any

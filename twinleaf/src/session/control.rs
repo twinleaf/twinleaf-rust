@@ -1098,7 +1098,7 @@ mod tests {
         use crate::session::state::SettingValueError;
         use crate::session::store::{CHANGES, REGISTRY};
 
-        let (mut store, mut parser) = (Store::new(false), PacketParser::new(false));
+        let (mut store, mut parser) = (Store::default(), PacketParser::new(false));
         let route = DeviceRoute::root();
         let changes = store.follow(route, CHANGES);
         let table = |hash, meta| {
@@ -1149,7 +1149,7 @@ mod tests {
     /// the same again.
     #[tokio::test(start_paused = true)]
     async fn a_lost_presence_counts_back_from_the_paused_clock() {
-        let (mut store, mut parser) = (Store::new(false), PacketParser::new(false));
+        let (mut store, mut parser) = (Store::default(), PacketParser::new(false));
         let route = DeviceRoute::root();
         tokio::time::sleep(Duration::from_secs(60)).await;
 
@@ -1169,7 +1169,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lost_presence_carries_each_cause_of_its_loss() {
         use crate::session::store::LINK;
-        let (mut store, mut parser) = (Store::new(false), PacketParser::new(false));
+        let (mut store, mut parser) = (Store::default(), PacketParser::new(false));
         let route = DeviceRoute::root();
         tokio::time::sleep(Duration::from_secs(60)).await;
         let since = (Instant::now() - Duration::from_millis(1500)).into_std();

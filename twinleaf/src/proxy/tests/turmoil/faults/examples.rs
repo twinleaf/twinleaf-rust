@@ -79,7 +79,7 @@ fn times_seen(run: &Run, app: u8, wanted: impl Fn(&Seen) -> bool) -> Vec<u64> {
     events.collect()
 }
 
-/// The scenarios of `proxy/tests/turmoil/scenarios.rs` as fixed schedules keep the laws.
+/// The plain ways a link or a device can fail, as fixed schedules, keep the laws.
 #[test]
 fn the_scenarios_as_fixed_schedules_keep_the_laws() {
     let mut child = plain(1);

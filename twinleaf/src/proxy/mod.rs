@@ -48,15 +48,16 @@
 //!   is logged as `TooSlow`.
 //! - The link to a device the client opened ended, as `LinkEnded`, or gave
 //!   the device up after `FailedToReconnect`, as `GaveUp`.
-//! - A packet the client sent found its mount's port full, or would reach
-//!   deeper on the device than a route can. It is logged as `ForwardFailed`.
+//! - A packet or a watch the client sent found its queue to a mount full, or
+//!   a packet would reach deeper on the device than a route can. It is logged
+//!   as `ForwardFailed`.
 //! - The proxy stopped. It is logged as `Stopped`.
 //!
 //! # How a packet reaches a client
 //!
-//! Each link to a device has one worker, which owns the device's port. The
-//! worker hands every packet the device sends, in order, to the link's
-//! engine, through a queue with no limit. The engine keeps the link's state
+//! Each link to a device has one task, the link's worker, which owns the
+//! device's port and the link's engine. The worker hands the engine every
+//! packet the device sends, in order. The engine keeps the link's state
 //! from each packet, and then puts the packet on the stream of the outbox of
 //! each client whose mount covers its route. As it sets a device's metadata,
 //! it puts the metadata update on the stream of each client that follows the
@@ -78,11 +79,14 @@
 //! What a client sends goes from its connection into a queue of 32768
 //! packets, or as many as `TWINLEAF_PROXY_INTERFACE_TX_BUFSIZE` asks for
 //! above that. The client's task forwards each packet to the port of the
-//! mount its route falls in, a queue as deep, and a packet that finds that
-//! port full lets the client go. The worker writes each packet to the
-//! device, and hands the answer to a client's request to the engine with
-//! that client's mount, in the order the device sent it, and the engine
-//! queues it on the urgent queue.
+//! mount its route falls in, a queue as deep. What each watch follows goes
+//! to the ports through a second queue as deep, which the worker reads even
+//! while the device cannot be sent packets. A packet or a watch that finds
+//! its queue full lets the client go. The worker queues each packet to the
+//! device. While that queue is full it answers a request with an error, and
+//! drops any other packet. It hands the answer to a client's request to the
+//! engine with the number of that client's port, in the order the device
+//! sent it, and the engine queues it on the urgent queue.
 //!
 //! On the client, the session reads the socket into its stream pump's
 //! inlet, which holds 32768 packets. A pump that falls that far behind loses

@@ -98,8 +98,8 @@ const LONGEST_BLIP: u64 = 2_500;
 /// might plausibly write, as well as an extreme one. A survivor gets one
 /// answer. A law is missing, the generator cannot reach the case, or the
 /// mutant is equivalent, with the reason.
-/// - S1. In `Mounts::feed` in `proxy/engine/mod.rs`, queue each packet twice,
-///   `mount.outbox.stream(shown.clone())` before `mount.outbox.stream(shown)`.
+/// - S1. In `Mount::stream` in `proxy/engine/mounts.rs`, queue each packet twice,
+///   `self.outbox.stream(shown.clone())` before `self.outbox.stream(shown)`.
 /// - S2. In `StreamTracker::detect_boundary` in
 ///   `twinleaf-data/src/decode/state.rs`, count one
 ///   more, `first_sample_n.value() - expected.value() + 1`. In the same
@@ -111,7 +111,7 @@ const LONGEST_BLIP: u64 = 2_500;
 /// - S4. In `Outbox::update` in `proxy/outbox/mod.rs`, put a metadata update on
 ///   `Queue::Urgent`, in the arm `Update::Metadata(_) => Queue::Stream`.
 /// - S5. In `Engine::take` in `proxy/engine/mod.rs`, store the session plus one
-///   in `store.set(route, PRESENCE, Presence::Alive { session })`. In the
+///   in `let alive = Presence::Alive { session }`. In the
 ///   heartbeat arm `beat.session().or(held.flatten())` of the same function,
 ///   prefer the held session to the heartbeat's,
 ///   `held.flatten().or(beat.session())`.
@@ -132,14 +132,14 @@ const LONGEST_BLIP: u64 = 2_500;
 ///   `let liveness = self.device.as_ref().and_then(Device::liveness_deadline)`.
 ///   In the same function, wait 100 s in
 ///   `self.next_attempt = Instant::now() + RECONNECT_INTERVAL`.
-/// - L2. In `Mounts::feed` in `proxy/engine/mod.rs`, feed only the first mount,
-///   `list.mounts.iter().take(1)` for the loop `for mount in &list.mounts`.
+/// - L2. In `Engine::hear` in `proxy/engine/mod.rs`, feed only the first mount,
+///   with `.take(1)` in the loop `for mount in self.shared.mounts.values()`.
 ///   In `Outbox::queue` in `proxy/outbox/mod.rs`, compare with 0 in the loop
 ///   `while queues.sample_bytes > SAMPLE_BUDGET`.
 /// - L3. The first S6 mutant, with one call in flight.
-/// - L4. Delete `self.reconnect(&mut store, route)` in `Engine::apply_status`
-///   in `proxy/engine/mod.rs` for the root, and in the `Presence::Lost` arm of
-///   `Engine::take` for the child.
+/// - L4. Delete `known.reconnect(&mut self.shared)` in `Engine::apply_status`
+///   in `proxy/engine/mod.rs` for the root, and in `Engine::take` for the
+///   child.
 /// - L5. At the end of `Worker::lose_device` in `proxy/worker.rs`, add
 ///   `std::mem::forget(device)`, so the lost port's socket and task stay.
 /// - L6. (a) Make `LIVENESS_TIMEOUT_TCP` in `proxy/worker.rs` 4000 ms and
@@ -153,13 +153,13 @@ const LONGEST_BLIP: u64 = 2_500;
 ///   in `session/mod.rs`, delete `self.reopen = None` on
 ///   `FailedToReconnect`. (b) Make `REOPEN_FOR` in `session/mod.rs` 35 s.
 /// - L8. In `Worker::device_received` in `proxy/worker.rs`, delete
-///   `self.status_to_engine(packet::LinkStatus::SensorReconnected)`. In
+///   `self.tell(packet::LinkStatus::SensorReconnected)`. In
 ///   `Worker::turn`, wait 5 s in
 ///   `self.next_attempt = Instant::now() + RECONNECT_INTERVAL`.
 /// - L9. Empty `Worker::fail_all` in `proxy/worker.rs`. Delete the
 ///   loop `for pending in std::mem::take(&mut self.pending).into_values()`
 ///   in `Worker::lose` in `session/mod.rs`, which fails pending calls.
-/// - L10. In `Mounts::feed` in `proxy/engine/mod.rs`, put link statuses on the
+/// - L10. In `Engine::hear` in `proxy/engine/mod.rs`, put link statuses on the
 ///   first mount only.
 /// - L11. In `Engine::apply_status` in `proxy/engine/mod.rs`, never forget the
 ///   subtree on `SensorDisconnected`, at `let forget = matches!(status, ...)`,
@@ -172,7 +172,7 @@ const LONGEST_BLIP: u64 = 2_500;
 ///   `transport::TransportKind::Tcp => LIVENESS_TIMEOUT_TCP`.
 /// - M2. In `jittered` in `session/mod.rs`, draw from the nanoseconds of
 ///   `SystemTime::now()` for `RandomState::new().hash_one(())`.
-/// - M3. In `Mounts::feed` in `proxy/engine/mod.rs`, feed only the last mount
+/// - M3. In `Engine::hear` in `proxy/engine/mod.rs`, feed only the last mount
 ///   added, so an app that opens again starves the others.
 /// - I2. In `Engine::next_wake` in `proxy/engine/mod.rs`, make a pending retry
 ///   due now, at

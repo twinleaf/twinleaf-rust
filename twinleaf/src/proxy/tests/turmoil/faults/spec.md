@@ -145,7 +145,7 @@ The test cannot observe these, and no law names them.
   law that needs the proxy's or the pump's takes no one that may be
   either.
 - The status a mount hears as it is added, when the link has lost its
-  device (`Mounts::add` in `proxy/engine/mod.rs`). It reaches the session
+  device (`Engine::open` in `proxy/engine/mod.rs`). It reaches the session
   before the open returns, ahead of any receiver the app can make.
 - Which segments turmoil dropped. The model's taint covers that.
 - Real time, other than how long a whole case takes.
@@ -288,7 +288,7 @@ batch's column equals the batch's metadata session.
 - Source the section How a packet reaches a client in the module doc of
   `proxy`, where a metadata update reaches the client ahead of the
   samples after it, the module doc of `proxy::outbox`, and the module doc
-  of `proxy::engine`, where the engine feeds the link's `Mounts`.
+  of `proxy::engine`, where the engine feeds the clients' `Mount`s.
 - It rules out a metadata update that overtakes samples sent before it.
 
 S5. Presence names the device as it is. Order here is the order in which
@@ -390,7 +390,7 @@ through `W`, the slack covering the latencies of two samples.
 - Liveness, checked after the heal.
 - Source the paragraph of the module doc of `proxy` on which devices the
   proxy keeps open and how it reconnects them, and the module doc of
-  `proxy::engine`, where the engine feeds the link's `Mounts`.
+  `proxy::engine`, where the engine feeds the clients' `Mount`s.
 - It rules out a fan out that skips a client, and an outbox that drops
   every sample.
 
@@ -428,7 +428,7 @@ L5. Nothing leaks. At `H' + B` and through `W`
   warm up, when the same apps were open. A difference found legitimate is
   recorded here with its reason. The proxy starts tasks while the apps
   open and while it loads their tables, so the warm up ends with a count
-  taken once every app has its tables and the count has held for 1 s.
+  taken once every app has had its tables, and the count has held, for 1 s.
 - The device's own count is excluded, as section 5 says.
 - Liveness, checked after the heal.
 - Source the opening sentence of the module doc of `proxy`, its section
@@ -824,7 +824,7 @@ the last column.
 | Reopen backoff | 250 ms doubling to 1 s, up to a quarter more | `open_again` and `jittered` in `session/mod.rs` | `REOPEN_WAIT` |
 | Reopen limit | 30 s | `REOPEN_FOR` in `session/mod.rs` | `REOPEN_FOR` |
 | First packet of a new link | 10 s | `READY_TIMEOUT` in `proxy/worker.rs` | |
-| Table reload after a failed load | 5 s | `RELOAD_DELAY` in `proxy/engine/mod.rs` | |
+| Table reload after a failed load | 5 s | `RELOAD_DELAY` in `proxy/engine/tracker.rs` | |
 | Drain and close | 3 s and 1 s | `DRAIN_TIMEOUT` and `CLOSE_TIMEOUT` in `tio/transport/mod.rs` | `SOCKET_LOSS`, `CLOSE_TIMEOUT` |
 | Idle link | 5 s | `IDLE` in `proxy/mod.rs` | `IDLE_CLOSE` |
 | Device heartbeat and sample | 200 ms and 1 s | `heartbeat::PERIOD` in twinleaf-proto, `Config::quiet` in twinleaf-device | `SAMPLE_GAP` |
@@ -857,26 +857,15 @@ the 70 s, `B` and `W` take 185 s, so a case runs with a
 
 # 7. Examples that stay
 
-The scenarios of `proxy/tests/turmoil/scenarios.rs` stay as named regressions, keeping
-their own assertions, and
-`the_scenarios_as_fixed_schedules_keep_the_laws` runs each as a fixed
-schedule the interpreter runs and the checker judges.
-- `a_device_cut_off_without_a_close_is_lost_and_comes_back`. `Cut` of the
-  device link for 6 s.
-- `a_device_that_restarts_comes_back_in_a_new_session`. `RebootDevice`
-  with a kill and no down time.
-- `an_app_opens_its_device_again_once_a_crashed_proxy_is_back`.
-  `CrashProxy` with a kill for 2 s.
-- `an_app_cut_off_from_its_proxy_opens_its_device_again`. `Cut` of the app
-  link for 8 s.
-- `a_device_on_a_slow_link_stays_alive_and_answers`. `SlowLink` of
-  1000 ms, under M1.
-- `a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle`.
-  `ChildSilent` for 60 s, under I2.
-- `a_hub_child_heard_again_after_going_quiet_loads_its_table_again`.
-  `ChildSilent` for 5 s, under L4.
-- `a_scenario_run_twice_with_one_seed_runs_the_same_way`, the replay
-  check, which M2 extends to generated cases.
+`the_scenarios_as_fixed_schedules_keep_the_laws` runs each of these as a
+fixed schedule the interpreter runs and the checker judges.
+- The device link cut for 6 s, and an app's link cut for 8 s.
+- The device killed with no down time, and the proxy killed for 2 s.
+- The device link slowed to 1000 ms, under M1.
+- A hub child silent for 5 s, under L4.
+- A hub child silent for 60 s while its metadata is withheld, under I2.
+  `a_hub_child_lost_while_its_metadata_is_retried_leaves_the_proxy_idle` in
+  `proxy/tests/turmoil/scenarios.rs` counts the proxy's polls beside it.
 
 Four fixed examples sit on each side of the two limits, counted from the
 loss, which a kill makes immediate.

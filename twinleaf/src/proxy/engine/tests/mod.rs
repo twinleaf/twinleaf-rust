@@ -1,39 +1,58 @@
+use super::tracker::RELOAD_DELAY;
 use super::*;
+use crate::chan::lock;
 use crate::data::fixtures::segment_record;
 use crate::data::DeviceMetadataSnapshot;
 use crate::proto::data as wire;
 use crate::proto::rpc as wire_rpc;
 use crate::proto::rpc::RpcError;
-use crate::proto::SessionId;
-use crate::rt::Supervisor;
-use crate::session::rpc::{CallError, RpcDescriptor, RpcRegistryError, RpcValue};
+use crate::proxy::outbox::Outbox;
+use crate::session::rpc::{RpcDescriptor, RpcErrorPayload, RpcValue};
 use crate::session::tests::packets::{announcement, broadcast, commit_part, description};
 use crate::session::tests::packets::{device_reply, samples};
 use crate::session::tests::wait_for;
-use crate::session::Joined;
 use crate::session::RegistryState;
-use crate::session::TestProxy;
-use crate::session::{Field, CHANGES, REGISTRY, SETTINGS};
-use crate::session::{Receiver, RecvError, Scope};
+use crate::session::{call_outcome, Calls, TestProxy};
+use crate::session::{pruned, Joined};
+use crate::session::{Field, CHANGES, DEFAULT_RPC_TIMEOUT};
+use crate::session::{
+    Receiver, RecvError, Scope, Store, LINK, METADATA, PRESENCE, REGISTRY, SETTINGS,
+};
 use crate::tio::packet::{Payload, ProxyRx};
 use crate::tio::transport::TransportEvent;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
 
-/// Feeds a client the whole link, with watch 1 following the device at
-/// the root, from the engine whose store is `store`.
-fn client_of(store: &Arc<Mutex<Store>>, mounts: &Mounts) -> Arc<Outbox> {
-    let (outbox, root) = (Arc::<Outbox>::default(), DeviceRoute::root());
-    let mount = Mount::new(root, root, &outbox, store);
-    mount.watch(
-        1,
-        Watch {
-            route: root,
-            table: false,
-        },
-    );
-    mounts.add(mount);
+/// The port of the client whose store [`served`] returns, and of a test's
+/// own client.
+const PORT: u64 = 0;
+const OWN: u64 = 1;
+
+/// Opens the whole link of `engine` at `prefix` for a new client at `port`.
+/// Returns the client's outbox.
+fn open(engine: &mut Engine, port: u64, prefix: DeviceRoute) -> Arc<Outbox> {
+    let (outbox, source) = (Arc::<Outbox>::default(), DeviceRoute::root());
+    engine.open(port, Mount::new(Place { source, prefix }, &outbox));
+    outbox
+}
+
+/// What watch `id` of the client of `outbox` follows, for `watch`.
+fn following(id: u16, watch: Watch, outbox: &Arc<Outbox>) -> Follow {
+    let list = ListPart::of(id, outbox, usize::from(!watch.table)).pop();
+    Follow {
+        device: Some(watch),
+        routes: list.map(|part| (watch.route, part)),
+    }
+}
+
+/// Feeds the client at [`OWN`] the whole link, with watch 1 following the
+/// device at the root, or its table, from `engine`.
+fn client_of(engine: &mut Engine, table: bool) -> Arc<Outbox> {
+    let route = DeviceRoute::root();
+    let outbox = open(engine, OWN, route);
+    engine.watch(OWN, 1, following(1, Watch { route, table }, &outbox));
     outbox
 }
 
@@ -114,8 +133,9 @@ fn a_client_hears_each_record_ahead_of_every_sample_sent_after_it() {
     let root = DeviceRoute::root();
     let done = route("/9");
     for seed in 1..=4u64 {
-        let (store, mounts, proxy) = engine_with_mounts(&Supervisor::new());
-        let outbox = client_of(&store, &mounts);
+        let mut engine = Engine::new(URL, &Supervisor::new());
+        let outbox = client_of(&mut engine, false);
+        let (_, proxy) = served(engine, &Supervisor::new());
         let taking = Arc::clone(&outbox);
         let taker =
             std::thread::spawn(move || take_until(&taking, seed, |packet| packet.route() == done));
@@ -176,15 +196,14 @@ fn a_client_hears_each_record_ahead_of_every_sample_sent_after_it() {
 #[test]
 fn a_mount_added_while_its_device_is_lost_hears_so_first() {
     let root = DeviceRoute::root();
-    let mounts = Mounts::new("tcp://device");
-    let (early, late) = (Arc::<Outbox>::default(), Arc::<Outbox>::default());
-    let store = Arc::default();
-    mounts.add(Mount::new(root, root, &early, &store));
-    mounts.feed(&Packet::heartbeat(root));
-    mounts.feed(&Packet::link(LinkStatus::SensorDisconnected));
+    let mut engine = Engine::new(URL, &Supervisor::new());
+    let (early, late) = (open(&mut engine, PORT, root), Arc::<Outbox>::default());
+    engine.hear(&Packet::heartbeat(root));
+    engine.hear(&Packet::link(LinkStatus::SensorDisconnected));
 
-    mounts.add(Mount::new(route("/1"), route("/2"), &late, &store));
-    mounts.feed(&Packet::link(LinkStatus::SensorReconnected));
+    let (source, prefix) = (route("/1"), route("/2"));
+    engine.open(OWN, Mount::new(Place { source, prefix }, &late));
+    engine.hear(&Packet::link(LinkStatus::SensorReconnected));
 
     let heard = |outbox: &Outbox| -> Vec<_> {
         let taken = outbox.take().packets;
@@ -215,8 +234,9 @@ fn record(segment: u8, start: u32) -> wire::Metadata<'static> {
 #[test]
 fn an_old_sessions_heartbeat_goes_out_ahead_of_the_new_sessions_metadata() {
     let root = DeviceRoute::root();
-    let (store, mounts, proxy) = engine_with_mounts(&Supervisor::new());
-    let outbox = client_of(&store, &mounts);
+    let mut engine = Engine::new(URL, &Supervisor::new());
+    let outbox = client_of(&mut engine, false);
+    let (_, proxy) = served(engine, &Supervisor::new());
     describe(&proxy, root, 1);
     proxy.send(Packet::heartbeat_session(1, root));
     proxy.send(Packet::heartbeat_session(2, root));
@@ -240,45 +260,118 @@ fn an_old_sessions_heartbeat_goes_out_ahead_of_the_new_sessions_metadata() {
     assert!(beat.is_some());
 }
 
-/// An engine whose port is a pair of channels, with its tasks on `tasks`.
-/// Returns its store and the port's far end, which plays the link.
+/// The URL of an engine's link.
+const URL: &str = "tcp://device";
+
+/// A client of an engine's link. It watches what the receivers of its store
+/// follow, and keeps there what the engine sends it.
+struct Watching {
+    outbox: Arc<Outbox>,
+    store: Arc<Mutex<Store>>,
+    parser: PacketParser,
+    watches: BTreeMap<u16, (Watch, Joined)>,
+    next_id: u16,
+}
+
+impl Watching {
+    /// Starts each watch the store's receivers want of `engine`, and stops
+    /// each they no longer do.
+    fn reconcile(&mut self, engine: &mut Engine) {
+        let mut store = lock(&self.store);
+        let mut wanted = store.demand();
+        self.watches.retain(|id, (watch, _)| {
+            let kept = wanted.remove(watch);
+            if !kept {
+                engine.watch(PORT, *id, Follow::default());
+                store.clear(*watch);
+            }
+            kept
+        });
+        for watch in wanted {
+            self.next_id += 1;
+            let follow = following(self.next_id, watch, &self.outbox);
+            engine.watch(PORT, self.next_id, follow);
+            self.watches
+                .insert(self.next_id, (watch, Joined::default()));
+        }
+    }
+
+    /// Keeps each update the engine queued.
+    fn take(&mut self) {
+        for packet in self.outbox.take().packets {
+            let Payload::ProxyRx(ProxyRx::Reply(reply)) = packet.payload() else {
+                continue;
+            };
+            let Some((watch, joined)) = self.watches.get_mut(&reply.req_id.value()) else {
+                continue;
+            };
+            if let Some(update) = joined.join(reply.value) {
+                lock(&self.store).apply(watch.route, update, &mut self.parser);
+            }
+        }
+    }
+}
+
+/// An engine whose link is a pair of channels, with its tasks on `tasks`.
+/// Returns the store of its client and the link's far end.
 fn engine_on(tasks: &Supervisor) -> (Arc<Mutex<Store>>, TestProxy) {
-    let (store, _, proxy) = engine_with_mounts(tasks);
-    (store, proxy)
+    served(Engine::new(URL, tasks), tasks)
 }
 
-/// An engine as [`engine_on`] starts it, with the mounts it feeds.
-fn engine_with_mounts(tasks: &Supervisor) -> (Arc<Mutex<Store>>, Arc<Mounts>, TestProxy) {
-    let (port, proxy) = test_port(tasks);
-    let store = Arc::new(Mutex::new(Store::new(true)));
-    let mounts = Mounts::new("tcp://device");
-    let serving = serve(Arc::clone(&store), Arc::clone(&mounts), port);
-    tasks.spawn("proxy state", serving);
-    (store, mounts, proxy)
-}
-
-/// An engine's port, and its far end, which tasks on `tasks` join to it.
-/// It lets the port go once the far end drops, as the link's worker does.
-fn test_port(tasks: &Supervisor) -> (Port, TestProxy) {
-    let (hears, heard) = mpsc::unbounded_channel();
-    let (sent, mut asked) = mpsc::channel(crate::proxy::worker::client_tx_channel_size());
+/// Runs `engine` on `tasks` over a pair of channels, with a client that
+/// watches what the receivers of the store returned follow. It ends once the
+/// link's far end, returned too, drops.
+fn served(mut engine: Engine, tasks: &Supervisor) -> (Arc<Mutex<Store>>, TestProxy) {
     let (deliver, delivered) = crate::chan::unbounded();
-    let (writes, written) = crate::chan::unbounded();
-    tasks.spawn("the link's packets", async move {
-        while let Ok(Ok(TransportEvent::Packet(packet))) = delivered.recv_async().await {
-            let _ = hears.send(Heard::Packet(packet));
-        }
-    });
-    tasks.spawn("the engine's calls", async move {
-        while let Some(packet) = asked.recv().await {
-            let _ = writes.send(packet);
-        }
-    });
-    let proxy = TestProxy {
-        sent: written,
-        deliver,
+    let (writes, sent) = crate::chan::unbounded();
+    let mut client = Watching {
+        outbox: open(&mut engine, PORT, DeviceRoute::root()),
+        store: Arc::default(),
+        parser: PacketParser::new(false),
+        watches: BTreeMap::new(),
+        next_id: 0,
     };
-    (Port { heard, sent }, proxy)
+    let store = Arc::clone(&client.store);
+    tasks.spawn("a test link", async move {
+        let mut calls = Calls::new();
+        let followed = Arc::clone(&lock(&client.store).followed);
+        loop {
+            engine.discover();
+            client.take();
+            let late = calls.next_deadline();
+            tokio::select! {
+                biased;
+                () = followed.notified() => client.reconcile(&mut engine),
+                () = pruned(|cx| lock(&client.store).prune_gone(cx)) => client.reconcile(&mut engine),
+                asked = engine.work(true) => {
+                    let Some(Request { packet, asker }) = asked else { continue };
+                    let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+                    let sent = calls.send(&packet, deadline, asker, |packet| {
+                        let _ = writes.send(packet);
+                        Ok(())
+                    });
+                    assert!(sent.is_ok(), "every id is taken");
+                }
+                received = delivered.recv_async() => {
+                    let Ok(Ok(TransportEvent::Packet(packet))) = received else { return };
+                    match call_outcome(&packet) {
+                        Some((id, outcome)) => {
+                            if let Some(asker) = calls.answer(id) {
+                                engine.complete(asker, outcome);
+                            }
+                        }
+                        None => engine.hear(&packet),
+                    }
+                }
+                () = sleep_until_some(late) => {
+                    for asker in calls.expire(Instant::now()) {
+                        engine.complete(asker, Err(CallError::Timeout));
+                    }
+                }
+            }
+        }
+    });
+    (store, TestProxy { sent, deliver })
 }
 
 fn engine() -> (Arc<Mutex<Store>>, TestProxy) {
@@ -287,6 +380,11 @@ fn engine() -> (Arc<Mutex<Store>>, TestProxy) {
 
 fn follow<T: Clone>(store: &Mutex<Store>, route: DeviceRoute, field: Field<T>) -> Receiver<T> {
     lock(store).follow(route, field)
+}
+
+/// The routes heard at or below `below`.
+fn routes_in(store: &Mutex<Store>, below: DeviceRoute) -> Receiver<Vec<DeviceRoute>> {
+    lock(store).follow_routes(Scope::subtree(below))
 }
 
 fn presence(store: &Mutex<Store>, route: DeviceRoute) -> Receiver<Presence> {
@@ -442,7 +540,7 @@ fn a_refusal_from_before_a_reset_does_not_condemn_the_route() {
     let root = DeviceRoute::root();
     let (store, proxy) = engine();
     let followed = presence(&store, root);
-    let routes = lock(&store).follow_routes(Scope::subtree(root));
+    let routes = routes_in(&store, root);
     proxy.send(samples(0, root));
     let (stale_route, _, stale) = metadata_call(&proxy);
 
@@ -493,7 +591,7 @@ fn a_device_follows_its_link_but_not_another_routes_heartbeat() {
 #[test]
 fn a_status_packet_discovers_no_route() {
     let (store, proxy) = engine();
-    let routes = lock(&store).follow_routes(Scope::subtree(DeviceRoute::root()));
+    let routes = routes_in(&store, DeviceRoute::root());
     assert_eq!(routes.recv(), Ok(Vec::new()));
     let child = route("/1");
     proxy.send(Packet::legacy_status(LinkStatus::FailedToConnect));
@@ -574,9 +672,9 @@ fn a_link_packet_is_the_same_status_as_a_legacy_one() {
 /// route, and never as the proxy's own.
 #[test]
 fn a_packet_of_no_known_type_reaches_a_client_untouched_but_for_its_route() {
-    let (store, mounts, proxy) = engine_with_mounts(&Supervisor::new());
-    let (outbox, prefix) = (Arc::<Outbox>::default(), route("/3"));
-    mounts.add(Mount::new(DeviceRoute::root(), prefix, &outbox, &store));
+    let (mut engine, prefix) = (Engine::new(URL, &Supervisor::new()), route("/3"));
+    let outbox = open(&mut engine, OWN, prefix);
+    let (_, proxy) = served(engine, &Supervisor::new());
     let (user, _) = Packet::from_slice_prefix(&[64, 0, 3, 0, 4, 0xAA, 0xBB]).unwrap();
 
     proxy.send(user.clone());
@@ -627,7 +725,7 @@ fn a_late_receiver_starts_from_the_link_state_it_did_not_watch() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the state");
     assert!(lost(&first), "the late receiver starts from {first:?}");
-    let routes = lock(&store).follow_routes(Scope::subtree(DeviceRoute::root()));
+    let routes = routes_in(&store, DeviceRoute::root());
     assert_eq!(routes.recv_timeout(Duration::from_secs(5)), Ok(vec![mount]));
 }
 
@@ -713,35 +811,6 @@ fn presence_follows_packets_heartbeats_and_link_statuses() {
     assert_eq!(presence(&store, root).recv(), Ok(Presence::Connecting));
 }
 
-/// A device under a hub that goes quiet while the hub keeps sending is
-/// lost once it has been silent for [`QUIET`], and alive again once it
-/// speaks.
-#[tokio::test(start_paused = true)]
-async fn a_device_silent_while_its_hub_speaks_is_lost() {
-    let tasks = Supervisor::current();
-    let (store, proxy) = engine_on(&tasks);
-    let (hub, device) = (DeviceRoute::root(), route("/1"));
-    let followed = presence(&store, device);
-    proxy.send(Packet::heartbeat(device));
-    while !followed.recv_async().await.as_ref().is_ok_and(alive) {}
-    let heard = Instant::now();
-
-    let beating = async {
-        loop {
-            proxy.send(Packet::heartbeat(hub));
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
-    tokio::select! {
-        () = beating => unreachable!(),
-        now = followed.recv_async() => assert!(now.as_ref().is_ok_and(lost), "{now:?}"),
-    }
-    assert!(heard.elapsed() >= QUIET, "lost after {:?}", heard.elapsed());
-
-    proxy.send(Packet::heartbeat(device));
-    while !followed.recv_async().await.as_ref().is_ok_and(alive) {}
-}
-
 /// A device silent for [`QUIET`] is lost then on the paused clock, the
 /// moment its presence gives is that one, and how long ago the proxy
 /// says it was lost follows the paused clock after.
@@ -806,7 +875,7 @@ async fn a_lost_device_keeps_the_cause_of_its_loss() {
 }
 
 /// Each status that loses a device, and a silence of [`QUIET`], gives its
-/// cause in the lost presence itself.
+/// cause in the lost presence itself. The presence names the link.
 #[tokio::test(start_paused = true)]
 async fn each_loss_carries_its_cause_in_the_lost_presence() {
     let tasks = Supervisor::current();
@@ -817,6 +886,8 @@ async fn each_loss_carries_its_cause_in_the_lost_presence() {
     while !followed.recv_async().await.as_ref().is_ok_and(alive) {}
     let now = followed.recv_async().await;
     assert_eq!(cause_of(&now), Some(LostCause::Quiet), "{now:?}");
+    let link = lock(&store).value(root, LINK).map(|link| link.url);
+    assert_eq!(link.as_deref(), Some(URL));
     let statuses = [
         (LinkStatus::SensorDisconnected, LostCause::Disconnected),
         (LinkStatus::FailedToConnect, LostCause::FailedToConnect),
@@ -863,7 +934,7 @@ fn metadata_is_ready_once_complete_and_pending_after_a_disconnect() {
 #[test]
 fn a_route_list_holds_the_routes_heard_within_its_scope() {
     let (store, proxy) = engine();
-    let routes = lock(&store).follow_routes(Scope::subtree(route("/1")));
+    let routes = routes_in(&store, route("/1"));
     assert_eq!(routes.recv(), Ok(Vec::new()));
 
     for heard in ["/1/2", "/2", "/1/0"] {
@@ -871,7 +942,7 @@ fn a_route_list_holds_the_routes_heard_within_its_scope() {
     }
     let heard = wait_for(&routes, |heard| heard.len() == 2);
     assert_eq!(heard, [route("/1/0"), route("/1/2")]);
-    let all = lock(&store).follow_routes(Scope::subtree(DeviceRoute::root()));
+    let all = routes_in(&store, DeviceRoute::root());
     assert_eq!(all.recv().map(|all| all.len()), Ok(3));
 }
 
@@ -881,8 +952,8 @@ fn a_route_list_holds_the_routes_heard_within_its_scope() {
 fn setting_changes_arrive_in_order_at_their_own_device() {
     let (store, proxy) = engine();
     let (device, other) = (route("/1"), DeviceRoute::root());
-    let changes = lock(&store).follow(device, CHANGES);
-    let elsewhere = lock(&store).follow(other, CHANGES);
+    let changes = follow(&store, device, CHANGES);
+    let elsewhere = follow(&store, other, CHANGES);
 
     proxy.send(announcement("test.amplitude", Some(9), &[1], device));
     proxy.send(announcement("rpc.hash", None, &7u32.to_le_bytes(), device));
@@ -965,94 +1036,55 @@ fn answer(proxy: &TestProxy, packet: &Packet, hash: u32) -> Option<String> {
     Some(name.to_string())
 }
 
-/// A change the device announces after an `rpc.hash` that names another
-/// table carries no table until that table loads, and the new table
-/// after. A change recorded before keeps the old table, and decodes with
-/// it while the store holds a new one that lacks its entry.
+/// A hash of another table, a link that reconnects, a heartbeat of another
+/// session than the one the table was read in, and a device heard again after
+/// it went quiet each put the table out of force, and it loads again. A
+/// change announced before then carries no table, and one after it the new
+/// table. A change recorded before keeps the old table, and decodes with it
+/// though the new one lacks its entry.
 #[tokio::test(start_paused = true)]
-async fn a_change_after_a_new_table_carries_the_new_table() {
-    const SWITCHED: u32 = 0x5747_e101;
-    let (store, proxy) = engine_on(&Supervisor::current());
-    let root = DeviceRoute::root();
-    proxy.send(Packet::heartbeat(root));
-    let (tables, changes) = (
-        follow(&store, root, REGISTRY),
-        follow(&store, root, CHANGES),
-    );
-    let old = answer_until_loaded(&proxy, &tables, SWITCHED).await;
-    answer_until_idle(&proxy, SWITCHED).await;
-
-    proxy.send(announcement("test.amplitude", Some(6), &[2], root));
-    let before = changes.recv_async().await.unwrap();
-    let announced = (SWITCHED + 1).to_le_bytes();
-    proxy.send(announcement("rpc.hash", Some(7), &announced, root));
-    proxy.send(announcement("test.amplitude", Some(8), &[3], root));
-    let new = answer_until_loaded(&proxy, &tables, SWITCHED + 1).await;
-    proxy.send(announcement("test.amplitude", Some(9), &[4], root));
-    let mut carried = Vec::new();
-    for _ in 0..3 {
-        let change = changes.recv_async().await.unwrap();
-        carried.push(change.rpc_registry().map(Arc::as_ptr));
-    }
-
-    assert_eq!(new.hash, Some(SWITCHED + 1));
-    assert!(Arc::ptr_eq(before.rpc_registry().unwrap(), &old));
-    assert_eq!(carried, [None, None, Some(Arc::as_ptr(&new))]);
-    assert_eq!(before.value().unwrap(), RpcValue::U64(2));
-}
-
-/// A device heard again after its link reconnects reports no session
-/// until its next heartbeat, so a setting it announces before then
-/// carries no table, while the store still holds the table read in its
-/// session.
-#[tokio::test(start_paused = true)]
-async fn a_change_before_the_first_heartbeat_after_a_reconnect_carries_no_table() {
-    let (store, proxy) = engine_on(&Supervisor::current());
-    let root = DeviceRoute::root();
-    proxy.send(Packet::heartbeat(root));
-    let (tables, changes) = (
-        follow(&store, root, REGISTRY),
-        follow(&store, root, CHANGES),
-    );
-    let table = answer_until_loaded(&proxy, &tables, TABLE_HASH).await;
-    answer_until_idle(&proxy, TABLE_HASH).await;
-
-    proxy.send(announcement("test.amplitude", Some(6), &[2], root));
-    let before = changes.recv_async().await.unwrap();
-    proxy.send(Packet::link(LinkStatus::SensorReconnected));
-    proxy.send(announcement("test.amplitude", Some(7), &[3], root));
-    let after = changes.recv_async().await.unwrap();
-
-    assert!(Arc::ptr_eq(before.rpc_registry().unwrap(), &table));
-    assert!(after.rpc_registry().is_none());
-}
-
-/// A heartbeat of a new session with no link loss is a reconnect, as is a
-/// first session other than the one the table in force was read in. The
-/// table loads again.
-#[test]
-fn a_new_session_loads_the_table_again() {
-    const BOOTED: u32 = 0x5747_e301;
-    let root = DeviceRoute::root();
-    for first in [
-        Packet::heartbeat_session(BOOTED, root),
-        Packet::heartbeat(root),
+async fn what_puts_a_table_out_of_force_loads_it_again() {
+    const OLD: u32 = 0x5747_e101;
+    const NEW: u32 = OLD + 1;
+    let device = route("/1");
+    let [old_session, new_session] = [OLD, NEW].map(|n| Packet::heartbeat_session(n, device));
+    let no_session = Packet::heartbeat(device);
+    let hash = announcement("rpc.hash", None, &NEW.to_le_bytes(), device);
+    let reconnected = Packet::link(LinkStatus::SensorReconnected);
+    let none = Duration::ZERO;
+    for (cause, first, silence, then) in [
+        ("another hash", &no_session, none, &hash),
+        ("a reconnected link", &no_session, none, &reconnected),
+        ("a new session", &old_session, none, &new_session),
+        ("a first session", &no_session, none, &new_session),
+        ("a silence", &no_session, QUIET * 2, &no_session),
     ] {
-        let (store, proxy) = engine();
-        let hash = Arc::new(AtomicU32::new(BOOTED));
-        let answering = answer_tables(&proxy, Arc::clone(&hash));
-        let tables = follow(&store, root, REGISTRY);
-        proxy.send(first);
-        let wait = Duration::from_secs(5);
-        tables.recv_timeout(wait).unwrap().expect("the table loads");
+        let (store, proxy) = engine_on(&Supervisor::current());
+        let tables = follow(&store, device, REGISTRY);
+        let changes = follow(&store, device, CHANGES);
+        let setting = |to: u8| announcement("test.amplitude", Some(to.into()), &[to], device);
+        proxy.send(first.clone());
+        let old = answer_until_loaded(&proxy, &tables, OLD).await;
+        answer_until_idle(&proxy, OLD).await;
 
-        hash.store(BOOTED + 2, Ordering::SeqCst);
-        proxy.send(Packet::heartbeat_session(BOOTED + 2, root));
-        let new = tables.recv_timeout(wait).unwrap().expect("it loads again");
+        proxy.send(setting(6));
+        tokio::time::sleep(silence).await;
+        proxy.send(then.clone());
+        proxy.send(setting(7));
+        let reloading = answer_until_loaded(&proxy, &tables, NEW);
+        let new = tokio::time::timeout(QUIET, reloading).await.expect(cause);
+        proxy.send(setting(8));
+        answer_until_idle(&proxy, NEW).await;
 
-        assert_eq!(new.session, Some(SessionId::new(BOOTED + 2)));
-        drop(tables);
-        answering.join().expect("the device answers");
+        assert_eq!(new.session, Some(SessionId::new(NEW)), "{cause}");
+        let changes: Vec<_> = std::iter::from_fn(|| changes.try_recv().ok().flatten())
+            .filter(|change| change.name == "test.amplitude")
+            .collect();
+        let tables = changes.iter().map(|change| change.rpc_registry());
+        let carried: Vec<_> = tables.map(|table| table.map(Arc::as_ptr)).collect();
+        let (old, new) = (Some(Arc::as_ptr(&old)), Some(Arc::as_ptr(&new)));
+        assert_eq!(carried, [old, None, new], "{cause}");
+        assert_eq!(changes[0].value().unwrap(), RpcValue::U64(6), "{cause}");
     }
 }
 
@@ -1074,51 +1106,6 @@ async fn a_table_read_in_another_session_than_the_engine_holds_loads_again() {
 
     assert_eq!(stale.session, Some(SessionId::new(BOOTED)));
     assert_eq!(new.session, Some(SessionId::new(BOOTED + 2)));
-}
-
-/// A device heard again after it went quiet has reconnected, though its
-/// link reported nothing, as a port of a hub that is plugged in again
-/// does. A change it announces before its table loads again carries no
-/// table, even as its heartbeats report no session, and the table the
-/// reconnect calls for is in force once it loads.
-#[tokio::test(start_paused = true)]
-async fn a_device_heard_again_after_going_quiet_loads_its_table_again() {
-    const QUIETED: u32 = 0x5747_e201;
-    let tasks = Supervisor::current();
-    let (store, proxy) = engine_on(&tasks);
-    let device = route("/1");
-    let (tables, changes, followed) = (
-        follow(&store, device, REGISTRY),
-        follow(&store, device, CHANGES),
-        presence(&store, device),
-    );
-    proxy.send(Packet::heartbeat(device));
-    let old = answer_until_loaded(&proxy, &tables, QUIETED).await;
-    answer_until_idle(&proxy, QUIETED).await;
-    proxy.send(announcement("test.amplitude", Some(6), &[2], device));
-    let before = changes.recv_async().await.unwrap();
-
-    let quiet = Instant::now();
-    while !followed.recv_async().await.as_ref().is_ok_and(lost) {}
-    assert!(quiet.elapsed() >= QUIET, "lost after {:?}", quiet.elapsed());
-    proxy.send(Packet::heartbeat(device));
-    proxy.send(announcement("test.amplitude", Some(7), &[3], device));
-    let after_quiet = changes.recv_async().await.unwrap();
-    assert!(
-        after_quiet.rpc_registry().is_none(),
-        "the table read before the device went quiet is in force"
-    );
-    let reloading = answer_until_loaded(&proxy, &tables, QUIETED);
-    let new = tokio::time::timeout(QUIET, reloading)
-        .await
-        .expect("the table loads again");
-    answer_until_idle(&proxy, QUIETED).await;
-    proxy.send(announcement("test.amplitude", Some(8), &[4], device));
-    let after_reload = changes.recv_async().await.unwrap();
-
-    assert!(Arc::ptr_eq(before.rpc_registry().unwrap(), &old));
-    assert!(!Arc::ptr_eq(&old, &new));
-    assert!(Arc::ptr_eq(after_reload.rpc_registry().unwrap(), &new));
 }
 
 /// Answers each call the session writes as the device of
@@ -1149,9 +1136,8 @@ async fn answer_until_idle(proxy: &TestProxy, hash: u32) {
     }
 }
 
-/// The table is loaded once for every receiver, the settings are read
-/// and then kept by each announcement, and a new table hash loads the
-/// table again, which drops the settings read with the old one.
+/// The table is loaded once for every receiver, and the settings are read
+/// and then kept current by each announcement.
 #[test]
 fn the_table_and_settings_load_once_and_follow_announcements() {
     let (store, proxy) = engine();
@@ -1180,50 +1166,18 @@ fn the_table_and_settings_load_once_and_follow_announcements() {
         (Some(6), Some(&[2u8][..]))
     );
 
-    let tables = follow(&store, root, REGISTRY);
-    tables.recv_timeout(wait).unwrap().unwrap();
-    proxy.send(announcement(
-        "rpc.hash",
-        Some(7),
-        &(TABLE_HASH + 1).to_le_bytes(),
-        root,
-    ));
-    tables
-        .recv_timeout(wait)
-        .expect("the table loads again")
-        .unwrap();
-    let stale = follow(&store, root, SETTINGS);
-    if let Ok(Some(read)) = stale.try_recv() {
-        assert_eq!(
-            read.version(),
-            Some(5),
-            "settings of the old table were kept"
-        );
-    }
-    let reread = settings
-        .recv_timeout(wait)
-        .expect("the settings are read again");
-    assert_eq!(reread.version(), Some(5));
-    drop((settings, stale, tables));
-    assert_eq!(answering.join().expect("the device answers"), 2);
+    drop(settings);
+    assert_eq!(answering.join().expect("the device answers"), 1);
 }
 
 /// A table watch hears each table ahead of the settings read with it, and
 /// no settings read with another table than the one it heard last.
 #[test]
 fn a_table_watch_hears_each_table_ahead_of_the_settings_read_with_it() {
-    let (store, mounts, proxy) = engine_with_mounts(&Supervisor::new());
+    let mut engine = Engine::new(URL, &Supervisor::new());
+    let outbox = client_of(&mut engine, true);
+    let (store, proxy) = served(engine, &Supervisor::new());
     let root = DeviceRoute::root();
-    let outbox = Arc::<Outbox>::default();
-    let mount = Mount::new(root, root, &outbox, &store);
-    mount.watch(
-        2,
-        Watch {
-            route: root,
-            table: true,
-        },
-    );
-    mounts.add(mount);
     let hash = Arc::new(AtomicU32::new(TABLE_HASH));
     let answering = answer_tables(&proxy, Arc::clone(&hash));
     proxy.send(Packet::heartbeat(root));
@@ -1277,18 +1231,10 @@ fn a_table_watch_hears_each_table_ahead_of_the_settings_read_with_it() {
 /// again with the hash and session of the one named is not named again.
 #[test]
 fn a_watch_names_each_table_ahead_of_the_settings_recorded_under_it() {
-    let store = Arc::new(Mutex::new(Store::new(true)));
-    let (mounts, outbox) = (Mounts::new("tcp://device"), Arc::<Outbox>::default());
-    let route = DeviceRoute::root();
-    let mount = Mount::new(route, route, &outbox, &store);
-    mount.watch(
-        1,
-        Watch {
-            route,
-            table: false,
-        },
-    );
-    mounts.add(mount);
+    let (outbox, route) = (Arc::<Outbox>::default(), DeviceRoute::root());
+    let (source, prefix, table) = (route, route, false);
+    let mut mount = Mount::new(Place { source, prefix }, &outbox);
+    mount.follow(1, following(1, Watch { route, table }, &outbox), &[]);
     let table = |hash| {
         Arc::new(RpcRegistry::from_entries(
             Vec::new(),
@@ -1298,26 +1244,20 @@ fn a_watch_names_each_table_ahead_of_the_settings_recorded_under_it() {
         ))
     };
     let (old, new) = (table(1), table(2));
-    let record = |seq| {
+    let mut record = |seq, table: Option<&Arc<RpcRegistry>>| {
         let name = "test.amplitude".to_string();
-        let change = lock(&store).record_change(route, name, Some(seq), vec![1]);
-        mounts.change(route, &change);
+        let change = SettingChange::new(name, Some(seq), vec![1], table.cloned());
+        mount.change(route, &change);
         change
     };
 
-    let before = record(0);
-    lock(&store).set_registry(route, Ok(Arc::clone(&old)));
-    let (first, second) = (record(1), record(2));
-    lock(&store).set_registry(route, Ok(Arc::clone(&new)));
-    let after = record(3);
-    lock(&store).set_registry(route, Ok(table(2)));
-    let reloaded = record(4);
+    let before = record(0, None);
+    let (first, second) = (record(1, Some(&old)), record(2, Some(&old)));
+    let after = record(3, Some(&new));
+    let reloaded = record(4, Some(&table(2)));
 
     let taken: Vec<Packet> = outbox.take().packets.into();
-    let announced = joined(&taken).into_iter().map(|(_, update)| update);
-    let announced: Vec<_> = announced
-        .filter(|update| !matches!(update, Update::Metadata(_)))
-        .collect();
+    let announced: Vec<_> = (joined(&taken).into_iter().map(|(_, update)| update)).collect();
     assert_eq!(
         announced,
         [
@@ -1386,26 +1326,21 @@ async fn a_table_no_receiver_follows_is_dropped_after_its_linger() {
     answer_until_loaded(&proxy, &registry, TABLE_HASH).await;
     answer_until_idle(&proxy, TABLE_HASH).await;
     drop(registry);
-    let again = follow(&store, root, REGISTRY);
-    assert!(
-        matches!(again.try_recv(), Ok(Some(Ok(_)))),
-        "the table lingers"
-    );
-    drop(again);
 
     tokio::time::sleep(LINGER / 2).await;
-    assert!(
-        lock(&store).value(root, REGISTRY).is_some(),
-        "the table was dropped before its linger ended"
-    );
-    tokio::time::sleep(LINGER).await;
-    assert!(
-        lock(&store).value(root, REGISTRY).is_none(),
-        "the table outlived its tracker"
-    );
+    let again = follow(&store, root, REGISTRY);
+    let lingering = again.recv_async().await;
+    assert!(matches!(lingering, Ok(Ok(_))), "the table lingers");
+    drop(again);
+    tokio::time::sleep(LINGER * 2).await;
     proxy.send(Packet::link(LinkStatus::SensorReconnected));
     let asked = tokio::time::timeout(RELOAD_DELAY * 2, proxy.sent.recv_async()).await;
     assert!(asked.is_err(), "a stopped tracker loaded the table again");
+    let late = follow(&store, root, REGISTRY);
+    proxy.send(Packet::heartbeat(root));
+    let asked = tokio::time::timeout(LINGER, proxy.sent.recv_async()).await;
+    assert!(asked.is_ok(), "no table is loaded for a new receiver");
+    assert_eq!(late.try_recv().unwrap().map(|_| ()), None, "an old table");
 }
 
 /// A table that failed to load is loaded again after [`RELOAD_DELAY`]
@@ -1598,7 +1533,7 @@ fn the_engine_loses_none_of_its_input() {
     let (store, proxy) = engine();
     let root = DeviceRoute::root();
     let followed = presence(&store, root);
-    let changes = lock(&store).follow(root, CHANGES);
+    let changes = follow(&store, root, CHANGES);
     for first in 0..20_000 {
         proxy.send(samples(first, root));
     }
@@ -1722,22 +1657,22 @@ async fn a_reply_that_fills_nothing_is_asked_again_on_a_backoff() {
 async fn a_retry_the_engine_will_not_make_sets_no_wake() {
     for unfollowed in [false, true] {
         let tasks = Supervisor::current();
-        let (port, proxy) = test_port(&tasks);
-        let store = Arc::new(Mutex::new(Store::new(true)));
-        let mounts = Mounts::new("tcp://device");
-        let mut engine = Engine::new(&store, &mounts, port);
+        let mut engine = Engine::new(URL, &tasks);
         let device = route("/1");
-        let mut followed = Some(presence(&store, device));
+        let outbox = open(&mut engine, OWN, DeviceRoute::root());
+        let follow = || {
+            let (route, table) = (device, false);
+            following(1, Watch { route, table }, &outbox)
+        };
+        engine.watch(OWN, 1, follow());
         engine.take(&Packet::heartbeat(device));
         engine.discover();
-        refuse_busy(&proxy, &mut engine, device).await;
+        refuse_busy(&mut engine, device);
         let retry = Instant::now() + super::metadata::RETRY_FIRST;
         assert_eq!(engine.next_wake(), Some(retry));
 
         if unfollowed {
-            followed = None;
-            pruned(|cx| lock(&store).prune_gone(cx)).await;
-            engine.follow_demand();
+            engine.watch(OWN, 1, Follow::default());
         } else {
             engine.apply_status(device, LinkStatus::FailedToReconnect);
         }
@@ -1748,14 +1683,11 @@ async fn a_retry_the_engine_will_not_make_sets_no_wake() {
             "unfollowed {unfollowed}, the engine wakes at once for a retry it will not make"
         );
 
-        if followed.is_none() {
-            followed = Some(presence(&store, device));
-            engine.follow_demand();
-        }
+        engine.watch(OWN, 1, follow());
         engine.take(&Packet::heartbeat(device));
         engine.discover();
         let asked_at = Instant::now();
-        refuse_busy(&proxy, &mut engine, device).await;
+        refuse_busy(&mut engine, device);
         assert_eq!(
             asked_at,
             Instant::now(),
@@ -1763,22 +1695,18 @@ async fn a_retry_the_engine_will_not_make_sets_no_wake() {
         );
         let doubled = asked_at + super::metadata::RETRY_FIRST * 2;
         assert_eq!(engine.next_wake(), Some(doubled), "unfollowed {unfollowed}");
-        drop(followed);
     }
 }
 
-/// Refuses the one `dev.metadata` call to `device` that the engine has
-/// sent as busy, and has the engine take the refusal.
-async fn refuse_busy(proxy: &TestProxy, engine: &mut Engine, device: DeviceRoute) {
-    let asking = tokio::time::timeout(Duration::from_secs(1), proxy.sent.recv_async());
-    let asked = asking.await.expect("the engine asks").unwrap();
-    let packet::Payload::RpcRequest(request) = asked.payload() else {
-        panic!("expected a metadata query, got {:?}", asked.payload());
-    };
-    assert_eq!(asked.route(), device);
-    proxy.refuse(request.id.value(), wire_rpc::RpcError::Busy, device);
-    let refusal = engine.inlet.recv().await.expect("the refusal");
-    engine.take_inlet(refusal);
+/// Refuses the one `dev.metadata` call to `device` that the engine asked for
+/// as busy.
+fn refuse_busy(engine: &mut Engine, device: DeviceRoute) {
+    let Request { packet, asker } = engine.shared.asks.1.try_recv().expect("the engine asks");
+    assert!(matches!(asker, Asker::Metadata(_)));
+    assert_eq!(packet.route(), device);
+    let (error, extra) = (wire_rpc::RpcError::Busy, Vec::new());
+    let refusal = RpcErrorPayload { error, extra };
+    engine.complete(asker, Err(CallError::DeviceError(refusal)));
 }
 
 /// A status supersedes the presence of every device in the subtree it
@@ -1796,42 +1724,8 @@ fn a_broader_status_supersedes_the_narrower_state_it_covers() {
 
     proxy.send(Packet::link(LinkStatus::SensorReconnected));
     wait_for(&early, |presence| *presence == Presence::Connecting);
-    let below = lock(&store).value(route("/2/1"), PRESENCE);
-    assert!(
-        below.is_none_or(|below| below == Presence::Connecting),
-        "{below:?}"
-    );
-}
-
-/// Every receiver ends once the engine does, with its link, rather than
-/// waiting on state no one will send. The status saying why the link
-/// failed may be the last packet the link sends, and it still counts.
-#[test]
-fn the_receivers_end_with_the_engine() {
-    let (store, proxy) = engine();
-    let followed = presence(&store, DeviceRoute::root());
-    proxy.send(Packet::heartbeat(DeviceRoute::root()));
-    proxy.send(Packet::link(LinkStatus::FailedToReconnect));
-    drop(proxy);
-
-    let deadline = StdInstant::now() + Duration::from_secs(5);
-    let mut heard = false;
-    let ended = loop {
-        match followed.recv_deadline(deadline) {
-            Ok(now) => heard |= lost(&now),
-            Err(ended) => break ended,
-        }
-    };
-    assert!(heard, "the link's last status was not taken");
-    assert_eq!(ended, RecvError::Disconnected);
-
-    let late = presence(&store, DeviceRoute::root());
-    let ended = loop {
-        if let Err(ended) = late.recv_timeout(Duration::from_secs(5)) {
-            break ended;
-        }
-    };
-    assert_eq!(ended, RecvError::Disconnected);
+    let below = presence(&store, route("/2/1"));
+    assert_eq!(below.recv(), Ok(Presence::Connecting));
 }
 
 /// The table that lists `listed`, by name and meta.
@@ -1840,47 +1734,20 @@ fn registry(listed: &[(&str, u16)]) -> RpcRegistry {
     RpcRegistry::new(listed.collect())
 }
 
-/// An engine following the settings of the device at the root, whose table lists `listed`, shown
-/// at `settled` if given, with the mount and outbox of a client watching it and the engine's asks.
-fn following(
-    listed: &[(&str, u16)],
-    settled: Option<settings::Settled>,
-) -> (Engine, Arc<Mount>, Arc<Outbox>, mpsc::Receiver<Packet>) {
+/// An engine whose device at the root is heard and has its table loaded,
+/// which lists what [`LISTED`] does, with the outbox of a client that
+/// watches it. Its settings are not read yet.
+fn tabled() -> (Engine, Arc<Outbox>) {
     let route = DeviceRoute::root();
-    let (_, heard) = mpsc::unbounded_channel();
-    let (sent, asked) = mpsc::channel(crate::proxy::worker::client_tx_channel_size());
-    let store = Arc::new(Mutex::new(Store::new(true)));
-    let mounts = Mounts::new("tcp://device");
-    let mut engine = Engine::new(&store, &mounts, Port { heard, sent });
-    let outbox = Arc::<Outbox>::default();
-    let mount = Mount::new(route, route, &outbox, &store);
-    mount.watch(1, Watch { route, table: true });
-    mounts.add(Arc::clone(&mount));
-    let registry = Arc::new(registry(listed));
-    lock(&store).set_registry(route, Ok(Arc::clone(&registry)));
-    let mut cache = SettingsCache::new(&registry);
-    let shown = settled.map(|settled| cache.settle(settled)).is_some();
-    let state = Tracking::Loaded {
-        registry,
-        cache,
-        snapshot: None,
-    };
-    let tracker = Tracker {
-        unwatched: None,
-        state,
-        held: VecDeque::new(),
-        newest: None,
-        shown: false,
-        replies: VecDeque::new(),
-    };
-    engine.trackers.insert(route, tracker);
-    if shown {
-        engine.publish(route);
-    }
-    (engine, mount, outbox, asked)
+    let mut engine = Engine::new(URL, &Supervisor::current());
+    let outbox = client_of(&mut engine, true);
+    engine.hear(&Packet::heartbeat(route));
+    engine.shared.loads.abort_all();
+    engine.loaded(route, Ok(registry(&LISTED)));
+    (engine, outbox)
 }
 
-/// A cached entry, another and the count, the table [`following`] lists for the held reply tests.
+/// A cached entry, another and the count, the table [`tabled`] lists for the held reply tests.
 const LISTED: [(&str, u16); 3] = [
     ("test.amplitude", 0xA310),
     ("test.status", 0xA110),
@@ -1900,11 +1767,11 @@ fn beat(settings: u32, route: DeviceRoute) -> Packet {
     beat.with_route(route)
 }
 
-/// The reply `value` to the call `id` of `mount`'s client by `test.amplitude`.
-fn answered(mount: &Arc<Mount>, id: u16, value: u8) -> Heard {
+/// Hands `engine` the reply `value` to the call `id` of the client by `test.amplitude`.
+fn replied(engine: &mut Engine, id: u16, value: u8) {
     let answer = Packet::rpc_reply(id, &[value], DeviceRoute::root()).unwrap();
     let name = Some("test.amplitude".to_string());
-    Heard::Answer(Arc::clone(mount), answer, name)
+    engine.answer(OWN, answer, name);
 }
 
 /// The settings updates and answers `outbox` holds, in the order its client takes them.
@@ -1939,31 +1806,30 @@ fn timeout(id: u16) -> String {
 
 /// Answers each read of the snapshot under way until it ends, the count at `counter` or refused,
 /// `test.amplitude` at `amplitude` and anything else at 6.
-fn resync(
-    engine: &mut Engine,
-    asked: &mut mpsc::Receiver<Packet>,
-    counter: Option<u32>,
-    amplitude: u8,
-) {
-    let root = DeviceRoute::root();
-    while engine.snapshot_of(root).is_some() {
-        let asked = asked.try_recv().expect("a resync read");
-        let Payload::RpcRequest(request) = asked.payload() else {
-            panic!("the resync reads, got {:?}", asked.payload());
+fn resync(engine: &mut Engine, counter: Option<u32>, amplitude: u8) {
+    while let Ok(Request { packet, asker }) = engine.shared.asks.1.try_recv() {
+        // A table load is the test's to end.
+        if let Asker::Table(_) = asker {
+            continue;
+        }
+        let Payload::RpcRequest(request) = packet.payload() else {
+            panic!("the resync reads, got {:?}", packet.payload());
         };
         let wire_rpc::Method::ByName(name) = request.method else {
             panic!("the resync reads by name");
         };
-        let id = request.id.value();
-        let answer = match (name, counter) {
-            (b"settings.version", Some(counter)) => {
-                Packet::rpc_reply(id, &counter.to_le_bytes(), root)
-            }
-            (b"settings.version", None) => Ok(Packet::rpc_error(id, RpcError::NotFound, root)),
-            (b"test.amplitude", Some(_) | None) => Packet::rpc_reply(id, &[amplitude], root),
-            (_, Some(_) | None) => Packet::rpc_reply(id, &[6], root),
+        let refused = || {
+            let (error, extra) = (RpcError::NotFound, Vec::new());
+            CallError::DeviceError(RpcErrorPayload { error, extra })
         };
-        engine.take_heard(Heard::Packet(answer.unwrap()));
+        let outcome = match name {
+            b"settings.version" => {
+                (counter.map(|at| at.to_le_bytes().to_vec())).ok_or_else(refused)
+            }
+            b"test.amplitude" => Ok(vec![amplitude]),
+            _ => Ok(vec![6]),
+        };
+        engine.complete(asker, outcome);
     }
 }
 
@@ -1974,35 +1840,39 @@ fn resync(
 #[tokio::test(start_paused = true)]
 async fn a_held_reply_goes_once_the_settings_cover_it_with_their_value_or_fails_at_its_deadline() {
     let root = DeviceRoute::root();
-    let settled = (5, BTreeMap::from([("test.amplitude".to_string(), vec![1])]));
-    let (mut engine, mount, outbox, mut asked) = following(&LISTED, Some(settled));
+    let (mut engine, outbox) = tabled();
+    resync(&mut engine, Some(5), 1);
 
-    engine.take_heard(Heard::Packet(beat(5, DeviceRoute::root())));
-    engine.take_heard(answered(&mount, 40, 1));
+    engine.hear(&beat(5, DeviceRoute::root()));
+    replied(&mut engine, 40, 1);
     assert_eq!(heard(&outbox), ["settings Some(5)", "reply 40 [1]"]);
-    engine.take_heard(Heard::Packet(beat(7, DeviceRoute::root())));
-    engine.take_heard(answered(&mount, 41, 3));
+    engine.hear(&beat(7, DeviceRoute::root()));
+    replied(&mut engine, 41, 3);
     let refused = Packet::rpc_error(42, RpcError::NotFound, root);
-    engine.take_heard(Heard::Answer(Arc::clone(&mount), refused, None));
+    engine.answer(OWN, refused, None);
     let error = format!("error 42 {}", RpcError::NotFound.value());
     assert_eq!(heard(&outbox), [error]);
-    resync(&mut engine, &mut asked, Some(7), 2);
+    resync(&mut engine, Some(7), 2);
     assert_eq!(heard(&outbox), ["settings Some(7)", "reply 41 [2]"]);
 
-    engine.take_heard(Heard::Packet(commit_part("test.amplitude", 8, 4, false)));
-    engine.take_heard(answered(&mount, 43, 9));
+    engine.hear(&commit_part("test.amplitude", 8, 4, false));
+    replied(&mut engine, 43, 9);
     assert_eq!(heard(&outbox), Vec::<String>::new());
-    engine.take_heard(Heard::Packet(commit_part("test.status", 9, 6, true)));
+    engine.hear(&commit_part("test.status", 9, 6, true));
     assert_eq!(heard(&outbox), ["settings Some(9)", "reply 43 [4]"]);
 
-    engine.take_heard(Heard::Packet(commit_part("test.amplitude", 10, 5, false)));
-    engine.take_heard(answered(&mount, 44, 5));
+    engine.hear(&commit_part("test.amplitude", 10, 5, false));
+    replied(&mut engine, 44, 5);
+    // The end of another watch leaves the table of this one tracked.
+    engine.watch(OWN, 2, Follow::default());
     let late = Duration::from_secs(1);
     tokio::time::advance(late).await;
-    engine.take_heard(Heard::Packet(Packet::heartbeat(root)));
-    let (_inlet, inlet) = mpsc::unbounded_channel();
-    engine.inlet = inlet;
-    crate::chan::spawn(engine.run());
+    engine.hear(&Packet::heartbeat(root));
+    crate::chan::spawn(async move {
+        loop {
+            engine.work(false).await;
+        }
+    });
     let tick = Duration::from_millis(1);
     tokio::time::sleep(DEFAULT_RPC_TIMEOUT - late - tick).await;
     assert_eq!(heard(&outbox), Vec::<String>::new());
@@ -2017,44 +1887,43 @@ async fn a_held_reply_goes_once_the_settings_cover_it_with_their_value_or_fails_
 #[tokio::test(start_paused = true)]
 async fn a_held_reply_waits_for_the_settings_of_its_link_and_fails_with_its_tracker() {
     let root = DeviceRoute::root();
-    let (mut engine, mount, outbox, mut asked) = following(&LISTED, None);
+    let (mut engine, outbox) = tabled();
     let relinked = |engine: &mut Engine| {
-        engine.take_heard(Heard::Packet(Packet::link(LinkStatus::SensorDisconnected)));
-        engine.take_heard(Heard::Packet(Packet::heartbeat(root)));
+        engine.hear(&Packet::link(LinkStatus::SensorDisconnected));
+        engine.hear(&Packet::heartbeat(root));
     };
 
-    engine.take_heard(Heard::Packet(beat(5, DeviceRoute::root())));
-    engine.take_heard(answered(&mount, 40, 1));
+    engine.hear(&beat(5, DeviceRoute::root()));
+    replied(&mut engine, 40, 1);
     assert_eq!(heard(&outbox), ["reply 40 [1]"]);
-    resync(&mut engine, &mut asked, Some(5), 1);
+    resync(&mut engine, Some(5), 1);
     assert_eq!(heard(&outbox), ["settings Some(5)"]);
 
-    engine.take_heard(Heard::Packet(commit_part("test.amplitude", 6, 3, false)));
-    engine.take_heard(answered(&mount, 41, 3));
+    engine.hear(&commit_part("test.amplitude", 6, 3, false));
+    replied(&mut engine, 41, 3);
     relinked(&mut engine);
-    engine.take_heard(answered(&mount, 42, 3));
+    replied(&mut engine, 42, 3);
     assert_eq!(heard(&outbox), [timeout(41)]);
     engine.loaded(root, Ok(registry(&LISTED)));
-    resync(&mut engine, &mut asked, Some(1), 7);
+    resync(&mut engine, Some(1), 7);
     assert_eq!(heard(&outbox), ["settings Some(1)", "reply 42 [7]"]);
 
-    engine.take_heard(Heard::Packet(beat(3, DeviceRoute::root())));
-    engine.take_heard(answered(&mount, 43, 2));
-    resync(&mut engine, &mut asked, None, 2);
+    engine.hear(&beat(3, DeviceRoute::root()));
+    replied(&mut engine, 43, 2);
+    resync(&mut engine, None, 2);
     assert_eq!(heard(&outbox), ["settings None"]);
-    engine.take_heard(Heard::Packet(Packet::heartbeat_session(TABLE_HASH, root)));
+    engine.hear(&Packet::heartbeat_session(TABLE_HASH, root));
     assert_eq!(heard(&outbox), ["reply 43 [2]"]);
 
     relinked(&mut engine);
-    engine.take_heard(answered(&mount, 44, 4));
+    replied(&mut engine, 44, 4);
     engine.loaded(root, Err(RpcRegistryError::TableChanged));
     assert_eq!(heard(&outbox), ["reply 44 [4]"]);
 
     let hash = announcement("rpc.hash", Some(4), &7u32.to_le_bytes(), root);
-    engine.take_heard(Heard::Packet(hash));
-    engine.take_heard(answered(&mount, 45, 5));
-    mount.unwatch(1);
-    engine.follow_demand();
+    engine.hear(&hash);
+    replied(&mut engine, 45, 5);
+    engine.watch(OWN, 1, Follow::default());
     tokio::time::advance(LINGER).await;
     engine.expire();
     assert_eq!(heard(&outbox), [timeout(45)]);

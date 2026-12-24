@@ -239,7 +239,7 @@ fn a_lost_socket_loses_every_device_and_watches_again() {
     let root = Handle::root(session);
     let (inlet, inlet_received) = Lane::new(INLET_LEN);
     let inlet = std::cell::RefCell::new(inlet);
-    let store = Arc::new(Mutex::new(Store::new(false)));
+    let store = Arc::default();
     let (taps, taps_received) = mpsc::unbounded_channel();
     let pump = Pump::new(&root, inlet_received, Arc::clone(&store), taps_received);
     Supervisor::new().spawn("twinleaf stream", pump.run());
@@ -382,7 +382,7 @@ fn rows_missing_after_the_inlet_overflowed_are_this_connections() {
     let root = DeviceRoute::root();
     let (_inlet, received) = crate::session::Lane::new(1);
     let (_taps, taps) = mpsc::unbounded_channel();
-    let store = Arc::new(Mutex::new(Store::new(false)));
+    let store = Arc::default();
     let mut pump = Pump::new(&stream.root, received, store, taps);
     for packet in description(root, 1) {
         pump.parser.push_packet(&packet).expect("a record");
@@ -409,7 +409,7 @@ fn a_lost_socket_is_blamed_on_the_link_under_a_childs_tap() {
     let child: DeviceRoute = "/1".parse().unwrap();
     let (_inlet, received) = crate::session::Lane::new(1);
     let (_taps, taps) = mpsc::unbounded_channel();
-    let store = Arc::new(Mutex::new(Store::new(false)));
+    let store = Arc::default();
     let mut pump = Pump::new(&stream.root, received, store, taps);
     let (sink, batches) = Sink::batches(8, exactly("/1"));
     pump.batches.push(sink);
@@ -536,35 +536,6 @@ fn a_disconnect_loses_every_device_then_ends_every_receiver() {
             Err(other) => panic!("the batches ended with {other:?}"),
         }
     }
-}
-
-/// An inlet overrun is only logged, as the samples mark the gap. The
-/// stream goes on and keeps what it knew.
-#[test]
-fn the_stream_goes_on_after_an_inlet_overrun() {
-    let (session, proxy) = Session::test_pair();
-    let root = Handle::root(session);
-    let (inlet, packets) = crate::chan::unbounded();
-    let store = Arc::new(Mutex::new(Store::new(true)));
-    let (taps, received) = mpsc::unbounded_channel();
-    let pump = Pump::new(&root, packets, Arc::clone(&store), received);
-    Supervisor::new().spawn("twinleaf stream", pump.run());
-    let (sink, tapped) = Sink::new(PACKET_QUEUE_LEN, everything());
-    taps.send(Tap::Packets(sink)).unwrap();
-    let deliver = |packet| inlet.send(Queued::Item(Received::Packet(packet))).unwrap();
-
-    deliver(samples(0, DeviceRoute::root()));
-    inlet.send(Queued::Gap(1)).unwrap();
-    deliver(samples(2, DeviceRoute::root()));
-
-    for first in [0, 2] {
-        let packet = tapped.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            packet.as_bytes(),
-            samples(first, DeviceRoute::root()).as_bytes()
-        );
-    }
-    drop(proxy);
 }
 
 /// A stop at the root is the session's last packet. The pump takes it,

@@ -9,17 +9,15 @@
 //! [`TAKE_LIMIT`] bytes of the stream and the rest of one update, then the
 //! [`SOCKET_QUEUE`](super::client::SOCKET_QUEUE) packets the socket holds.
 //!
-//! Three parties fill an outbox. The engine of each link the client mounts
+//! Two parties fill an outbox. The engine of each link the client mounts
 //! puts the link's packets on the stream in device order, and each metadata
 //! update the client's watches follow at the point in that order where the
-//! metadata changed. It puts the answers to the client's requests, the
-//! RPC tables, settings and announced settings the client's watches follow,
-//! and the tables those settings were recorded under, on the urgent queue in
-//! device order too, and the link's list of mounts puts the status that the
-//! link has lost its device there for a mount added meanwhile. The client's
-//! task puts the answers to its control requests and every other update of
-//! its watches on the urgent queue, and the status that the proxy stopped
-//! behind both queues.
+//! metadata changed. It puts the answers to the client's requests and every
+//! other update the client's watches follow on the urgent queue in device
+//! order too, and there the status that the link has lost its device for a
+//! mount added meanwhile. The client's task puts the answers to its control
+//! requests on the urgent queue, and the status that the proxy stopped behind
+//! both queues.
 //!
 //! The stream keeps the order it was queued in, so a metadata update
 //! reaches the client ahead of every sample the device sent after the

@@ -1,44 +1,31 @@
 //! The task that serves each client connection. It answers the client's
-//! control requests, forwards what the client sends to its mounts, follows
-//! the client's watches, and writes the client's [`Outbox`] to its socket.
-//! [`Client::run`] runs it.
-//!
-//! A device watch follows the device's presence and routes here, and these
-//! updates go on the outbox's urgent queue. The engine of the device's link
-//! queues the rest of what a watch follows, as it sets it. That is a device
-//! watch's announced settings and the RPC table each was recorded under, on
-//! the urgent queue, and the device's metadata, which says how to decode its
-//! samples, on the stream. A table watch follows the RPC table and settings
-//! there, on the urgent queue.
+//! control requests, forwards what the client sends to its mounts, tells
+//! each mount what the client's watches follow there, and writes the client's
+//! [`Outbox`] to its socket. [`Client::run`] runs it. The engine of each
+//! link queues what the watches follow, as it sets it.
 
 use super::auto::{self, Choice};
-use super::engine::Mount;
+use super::engine::{Follow, ListPart, Place};
 use super::link::{Link, Mounted};
 use super::outbox::{ClientError, Outbox, Taken};
 use super::table::{Notice, Shared, TableChange};
 use super::worker;
+use crate::chan::lock;
 use crate::chan::oneshot::{self, error::TryRecvError};
-use crate::chan::{lock, StreamMap};
 use crate::proto::rpc::{Method, RpcError};
-use crate::proto::{DeviceRoute, PacketType};
+use crate::proto::PacketType;
 use crate::rt::{finish, sleep_until_some, BoxFuture};
-use crate::session::Receiver;
 use crate::session::{answer, encode, Introduction, AUTO, HELLO_TIMEOUT, PROXY_KEEPALIVE};
-use crate::session::{Layout, Scope};
-use crate::session::{Purpose, Refusal, Request, Update, Watch};
-use crate::session::{Store, PRESENCE};
+use crate::session::{Layout, Purpose, Refusal, Request, Watch};
 use crate::tio::packet::{Packet, Payload, ProxyRx};
 use crate::tio::transport::{self, is_local_tcp, ReceiveResult, TransportEvent, CLOSE_TIMEOUT};
-use futures_util::stream::{self, BoxStream};
 use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc::error::TrySendError;
+use std::sync::Arc;
 use tokio::time::{timeout_at, Instant};
-use tokio_stream::StreamNotifyClose;
 
 /// How many packets a client's socket queues. The outbox holds what waits
 /// for the client, and this queue only keeps the socket's task busy while
@@ -108,9 +95,6 @@ pub(super) struct Client {
     backlog: VecDeque<Packet>,
     /// What goes to the client.
     outbox: Arc<Outbox>,
-    /// The updates of the client's watches that its task follows, by the id
-    /// of each `proxy.watch`. Each ends with `None`.
-    watches: StreamMap<u16, StreamNotifyClose<BoxStream<'static, Update>>>,
     /// The write of what was last taken from the outbox, while it lasts.
     writing: Option<BoxFuture<'static, Result<(), ClientError>>>,
     binding: Option<Binding>,
@@ -140,7 +124,6 @@ impl Client {
             speaks: Speaks::Unknown(Instant::now() + HELLO_TIMEOUT),
             backlog: VecDeque::new(),
             outbox: Arc::default(),
-            watches: StreamMap::new(),
             writing: None,
             binding: None,
             opening: None,
@@ -169,9 +152,8 @@ impl Client {
     /// first, then everything the outbox still holds, the status that the
     /// proxy stopped last. Waits at most [`CLOSE_TIMEOUT`].
     async fn close(mut self) {
-        // The links and watches stop feeding the client first.
+        // Each link stops feeding the client once it sees its port close.
         self.binding = None;
-        self.watches.clear();
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         let flushed = async {
             loop {
@@ -196,9 +178,8 @@ impl Client {
         self.client.close(left).await;
     }
 
-    /// Classifies the client, then forwards what it sends to its mounts,
-    /// follows its watches, and writes its outbox, until the connection
-    /// ends. Returns why it ended.
+    /// Classifies the client, then forwards what it sends to its mounts and
+    /// writes its outbox, until the connection ends. Returns why it ended.
     async fn serve(&mut self) -> Result<(), ClientError> {
         loop {
             if self.stopping() {
@@ -232,9 +213,6 @@ impl Client {
                         }
                         self.backlog.push_back(pkt);
                     }
-                }
-                Some((id, update)) = self.watches.next(), if !self.watches.is_empty() => {
-                    self.watched(id, update);
                 }
                 () = outbox.ready.notified(), if self.writing.is_none() => {}
                 written = finish(&mut self.writing) => written?,
@@ -343,22 +321,8 @@ impl Client {
     /// The close writes it as it writes the rest.
     fn stopped(&mut self) -> ClientError {
         self.binding = None;
-        self.watches.clear();
         self.outbox.stop();
         ClientError::Stopped
-    }
-
-    /// Queues `update` of watch `id` for the client, whole, or ends a watch
-    /// whose updates have ended and queues its refusal.
-    fn watched(&mut self, id: u16, update: Option<Update>) {
-        match update {
-            Some(update) => self.outbox.update(id, &update),
-            None => {
-                self.unwatch(id);
-                let ended = "the proxy no longer follows this device";
-                self.answer(id, Err(Refusal::new(RpcError::State, ended)));
-            }
-        }
     }
 
     /// Handles a packet from the client. Answers a control request, and
@@ -373,10 +337,7 @@ impl Client {
             log::info!("{}->{} -- {:?}", self.addr, pkt.route(), pkt.payload());
         }
         match pkt.ptype() {
-            PacketType::PROXY_TX => {
-                self.control(&pkt).await;
-                return Ok(());
-            }
+            PacketType::PROXY_TX => return self.control(&pkt).await,
             PacketType::HEARTBEAT if self.speaks == Speaks::Control && pkt.route().is_empty() => {
                 return Ok(())
             }
@@ -394,7 +355,7 @@ impl Client {
             return Ok(());
         };
         let dest = binding.mounts.iter().find_map(|mounted| {
-            let route = mounted.mount.to_device(pkt.route())?;
+            let route = mounted.place.to_device(pkt.route())?;
             Some((mounted, route))
         });
         let Some((mounted, route)) = dest else {
@@ -406,20 +367,7 @@ impl Client {
             return Ok(());
         };
         let route = route.map_err(|_| ClientError::ForwardFailed)?;
-        match mounted.port.try_send(pkt.with_route(route)) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(ClientError::ForwardFailed),
-            // The link's worker lets its ports go as the link ends, a moment
-            // before the link tells its mounts why and lets their clients
-            // go. The client stays to hear that.
-            Err(TrySendError::Closed(_)) => {
-                log::debug!(
-                    "Dropping a packet from client {} to a link that is ending",
-                    self.addr
-                );
-                Ok(())
-            }
-        }
+        mounted.send(&mounted.packets, pkt.with_route(route))
     }
 
     /// Queues the answer to control request `id` for the client.
@@ -445,9 +393,12 @@ impl Client {
     /// Answers the control request in `pkt`. Begins the proxy's stop after
     /// queuing the reply to `proxy.stop`. An open or a probe is answered once
     /// it is done.
-    async fn control(&mut self, pkt: &Packet) {
+    ///
+    /// Returns [`ClientError::ForwardFailed`] if the port of a mount that a
+    /// watch concerns is full.
+    async fn control(&mut self, pkt: &Packet) -> Result<(), ClientError> {
         let Payload::ProxyTx(request) = pkt.payload() else {
-            return;
+            return Ok(());
         };
         let id = request.id.value();
         let decoded = match request.method {
@@ -459,7 +410,10 @@ impl Client {
         };
         let request = match decoded {
             Ok(request) => request,
-            Err(refusal) => return self.answer(id, Err(refusal)),
+            Err(refusal) => {
+                self.answer(id, Err(refusal));
+                return Ok(());
+            }
         };
         match request {
             Request::Hello(client) => {
@@ -478,8 +432,8 @@ impl Client {
                 self.request(id, binding)
             }
             Request::Default(layout) => self.hold_default(id, layout),
-            Request::Watch(watch) => self.watch(id, watch),
-            Request::Unwatch(watched) => self.unwatch(watched),
+            Request::Watch(watch) => return self.watch(id, watch),
+            Request::Unwatch(watched) => return self.unwatch(watched),
             Request::Stop if self.shared.options.stoppable => {
                 self.answer(id, Ok(Vec::new()));
                 log::info!("Stopped by proxy.stop from client {}", self.addr);
@@ -497,33 +451,37 @@ impl Client {
             #[cfg(test)]
             Request::Panic => panic!("client {} asked its task to panic", self.addr),
         }
+        Ok(())
     }
 
     /// Follows the device that control request `id` names, answering with
     /// its state now and then each change. A watch under an id the client
-    /// already watches with replaces it.
-    fn watch(&mut self, id: u16, watch: Watch) {
+    /// already watches with replaces it, unless no mount shows what it
+    /// follows.
+    fn watch(&mut self, id: u16, watch: Watch) -> Result<(), ClientError> {
         let Some(binding) = &self.binding else {
             let refusal = Refusal::new(RpcError::State, "this connection opened nothing");
-            return self.answer(id, Err(refusal));
+            self.answer(id, Err(refusal));
+            return Ok(());
         };
-        match binding.watch(id, watch) {
-            Ok(Some(updates)) => {
-                self.watches.insert(id, StreamNotifyClose::new(updates));
-            }
-            Ok(None) => {
-                self.watches.remove(&id);
-            }
-            Err(refusal) => self.answer(id, Err(refusal)),
+        let follows = binding.follows(id, watch, &self.outbox);
+        if follows.iter().all(Follow::is_empty) {
+            let message = format!("no mount shows {}", watch.route);
+            self.answer(id, Err(Refusal::new(RpcError::Invalid, message)));
+            return Ok(());
         }
+        for (mounted, follow) in binding.mounts.iter().zip(follows) {
+            mounted.send(&mounted.follows, (id, follow))?;
+        }
+        Ok(())
     }
 
     /// Stops watch `id`.
-    fn unwatch(&mut self, id: u16) {
-        self.watches.remove(&id);
-        if let Some(binding) = &self.binding {
-            binding.unwatch(id);
+    fn unwatch(&mut self, id: u16) -> Result<(), ClientError> {
+        for mounted in self.binding.iter().flat_map(|binding| &binding.mounts) {
+            mounted.send(&mounted.follows, (id, Follow::default()))?;
         }
+        Ok(())
     }
 
     /// Makes `layout` the default until this client leaves, and binds the client to it so it
@@ -692,7 +650,11 @@ async fn attach(
     }
     let mut mounts = Vec::with_capacity(layout.mounts.len());
     for (mount, lease) in layout.mounts.iter().zip(leases) {
-        let mounted = lease.mount(mount.source, mount.prefix, &outbox);
+        let place = Place {
+            source: mount.source,
+            prefix: mount.prefix,
+        };
+        let mounted = lease.mount(place, &outbox);
         mounts.push(mounted.map_err(|reason| Refusal::new(RpcError::Load, reason))?);
     }
     match purpose {
@@ -747,116 +709,37 @@ async fn resolve(
 }
 
 impl Binding {
-    /// Starts watch `id`, in place of any watch the client had under that
-    /// id, and returns the updates the client's task follows for it, if any.
+    /// Returns what watch `id` of the client of `outbox` follows of each
+    /// mount, in order.
     ///
-    /// With `table`, the engine of the link of the mount that shows the
-    /// device the watch names queues its RPC table and settings for the
-    /// watch, and a table goes out ahead of the first settings read with it.
-    /// Without, the client's task follows the routes heard at or below it,
-    /// from every mount there, and the presence of the device it names, if a
-    /// mount shows it. The engine of that mount's link then queues the
-    /// device's metadata and announced settings for the watch, each setting
-    /// after the table it was recorded under. The updates end when the
-    /// link's engine does.
-    ///
-    /// Returns a [`Refusal`] if no mount shows what the watch follows, and
-    /// leaves the watch the client had under that id as it was.
-    fn watch(&self, id: u16, watch: Watch) -> Result<Option<BoxStream<'static, Update>>, Refusal> {
-        let refused = || Refusal::new(RpcError::Invalid, format!("no mount shows {}", watch.route));
-        let device = self.device(watch.route);
-        if watch.table {
-            let (mounted, route) = device.ok_or_else(refused)?;
-            self.unwatch(id);
-            mounted.mount.watch(id, Watch { route, table: true });
-            return Ok(None);
-        }
-        let routes = self.routes(watch.route).ok_or_else(refused)?;
-        self.unwatch(id);
-        let Some((mounted, route)) = device else {
-            return Ok(Some(routes));
+    /// It follows the device it names on the first mount that shows the
+    /// device. With `table` that is the device's RPC table and settings, and
+    /// without its presence, metadata and announced settings. Without `table`
+    /// it also lists the routes heard at or below that device, from every
+    /// mount there.
+    fn follows(&self, id: u16, watch: Watch, outbox: &Arc<Outbox>) -> Vec<Follow> {
+        let places = || self.mounts.iter().map(|mounted| mounted.place);
+        let lists = match watch.table {
+            true => 0,
+            false => places()
+                .filter_map(|place| place.subtree_at(watch.route))
+                .count(),
         };
-        let link = mounted.lease.link();
-        mounted.mount.watch(
-            id,
-            Watch {
-                route,
-                table: false,
-            },
-        );
-        let presence = presence_updates(&link.store(), route, link.url());
-        Ok(Some(stream::select(routes, presence).boxed()))
+        let mut parts = ListPart::of(id, outbox, lists).into_iter();
+        let mut shown = false;
+        let follow = |place: Place| {
+            let mut follow = Follow::default();
+            if let (false, Some(Ok(route))) = (shown, place.to_device(watch.route)) {
+                follow.device = Some(Watch { route, ..watch });
+                shown = true;
+            }
+            if let Some(subtree) = place.subtree_at(watch.route) {
+                follow.routes = parts.next().map(|part| (subtree, part));
+            }
+            follow
+        };
+        places().map(follow).collect()
     }
-
-    /// Stops what watch `id` follows on every mount.
-    fn unwatch(&self, id: u16) {
-        for mounted in &self.mounts {
-            mounted.mount.unwatch(id);
-        }
-    }
-
-    /// Returns the mount that shows `route`, and the route on its link.
-    fn device(&self, route: DeviceRoute) -> Option<(&Mounted, DeviceRoute)> {
-        self.mounts.iter().find_map(|mounted| {
-            let on_link = mounted.mount.to_device(route)?.ok()?;
-            Some((mounted, on_link))
-        })
-    }
-
-    /// Returns the updates of the routes heard at or below `route`, as the
-    /// client sees them, from every mount there. Each change of any mount's
-    /// list sends the whole list, read from every mount's store then.
-    /// Returns `None` if no mount is there.
-    fn routes(&self, route: DeviceRoute) -> Option<BoxStream<'static, Update>> {
-        let shown: Vec<(Arc<Mount>, Arc<Mutex<Store>>, Scope)> = self
-            .mounts
-            .iter()
-            .filter_map(|mounted| {
-                let subtree = mounted.mount.subtree_at(route)?;
-                let store = mounted.lease.link().store();
-                Some((Arc::clone(&mounted.mount), store, Scope::subtree(subtree)))
-            })
-            .collect();
-        if shown.is_empty() {
-            return None;
-        }
-        let changes = shown
-            .iter()
-            .map(|(_, store, scope)| values(lock(store).follow_routes(*scope)));
-        let changes = stream::select_all(changes.collect::<Vec<_>>());
-        let lists = changes.map(move |_| {
-            let all = shown.iter().flat_map(|(mount, store, scope)| {
-                let heard = lock(store).routes().clone().into_iter();
-                let heard = heard.filter(|heard| scope.covers(*heard));
-                heard.filter_map(|heard| mount.to_client(heard))
-            });
-            Update::Routes(all.map(|route| route.as_slice().to_vec().into()).collect())
-        });
-        Some(lists.boxed())
-    }
-}
-
-/// Returns the updates of the presence of the device at `route` that `store`
-/// holds. Each carries `url`, the URL of the link that serves the device,
-/// and a lost presence carries its own cause.
-pub(super) fn presence_updates(
-    store: &Mutex<Store>,
-    route: DeviceRoute,
-    url: &str,
-) -> BoxStream<'static, Update> {
-    let url = url.to_string();
-    values(lock(store).follow(route, PRESENCE))
-        .map(move |presence| Update::presence(presence, Some(&url)))
-        .boxed()
-}
-
-/// Returns what the latest-value `receiver` yields until it ends.
-fn values<T: Send + 'static>(receiver: Receiver<T>) -> BoxStream<'static, T> {
-    stream::unfold(receiver, |receiver| async move {
-        let value = receiver.recv_async().await.ok()?;
-        Some((value, receiver))
-    })
-    .boxed()
 }
 
 /// Returns `true` if `url` is `endpoint`, the address this proxy answers at on this machine, or a
@@ -874,13 +757,14 @@ fn failed(error: &tokio::task::JoinError) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::DeviceRoute;
     use crate::proxy::link::{Links, Owner};
     use crate::proxy::tests::fixtures::{fakes, opened, options, Opened};
     use crate::proxy::DumpFlags;
     use crate::rt::Supervisor;
+    use crate::session::MOUNT;
     use crate::session::{End, Queued};
     use crate::session::{Inlet, Received, Session};
-    use crate::session::{MOUNT, WATCH};
     use crate::tio::packet::{LinkStatus, ProxyRx};
     use crate::tio::tests::{assert_took, PAUSED_WAIT};
     use crate::tio::transport::tests::fake::{self, FakeEnd};
@@ -889,7 +773,6 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use crate::chan::JoinHandle;
-    use futures_util::FutureExt;
     use tokio::time::timeout;
 
     /// The device a test opens.
@@ -1613,113 +1496,5 @@ mod tests {
                 Some(route.parse().unwrap())
             );
         }
-    }
-
-    /// Takes what `updates` yields without waiting.
-    fn ready(updates: &mut BoxStream<'static, Update>) -> Vec<Update> {
-        std::iter::from_fn(|| updates.next().now_or_never().flatten()).collect()
-    }
-
-    /// A stop reaches a client whose queue is too full for its state at
-    /// once, rather than once the wait for room runs out, and its status
-    /// arrives however full the queue is.
-    #[tokio::test(start_paused = true)]
-    async fn a_stop_reaches_a_client_waiting_to_send_state() {
-        let Client {
-            mut end,
-            mut devices,
-            served,
-            _lifeline,
-            links: _links,
-            _registry,
-        } = connect(None, None);
-        end.send(&open(DEVICE, 2)).await;
-        let mut device = opened(&mut devices).await;
-        let root = DeviceRoute::root();
-        device.end.send(&Packet::heartbeat(root)).await;
-        assert_eq!(answer(&next(&mut end).await).0, 2);
-        for _ in 0..transport::DEFAULT_TX_CHANNEL_SIZE * 2 {
-            device.end.send(&Packet::heartbeat(root)).await;
-        }
-        let watch = encode(&Watch {
-            route: root,
-            table: false,
-        });
-        end.send(&Packet::proxy_request(WATCH, &watch, 3).unwrap())
-            .await;
-        for _ in 0..1000 {
-            tokio::task::yield_now().await;
-        }
-
-        let stopping = Instant::now();
-        drop(_lifeline);
-        let heard = async {
-            let mut stopped = false;
-            while let Some(pkt) = end.recv().await {
-                stopped |= matches!(
-                    pkt.payload(),
-                    Payload::ProxyRx(ProxyRx::Link(LinkStatus::Stopped))
-                );
-            }
-            stopped
-        };
-        let (served, stopped) = tokio::join!(timeout(PAUSED_WAIT, served), heard);
-        let served = served.unwrap().unwrap();
-        assert!(
-            matches!(served, Some(Err(ClientError::Stopped))),
-            "{served:?}"
-        );
-        assert!(stopping.elapsed() < PROXY_KEEPALIVE.quiet);
-        assert!(stopped, "the stop never arrived");
-    }
-
-    /// A watch whose client reads nothing while a device's presence changes
-    /// sends only the newest presence once it is read again, as the store's
-    /// latest values coalesce what it missed.
-    #[test]
-    fn a_slow_watch_converges_to_the_newest_presence() {
-        let store = Mutex::new(Store::new(true));
-        let route = DeviceRoute::root();
-        let mut updates = presence_updates(&store, route, "tcp://device");
-        let url = Some("tcp://device".to_string());
-        let connecting = [Update::Presence(Err(None), None, url.clone())];
-        assert_eq!(ready(&mut updates), connecting);
-
-        for session in 0..1000 {
-            let alive = crate::session::Presence::Alive {
-                session: Some(crate::proto::SessionId::new(session)),
-            };
-            lock(&store).set(route, PRESENCE, alive);
-        }
-
-        let newest = [Update::Presence(Ok(Some(999)), None, url)];
-        assert_eq!(ready(&mut updates), newest);
-    }
-
-    /// A watch says the link's URL in each presence. A lost presence is one
-    /// update, which carries the cause of the loss.
-    #[test]
-    fn a_watch_says_why_a_device_was_lost_in_its_lost_presence() {
-        use crate::session::{LostCause, Presence};
-        let store = Mutex::new(Store::new(true));
-        let route = DeviceRoute::root();
-        let mut updates = presence_updates(&store, route, "tcp://device");
-        let url = Some("tcp://device".to_string());
-        let connecting = [Update::Presence(Err(None), None, url.clone())];
-        assert_eq!(ready(&mut updates), connecting);
-        lock(&store).set(route, PRESENCE, Presence::Alive { session: None });
-        let alive = [Update::Presence(Ok(None), None, url.clone())];
-        assert_eq!(ready(&mut updates), alive);
-        let since = std::time::Instant::now();
-        let cause = Some(LostCause::Disconnected);
-        lock(&store).set(route, PRESENCE, Presence::Lost { since, cause });
-        let said = ready(&mut updates);
-        let disconnected = LostCause::Disconnected.code();
-        assert!(
-            matches!(&said[..], [Update::Presence(Err(Some(_)), code, sent)] if *code == disconnected && *sent == url),
-            "{said:?}"
-        );
-        lock(&store).set(route, PRESENCE, Presence::Connecting);
-        assert_eq!(ready(&mut updates), connecting);
     }
 }

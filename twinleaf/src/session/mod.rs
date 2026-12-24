@@ -56,8 +56,8 @@ pub use state::{
     Settings,
 };
 pub(crate) use store::{
-    end_sinks, prune, pruned, rpc_hash, Field, Store, CHANGES, CHANGE_QUEUE_LEN, LINK, METADATA,
-    PRESENCE, REGISTRY, SETTINGS,
+    end_sinks, prune, pruned, Field, Store, CHANGES, CHANGE_QUEUE_LEN, LINK, METADATA, PRESENCE,
+    REGISTRY, SETTINGS,
 };
 pub(crate) use subscription::{BatchLane, End, Lane, Queued, Scope, Sink};
 pub use subscription::{Receiver, RecvError};
@@ -577,11 +577,6 @@ impl<T> Calls<T> {
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> {
         let pending = std::mem::take(&mut self.pending);
         pending.into_values().map(|(taker, _)| taker)
-    }
-
-    /// Drops each call in flight whose taker `keep` does not keep.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&T) -> bool) {
-        self.pending.retain(|_, (taker, _)| keep(taker));
     }
 }
 
@@ -1384,26 +1379,6 @@ pub(crate) mod tests {
         assert_eq!(again.recv_timeout(WAIT).unwrap().unwrap(), b"FAKE");
     }
 
-    /// A device's refusal reaches the call as the device's error.
-    #[test]
-    fn an_rpc_error_completes_its_call() {
-        let (session, proxy) = Session::test_pair();
-        let root = Handle::root(session);
-        let reply = root.submit(DeviceRoute::root(), "dev.nothing", &[]);
-        let (route, name, _, id) = proxy.call();
-        assert_eq!(name, "dev.nothing");
-
-        proxy.refuse(id, RpcError::NotFound, route);
-
-        assert!(matches!(
-            reply.recv_timeout(WAIT),
-            Ok(Err(CallError::DeviceError(RpcErrorPayload {
-                error: RpcError::NotFound,
-                ..
-            })))
-        ));
-    }
-
     /// A stop ends the session, and fails every call still waiting and
     /// every call made after it.
     #[test]
@@ -1949,26 +1924,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A call no reply answers fails at exactly its timeout, and not before.
-    #[tokio::test(start_paused = true)]
-    async fn a_call_fails_at_exactly_its_timeout() {
-        let tasks = Supervisor::current();
-        let (session, _proxy) = Session::test_pair_on(&tasks);
-        let root = Handle::root(session);
-        let started = tokio::time::Instant::now();
-
-        let reply = root.submit(DeviceRoute::root(), "dev.name", &[]);
-
-        assert!(matches!(
-            reply.recv_async().await,
-            Ok(Err(CallError::Timeout))
-        ));
-        assert_took(started.elapsed(), DEFAULT_RPC_TIMEOUT, "the call");
-    }
-
     /// The call that runs out of time first fails first, though it was made
     /// after one that waits longer. Each other call fails at its own
-    /// timeout.
+    /// timeout, and one given none at the default.
     #[tokio::test(start_paused = true)]
     async fn the_earliest_of_several_deadlines_wins() {
         let tasks = Supervisor::current();
@@ -1979,13 +1937,10 @@ pub(crate) mod tests {
             root.with_timeout(timeout)
                 .submit(DeviceRoute::root(), "dev.name", &[])
         };
-        let (short, middle, long) = (
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(3),
-        );
+        let (short, middle) = (Duration::from_secs(1), Duration::from_secs(2));
+        let long = root.submit(DeviceRoute::root(), "dev.name", &[]);
 
-        let calls = [call(long), call(short), call(middle)];
+        let calls = [long, call(short), call(middle)];
 
         let [long_reply, short_reply, middle_reply] = calls;
         assert!(matches!(
@@ -2006,6 +1961,6 @@ pub(crate) mod tests {
             long_reply.recv_async().await,
             Ok(Err(CallError::Timeout))
         ));
-        assert_took(started.elapsed(), long, "the latest call");
+        assert_took(started.elapsed(), DEFAULT_RPC_TIMEOUT, "the latest call");
     }
 }

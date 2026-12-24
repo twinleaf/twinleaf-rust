@@ -1,6 +1,6 @@
-//! The [`MetadataSchedule`] of `dev.metadata` queries. It decides which
-//! routes may be asked now and when a failed one is asked again, and it
-//! applies the replies.
+//! The [`Schedule`] of a device's `dev.metadata` queries. It decides whether
+//! the device may be asked now and when it is asked again after a failure, and
+//! it applies the replies.
 
 use crate::data::{MetadataQuery, PacketParser};
 use crate::proto::data as wire;
@@ -8,7 +8,6 @@ use crate::proto::rpc as wire_rpc;
 use crate::proto::DeviceRoute;
 use crate::session::rpc::{CallError, RpcErrorPayload};
 use crate::session::RawCallResult;
-use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -16,18 +15,22 @@ use tokio::time::Instant;
 pub(super) const RETRY_FIRST: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(8);
 
-/// Why a route is not being asked for metadata right now.
-enum Schedule {
-    /// The last query failed. The route is asked again once `until` passes.
+/// When a device is asked for metadata.
+#[derive(Default)]
+pub(super) enum Schedule {
+    /// It may be asked now.
+    #[default]
+    Open,
+    /// The last query failed. The device is asked again once `until` passes.
     Backoff { until: Instant, delay: Duration },
-    /// A backed-off route that has come due. It may be asked again, and
+    /// A backed-off device that has come due. It may be asked again, and
     /// `delay` is what the next failure doubles.
     Due { delay: Duration },
     /// The last query had an OK reply. When the next query names the same
     /// selectors in the same metadata generation, the reply filled nothing,
-    /// and the route is backed off as a failed query is. `generation` is the
+    /// and the device is backed off as a failed query is. `generation` is the
     /// parser's metadata generation after the reply, which a relearn or a
-    /// reset moves on. `delay` is the delay the route held when it was asked,
+    /// reset moves on. `delay` is the delay the device had when it was asked,
     /// if any, which that backoff doubles.
     Answered {
         selectors: Vec<wire::MetadataSelector>,
@@ -40,50 +43,33 @@ enum Schedule {
 
 /// What a finished `dev.metadata` call left behind.
 pub(super) enum Completed {
-    /// The reply reached the parser, which may now describe more of its route.
+    /// The reply reached the parser, which may now describe more of its device.
     Applied,
-    /// The route's firmware has no `dev.metadata`, learned by this call.
+    /// The device's firmware has no `dev.metadata`, learned by this call.
     Unsupported,
-    /// The call failed, or answered a query already overtaken. The route keeps
+    /// The call failed, or answered a query already overtaken. The device keeps
     /// whatever schedule it had.
     BackedOff,
 }
 
-/// When each route is asked for metadata. It holds each route's backoff.
-#[derive(Default)]
-pub(super) struct MetadataSchedule {
-    schedule: HashMap<DeviceRoute, Schedule>,
-}
-
-impl MetadataSchedule {
-    /// Returns which of `routes` may be asked now. Marks each backoff that
-    /// has passed as due, and [`next_retry`](Self::next_retry) then skips it.
-    pub(super) fn due(
-        &mut self,
-        routes: impl IntoIterator<Item = DeviceRoute>,
-        now: Instant,
-    ) -> Vec<DeviceRoute> {
-        let due = |state: Option<&mut Schedule>| match state {
-            None | Some(Schedule::Due { .. } | Schedule::Answered { .. }) => true,
-            Some(state @ Schedule::Backoff { .. }) => match *state {
-                Schedule::Backoff { until, delay } if until <= now => {
-                    *state = Schedule::Due { delay };
-                    true
-                }
-                _ => false,
-            },
-            Some(Schedule::Unsupported) => false,
-        };
-        let routes = routes.into_iter();
-        routes
-            .filter(|route| due(self.schedule.get_mut(route)))
-            .collect()
+impl Schedule {
+    /// Whether the device may be asked at `now`. Marks a backoff that has
+    /// passed as due, and [`next_retry`](Self::next_retry) then skips it.
+    pub(super) fn due(&mut self, now: Instant) -> bool {
+        match *self {
+            Schedule::Backoff { until, delay } if until <= now => {
+                *self = Schedule::Due { delay };
+                true
+            }
+            Schedule::Backoff { .. } | Schedule::Unsupported => false,
+            Schedule::Open | Schedule::Due { .. } | Schedule::Answered { .. } => true,
+        }
     }
 
-    /// Returns the queries that ask `route` for whatever metadata `parser`
-    /// still wants. A query that names the selectors an OK reply just
-    /// answered, in the generation that reply left, backs the route off in
-    /// place of being asked.
+    /// Returns the queries that ask the device at `route` for whatever
+    /// metadata `parser` still wants. A query that names the selectors an OK
+    /// reply just answered, in the generation that reply left, backs the
+    /// device off in place of being asked.
     pub(super) fn queries(
         &mut self,
         parser: &mut PacketParser,
@@ -91,18 +77,18 @@ impl MetadataSchedule {
     ) -> Vec<MetadataQuery> {
         let mut asked = Vec::new();
         for query in parser.take_metadata_queries_for(route) {
-            if let Some(Schedule::Answered {
+            if let Schedule::Answered {
                 selectors,
                 generation,
                 ..
-            }) = self.schedule.get(&route)
+            } = self
             {
                 if *generation == query.generation() && same_selectors(selectors, &query.selectors)
                 {
                     self.back_off(parser, query);
                     continue;
                 }
-                self.schedule.remove(&route);
+                *self = Schedule::Open;
             }
             asked.push(query);
         }
@@ -119,8 +105,8 @@ impl MetadataSchedule {
         let route = query.route;
         match result {
             Ok(reply) => {
-                let delay = match self.schedule.get(&route) {
-                    Some(Schedule::Due { delay }) => Some(*delay),
+                let delay = match self {
+                    Schedule::Due { delay } => Some(*delay),
                     _ => None,
                 };
                 let current = parser.metadata_generation(route) == Some(query.generation());
@@ -129,12 +115,11 @@ impl MetadataSchedule {
                 // A reply to a query a relearn or a reset overtook applies
                 // nothing and says nothing of the next query.
                 if let Some(generation) = parser.metadata_generation(route).filter(|_| current) {
-                    let answered = Schedule::Answered {
+                    *self = Schedule::Answered {
                         selectors,
                         generation,
                         delay,
                     };
-                    self.schedule.insert(route, answered);
                 }
                 Completed::Applied
             }
@@ -146,67 +131,41 @@ impl MetadataSchedule {
         }
     }
 
-    /// Returns the earliest moment one of `routes` that is backed off is
-    /// due again. The caller passes the routes it asks, the same ones it
-    /// passes to [`due`](Self::due), so a backoff of a route it does not ask
-    /// never wakes it.
-    pub(super) fn next_retry(
-        &self,
-        routes: impl IntoIterator<Item = DeviceRoute>,
-    ) -> Option<Instant> {
-        let until = |route| match self.schedule.get(&route) {
-            Some(Schedule::Backoff { until, .. }) => Some(*until),
-            Some(Schedule::Due { .. } | Schedule::Answered { .. } | Schedule::Unsupported)
-            | None => None,
-        };
-        routes.into_iter().filter_map(until).min()
+    /// Returns when a device that is backed off is due again.
+    pub(super) fn next_retry(&self) -> Option<Instant> {
+        match self {
+            Schedule::Backoff { until, .. } => Some(*until),
+            _ => None,
+        }
     }
 
-    /// Clears the schedule of every route in `subtree`. The next session
-    /// there is asked from the start.
-    pub(super) fn forget(&mut self, subtree: DeviceRoute) {
-        self.schedule
-            .retain(|route, _| !route.starts_with(&subtree));
-    }
-
-    /// Holds a route off for a doubling delay, unless a reset or a new
+    /// Holds the device off for a doubling delay, unless a reset or a new
     /// session already overtook its query.
     fn back_off(&mut self, parser: &mut PacketParser, query: MetadataQuery) -> Completed {
-        let route = query.route;
         if !parser.fail_metadata_query(query) {
             return Completed::BackedOff;
         }
-        let delay = match self.schedule.get(&route) {
-            None | Some(Schedule::Answered { delay: None, .. }) => RETRY_FIRST,
-            Some(Schedule::Backoff { delay, .. })
-            | Some(Schedule::Due { delay })
-            | Some(Schedule::Answered {
+        let delay = match self {
+            Schedule::Open | Schedule::Answered { delay: None, .. } => RETRY_FIRST,
+            Schedule::Backoff { delay, .. }
+            | Schedule::Due { delay }
+            | Schedule::Answered {
                 delay: Some(delay), ..
-            }) => (*delay * 2).min(RETRY_MAX),
-            Some(Schedule::Unsupported) => return Completed::BackedOff,
+            } => (*delay * 2).min(RETRY_MAX),
+            Schedule::Unsupported => return Completed::BackedOff,
         };
-        self.schedule.insert(
-            route,
-            Schedule::Backoff {
-                until: Instant::now() + delay,
-                delay,
-            },
-        );
+        let until = Instant::now() + delay;
+        *self = Schedule::Backoff { until, delay };
         Completed::BackedOff
     }
 
-    /// Stops asking a route whose firmware does not implement `dev.metadata`.
+    /// Stops asking a device whose firmware does not implement `dev.metadata`.
     fn give_up(&mut self, parser: &mut PacketParser, query: MetadataQuery) -> Completed {
         let route = query.route;
-        if !parser.fail_metadata_query(query) {
+        if !parser.fail_metadata_query(query) || matches!(self, Schedule::Unsupported) {
             return Completed::BackedOff;
         }
-        if matches!(
-            self.schedule.insert(route, Schedule::Unsupported),
-            Some(Schedule::Unsupported)
-        ) {
-            return Completed::BackedOff;
-        }
+        *self = Schedule::Unsupported;
         log::warn!("{route} has no dev.metadata; its streams cannot be decoded");
         Completed::Unsupported
     }
@@ -222,32 +181,27 @@ mod tests {
     use super::*;
 
     /// An elapsed deadline that stayed in the schedule would make every wait
-    /// return at once, spinning for as long as the route stayed uncovered.
+    /// return at once, spinning for as long as the device stayed uncovered.
     #[test]
-    fn a_route_that_comes_due_stops_asking_the_caller_to_wake() {
+    fn a_device_that_comes_due_stops_asking_the_caller_to_wake() {
         let mut parser = PacketParser::new(false);
-        let mut schedule = MetadataSchedule::default();
-        let route = DeviceRoute::root();
-        schedule.schedule.insert(
-            route,
-            Schedule::Backoff {
-                until: Instant::now() - Duration::from_millis(1),
-                delay: RETRY_FIRST,
-            },
-        );
+        let mut schedule = Schedule::Backoff {
+            until: Instant::now() - Duration::from_millis(1),
+            delay: RETRY_FIRST,
+        };
 
-        assert_eq!(schedule.due([route], Instant::now()), [route]);
+        assert!(schedule.due(Instant::now()));
         assert!(
-            schedule.next_retry([route]).is_none(),
+            schedule.next_retry().is_none(),
             "an elapsed deadline never wakes the caller again"
         );
         let query = parser
-            .take_metadata_queries_for(route)
+            .take_metadata_queries_for(DeviceRoute::root())
             .pop()
-            .expect("the route is still bootstrapping");
+            .expect("the device is still bootstrapping");
         schedule.back_off(&mut parser, query);
         assert!(
-            matches!(schedule.schedule.get(&route), Some(Schedule::Backoff { delay, .. }) if *delay == RETRY_FIRST * 2),
+            matches!(schedule, Schedule::Backoff { delay, .. } if delay == RETRY_FIRST * 2),
             "coming due keeps the delay the next failure doubles"
         );
     }

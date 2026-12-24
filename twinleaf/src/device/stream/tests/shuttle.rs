@@ -54,7 +54,7 @@ fn a_new_subscriber_gets_the_held_value_or_a_newer_one_then_every_later_change()
     const SET: u32 = 3;
     check(|| {
         let route = DeviceRoute::root();
-        let store = Arc::new(Mutex::new(Store::new(false)));
+        let store: Arc<Mutex<Store>> = Arc::default();
         let pump = thread::spawn({
             let store = Arc::clone(&store);
             move || {

@@ -75,7 +75,7 @@ impl Stream {
     pub(super) fn new(root: Handle) -> Stream {
         Stream {
             root,
-            store: Arc::new(Mutex::new(Store::new(false))),
+            store: Arc::default(),
             pump: OnceLock::new(),
         }
     }

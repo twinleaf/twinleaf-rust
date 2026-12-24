@@ -20,10 +20,9 @@ pub(crate) enum DeviceEvent {
         /// its heartbeat carries one.
         settings: Option<u32>,
     },
-    /// A new RPC table hash. `Some(hash)` comes from the `rpc.hash`
-    /// announcement firmware whose table changes with `dev.priv` sends.
-    /// `None` follows a reconnection and asks for a refresh.
-    NewHash(Option<u32>),
+    /// The hash of the RPC table the device has now, from the `rpc.hash`
+    /// announcement that firmware whose table changes with `dev.priv` sends.
+    NewHash(u32),
     /// A setting the device announced. An `rpc.hash` announcement arrives
     /// here as well as in [`NewHash`](Self::NewHash), and one whose name is
     /// not UTF-8 never arrives.

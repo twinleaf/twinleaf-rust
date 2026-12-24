@@ -1116,28 +1116,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn concurrent_typed_rpcs_complete_out_of_order() {
-        let (tree, proxy) = test_tree();
-        let responder = thread::spawn(move || {
-            let in_flight: Vec<_> = (0..2).map(|_| proxy.call()).collect();
-            for (route, name, _, id) in in_flight.into_iter().rev() {
-                proxy.reply(id, name.as_bytes(), route);
-            }
-            proxy
-        });
-
-        let tree = &tree;
-        thread::scope(|calls| {
-            for name in ["dev.name", "dev.desc"] {
-                calls.spawn(move || {
-                    assert_eq!(tree.get::<String>(DeviceRoute::root(), name).unwrap(), name);
-                });
-            }
-        });
-        responder.join().unwrap();
-    }
-
     /// A refusal, a call nothing answers, and a call lost with the socket
     /// each fail as their own error. Only the unanswered call has a short
     /// timeout, so the refusal and the loss never wait on it.

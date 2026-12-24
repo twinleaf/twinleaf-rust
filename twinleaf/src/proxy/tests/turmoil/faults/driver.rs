@@ -147,8 +147,8 @@ impl Driver<'_> {
             .all(|warm| warm.load(Ordering::SeqCst))
     }
 
-    /// Whether each app of `case` has the tables of its last connection
-    /// `Ok`, and the proxy host's counts have held for [`STEADY`].
+    /// Whether each app of `case` has had the tables of its last connection
+    /// `Ok`, and the proxy host's counts have held, for [`STEADY`].
     fn steady(&self, case: &Case) -> bool {
         let now = self.now();
         let log = crate::chan::lock(&self.world.log);
@@ -178,11 +178,11 @@ impl Driver<'_> {
                         Event::App(of, Seen::Table { child, table })
                             if *of == app && *child == route =>
                         {
-                            Some(table)
+                            Some((logged.at, table))
                         }
                         _ => None,
                     });
-                matches!(table, Some(Ok(_)))
+                matches!(table, Some((at, Ok(_))) if at + STEADY <= now)
             })
         })
     }

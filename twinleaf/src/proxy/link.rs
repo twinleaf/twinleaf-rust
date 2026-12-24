@@ -21,22 +21,21 @@
 //! The registry runs until its [`Owner`] drops. It then closes every link
 //! and waits [`LEAVE_TIMEOUT`] for their tasks before it ends.
 
-use super::engine::{self, Mount, Mounts};
-use super::outbox::Outbox;
+use super::engine::{Engine, Follow, Mount, Place};
+use super::outbox::{ClientError, Outbox};
 use super::worker::{self, OpenPort, Opener, Readiness};
 use super::{DumpFlags, IDLE, LEAVE_TIMEOUT};
 use crate::chan::{oneshot, JoinHandle};
 use crate::proto::rpc::RpcError;
-use crate::proto::DeviceRoute;
 use crate::rt::{sleep_until_some, Supervisor};
-use crate::session::Store;
 use crate::session::{Layout, Refusal};
 use crate::tio::packet::Packet;
 use futures_util::future::{Fuse, FusedFuture};
 use futures_util::FutureExt;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout, Instant};
 use tokio_util::task::JoinMap;
@@ -69,10 +68,6 @@ pub(super) struct Link {
     commands: mpsc::WeakSender<OpenPort>,
     /// The link's readiness, as its worker reports it.
     readiness: watch::Receiver<Readiness>,
-    /// The state of the link's devices, which its engine keeps.
-    store: Arc<Mutex<Store>>,
-    /// The clients' mounts of the link, which its engine feeds.
-    mounts: Arc<Mounts>,
 }
 
 impl Link {
@@ -108,28 +103,19 @@ impl Link {
         }
     }
 
-    /// Hands the port of `mount` to the worker to adopt, without blocking.
-    /// The worker reads what the client sends from `from_port`.
-    fn adopt(&self, mount: Arc<Mount>, from_port: mpsc::Receiver<Packet>) -> Result<(), String> {
+    /// Hands the port that `open` brings to the worker to adopt, without
+    /// blocking.
+    fn adopt(&self, open: OpenPort) -> Result<(), String> {
         let Some(commands) = self.commands.upgrade() else {
             return Err(format!("the link to {} closed", self.url));
-        };
-        let open = OpenPort {
-            mount,
-            from_client: from_port,
         };
         let reason = match commands.try_send(open) {
             Ok(()) => return Ok(()),
             // Transient, as the worker still runs.
-            Err(mpsc::error::TrySendError::Full(_)) => "the proxy is busy",
-            Err(mpsc::error::TrySendError::Closed(_)) => "failed to set up new proxy client",
+            Err(TrySendError::Full(_)) => "the proxy is busy",
+            Err(TrySendError::Closed(_)) => "failed to set up new proxy client",
         };
         Err(format!("could not open a port on {}: {reason}", self.url))
-    }
-
-    /// Returns the state of the link's devices.
-    pub(super) fn store(&self) -> Arc<Mutex<Store>> {
-        Arc::clone(&self.store)
     }
 }
 
@@ -147,51 +133,63 @@ impl Lease {
         &self.link
     }
 
-    /// Mounts the subtree at `source` of the link for the client of
-    /// `outbox`, which sees it at `prefix`. Queues a port for the worker to
-    /// adopt, without blocking, that takes what the client sends and queues
-    /// the answers to its requests in `outbox`. The link's engine feeds the
-    /// client every packet of the subtree until the mount drops.
+    /// Mounts the subtree of the link that the client of `outbox` sees at
+    /// `place`. Queues a port for the worker to adopt, without blocking, that
+    /// takes the client's packets and its watches. The link's engine then feeds the client
+    /// every packet of the subtree, the answers to its requests and what its
+    /// watches follow, until the mount drops.
     ///
     /// Returns an error message if the link is closed, the worker's queue is
     /// full, or the worker is gone.
-    pub(super) fn mount(
-        self,
-        source: DeviceRoute,
-        prefix: DeviceRoute,
-        outbox: &Arc<Outbox>,
-    ) -> Result<Mounted, String> {
-        let (port, from_port) = mpsc::channel(worker::client_tx_channel_size());
-        // The engine feeds the mount before the worker adopts its port. An
-        // engine that ends lets the client go, and a port asked for after
-        // that is refused, as the worker ended first.
-        let mount = Mount::new(source, prefix, outbox, &self.link.store);
-        self.link.mounts.add(Arc::clone(&mount));
-        // From here the guard removes the mount, if the worker refuses its
-        // port too.
-        let mounted = Mounted {
-            mount,
-            port,
+    pub(super) fn mount(self, place: Place, outbox: &Arc<Outbox>) -> Result<Mounted, String> {
+        let (packets, from_client) = mpsc::channel(worker::client_tx_channel_size());
+        let (follows, watches) = mpsc::channel(worker::client_tx_channel_size());
+        self.link.adopt(OpenPort {
+            mount: Mount::new(place, outbox),
+            from_client,
+            watches,
+        })?;
+        Ok(Mounted {
+            place,
+            packets,
+            follows,
             lease: self,
-        };
-        let link = mounted.lease.link();
-        link.adopt(Arc::clone(&mounted.mount), from_port)?;
-        Ok(mounted)
+        })
     }
 }
 
 /// A client's mount of a link, with its lease on the link. Dropping it ends
 /// the mount.
 pub(super) struct Mounted {
-    pub(super) mount: Arc<Mount>,
-    /// Takes what the client sends to the device, at the device's routes.
-    pub(super) port: mpsc::Sender<Packet>,
+    pub(super) place: Place,
+    /// Takes the client's packets for the device, at their routes on the link.
+    pub(super) packets: mpsc::Sender<Packet>,
+    /// Takes what each watch of the client, by its id, follows of the link
+    /// from now on.
+    pub(super) follows: mpsc::Sender<(u16, Follow)>,
     pub(super) lease: Lease,
 }
 
-impl Drop for Mounted {
-    fn drop(&mut self) {
-        self.lease.link.mounts.remove(&self.mount);
+impl Mounted {
+    /// Hands the link `sent` through `lane`, one of its two, without
+    /// blocking. A link that is ending drops it.
+    ///
+    /// Returns [`ClientError::ForwardFailed`] if the lane is full.
+    pub(super) fn send<T>(&self, lane: &mpsc::Sender<T>, sent: T) -> Result<(), ClientError> {
+        match lane.try_send(sent) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(ClientError::ForwardFailed),
+            // The link's worker lets its ports go as the link ends, a moment
+            // before the engine tells its clients why and lets them go. The
+            // client stays to hear that.
+            Err(TrySendError::Closed(_)) => {
+                log::debug!(
+                    "dropping what a client sent {}, which is ending",
+                    self.lease.link.url
+                );
+                Ok(())
+            }
+        }
     }
 }
 
@@ -582,18 +580,22 @@ impl Registry {
         }
     }
 
-    /// Opens a new link to `url` under `key`, and spawns its worker and its
-    /// engine. The registry holds the worker's task. No one holds the
-    /// engine's task. It ends once the worker's task has ended, as the
-    /// worker's end closes the port the engine reads, and the engine's
-    /// settings tasks end with it.
+    /// Opens a new link to `url` under `key`, and spawns its worker, whose
+    /// task the registry holds.
     fn start(&mut self, url: &str, key: String) -> LinkId {
         log::info!("Opening {url}");
         let id = LinkId(self.next_id);
         self.next_id += 1;
         let open = (self.opens)(url);
         let default = self.default.clone();
-        let started = worker::new(url, self.reconnect_timeout, self.dump, default, open);
+        let started = worker::new(
+            url,
+            self.reconnect_timeout,
+            self.dump,
+            default,
+            open,
+            Engine::new(url, &self.tasks),
+        );
         let name = format_args!("proxy link {url}");
         self.tasks
             .spawn_in_map(&mut self.workers, id, name, started.run);
@@ -602,11 +604,7 @@ impl Registry {
             url: url.into(),
             commands: started.commands.downgrade(),
             readiness: started.readiness,
-            store: Arc::new(Mutex::new(Store::new(true))),
-            mounts: Mounts::new(url),
         };
-        let engine = engine::serve(link.store(), Arc::clone(&link.mounts), started.engine);
-        self.tasks.spawn(format_args!("proxy state {url}"), engine);
         let entry = Entry {
             link,
             commands: Some(started.commands),
@@ -682,6 +680,7 @@ pub(super) fn no_default() -> watch::Receiver<Option<Layout>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::DeviceRoute;
     use crate::proxy::tests::fixtures::{fakes, opened, First, Opened};
     use crate::tio::tests::{assert_took, PAUSED_WAIT, UNREACHABLE};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -699,8 +698,6 @@ mod tests {
                 url: url.into(),
                 commands: commands.downgrade(),
                 readiness: watch::channel(Readiness::Pending).1,
-                store: Arc::new(Mutex::new(Store::new(true))),
-                mounts: Mounts::new(url),
             };
             (link, commands, receiver)
         }
@@ -708,9 +705,13 @@ mod tests {
         /// Queues the port of a mount of the whole device for the worker to
         /// adopt, as a client's mount does.
         fn open_port(&self) -> Result<(), String> {
-            let root = DeviceRoute::root();
-            let mount = Mount::new(root, root, &Arc::default(), &self.store);
-            self.adopt(mount, mpsc::channel(1).1)
+            let mount = Mount::new(whole(), &Arc::default());
+            let (from_client, watches) = (mpsc::channel(1).1, mpsc::channel(1).1);
+            self.adopt(OpenPort {
+                mount,
+                from_client,
+                watches,
+            })
         }
     }
 
@@ -829,6 +830,12 @@ mod tests {
             }
             true
         }
+    }
+
+    /// The whole of a link, seen at the root.
+    fn whole() -> Place {
+        let (source, prefix) = (DeviceRoute::root(), DeviceRoute::root());
+        Place { source, prefix }
     }
 
     /// A link to nothing whose worker never runs, with the sender that
@@ -1050,11 +1057,11 @@ mod tests {
             .send(&Packet::heartbeat(DeviceRoute::root()))
             .await;
         assert_eq!(lease.link().ready().await, Ok(()));
-        let root = DeviceRoute::root();
-        let mounted = lease.mount(root, root, &Arc::default()).unwrap();
+        let mounted = lease.mount(whole(), &Arc::default()).unwrap();
         let queued = 2000;
         for _ in 0..queued {
-            mounted.port.try_send(Packet::heartbeat(root)).unwrap();
+            let beat = Packet::heartbeat(DeviceRoute::root());
+            mounted.send(&mounted.packets, beat).unwrap();
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
         drop(mounted);

@@ -360,17 +360,21 @@ impl Port {
     }
 
     /// Sets the link's data rate on the host side, once the packets queued
-    /// before are written, and waits until the task has applied it.
+    /// before are written, and waits until the task has applied it. The wait
+    /// holds no borrow of the port.
     ///
     /// # Errors
     ///
     /// Returns an [`io::ErrorKind::BrokenPipe`] error if the port has
     /// closed, and an error if the link's rate cannot change.
-    pub(crate) async fn set_rate(&self, rate: u32) -> io::Result<()> {
-        let closed = || io::Error::new(io::ErrorKind::BrokenPipe, "the port closed");
-        let (result, applied) = oneshot::channel();
-        let queued = self.tx.send(PacketOrControl::SetRate(rate, result)).await;
-        queued.map_err(|_| closed())?;
-        applied.await.map_err(|_| closed())?
+    pub(crate) fn set_rate(&self, rate: u32) -> impl Future<Output = io::Result<()>> {
+        let tx = self.tx.clone();
+        async move {
+            let closed = || io::Error::new(io::ErrorKind::BrokenPipe, "the port closed");
+            let (result, applied) = oneshot::channel();
+            let queued = tx.send(PacketOrControl::SetRate(rate, result)).await;
+            queued.map_err(|_| closed())?;
+            applied.await.map_err(|_| closed())?
+        }
     }
 }

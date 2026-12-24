@@ -111,11 +111,6 @@ impl Recorder {
         *crate::chan::lock(&self.log) = Some(Box::new(log));
     }
 
-    /// How many connections it accepted, the refused ones too.
-    pub(crate) fn accepted(&self) -> usize {
-        crate::chan::lock(&self.seen).accepted
-    }
-
     /// Asks the device at `route` `name` with `args` from within, where no host sees it.
     pub(crate) fn ask(&self, route: DeviceRoute, name: &str, args: &[u8]) {
         self.asks.ask(route, name, args);

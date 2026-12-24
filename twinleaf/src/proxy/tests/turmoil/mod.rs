@@ -7,8 +7,8 @@
 //!
 //! Each scenario runs with several seeds, each on a thread of its own. A
 //! seed sets its messages' delays and every random number the run draws, as
-//! `seam/turmoil` says, so a scenario run twice with one seed runs the same
-//! way, as one test checks. `TWINLEAF_TURMOIL_SEED` runs one seed alone.
+//! `seam/turmoil` says, so a run with one seed goes the same way each time,
+//! as one test of `faults` checks. `TWINLEAF_TURMOIL_SEED` runs one seed alone.
 
 #[cfg(not(tokio_unstable))]
 compile_error!(
@@ -25,10 +25,8 @@ mod trace;
 use recorder::{Did, Recorder, STATUS};
 use trace::{traced, Traced, Tracer};
 
-use crate::data::{Change, SampleBatch};
-use crate::device::{Connection, Device};
+use crate::device::Connection;
 use crate::proto::DeviceRoute;
-use crate::proxy::tests::fixtures::NAME;
 use crate::proxy::{server, HostOptions, Listen};
 use crate::seam::turmoil::{packets_take, polls, seeded};
 use crate::session::ProxyAddress;
@@ -126,15 +124,6 @@ impl World {
             (true, false) => self.device.ask(child(), "dev.reboot", &[]),
             (false, false) | (true, true) => {}
         }
-    }
-
-    /// How many of the RPCs that load a table `route` was asked.
-    fn table_calls(&self, route: DeviceRoute) -> usize {
-        let loads = |logged: &&faults::Logged| {
-            matches!(&logged.event, faults::Event::Device(_, Did::Asked { child, name, .. })
-                if *child != route.is_empty() && name.starts_with("rpc."))
-        };
-        crate::chan::lock(&self.log).iter().filter(loads).count()
     }
 }
 
@@ -354,124 +343,5 @@ fn lost(presence: &Presence) -> bool {
     matches!(presence, Presence::Lost { .. })
 }
 
-/// Asserts the device answers an RPC within 5 s, asking again for up to
-/// 40 s.
-async fn answers(device: &Device) {
-    let deadline = Instant::now() + Duration::from_secs(40);
-    loop {
-        match timeout(Duration::from_secs(5), device.submit("dev.name", &[])).await {
-            Ok(Ok(name)) => return assert_eq!(name, NAME.as_bytes()),
-            other => assert!(Instant::now() < deadline, "no answer: {other:?}"),
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// What an app's samples showed, checked as they arrive.
-#[derive(Default)]
-struct Watched {
-    /// The session and the last sample number of the last batch.
-    last: Option<(u32, u32)>,
-    /// Each boundary after the first batch.
-    boundaries: Vec<String>,
-    /// The samples the boundaries counted as lost.
-    lost: u64,
-}
-
-impl Watched {
-    /// Takes every batch queued on `samples`. A gap in a session's sample
-    /// numbers comes with a loss that counts it exactly, and a new session
-    /// says so.
-    fn take(&mut self, samples: &Receiver<SampleBatch>) {
-        loop {
-            let batch = match samples.try_recv() {
-                Ok(Some(batch)) => batch,
-                Ok(None) => return,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(error) => panic!("the samples ended with {error:?}"),
-            };
-            let key = batch.stream_key();
-            if !key.route.is_empty() || key.stream_id.value() != STATUS {
-                continue;
-            }
-            let session = batch.metadata().device().session().value();
-            let numbers = batch.sample_numbers();
-            let (first, last) = (numbers[0].value(), numbers[numbers.len() - 1].value());
-            let boundary = batch.boundary();
-            match self.last {
-                Some((was, before)) if was == session && first != before + 1 => {
-                    let counted = boundary
-                        .and_then(|b| b.loss.as_ref())
-                        .map(|loss| loss.samples);
-                    let gap = u64::from(first - before - 1);
-                    assert_eq!(
-                        counted,
-                        Some(gap),
-                        "samples {before} to {first}: {boundary:?}"
-                    );
-                    self.lost += gap;
-                }
-                Some((was, _)) if was != session => {
-                    let change = boundary.and_then(|b| b.change.as_ref());
-                    let changed = matches!(
-                        change,
-                        Some(Change::SessionChanged { .. } | Change::TimeRefSessionChanged { .. })
-                    );
-                    assert!(changed, "session {was} to {session}: {boundary:?}");
-                }
-                _ => {}
-            }
-            if self.last.is_some() && boundary.is_some() {
-                self.boundaries.push(format!("{boundary:?}"));
-            }
-            self.last = Some((session, last));
-        }
-    }
-
-    /// Watches `samples` for `period`, checking each batch.
-    async fn watch(&mut self, samples: &Receiver<SampleBatch>, period: Duration) {
-        let until = Instant::now() + period;
-        while Instant::now() < until {
-            self.take(samples);
-            sleep(Duration::from_millis(100)).await;
-        }
-        self.take(samples);
-    }
-}
-
-/// An app's open device, its presence and its samples.
-struct App {
-    _connection: Connection,
-    device: Device,
-    presence: Receiver<Presence>,
-    samples: Receiver<SampleBatch>,
-    watched: Watched,
-}
-
-impl App {
-    /// Opens the device, and waits until it is alive and its samples flow.
-    async fn open(world: &World) -> std::io::Result<App> {
-        let connection = open(world).await?;
-        let device = connection.device(DeviceRoute::root());
-        let presence = device.presence_updates();
-        let samples = connection.samples();
-        let mut app = App {
-            device,
-            presence,
-            samples,
-            watched: Watched::default(),
-            _connection: connection,
-        };
-        wait_for(&app.presence, Duration::from_secs(10), alive).await;
-        app.watch(Duration::from_secs(5)).await;
-        assert!(app.watched.last.is_some(), "no samples in 5 s");
-        Ok(app)
-    }
-
-    async fn watch(&mut self, period: Duration) {
-        self.watched.watch(&self.samples, period).await;
-    }
-}
-
-/// How many seeds the determinism check runs its scenario twice with.
+/// How many cases the determinism check of `faults` runs twice.
 const REPLAYED: usize = 4;

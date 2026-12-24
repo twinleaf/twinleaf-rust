@@ -917,7 +917,7 @@ fn instance_url(
 mod tests {
     use super::*;
     use crate::chan::lock;
-    use crate::device::tests::{fixtures::open_through, ENVIRONMENT};
+    use crate::device::tests::fixtures::open_through;
     use crate::proto::rpc::Method;
     use crate::proxy::tests::fixtures::NAME;
     use crate::proxy::tests::fixtures::{self, attached};
@@ -925,7 +925,7 @@ mod tests {
     use crate::session::TestProxy;
     use crate::sim::{Asks, Config, Listen, Served};
     use crate::tio::packet::Payload;
-    use crate::tio::tests::{assert_took, wait_until, ClosedPort, PAUSED_WAIT, WAIT};
+    use crate::tio::tests::{assert_took, wait_until, PAUSED_WAIT, WAIT};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::thread;
@@ -1164,34 +1164,6 @@ mod tests {
         assert!(late.is_err(), "an event came after the removal: {late:?}");
     }
 
-    /// A probe that fails is tried again until it opens, and each try may
-    /// take longer to open than the one before.
-    #[test]
-    fn a_failed_probe_is_tried_again_with_more_time() {
-        let device = fixtures::device();
-        let proxy = fixtures::proxy(None);
-        let ports = Arc::new(Mutex::new(vec![twinleaf(&device.url)]));
-        let mut backend = backend(&proxy, &ports);
-        let attempts = Arc::new(Mutex::new(Vec::new()));
-        let through = backend.open.clone();
-        let counted = attempts.clone();
-        backend.open = Arc::new(move |url, timeout| {
-            let mut attempts = lock(&counted);
-            attempts.push(timeout);
-            if attempts.len() <= 2 {
-                return Box::pin(async { Err(io::Error::other("the device is not up yet")) });
-            }
-            through(url, timeout)
-        });
-        let discovery = start(serial_only(), backend);
-
-        assert_eq!(expect_named(&discovery, &device.url), NAME);
-
-        drop(discovery);
-        let first = PROBE_TIMEOUT;
-        assert_eq!(*lock(&attempts), [first, first * 2, first * 4]);
-    }
-
     /// The probe connection stays open. A subdevice that boots late is
     /// found over it, and subdevices are reported only when they change.
     #[test]
@@ -1247,31 +1219,6 @@ mod tests {
             let auto = open_through(&proxy, "auto");
             assert!(auto.is_err(), "a probe made the device a choice for auto");
         }
-    }
-
-    /// Nothing answering at the proxy `TWINLEAF_PROXY` names names nothing,
-    /// and no proxy is started in its place.
-    #[test]
-    fn no_name_is_read_where_the_named_proxy_does_not_answer() {
-        let _environment = lock(&ENVIRONMENT);
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("TWINLEAF_TIO", dir.path().join("no-such-tio"));
-        std::env::set_var("TWINLEAF_RUNTIME_DIR", dir.path());
-        let closed = ClosedPort::new();
-        let silent = closed.url();
-        std::env::set_var("TWINLEAF_PROXY", &silent);
-
-        let name = query_name("tcp://192.0.2.1", Duration::from_millis(500));
-
-        for variable in ["TWINLEAF_TIO", "TWINLEAF_RUNTIME_DIR", "TWINLEAF_PROXY"] {
-            std::env::remove_var(variable);
-        }
-        assert_eq!(name, None);
-        assert!(
-            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
-            "a proxy was spawned, and logs in {}",
-            dir.path().display()
-        );
     }
 
     /// A serial port no test opens.
@@ -1402,14 +1349,8 @@ mod tests {
     /// after the last one ended.
     #[tokio::test(start_paused = true)]
     async fn each_check_listens_for_the_route_window_then_waits_a_period() {
-        let sessions = Supervisor::current();
         let ports = Arc::new(Mutex::new(vec![twinleaf(FIRST)]));
-        let (opened, proxies) = crate::chan::unbounded();
-        let open: Opener = Arc::new(move |_, _| {
-            let (session, proxy) = Session::test_pair_on(&sessions);
-            let _ = opened.send(proxy);
-            Box::pin(async { Ok(Connection::over(session)) })
-        });
+        let (open, proxies) = test_pairs(Supervisor::current());
         let backend = paused_backend(&ports, open);
         let discovery = Discovery::start_with(serial_only(), backend, &Supervisor::current());
         assert!(matches!(
@@ -1465,10 +1406,12 @@ mod tests {
     #[cfg(all(sockets, not(shuttle)))]
     mod sockets {
         use super::*;
+        use crate::device::tests::ENVIRONMENT;
         use crate::proxy::tests::fixtures::options;
         use crate::proxy::HostOptions;
         use crate::rt;
         use crate::session::Layout;
+        use crate::tio::tests::ClosedPort;
 
         /// A TCP URL on this machine names a proxy, so the name is read through
         /// it, whatever proxy `TWINLEAF_PROXY` names.
