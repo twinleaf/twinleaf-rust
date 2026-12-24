@@ -101,6 +101,8 @@ export class PlotHost {
   #page: PageServices | null = null;
   /** Plot id to what its overview was read for. */
   #overviews = new Map<string, string>();
+  /** The signals of each time plot at the last `readChanged`, by plot id. */
+  #signals = new Map<string, string>();
 
   declare hub: Hub;
   declare ws: Workspace;
@@ -376,6 +378,18 @@ export class PlotHost {
     if (this.#overviews.get(id) === key) return;
     this.#overviews.set(id, key);
     this.hub.session.fetchWindow(id, 'overview', traces, lo, hi, 0, this.#points());
+  }
+
+  /**
+   * Reads the windows of each plot, in any tab, that is a time plot now and
+   * was none at the last call, or one of other signals: what a paused plot
+   * reads changes with these, which move no view.
+   */
+  readChanged() {
+    const time = this.ws.tabs.flatMap((t) => Object.values(t.plots)).filter((p) => p.kind === 'time');
+    const now = new Map(time.map((p) => [p.id, p.items.map((i) => i.key).join()]));
+    for (const [id, keys] of now) if (this.#signals.get(id) !== keys) this.readWindows(id);
+    this.#signals = now;
   }
 
   /** Reads every paused plot's windows again, as after the session dropped them all, or for a surface of another width or pixel ratio. */

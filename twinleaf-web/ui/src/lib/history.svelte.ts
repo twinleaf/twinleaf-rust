@@ -112,6 +112,8 @@ export class History {
   /** The steps redo goes forward through, the next last. */
   redos = $state.raw<readonly Step[]>([]);
   #lines = new SvelteMap<string, Line>(); // by tab id
+  /** A count of the gestures that moved a view, read reactively: a View holds a y range with no word of it, so what views show is kept again as this changes. */
+  gestures = $state(0);
   #editing = false;
   /** What the plots showed as the gesture under way began. */
   #held: Looks | null = null;
@@ -204,7 +206,9 @@ export class History {
     for (const t of this.ws.tabs) {
       const ids = Object.keys(t.plots).filter((id) => was.has(id) && now.has(id) && !same(was.get(id)!, now.get(id)!));
       const [before, after] = [was, now].map((looks) => new Map(ids.map((id) => [id, looks.get(id)!])));
-      if (ids.length) this.#lines.set(t.id, { backs: [...this.#line(t.id).backs.slice(1 - MOVES), { before, after }], forwards: [] });
+      if (!ids.length) continue;
+      this.#lines.set(t.id, { backs: [...this.#line(t.id).backs.slice(1 - MOVES), { before, after }], forwards: [] });
+      this.gestures++;
     }
   }
 

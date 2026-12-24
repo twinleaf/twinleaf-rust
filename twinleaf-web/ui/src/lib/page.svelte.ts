@@ -170,15 +170,16 @@ export class Page {
         ws.activeId;
         untrack(() => this.refreshToolbar());
       });
-      // The tabs are kept as they change, and so are the views of paused time plots as they move.
+      // The tabs are kept as they change, and so are the views of paused time plots, as they move and as each gesture leaves them.
       $effect(() => {
         this.#viewMoves;
+        history.gestures;
         saveTabs(this.storage, ws.tabs, ws.activeId, (id) => views.get(id));
       });
       // A plot keeps its view while an undo or a redo can bring it back, and a
       // tab its view history, each going once none can. A closed plot comes back
       // showing what it showed, by the rule Back shows a view by, as the hub may
-      // have dropped its history meanwhile; paused, it reads its history again.
+      // have dropped its history meanwhile.
       $effect(() => {
         const held = history.held(), ids = new Set(ws.allPlotIds());
         views.prune(held.plots);
@@ -186,10 +187,14 @@ export class Page {
         untrack(() => {
           const back = [...ids].filter((id) => !placed.has(id));
           history.returned(back);
-          for (const id of back) if (views.get(id)?.live === false) plots.readWindows(id);
           placed = ids;
           this.refreshToolbar();
         });
+      });
+      // A paused plot reads its history again as it comes back, becomes a time plot or changes signals.
+      $effect(() => {
+        ws.tabs;
+        untrack(() => plots.readChanged());
       });
       // The hub estimates the spectra of the open tab's spectrum plots only.
       $effect(() => hub.showSpectra(ws.spectrumKeys()));

@@ -26,7 +26,7 @@ import { Page } from './page.svelte.ts';
 import { PlotView } from './plot.ts';
 import { PlotHost } from './plothost.ts';
 import { api } from './protocol.ts';
-import { loadTabs, makeTab, newPlot, saveTabs, yLogOf } from './tabs.ts';
+import { chip, loadTabs, makeTab, newPlot, saveTabs, yLogOf } from './tabs.ts';
 import { toast } from './toast.svelte.ts';
 import { Views } from './views.ts';
 import { LADDERS, NOTCH_PX } from './wheelzoom.ts';
@@ -132,9 +132,8 @@ class World {
   delay: number;
   /** The reads asked for since the page opened, each of signal `id`, and whether it is longer than any plot's of what it shows. */
   asked: { id: number; t0: number; t1: number; long: boolean }[] = [];
-  /** The plots that waited for a read as they were drawn last, and those that were spectra. */
+  /** The plots that waited for a read as they were drawn last. */
   waiting = new Set<string>();
-  spectra = new Set<string>();
   /** The History setting under which each plot paused, by plot id and the time it paused at, and whether the setting has been lowered. */
   pausedUnder = new Map<string, number>();
   lowered = false;
@@ -206,11 +205,6 @@ class World {
     const { host, ws } = this;
     for (const pv of host.registry) if (!ws.plots[pv.plotId]) (pv.letGo(), host.registry.delete(pv));
     for (const id of Object.keys(ws.plots)) if (!host.pv(id)) this.mount(id);
-    // A fault the runs step around: a paused spectrum made a time plot reads none of the hub's history until it next moves, and goes blank once the page's own points are gone.
-    for (const { id, kind } of Object.values(ws.plots)) {
-      if (kind !== 'time') this.spectra.add(id);
-      else if (this.spectra.delete(id) && !this.host.view(id).live) host.readWindows(id);
-    }
     this.waiting = new Set(Object.keys(ws.plots).filter((id) => this.hub.session.reading(id)));
     host.draw(clock.now());
   }
@@ -558,13 +552,15 @@ const cursors = step('cursors', 3, fc.record({ plot, what: fc.constantFrom('addX
   const now = w.shots().get(id)!, [x, y] = has(was);
   law('placed', was.kind === 'time' ? text(has(now)) === text({ addXCursors: [true, y], addYCursors: [x, true], clearCursors: [false, false] }[what]) && (what === 'addXCursors' ? !now.view.live : text(now.view) === text(was.view)) : null, { was, now, what });
 });
-step('kind', 2, fc.record({ plot, to: fc.constantFrom('time', 'spectrum') }), async (w, { plot, to }, then) => {
-  const id = w.nth(plot), { live, right, span } = w.host.view(id);
-  // A fault the runs step around: a paused spectrum made a time plot once the hub has dropped its moment stays there, blank.
-  if (to === 'time' && !live && right - span < w.oldestSaid(id)) return;
+const kind = step('kind', 2, fc.record({ plot, to: fc.constantFrom('time', 'spectrum') }), async (w, { plot, to }, then) => {
+  const id = w.nth(plot);
   await w.gesture(then, () => w.host.commands.run('setKind', { on: id, from: 'menu', how: { to } }));
 });
 
+const given = step('signal given', 1, plot, async (w, n, then) => {
+  const id = w.nth(n), { items } = w.ws.plots[id], more = SIGNALS.filter((key) => !items.some((i) => i.key === key));
+  if (more.length) await w.gesture(then, () => w.host.edit(id, 'Add signal', { items: [...items, chip(more[0])] }));
+});
 const retrace = step('Back and Forward', 5, fc.record({ n: fc.integer({ min: 1, max: 4 }), stay: fc.boolean() }), async (w, { n, stay }) => {
   const { history } = w.host, shots = [w.shots()];
   for (let i = 0; i < n && history.back(); i++) shots.push(w.shots());
@@ -633,9 +629,6 @@ const close = step('close and undo', 3, fc.record({ plot, away: fc.constantFrom(
   w.again(id, was);
 });
 const reload = step('page loaded again', 2, fc.record({ early: fc.boolean() }), async (w, { early }) => {
-  // A fault the runs step around: a y range set by hand on a paused plot is kept only once a view moves, so one says it did.
-  w.host.view(w.nth(0)).notify();
-  await w.frame();
   const was = w.shots();
   w.leave();
   w.since = null;
@@ -694,7 +687,7 @@ const starts = fc.record({ history: fc.constantFrom(...HISTORIES), age: fc.const
 const steps = fc.array(fc.record({ step: any(), then: fc.constantFrom<'back' | 'undo'>('back', 'undo') }), { minLength: 1, maxLength: 12, size: 'max' });
 
 /** The run of `steps`, on a hub that has held samples for 5 minutes, but for what `start` says. */
-const story = (start: Partial<Start>, ...steps: Step[]): [Run] => [[{ history: 60, age: 300, delay: 0, ...start }, steps.map((step) => ({ step, then: 'back' })), false]];
+const story = ({ then = 'back', ...start }: Partial<Start & { then: 'back' | 'undo' }>, ...steps: Step[]): [Run] => [[{ history: 60, age: 300, delay: 0, ...start }, steps.map((step) => ({ step, then })), false]];
 const back = key({ key: 'ArrowLeft', n: 3, shift: true }), tap = (name: 'ArrowRight' | 'ArrowUp' | 'ArrowDown' | 'End' | ' ' | 'y') => key({ key: name, n: 1, shift: false }), end = tap('End'), space = tap(' '), turn = { plot: 1, dy: -NOTCH_PX, n: 1, gap: 16, over: 'plot', at: 0.25, stop: null } as const, out = wheel({ ...turn, dy: 500, n: 5 });
 /** Runs too rare to wait for. */
 const STORIES = [
@@ -717,6 +710,9 @@ const STORIES = [
   // A page loaded again while the hub holds what paused plots show, once it has dropped where that starts, and once it has dropped it all.
   story({}, back, cursors({ plot: 0, what: 'addXCursors' }), retrace({ n: 1, stay: false }), reload({ early: false }), idle(30_000), reload({ early: false })),
   story({}, back, wheel(turn), cursors({ plot: 0, what: 'addXCursors' }), cursors({ plot: 0, what: 'addYCursors' }), idle(400_000), reload({ early: true })),
+  // Gestures that no Back follows, so no view moves after them: a y range set by hand on a paused plot, kept over a load, and a spectrum paused with the time plots, made one of them once the page's own points are gone.
+  story({ then: 'undo' }, back, wheel({ ...turn, over: 'Shift' }), reload({ early: false })),
+  story({ then: 'undo' }, space, idle(400_000), kind({ plot: 2, to: 'time' }), given(0)),
   story({}, size(8), size(0.1), idle(30_000), idle(30_000)),
   // The px turned short of a notch, over a still wheel and a press, and dropped by a turn the other way.
   story({}, ...[60, 60, 60, 60, -60, -60].map((dy, i) => wheel({ ...turn, dy, stop: i === 2 ? 'press' : null }))),
