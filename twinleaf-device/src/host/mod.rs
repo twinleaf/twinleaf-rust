@@ -1,4 +1,4 @@
-//! A device's control actor and its ports as one sans-IO host: [`Host::handle`] takes what the
+//! A device and its ports as one sans-IO host: [`Host::handle`] takes what the
 //! driver's links, storage, acquisition and board did, [`Host::poll`] says what the driver does
 //! next, [`Host::poll_port`] what each port sends, and [`Host::deadline_ns`] when to poll again.
 
@@ -7,19 +7,24 @@ use twinleaf_proto::packet::{Lane, Packet, PacketType, PacketView};
 use twinleaf_proto::rpc::RpcError;
 use twinleaf_proto::{RpcRequestId, SessionId};
 
-use crate::control::{self, Asker, Asking, Control, Effects, Event, Seen};
 use crate::data::Streams;
 use crate::declare::Board;
-use crate::device::{self, FlashOp, Identity, Pending, Restart, SyncRequest, DEFAULT_LOGLEVEL};
-use crate::egress::{
-    self, Cursor, Egress, Next, Outbound, Overwritten, Owed, Place, Refused, Replies, Ring, Route,
+use crate::device::{
+    self, Actions, Deferred, FlashOp, FlashWork, Identity, Pending, Restart, SyncRequest,
+    DEFAULT_LOGLEVEL,
 };
-use crate::rpc::RpcSpec;
+use crate::egress::{
+    self, Cursor, Egress, Kept, Next, Outbound, Overwritten, Owed, Place, Refused, Replies, Ring,
+    Route,
+};
+use crate::rpc::{Reply, RpcSpec};
 use crate::{Device, Sink};
 
 #[cfg(test)]
 mod tests;
 
+/// Nanoseconds an acquisition request waits to be taken before it is refused with a timeout.
+pub const ANSWER_TIMEOUT_NS: u64 = 500_000_000;
 /// Nanoseconds after boot an image no request vouched for is confirmed regardless.
 pub const CONFIRM_NS: u64 = 300_000_000_000;
 /// Nanoseconds between lifetime checkpoints, counted from boot.
@@ -430,20 +435,27 @@ enum Storage {
     Loading,
     /// Nothing.
     Idle,
-    /// A flash operation, whose outcome the control actor hears as `Outcome` says.
-    Flashing(Outcome),
+    /// The flash operation of the requests its outcome answers.
+    Serving(FlashWork),
+    /// A save no request asked for.
+    Autosaving,
     /// The running image's confirmation.
     Confirming,
     /// Storing these lifetime hours.
     Checkpointing(u32),
 }
 
-/// How the control actor hears a flash operation's outcome.
+/// The acquisition, which serves one request at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome {
-    Loaded,
-    Upgraded,
-    Flashed,
+enum Acquisition {
+    /// Nothing.
+    Idle,
+    /// A request handed to it, asked back at this nanosecond.
+    Handed(u64),
+    /// A request asked back, which it may have taken.
+    Withdrawing,
+    /// A request it took.
+    Taken,
 }
 
 /// Whether the running image is confirmed.
@@ -464,21 +476,20 @@ struct Checkpoint {
     due: u64,
 }
 
-/// A device's control actor, its ports and the buffers they read, with what it owes the driver.
+/// A device, its ports and the buffers they read, with what it owes the driver and how many
+/// deferred requests came.
 pub struct Host<S: Board, B, const PORTS: usize> {
-    control: Control<S>,
+    device: Device<S>,
     wires: Wires<B, PORTS>,
     inbox: Option<(usize, Packet)>,
     routed: Option<(usize, Packet)>,
+    arrived: u64,
     shutdown: Option<u64>,
     storage: Storage,
-    flash: Option<FlashOp>,
+    acquisition: Acquisition,
     confirm: Confirm,
     checkpoint: Option<Checkpoint>,
-    acquire: Option<SyncRequest>,
-    withdrawing: bool,
     loglevel: LogLevel,
-    time_status: u8,
     booted_ns: u64,
 }
 
@@ -503,70 +514,65 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
             loglevel: DEFAULT_LOGLEVEL,
         };
         (0..PORTS).for_each(|port| wires.buffers.replies(port).open());
-        let mut lanes = Asking {
-            wires: &mut wires,
-            port: None,
-        };
         let device = Device::new(
-            identity, session, table, settings, password, now_ns, streams, &mut lanes,
+            identity, session, table, settings, password, now_ns, streams, &mut wires,
         );
         Self {
             loglevel: device.loglevel(),
-            control: Control::new(device),
+            device,
             wires,
             inbox: None,
             routed: None,
+            arrived: 0,
             shutdown: None,
             storage: Storage::Unloaded,
-            flash: None,
+            acquisition: Acquisition::Idle,
             confirm: Confirm::Waiting(now_ns + CONFIRM_NS),
             checkpoint: None,
-            acquire: None,
-            withdrawing: false,
-            time_status: 0,
             booted_ns: now_ns,
         }
     }
 
     /// Takes `input` at `now_ns`; false only for a packet received while the inbox, the toward
     /// a child, or its port's credits have no room, which the port hands in again later.
-    pub fn handle(
-        &mut self,
-        input: Input<'_>,
-        now_ns: u64,
-        streams: &(impl Streams + ?Sized),
-    ) -> bool {
+    pub fn handle(&mut self, input: Input<'_>, now_ns: u64) -> bool {
         match input {
             Input::Loaded {
                 image,
                 hours,
                 restart,
-            } => match self.storage {
-                Storage::Loading => {
+            } => {
+                if self.storage == Storage::Loading {
                     self.storage = Storage::Idle;
                     if let Ok(saved) = hours {
-                        self.control.device.restore_lifetime(saved);
+                        self.device.restore_lifetime(saved);
                         let due = self.booted_ns + CHECKPOINT_NS;
                         self.checkpoint = Some(Checkpoint { saved, due });
                     }
-                    self.step(Event::Loaded(Some(restart), image), now_ns, streams);
-                    self.step(Event::Tick, now_ns, streams);
+                    let _ = self.load(image, Some(restart), now_ns);
                 }
-                Storage::Unloaded
-                | Storage::Idle
-                | Storage::Flashing(_)
-                | Storage::Confirming
-                | Storage::Checkpointing(_) => {}
-            },
+            }
             Input::Flashed(result) => match core::mem::replace(&mut self.storage, Storage::Idle) {
-                Storage::Flashing(Outcome::Loaded) => {
-                    self.step(Event::Loaded(None, result), now_ns, streams);
+                Storage::Serving(work) => {
+                    let result = match work {
+                        FlashWork::ConfLoad => self.load(result, None, now_ns).map(|()| &[][..]),
+                        FlashWork::ConfSave => result.inspect_err(|_| self.device.unsaved(now_ns)),
+                        FlashWork::Upload
+                        | FlashWork::Upgrade
+                        | FlashWork::Abort
+                        | FlashWork::ConfReset => result,
+                    };
+                    self.wires.answer(flash, result);
+                    if work == FlashWork::Upgrade && result.is_ok() {
+                        self.reboot(now_ns);
+                    }
                 }
-                Storage::Flashing(Outcome::Upgraded) => {
-                    self.step(Event::Upgraded(result.map(|_| ())), now_ns, streams);
-                }
-                Storage::Flashing(Outcome::Flashed) => {
-                    self.step(Event::Flashed(result), now_ns, streams);
+                Storage::Autosaving => {
+                    if result.is_err() {
+                        self.device.unsaved(now_ns);
+                        let failed = "the configuration did not autosave";
+                        self.say((LogLevel::WARNING, failed), now_ns);
+                    }
                 }
                 Storage::Confirming => self.confirm = Confirm::Done,
                 Storage::Checkpointing(hours) => {
@@ -582,20 +588,22 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
                 }
             },
             Input::Acquired(result) => {
-                self.step(Event::Acquired(result), now_ns, streams);
+                self.acquisition = Acquisition::Idle;
+                self.wires.answer(acquisition, result.map(|()| &[][..]));
             }
-            Input::Withdrawn { unserved } => {
-                self.withdrawing = false;
-                self.step(Event::Expired { unserved }, now_ns, streams);
-            }
+            Input::Withdrawn { unserved } => match (self.acquisition, unserved) {
+                (Acquisition::Withdrawing, true) => {
+                    self.acquisition = Acquisition::Idle;
+                    self.wires.answer(acquisition, Err(RpcError::Timeout));
+                }
+                (Acquisition::Withdrawing, false) => self.acquisition = Acquisition::Taken,
+                (Acquisition::Idle | Acquisition::Handed(_) | Acquisition::Taken, true | false) => {
+                }
+            },
             Input::Answered { port, id, result } => {
-                let mut lanes = Asking {
-                    wires: &mut self.wires,
-                    port: Some(port),
-                };
-                device::answer(Pending::local(id), result, &mut lanes);
+                device::answer(Pending::local(id), result, &mut self.wires.asked(port));
             }
-            Input::Status(code) => self.time_status = code,
+            Input::Status(code) => self.device.set_time_status(code),
             Input::Connected { port, listening } => self.wires.ports[port].connect(listening),
             Input::Disconnected(port) => {
                 self.wires.ports[port].disconnect(self.wires.buffers.replies(port))
@@ -618,6 +626,7 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
         out: &mut [u8; Packet::MAX_SIZE],
     ) -> Output {
         loop {
+            self.device.set_losses(self.losses());
             if let Some(output) = self.store(now_ns) {
                 return output;
             }
@@ -628,23 +637,18 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
             if self.shutdown.is_some_and(|due| due <= now_ns || drained) {
                 return Output::Reset;
             }
-            if let Some(request) = self.acquire.take() {
-                return Output::Acquire(request);
+            if let Some(output) = self.acquire(now_ns) {
+                return output;
             }
             let level = self.wires.loglevel;
             if core::mem::replace(&mut self.loglevel, level) != level {
                 return Output::LogLevel(level);
             }
-            if !self.withdrawing && self.control.deadline().is_some_and(|due| due <= now_ns) {
-                self.withdrawing = true;
-                return Output::Withdraw;
-            }
             if let Some((port, request)) = self.inbox.take() {
                 let (view, _) = PacketView::parse_prefix(request.as_slice()).expect("a packet");
-                let call = self.step(Event::Packet(port, view), now_ns, streams);
-                if let Some((Asker { id, port }, name, args)) = call {
-                    out[..args.len()].copy_from_slice(args);
-                    let len = args.len();
+                if let Some((pending, name, args)) = self.request(port, view, now_ns, streams) {
+                    let (id, len) = (pending.id, args.len());
+                    out[..len].copy_from_slice(args);
                     return Output::Call {
                         port,
                         id,
@@ -663,8 +667,8 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
                 self.confirm = Confirm::Owed;
                 continue;
             }
-            if self.control.due() <= now_ns {
-                self.step(Event::Tick, now_ns, streams);
+            if self.device.deadline() <= now_ns {
+                self.device.tick(now_ns, streams, &mut self.wires);
                 continue;
             }
             return Output::Idle;
@@ -693,16 +697,18 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
             Confirm::Waiting(due) => Some(due),
             Confirm::Owed | Confirm::Done => None,
         };
-        let checkpoint = (self.checkpoint)
-            .filter(|_| self.storage == Storage::Idle)
-            .map(|at| at.due);
-        let withdraw = self.control.deadline().filter(|_| !self.withdrawing);
+        let withdraw = match self.acquisition {
+            Acquisition::Handed(due) => Some(due),
+            Acquisition::Idle | Acquisition::Withdrawing | Acquisition::Taken => None,
+        };
+        let idle = self.storage == Storage::Idle;
         [
             self.shutdown,
             withdraw,
-            Some(self.control.due()),
             confirm,
-            checkpoint,
+            Some(self.device.deadline()),
+            self.device.autosave_due().filter(|_| idle),
+            self.checkpoint.filter(|_| idle).map(|at| at.due),
         ]
         .into_iter()
         .flatten()
@@ -717,12 +723,12 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
 
     /// The device it answers for.
     pub fn device(&self) -> &Device<S> {
-        &self.control.device
+        &self.device
     }
 
     /// The device, to change what its board holds.
     pub fn device_mut(&mut self) -> &mut Device<S> {
-        &mut self.control.device
+        &mut self.device
     }
 
     /// One of its ports.
@@ -768,7 +774,8 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
     }
 
     /// What the storage lane does next, if it is free: the boot's load, the image's confirmation
-    /// ahead of any flash operation, the control actor's operation, or a lifetime checkpoint.
+    /// ahead of any flash operation, the oldest request waiting for the flash, a save long owed,
+    /// or a lifetime checkpoint.
     fn store(&mut self, now_ns: u64) -> Option<Output> {
         match self.storage {
             Storage::Unloaded => {
@@ -777,27 +784,39 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
             }
             Storage::Idle => {}
             Storage::Loading
-            | Storage::Flashing(_)
+            | Storage::Serving(_)
+            | Storage::Autosaving
             | Storage::Confirming
             | Storage::Checkpointing(_) => return None,
         }
-        if self.confirm == Confirm::Owed || (self.flash.is_some() && self.confirm != Confirm::Done)
-        {
+        let saving = (self.device.autosave_due()).is_some_and(|due| due <= now_ns);
+        if self.confirm == Confirm::Owed || (saving && self.confirm != Confirm::Done) {
             self.storage = Storage::Confirming;
             return Some(Output::Confirm);
         }
-        if let Some(op) = self.flash.take() {
-            self.storage = Storage::Flashing(match op {
-                FlashOp::ConfLoad => Outcome::Loaded,
-                FlashOp::Upgrade => Outcome::Upgraded,
-                FlashOp::Upload(_) | FlashOp::Abort | FlashOp::ConfSave(_) | FlashOp::ConfReset => {
-                    Outcome::Flashed
+        while let Some((work, args)) = self.wires.serve(flash) {
+            while work == FlashWork::ConfSave
+                && matches!(
+                    self.wires.oldest(flash, false),
+                    Some((.., FlashWork::ConfSave))
+                )
+            {
+                self.wires.serve(flash);
+            }
+            match self.device.op(work, args) {
+                Ok(op) => {
+                    self.storage = Storage::Serving(work);
+                    return Some(Output::Flash(op));
                 }
-            });
-            return Some(Output::Flash(op));
+                Err(error) => self.wires.answer(flash, Err(error)),
+            }
+        }
+        if let Some(image) = self.device.autosave(now_ns) {
+            self.storage = Storage::Autosaving;
+            return Some(Output::Flash(FlashOp::ConfSave(image)));
         }
         let at = self.checkpoint.as_mut().filter(|at| at.due <= now_ns)?;
-        let hours = self.control.device.lifetime(now_ns);
+        let hours = self.device.lifetime(now_ns);
         if hours > at.saved {
             self.storage = Storage::Checkpointing(hours);
             return Some(Output::Lifetime(hours));
@@ -806,44 +825,99 @@ impl<S: Board, B: Buffers, const PORTS: usize> Host<S, B, PORTS> {
         None
     }
 
-    /// Hands the control actor `event` and keeps what it leaves to the driver, a call coming back.
-    fn step<'p>(
+    /// What the acquisition does next: the oldest request waiting for it, if it is free, or the
+    /// one handed to it back, at its timeout.
+    fn acquire(&mut self, now_ns: u64) -> Option<Output> {
+        match self.acquisition {
+            Acquisition::Idle => {
+                let (request, _) = self.wires.serve(acquisition)?;
+                self.acquisition = Acquisition::Handed(now_ns + ANSWER_TIMEOUT_NS);
+                Some(Output::Acquire(request))
+            }
+            Acquisition::Handed(due) if due <= now_ns => {
+                self.acquisition = Acquisition::Withdrawing;
+                Some(Output::Withdraw)
+            }
+            Acquisition::Handed(_) | Acquisition::Withdrawing | Acquisition::Taken => None,
+        }
+    }
+
+    /// Hands the device the request `port` took, which vouches for the running image: one it
+    /// defers waits in its slot, and one for the board comes back.
+    fn request<'p>(
         &mut self,
-        event: Event<'p, usize>,
+        port: usize,
+        packet: PacketView<'p>,
         now_ns: u64,
         streams: &(impl Streams + ?Sized),
-    ) -> Option<(Asker<usize>, &'static str, &'p [u8])> {
-        self.control.device.set_losses(self.losses());
-        let seen = Seen {
-            time_status: self.time_status,
-        };
-        let Effects {
-            call,
-            flash,
-            acquire,
-            confirm,
-            reboot,
-            log,
-        } = (self.control).step(event, now_ns, seen, streams, &mut self.wires);
-        self.wires.loglevel = self.control.device.loglevel();
-        self.flash = self.flash.take().or(flash);
-        self.acquire = self.acquire.or(acquire);
-        if confirm && matches!(self.confirm, Confirm::Waiting(_)) {
+    ) -> Option<(Pending<'p>, &'static str, &'p [u8])> {
+        if matches!(self.confirm, Confirm::Waiting(_)) {
             self.confirm = Confirm::Owed;
         }
-        if let Some((level, message)) = log {
-            let ms = u32::try_from((now_ns - self.booted_ns) / 1_000_000).unwrap_or(u32::MAX);
-            self.log(level, ms, message);
+        let Actions {
+            call,
+            deferred,
+            reboot,
+            log,
+        } = (self.device).handle(streams, packet, now_ns, &mut self.wires.asked(port));
+        self.wires.loglevel = self.device.loglevel();
+        if let Some(said) = log {
+            self.say(said, now_ns);
+        }
+        if let Some((pending, work, args)) = deferred {
+            self.arrived += 1;
+            let replies = self.wires.buffers.replies(port);
+            if !replies.park(self.arrived, pending.id, work, args) {
+                let refused = Err(RpcError::Internal);
+                device::answer(pending, refused, &mut self.wires.asked(port));
+            }
         }
         if reboot {
-            let head = self.wires.buffers.head(Lane::Event);
-            self.wires
-                .ports
-                .iter_mut()
-                .for_each(|port| port.fence(head));
-            self.shutdown.get_or_insert(now_ns + egress::FENCE_NS);
+            self.reboot(now_ns);
         }
         call
+    }
+
+    /// Hands the device the configuration the flash read, at a boot after a `restart` or for a
+    /// `dev.conf.load`.
+    fn load(
+        &mut self,
+        image: Result<&[u8], RpcError>,
+        restart: Option<Restart>,
+        now_ns: u64,
+    ) -> Result<(), RpcError> {
+        let (outcome, said) = self.device.load(image, restart, now_ns, &mut self.wires);
+        self.say(said, now_ns);
+        outcome
+    }
+
+    /// Logs a line of the host's own, its data the milliseconds since boot.
+    fn say(&mut self, (level, line): (LogLevel, &str), now_ns: u64) {
+        let ms = u32::try_from((now_ns - self.booted_ns) / 1_000_000).unwrap_or(u32::MAX);
+        self.log(level, ms, line);
+    }
+
+    /// Fences every port at `now_ns`, to reset once each drained or its time is up.
+    fn reboot(&mut self, now_ns: u64) {
+        let head = self.wires.buffers.head(Lane::Event);
+        (self.wires.ports.iter_mut()).for_each(|port| port.fence(head));
+        self.shutdown.get_or_insert(now_ns + egress::FENCE_NS);
+    }
+}
+
+/// What the flash does for a deferred request it serves.
+fn flash(work: Deferred) -> Option<FlashWork> {
+    match work {
+        Deferred::Flash(work) => Some(work),
+        Deferred::Acquire(_) => None,
+    }
+}
+
+/// What the acquisition does for a deferred request it serves.
+fn acquisition(work: Deferred) -> Option<SyncRequest> {
+    match work {
+        Deferred::Acquire(request) => Some(request),
+        Deferred::Flash(_) => None,
     }
 }
 
@@ -898,16 +972,81 @@ impl<B: Buffers, const PORTS: usize> Wires<B, PORTS> {
     }
 }
 
-impl<B: Buffers, const PORTS: usize> control::Wires<usize> for Wires<B, PORTS> {
-    fn send(&mut self, packet: &[u8], asking: Option<usize>) {
-        self.write(packet, asking);
+impl<B: Buffers, const PORTS: usize> Wires<B, PORTS> {
+    /// Where the device writes while it answers `port`.
+    fn asked(&mut self, port: usize) -> Asked<'_, B, PORTS> {
+        Asked { wires: self, port }
+    }
+
+    /// The oldest deferred request waiting, or `served`, whose worker `of` names, on any port,
+    /// with its work.
+    fn oldest<T>(
+        &mut self,
+        of: fn(Deferred) -> Option<T>,
+        served: bool,
+    ) -> Option<(usize, Kept, T)> {
+        (0..PORTS)
+            .filter_map(|port| {
+                (self.buffers.replies(port).kept())
+                    .filter(|kept| kept.served == served)
+                    .filter_map(|kept| Some((port, kept, of(kept.work)?)))
+                    .min_by_key(|(_, kept, _)| kept.seq)
+            })
+            .min_by_key(|(_, kept, _)| kept.seq)
+    }
+
+    /// Hands a worker the oldest request waiting for it: its work and arguments.
+    fn serve<T>(&mut self, of: fn(Deferred) -> Option<T>) -> Option<(T, Reply)> {
+        let (port, kept, work) = self.oldest(of, false)?;
+        let args = self.buffers.replies(port).serve(kept.seq)?;
+        Some((work, args))
+    }
+
+    /// Answers every request a worker serves with `result`, in the order they came.
+    fn answer<T>(&mut self, of: fn(Deferred) -> Option<T>, result: Result<&[u8], RpcError>) {
+        while let Some((port, Kept { seq, id, .. }, _)) = self.oldest(of, true) {
+            let control = self.buffers.head(Lane::Control);
+            let replies = self.buffers.replies(port);
+            let mut slot = Slot {
+                replies,
+                seq,
+                control,
+            };
+            device::answer(Pending::local(id), result, &mut slot);
+        }
     }
 }
 
-impl<B: Buffers, const PORTS: usize> control::Slots<usize> for Wires<B, PORTS> {
-    fn visit(&mut self, visit: &mut dyn FnMut(usize, Cursor, &mut Replies)) {
-        let control = self.buffers.head(Lane::Control);
-        (0..PORTS).for_each(|port| visit(port, control, self.buffers.replies(port)));
+impl<B: Buffers, const PORTS: usize> Sink for Wires<B, PORTS> {
+    fn send(&mut self, packet: &[u8]) {
+        self.write(packet, None);
+    }
+}
+
+/// [`Wires`] while the device answers `port`.
+struct Asked<'w, B, const PORTS: usize> {
+    wires: &'w mut Wires<B, PORTS>,
+    port: usize,
+}
+
+impl<B: Buffers, const PORTS: usize> Sink for Asked<'_, B, PORTS> {
+    fn send(&mut self, packet: &[u8]) {
+        self.wires.write(packet, Some(self.port));
+    }
+}
+
+/// The slot the `seq`th deferred request waits in, whose answer goes after the control before
+/// `control`.
+struct Slot<'r> {
+    replies: &'r mut Replies,
+    seq: u64,
+    control: Cursor,
+}
+
+impl Sink for Slot<'_> {
+    fn send(&mut self, packet: &[u8]) {
+        let reply = Packet::from_slice(packet).expect("a device packet fits a packet");
+        self.replies.fill(self.seq, self.control, reply);
     }
 }
 

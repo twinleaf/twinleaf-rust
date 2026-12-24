@@ -8,8 +8,6 @@
 //!
 //! - [`device`] — the one machine that answers a request: the device, its
 //!   settings, and the [`Actions`](device::Actions) a platform is to perform.
-//! - [`control`] — the actor around it: what each request, worker outcome and tick leaves to
-//!   the platform, and the replies only it writes.
 //! - [`declare`] — the macros a board declares its groups of entries with.
 //! - [`rpc`] — what a request finds: the standard table and its `rpc.hash`,
 //!   the [`Scalar`](rpc::Scalar) values behind properties, and capture.
@@ -26,7 +24,7 @@
 //!   firmware upload cursor.
 //! - [`egress`] — what a device keeps for the hosts on its ports and the
 //!   order each port sends it in.
-//! - [`host`] — the ports as one sans-IO host a driver feeds with what its
+//! - [`host`] — the device and its ports as one sans-IO host a driver feeds with what its
 //!   links did.
 //! - `sim`, with the `sim` feature — a host platform that runs a device to
 //!   the lane rules on a clock it is handed, for tools and tests.
@@ -54,7 +52,6 @@
 #![deny(missing_docs)]
 #![warn(rustdoc::all)]
 
-pub mod control;
 pub mod declare;
 pub mod device;
 pub mod rpc;

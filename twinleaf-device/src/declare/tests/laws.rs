@@ -14,7 +14,7 @@ use super::commits::{handed, Kept};
 use super::{read, serving};
 use crate::declare::{Board, Process, Readout, Sample, Value};
 use crate::device::tests::{asking, image, Harness, Heard, BOOT, POWERED};
-use crate::device::{Input, Load, Refusal, Restart, PRIVILEGED};
+use crate::device::{Refusal, Restart, PRIVILEGED};
 use crate::rpc::{Access, Kind, Publish, Reply, RpcSpec};
 use twinleaf_proto::rpc::RpcError;
 
@@ -546,7 +546,7 @@ fn a_restore_one_group_refuses_publishes_its_defaults_once() {
     let mut device = serving(Capped::new);
     handed::<Ceiled>();
     let refused = image(&[("ceiling.most", &0u32.to_le_bytes())]);
-    device.drive(Input::Loaded(POWERED, Ok(&refused)), BOOT);
+    device.load(POWERED, Ok(&refused));
     assert_eq!(handed::<Ceiled>(), [Ceiled { room: 4 }]);
 }
 
@@ -556,13 +556,13 @@ fn a_boot_and_a_load_restore_only_the_persistent_requests_an_image_stores() {
     let (three, seven) = (3u32.to_le_bytes(), 7u32.to_le_bytes());
     let stored = image(&[("head.level", &three), ("ceiling.most", &seven)]);
     let restored = |device: &mut Harness<Capped>, load| {
-        device.drive(Input::Loaded(load, Ok(&stored)), BOOT);
+        device.load(load, Ok(&stored));
         ["head.level", "ceiling.most"].map(|name| read(device, name))
     };
     let held = |level: u32| [level, 7].map(|value| value.to_le_bytes().to_vec());
     assert_eq!(restored(&mut device, POWERED), held(1));
     device.ask("head.level", &2u32.to_le_bytes());
-    assert_eq!(restored(&mut device, Load::Asked(None)), held(2));
+    assert_eq!(restored(&mut device, None), held(2));
 }
 
 /// What [`Bounding`]'s task runs.
@@ -750,7 +750,7 @@ fn a_boot_rule_runs_once_at_boot_on_its_cause_and_never_on_a_load() {
     let booted = |restart| {
         let mut device = serving(Autostarting::new);
         handed::<Started>();
-        device.drive(Input::Loaded(Load::Boot(restart), Ok(&stored)), BOOT);
+        device.load(Some(restart), Ok(&stored));
         (
             handed::<Started>(),
             read(&mut device, "start.enable"),
@@ -766,7 +766,7 @@ fn a_boot_rule_runs_once_at_boot_on_its_cause_and_never_on_a_load() {
     assert_eq!((powered, after_power), (on(true), vec![1]));
     assert_eq!(held, vec![(on(false), vec![0]); 2]);
     device.ask("start.enable", &[0]);
-    device.drive(Input::Loaded(Load::Asked(None), Ok(&stored)), BOOT);
+    device.load(None, Ok(&stored));
     assert_eq!(read(&mut device, "start.enable"), [0]);
 }
 
@@ -806,7 +806,7 @@ fn a_boot_the_group_refuses_brings_up_its_defaults_which_its_rule_never_moves() 
     let booted = |stored: &[(&str, &[u8])]| {
         let mut device = serving(Raiser::new);
         handed::<Raised>();
-        device.drive(Input::Loaded(POWERED, Ok(&image(stored))), BOOT);
+        device.load(POWERED, Ok(&image(stored)));
         let read = ["raise.least", "raise.most", "raise.level"].map(|name| read(&mut device, name));
         (
             handed::<Raised>(),

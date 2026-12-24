@@ -235,7 +235,8 @@ impl<B: sim::Board<4>> Booted for Sim<B, 4> {
     }
 
     fn deadline(&self) -> u64 {
-        self.device().deadline(true)
+        let (due, device) = (self.device().autosave_due(), self.device());
+        due.map_or(device.deadline(), |due| due.min(device.deadline()))
     }
 }
 

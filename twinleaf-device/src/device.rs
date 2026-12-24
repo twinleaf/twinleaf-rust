@@ -1,11 +1,10 @@
 //! A device: who it is, the table it answers, and the machine that answers it.
 //!
 //! [`Device`] owns its identity, its RPC table, and the board's own entries,
-//! and nothing else: no clock, no executor, no lanes. A platform hands it one
-//! [`Input`] with the monotonic nanosecond it happened at, and gets back the
-//! packets it wrote into the two sinks — the lane of the port that asked, and
-//! the lane every port drains — and an [`Actions`] naming every decision it
-//! cannot carry out itself.
+//! and nothing else: no clock, no executor, no lanes. The [`Host`](crate::host::Host) hands it
+//! each request with the monotonic nanosecond it came at, and gets back the packets it wrote into
+//! one [`Sink`], each kind on the lane [`lane_of`](twinleaf_proto::lane_of) names, and an
+//! [`Actions`] naming every decision it cannot carry out itself.
 //!
 //! A request is resolved to a table position once. A position the standard
 //! table holds is a [`Std`], a standard setting answered by the board's standard
@@ -19,7 +18,7 @@ use twinleaf_proto::data::{self, Metadata, MetadataFlags};
 use twinleaf_proto::description::{Length, Sink as Described, Window};
 use twinleaf_proto::heartbeat::{self, Heartbeat};
 use twinleaf_proto::log::{LogLevel, LogMessage, LOG_HEADER_SIZE, MAX_MESSAGE_SIZE};
-use twinleaf_proto::packet::{Header, Packet, PacketType, PacketView, WriteError};
+use twinleaf_proto::packet::{Header, Packet, PacketView, WriteError};
 use twinleaf_proto::route;
 use twinleaf_proto::rpc::{self, Method, Request, RpcError};
 use twinleaf_proto::settings::Setting as Announcement;
@@ -129,23 +128,6 @@ impl Identity {
     }
 }
 
-/// One thing that happens to a device.
-pub enum Input<'p> {
-    /// A packet a control port framed, addressed to this device.
-    Packet(PacketView<'p>),
-    /// The stored configuration, and what it was read for.
-    Loaded(Load<'p>, Result<&'p [u8], RpcError>),
-}
-
-/// What the stored configuration was read for.
-#[derive(Clone, Copy)]
-pub enum Load<'p> {
-    /// The restore a boot does unasked, after the device restarted for this cause.
-    Boot(Restart),
-    /// A `dev.conf.load`, answered to the request waiting for it, if one still is.
-    Asked(Option<Pending<'p>>),
-}
-
 /// Why the device last restarted, as its platform reads it at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restart {
@@ -188,7 +170,7 @@ pub enum FlashOp {
     Abort,
     /// `dev.conf.save`, with the image the flash is to store.
     ConfSave(Entries),
-    /// `dev.conf.load`, answered with [`Input::Loaded`].
+    /// `dev.conf.load`, whose outcome is the configuration stored.
     ConfLoad,
     /// `dev.conf.reset`.
     ConfReset,
@@ -251,92 +233,6 @@ impl<'p> Actions<'p> {
     fn defer<T>(&mut self, pending: Pending<'p>, work: Deferred, args: &'p [u8]) -> Option<T> {
         self.deferred = Some((pending, work, args));
         None
-    }
-}
-
-/// Where a device's control and event packets go, each on the lane
-/// [`lane_of`](twinleaf_proto::lane_of) names. A stream sends its data through a [`Sink`] of its
-/// own.
-///
-/// Control is every port's announcements, heartbeats and device, stream and column records in one
-/// write order, with each port's own replies merged in so that an announcement written before a
-/// reply leaves ahead of it. A port that falls behind is cut off, with a counted drop and a gap in the sequence, and
-/// resynchronises from a snapshot, so no port delays the device or another port. Events are
-/// logs, in no order against anything. A platform with one port is [`OneLane`].
-pub trait Lanes {
-    /// The control lane of the port that asked: its replies.
-    fn reply(&mut self, packet: &[u8]);
-
-    /// Every port's control lane: an announcement, a heartbeat or a device, stream or column
-    /// record, behind every one before it.
-    fn announce(&mut self, packet: &[u8]);
-
-    /// Every port's event lane: a log.
-    fn event(&mut self, packet: &[u8]);
-}
-
-/// Both lanes over one sink, for a platform that has one port.
-pub struct OneLane<S: Sink>(pub S);
-
-impl<S: Sink> Lanes for OneLane<S> {
-    fn reply(&mut self, packet: &[u8]) {
-        self.0.send(packet);
-    }
-
-    fn announce(&mut self, packet: &[u8]) {
-        self.0.send(packet);
-    }
-
-    fn event(&mut self, packet: &[u8]) {
-        self.0.send(packet);
-    }
-}
-
-/// Which of [`Lanes`] a [`Lane`] writes into.
-#[derive(Clone, Copy)]
-enum Route {
-    Reply,
-    Announce,
-    Event,
-}
-
-/// One lane, as the device writes packets into it.
-struct Lane<'a, L: Lanes + ?Sized> {
-    lanes: &'a mut L,
-    route: Route,
-}
-
-impl<L: Lanes + ?Sized> Sink for Lane<'_, L> {
-    fn send(&mut self, packet: &[u8]) {
-        match self.route {
-            Route::Reply => self.lanes.reply(packet),
-            Route::Announce => self.lanes.announce(packet),
-            Route::Event => self.lanes.event(packet),
-        }
-    }
-}
-
-/// The lane of the port that asked.
-fn to<L: Lanes + ?Sized>(lanes: &mut L) -> Lane<'_, L> {
-    Lane {
-        lanes,
-        route: Route::Reply,
-    }
-}
-
-/// Every port's control lane.
-fn announcements<L: Lanes + ?Sized>(lanes: &mut L) -> Lane<'_, L> {
-    Lane {
-        lanes,
-        route: Route::Announce,
-    }
-}
-
-/// Every port's event lane.
-fn events<L: Lanes + ?Sized>(lanes: &mut L) -> Lane<'_, L> {
-    Lane {
-        lanes,
-        route: Route::Event,
     }
 }
 
@@ -421,7 +317,7 @@ impl<S: Board> Device<S> {
         password: &str,
         now_ns: u64,
         streams: &(impl Streams + ?Sized),
-        lanes: &mut (impl Lanes + ?Sized),
+        out: &mut impl Sink,
     ) -> Self {
         assert!(
             streams.ids().map(usize::from).eq(1..=streams.ids().count()),
@@ -451,9 +347,8 @@ impl<S: Board> Device<S> {
             lost: Losses::default(),
             egress: Losses::default(),
         };
-        let mut control = announcements(lanes);
-        device.beat(now_ns, &mut control);
-        send(&mut control, &[], |buf| {
+        device.beat(now_ns, out);
+        send(out, &[], |buf| {
             Metadata::Device(device.record(streams)).write(MetadataFlags::UPDATE, buf)
         });
         device.carousel =
@@ -573,14 +468,13 @@ impl<S: Board> Device<S> {
         }
     }
 
-    /// Act on one input, writing what it answers into the lane of the port
-    /// that asked and what it announces into the lane every port drains.
+    /// Act on the request `packet`, writing into `out` what it announces, then what it answers.
     pub fn handle<'p>(
         &mut self,
         streams: &(impl Streams + ?Sized),
-        input: Input<'p>,
+        packet: PacketView<'p>,
         now_ns: u64,
-        lanes: &mut (impl Lanes + ?Sized),
+        out: &mut impl Sink,
     ) -> Actions<'p> {
         let mut actions = Actions {
             call: None,
@@ -588,55 +482,50 @@ impl<S: Board> Device<S> {
             reboot: false,
             log: None,
         };
-        match input {
-            Input::Loaded(load, image) => {
-                let (restart, pending) = match load {
-                    Load::Boot(restart) => (Some(restart), None),
-                    Load::Asked(pending) => (None, pending),
-                };
-                let mut lane = announcements(&mut *lanes);
-                let mut commit = self.announcer(&mut lane);
-                commit.owes = false;
-                let (outcome, repaired) = self.restore(image, restart, &mut commit);
-                self.end(&mut commit, now_ns);
-                actions.log = Some(match (outcome, repaired) {
-                    (Ok(()), Some(Refusal { why, .. })) => match why.pieces().next() {
-                        None => (
-                            LogLevel::WARNING,
-                            "a saved group broke its rule and is back at its defaults",
-                        ),
-                        Some(first) => (LogLevel::WARNING, first),
-                    },
-                    (Ok(()), None) => (LogLevel::INFO, "restored the saved configuration"),
-                    (Err(RpcError::State), _) => (
-                        LogLevel::INFO,
-                        "no saved configuration; using compiled defaults",
-                    ),
-                    (Err(_), _) => (
-                        LogLevel::WARNING,
-                        "some saved settings could not be restored",
-                    ),
-                });
-                if let Some(pending) = pending {
-                    answer(pending, outcome.map(|()| &[][..]), &mut to(lanes));
-                }
-            }
-            Input::Packet(packet) if packet.header.ptype == PacketType::RPC_REQ => {
-                let mut lane = announcements(&mut *lanes);
-                let mut commit = self.announcer(&mut lane);
-                let answered = self.request(streams, packet, now_ns, &mut commit, &mut actions);
-                self.end(&mut commit, now_ns);
-                if actions.reboot {
-                    let why = "rebooting at a host's request";
-                    log(LogLevel::WARNING, 0, why, &mut events(&mut *lanes));
-                }
-                if let Some((pending, reply, result)) = answered {
-                    answer(pending, result.map(|()| reply.as_slice()), &mut to(lanes));
-                }
-            }
-            Input::Packet(_) => {}
+        let mut commit = self.announcer(out);
+        let answered = self.request(streams, packet, now_ns, &mut commit, &mut actions);
+        self.end(&mut commit, now_ns);
+        if actions.reboot {
+            log(LogLevel::WARNING, 0, "rebooting at a host's request", out);
+        }
+        if let Some((pending, reply, result)) = answered {
+            answer(pending, result.map(|()| reply.as_slice()), out);
         }
         actions
+    }
+
+    /// Take the configuration `image` the flash read, at a boot after a `restart` or for a
+    /// `dev.conf.load`, announcing into `out` what it moves: its outcome, and what to log of it.
+    pub fn load(
+        &mut self,
+        image: Result<&[u8], RpcError>,
+        restart: Option<Restart>,
+        now_ns: u64,
+        out: &mut impl Sink,
+    ) -> (Result<(), RpcError>, (LogLevel, &'static str)) {
+        let mut commit = self.announcer(out);
+        commit.owes = false;
+        let (outcome, repaired) = self.restore(image, restart, &mut commit);
+        self.end(&mut commit, now_ns);
+        let said = match (outcome, repaired) {
+            (Ok(()), Some(Refusal { why, .. })) => match why.pieces().next() {
+                None => (
+                    LogLevel::WARNING,
+                    "a saved group broke its rule and is back at its defaults",
+                ),
+                Some(first) => (LogLevel::WARNING, first),
+            },
+            (Ok(()), None) => (LogLevel::INFO, "restored the saved configuration"),
+            (Err(RpcError::State), _) => (
+                LogLevel::INFO,
+                "no saved configuration; using compiled defaults",
+            ),
+            (Err(_), _) => (
+                LogLevel::WARNING,
+                "some saved settings could not be restored",
+            ),
+        };
+        (outcome, said)
     }
 
     /// Answer one request in `commit`, resolved to a table position once, handing back who to
@@ -951,19 +840,12 @@ impl<S: Board> Device<S> {
         u64::from(self.settings.standard().broadcast_period()) * NANOS_PER_MILLI
     }
 
-    /// Send whatever is due at `now_ns`, the reports that moved as announcements, a heartbeat
-    /// and the carousel's records, and hand back the configuration a change left unsaved for a
-    /// period, owed until [`Device::saved`].
-    pub fn tick(
-        &mut self,
-        now_ns: u64,
-        streams: &(impl Streams + ?Sized),
-        lanes: &mut (impl Lanes + ?Sized),
-    ) -> Option<Entries> {
-        let mut control = announcements(lanes);
+    /// Send into `out` whatever is due at `now_ns`: the reports that moved as announcements, a
+    /// heartbeat, and the carousel's records.
+    pub fn tick(&mut self, now_ns: u64, streams: &(impl Streams + ?Sized), out: &mut impl Sink) {
         if now_ns >= self.next_beat {
-            self.refresh(now_ns, &mut control);
-            self.beat(now_ns, &mut control);
+            self.refresh(now_ns, out);
+            self.beat(now_ns, out);
         }
         let mut carousel = self.carousel;
         carousel.turn(
@@ -971,41 +853,33 @@ impl<S: Board> Device<S> {
             self.pass_ns(),
             self.record(streams),
             streams,
-            &mut |record, flags| send(&mut control, &[], |buf| record.write(flags, buf)),
+            &mut |record, flags| send(out, &[], |buf| record.write(flags, buf)),
         );
         self.carousel = carousel;
-        if now_ns < self.dirty_since? + AUTOSAVE_INTERVAL {
-            return None;
-        }
-        match self.save() {
-            Ok(image) => Some(image),
-            Err(_) => {
-                self.dirty_since = Some(now_ns);
-                None
-            }
-        }
     }
 
-    /// The configuration reached the flash, so nothing is owed until a cell
-    /// moves again.
-    pub fn saved(&mut self) {
-        self.dirty_since = None;
+    /// When [`Device::tick`] next has something to send.
+    pub fn deadline(&self) -> u64 {
+        self.next_beat.min(self.carousel.deadline(self.pass_ns()))
+    }
+
+    /// The configuration a change left unsaved for a period at `now_ns`, for the flash to store:
+    /// nothing is owed then until a cell moves again or [`Device::unsaved`].
+    pub fn autosave(&mut self, now_ns: u64) -> Option<Entries> {
+        self.autosave_due().filter(|&due| due <= now_ns)?;
+        let image = self.save().ok();
+        self.dirty_since = image.is_none().then_some(now_ns);
+        image
+    }
+
+    /// When [`Device::autosave`] next has a configuration to store, if a change is unsaved.
+    pub fn autosave_due(&self) -> Option<u64> {
+        self.dirty_since.map(|at| at + AUTOSAVE_INTERVAL)
     }
 
     /// A save the flash took failed at `now_ns`, so the configuration is owed from then.
     pub fn unsaved(&mut self, now_ns: u64) {
         self.dirty_since = Some(now_ns);
-    }
-
-    /// When [`Device::tick`] next has something to send, or to save while `saving` a save may
-    /// start.
-    pub fn deadline(&self, saving: bool) -> u64 {
-        let save = (self.dirty_since)
-            .filter(|_| saving)
-            .map_or(u64::MAX, |at| at + AUTOSAVE_INTERVAL);
-        self.next_beat
-            .min(save)
-            .min(self.carousel.deadline(self.pass_ns()))
     }
 
     /// Bring the reports up to date in a commit of their own, announcing into `out` what moved.
@@ -1458,6 +1332,7 @@ pub(crate) mod tests {
     use crate::data::Params;
     use crate::data::{ColumnDef, DataStream, StreamDef};
     use crate::declare::{self, Field, Has, Member, Place, Plan, Reach, Readout, Step};
+    use crate::egress::{self, Route};
     use crate::rpc::{Edge, End, Facts, Relation, Role};
     use core::num::NonZeroU32;
     use std::string::String;
@@ -1472,7 +1347,7 @@ pub(crate) mod tests {
     /// A round second, so `dev.systime` counts from something visible.
     pub(crate) const BOOT: u64 = 1_800_000_000_000_000_000;
     /// The restore of a boot after power came up.
-    pub(crate) const POWERED: Load<'static> = Load::Boot(Restart::Power);
+    pub(crate) const POWERED: Option<Restart> = Some(Restart::Power);
 
     static AUX: StreamDef = StreamDef {
         name: "aux",
@@ -1845,20 +1720,15 @@ pub(crate) mod tests {
         asker: Sent,
     }
 
-    impl Lanes for Both {
-        fn reply(&mut self, packet: &[u8]) {
-            self.to.send(packet);
-            self.asker.send(packet);
-        }
-
-        fn announce(&mut self, packet: &[u8]) {
-            self.to.send(packet);
-            self.events.send(packet);
-            self.asker.send(packet);
-        }
-
-        fn event(&mut self, packet: &[u8]) {
-            self.events.send(packet);
+    impl Sink for Both {
+        fn send(&mut self, packet: &[u8]) {
+            let route = egress::route(packet);
+            if route != Some(Route::Event) {
+                self.to.send(packet);
+            }
+            if route != Some(Route::Reply) {
+                self.events.send(packet);
+            }
             self.asker.send(packet);
         }
     }
@@ -1903,7 +1773,6 @@ pub(crate) mod tests {
         password: &str,
     ) -> Device<S> {
         let none: [DataStream<4>; 0] = [];
-        let mut nowhere = OneLane(Sent::default());
         Device::new(
             identity,
             SESSION,
@@ -1912,7 +1781,7 @@ pub(crate) mod tests {
             password,
             BOOT,
             &none[..],
-            &mut nowhere,
+            &mut (),
         )
     }
 
@@ -1966,7 +1835,6 @@ pub(crate) mod tests {
                 .collect();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let identity = identity().hardware("COMM-USB", "STM32G484xE", &[0xAB; 12], 8);
-                let mut nowhere = OneLane(Sent::default());
                 Device::new(
                     identity,
                     SESSION,
@@ -1975,7 +1843,7 @@ pub(crate) mod tests {
                     PASSWORD,
                     BOOT,
                     &streams[..],
-                    &mut nowhere,
+                    &mut (),
                 );
             }))
             .is_ok()
@@ -1998,29 +1866,16 @@ pub(crate) mod tests {
     }
 
     impl<S: declare::Board> Harness<S> {
-        /// Drive one input, carrying out what comes back the way a platform
-        /// does: a name no entry answers is `NotFound`.
-        pub(crate) fn drive(&mut self, input: Input<'_>, now_ns: u64) {
-            let Harness {
-                device,
-                streams,
-                lanes,
-                reboot,
-                deferred,
-                logged,
-            } = self;
-            let Actions {
-                call,
-                deferred: handed,
-                reboot: restart,
-                log,
-            } = device.handle(&streams[..], input, now_ns, lanes);
-            if let Some((pending, _, _)) = call {
-                answer(pending, Err(RpcError::NotFound), &mut lanes.to);
-            }
-            *deferred = handed.map(|(pending, work, _)| (pending.id, work));
-            *reboot = restart;
-            logged.extend(log);
+        /// Hand the device the configuration `image` as its flash read it for a boot after a
+        /// `restart` or for a `dev.conf.load`, and why it did not load, if so.
+        pub(crate) fn load(
+            &mut self,
+            restart: Option<Restart>,
+            image: Result<&[u8], RpcError>,
+        ) -> Option<RpcError> {
+            let (outcome, said) = self.device.load(image, restart, BOOT, &mut self.lanes);
+            self.logged.push(said);
+            outcome.err()
         }
 
         /// Ask by name, and collect what came back on the port's own lane.
@@ -2041,12 +1896,24 @@ pub(crate) mod tests {
             }
         }
 
-        /// Hand the device one packet, and collect what came back on the
-        /// port's own lane.
+        /// Hand the device one request, carrying out what comes back the way a platform does, a
+        /// name no entry answers being `NotFound`, and collect what came back on the port's own
+        /// lane.
         pub(crate) fn send(&mut self, packet: &[u8], now_ns: u64) -> &Sent {
             self.lanes.to = Sent::default();
             let (view, _) = PacketView::parse_prefix(packet).unwrap();
-            self.drive(Input::Packet(view), now_ns);
+            let Actions {
+                call,
+                deferred,
+                reboot,
+                log,
+            } = (self.device).handle(&self.streams[..], view, now_ns, &mut self.lanes);
+            if let Some((pending, _, _)) = call {
+                answer(pending, Err(RpcError::NotFound), &mut self.lanes.to);
+            }
+            self.deferred = deferred.map(|(pending, work, _)| (pending.id, work));
+            self.reboot = reboot;
+            self.logged.extend(log);
             &self.lanes.to
         }
 
@@ -2080,11 +1947,8 @@ pub(crate) mod tests {
         /// Drive the clock to `now_ns` and store what the device decided to
         /// save on its own account, as a platform whose flash took it does.
         pub(crate) fn tick(&mut self, now_ns: u64) -> Option<Entries> {
-            let image =
-                self.device
-                    .tick(now_ns, &self.streams[..], &mut OneLane(Sent::default()))?;
-            self.device.saved();
-            Some(image)
+            self.device.tick(now_ns, &self.streams[..], &mut ());
+            self.device.autosave(now_ns)
         }
     }
 
@@ -2169,28 +2033,6 @@ pub(crate) mod tests {
         assert_eq!(MOVES.get(), 1);
     }
 
-    /// An entry the flash or the acquisition serves is handed over with the request that asked,
-    /// nothing answered or announced here.
-    #[test]
-    fn flash_and_acquisition_entries_are_handed_to_the_platform() {
-        let mut device = harness();
-        for (name, work) in [
-            ("dev.firmware.upload", Deferred::Flash(FlashWork::Upload)),
-            ("dev.firmware.upgrade", Deferred::Flash(FlashWork::Upgrade)),
-            ("dev.firmware.abort", Deferred::Flash(FlashWork::Abort)),
-            ("dev.conf.save", Deferred::Flash(FlashWork::ConfSave)),
-            ("dev.conf.load", Deferred::Flash(FlashWork::ConfLoad)),
-            ("dev.conf.reset", Deferred::Flash(FlashWork::ConfReset)),
-            ("dev.start", Deferred::Acquire(SyncRequest::Start)),
-            ("dev.stop", Deferred::Acquire(SyncRequest::Stop)),
-            ("dev.restart", Deferred::Acquire(SyncRequest::Restart)),
-        ] {
-            assert!(device.ask(name, &[]).0.is_empty(), "{name}");
-            let handed = device.deferred.take();
-            assert_eq!(handed, Some((RpcRequestId::new(7), work)), "{name}");
-        }
-    }
-
     /// A reboot is answered, and logged for every port, before the platform is asked for it.
     #[test]
     fn reboot_replies_before_asking_the_port_to_restart() {
@@ -2202,21 +2044,14 @@ pub(crate) mod tests {
         assert_eq!(device.lanes.events.0.len(), 1);
     }
 
-    /// A request that does not parse is refused, and a packet that is no request goes unanswered.
+    /// A request that does not parse is refused.
     #[test]
-    fn a_malformed_request_is_refused_and_other_traffic_ignored() {
+    fn a_malformed_request_is_refused() {
         let mut device = harness();
         let mut packet = asking(Method::ByName(b"dev.name"), &[], &[]);
         packet.truncate(6);
         packet[2..4].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(device.send(&packet, BOOT).error(), RpcError::Malformed);
-        let mut beat = [0u8; Packet::MAX_SIZE];
-        let session = Heartbeat::Session {
-            session: SESSION,
-            settings: Some(0),
-        };
-        session.write(&mut beat).unwrap();
-        assert!(device.send(&beat, BOOT).0.is_empty());
     }
 
     #[test]
@@ -2399,7 +2234,7 @@ pub(crate) mod tests {
     fn a_locked_session_hears_a_privileged_value_only_once_unlocked() {
         let mut device = harness();
         let image = image(&[("board.secret", &12u32.to_le_bytes()[..])]);
-        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
+        device.load(POWERED, Ok(&image));
         assert_eq!(device.lanes.events.announced(), []);
         assert_eq!(
             device.ask("settings.version", &[]).value(),
@@ -2425,7 +2260,7 @@ pub(crate) mod tests {
         let image = saved(&mut device);
 
         let mut device = harness();
-        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
+        device.load(POWERED, Ok(&image));
         assert_eq!(
             device.ask("dev.priv", PASSWORD.as_bytes()).error(),
             RpcError::Invalid,
@@ -2473,37 +2308,18 @@ pub(crate) mod tests {
         assert_eq!(segment.sampling_rate, 10);
     }
 
-    /// Every port's control lane alone.
-    #[derive(Default)]
-    struct Control(Sent);
-
-    impl Lanes for Control {
-        fn reply(&mut self, _: &[u8]) {
-            panic!("no request was asked");
-        }
-
-        fn announce(&mut self, packet: &[u8]) {
-            self.0.send(packet);
-        }
-
-        fn event(&mut self, _: &[u8]) {
-            panic!("nothing was logged");
-        }
-    }
-
     /// The carousel steps a pass of the device's and every stream's records, a stopped one too,
     /// through every port's control lane in the pass time `dev.metadata.broadcast.period` names.
     #[test]
     fn the_carousel_describes_every_stream_on_control() {
         let mut device = harness();
         device.ask("dev.metadata.broadcast.period", &300u16.to_le_bytes());
-        let mut control = Control::default();
+        let mut control = Sent::default();
         (1..=4).for_each(|tick| {
             let now = BOOT + tick * 100 * NANOS_PER_MILLI;
             device.device.tick(now, &device.streams[..], &mut control);
         });
         let records: Vec<_> = control
-            .0
             .views()
             .iter()
             .filter(|view| view.header.ptype == PacketType::METADATA)
@@ -2566,7 +2382,7 @@ pub(crate) mod tests {
         );
         device.tick(BOOT + HEARTBEAT_INTERVAL - 1, &none[..], &mut lanes);
         device.tick(BOOT + HEARTBEAT_INTERVAL, &none[..], &mut lanes);
-        assert_eq!(device.deadline(true), BOOT + 2 * HEARTBEAT_INTERVAL);
+        assert_eq!(device.deadline(), BOOT + 2 * HEARTBEAT_INTERVAL);
         for port in [&lanes.asker, &lanes.events] {
             let views = port.views();
             let types: Vec<PacketType> = views.iter().map(|view| view.header.ptype).collect();
@@ -2609,12 +2425,9 @@ pub(crate) mod tests {
 
         let packet = asking(Method::ByName(b"board.capture"), &[3], &[2, 1]);
         let (view, _) = PacketView::parse_prefix(&packet).unwrap();
-        let actions = device.device.handle(
-            &device.streams[..],
-            Input::Packet(view),
-            BOOT,
-            &mut device.lanes,
-        );
+        let actions = device
+            .device
+            .handle(&device.streams[..], view, BOOT, &mut device.lanes);
         let Some((pending, name, args)) = actions.call else {
             panic!("an application call");
         };
@@ -2644,11 +2457,9 @@ pub(crate) mod tests {
             ..Losses::default()
         });
         let mut sent = Sent::default();
-        device.device.tick(
-            BOOT + NANOS_PER_HOUR,
-            &device.streams[..],
-            &mut OneLane(&mut sent),
-        );
+        device
+            .device
+            .tick(BOOT + NANOS_PER_HOUR, &device.streams[..], &mut sent);
         assert_eq!(
             sent.announced(),
             [
@@ -2727,7 +2538,7 @@ pub(crate) mod tests {
         ]
         .concat();
         let mut device = harness();
-        device.drive(Input::Loaded(POWERED, Ok(&flash)), BOOT);
+        device.load(POWERED, Ok(&flash));
         let restored = (LogLevel::INFO, "restored the saved configuration");
         assert_eq!(device.logged, [restored]);
         let asker = &device.lanes.to;
@@ -2756,7 +2567,7 @@ pub(crate) mod tests {
         let mut image = image(&[("board.first", &9u32.to_le_bytes()[..])]);
         image.push(3).unwrap();
         let mut device = harness();
-        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
+        device.load(POWERED, Ok(&image));
         assert_eq!(device.ask("board.first", &[]).value(), &7u32.to_le_bytes());
     }
 
@@ -2766,14 +2577,7 @@ pub(crate) mod tests {
     fn a_configuration_that_does_not_load_is_still_applied_as_far_as_it_goes() {
         let mut device = harness();
         let refused = [&[11u8, 1][..], b"board.second", &[3]].concat();
-        device.drive(
-            Input::Loaded(
-                Load::Asked(Some(Pending::local(RpcRequestId::new(7)))),
-                Ok(&refused),
-            ),
-            BOOT,
-        );
-        assert_eq!(device.lanes.to.error(), RpcError::Load);
+        assert_eq!(device.load(None, Ok(&refused)), Some(RpcError::Load));
         assert_eq!(
             device.logged,
             [(
@@ -3773,28 +3577,6 @@ pub(crate) mod tests {
                 })
                 .skip(skip)
                 .collect()
-        }
-
-        /// Every save of a burst is answered, in the order asked, the saves a port holds waiting
-        /// behind a write riding the next one.
-        #[test]
-        fn every_save_in_a_burst_is_answered_in_order_the_waiting_ones_riding_one_write() {
-            for burst in [2usize, 8, 32] {
-                let mut world = World::alone(Link::Tcp);
-                (1..burst).for_each(|_| world.take(&Step::Send(0, 0, "dev.conf.save", Vec::new())));
-                world.take(&Step::Ask(0, 0, "dev.conf.save", Vec::new()));
-                world.answers_each_request_once();
-                let answers = answers(&world, 0);
-                let ids: Vec<_> = answers.iter().map(|&(_, id, _)| id).collect();
-                assert!(ids.is_sorted(), "saves answered out of order: {ids:?}");
-                assert!(answers.iter().all(|&(.., answer)| answer == Ok(())));
-                assert_eq!(answers.len(), burst);
-                let writes = world.devices[0].writes;
-                assert!(
-                    writes <= 2 * burst.div_ceil(sim::DEPTH),
-                    "{writes} writes for {burst} saves"
-                );
-            }
         }
 
         /// Every stop of a burst is answered, one at a time in the order asked, the first after

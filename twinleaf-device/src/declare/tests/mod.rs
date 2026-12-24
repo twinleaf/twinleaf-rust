@@ -15,8 +15,8 @@ use twinleaf_proto::description::{Description, End, Range, Relation, Target};
 use super::{Board, Counted};
 use crate::data::{ColumnDef, StreamDef};
 use crate::device::tests::{described, harnessed, id_of, identity, image, opened, table};
-use crate::device::tests::{Alone, Harness, BOOT, PASSWORD, POWERED};
-use crate::device::{Input, Reason, PRIVILEGED};
+use crate::device::tests::{Alone, Harness, PASSWORD, POWERED};
+use crate::device::{Reason, PRIVILEGED};
 use crate::rpc::{Access, Named, Role};
 use crate::timeline::clock::{self, Clocks, Period};
 use twinleaf_proto::data::DataType;
@@ -215,7 +215,7 @@ fn wrote<S: Board>(device: &mut Harness<S>, name: &str, value: &[u8]) -> Vec<(St
 #[test]
 fn the_default_budget_plans_its_parts_and_what_they_leave() {
     let mut device = serving(|| Alone::new(Budget::new()));
-    device.drive(Input::Loaded(POWERED, Err(RpcError::State)), BOOT);
+    device.load(POWERED, Err(RpcError::State));
     assert_eq!(
         taken::<Split>(),
         Some(Split {
@@ -940,7 +940,7 @@ fn a_locked_session_logs_a_privileged_repair_without_its_names() {
         PASSWORD,
     ));
     let image = image(&[("guarded.total", &1u32.to_le_bytes())]);
-    device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
+    device.load(POWERED, Ok(&image));
     assert_eq!(device.logged.pop().map(|(_, why)| why), Some(PRIVILEGED));
 }
 
@@ -1013,6 +1013,6 @@ fn a_check_refuses_or_rounds_a_write_and_a_restore_it_refuses() {
         (&0.0f32.to_le_bytes()[..], vec![])
     );
     let refused = image(&[("checked.rate", &(-1.0f32).to_le_bytes())]);
-    device.drive(Input::Loaded(POWERED, Ok(&refused)), BOOT);
+    device.load(POWERED, Ok(&refused));
     assert_eq!(read(&mut device, "checked.rate"), 1.0f32.to_le_bytes());
 }

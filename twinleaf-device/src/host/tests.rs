@@ -13,7 +13,6 @@ use twinleaf_proto::rpc::{self, Answer, Method};
 use twinleaf_proto::settings::Setting;
 
 use super::*;
-use crate::control::ANSWER_TIMEOUT_NS;
 use crate::device::tests::{identity, table, Board, PASSWORD};
 use crate::device::{Entries, Restart, HEARTBEAT_INTERVAL};
 use crate::egress::FENCE_NS;
@@ -28,6 +27,22 @@ const DEPTH: usize = 4;
 const CHILD: u8 = 1;
 /// The text of every log the driver writes, numbered by its data.
 const LOGGED: &str = "machine";
+/// What a host asks of the flash and of the acquisition, each worker by its place here.
+const WORKERS: [&[&str]; 2] = [
+    &[
+        SAVE,
+        "dev.conf.load",
+        "dev.conf.reset",
+        "dev.firmware.upload",
+        "dev.firmware.upgrade",
+        "dev.firmware.abort",
+    ],
+    &["dev.start", "dev.stop", "dev.restart"],
+];
+const FLASH: usize = 0;
+const ACQUISITION: usize = 1;
+/// The request whose fellows waiting directly behind it ride with it.
+const SAVE: &str = "dev.conf.save";
 /// The logs a boot's load writes for what the driver's flash holds.
 const RESTORED: [&str; 2] = [
     "restored the saved configuration",
@@ -36,13 +51,13 @@ const RESTORED: [&str; 2] = [
 
 type Tested = Host<Board, Owned<Box<[u8]>, PORTS, DEPTH, { egress::HUB_ORIGINS }>, PORTS>;
 
-/// A request a host sends.
+/// What a host sends: a request, or a heartbeat, which asks nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
     Read,
     Write,
-    Save,
-    Start,
+    Work(usize, &'static str),
+    Beat,
     Reboot,
     Child,
     Lagged,
@@ -53,7 +68,7 @@ enum Ask {
 enum Step {
     Ask(usize, Ask),
     Serve { port: usize, collected: bool },
-    Finish { failed: bool },
+    Finish { failed: bool, crossed: bool },
     Wait(u64),
     Toggle(usize),
     Sample(u32),
@@ -76,15 +91,17 @@ impl ReferenceStateMachine for Steps {
         let ask = prop_oneof![
             3 => Just(Ask::Read),
             3 => Just(Ask::Write),
-            1 => Just(Ask::Save),
-            1 => Just(Ask::Start),
+            3 => prop::sample::select(WORKERS[FLASH]).prop_map(|name| Ask::Work(FLASH, name)),
+            2 => prop::sample::select(WORKERS[ACQUISITION])
+                .prop_map(|name| Ask::Work(ACQUISITION, name)),
+            1 => Just(Ask::Beat),
             1 => Just(Ask::Reboot),
             2 => Just(Ask::Child),
         ];
         let wait = prop_oneof![
             8 => 1..100_000_000u64,
             2 => Just(FENCE_NS),
-            1 => Just(ANSWER_TIMEOUT_NS),
+            4 => Just(ANSWER_TIMEOUT_NS),
             1 => Just(CONFIRM_NS),
             1 => Just(CHECKPOINT_NS),
         ];
@@ -92,7 +109,8 @@ impl ReferenceStateMachine for Steps {
             4 => (0..PORTS, ask).prop_map(|(port, ask)| Step::Ask(port, ask)),
             8 => (0..PORTS, any::<bool>())
                 .prop_map(|(port, collected)| Step::Serve { port, collected }),
-            2 => any::<bool>().prop_map(|failed| Step::Finish { failed }),
+            2 => any::<(bool, bool)>()
+                .prop_map(|(failed, crossed)| Step::Finish { failed, crossed }),
             3 => wait.prop_map(Step::Wait),
             1 => (0..PORTS).prop_map(Step::Toggle),
             3 => (1..24u32).prop_map(Step::Sample),
@@ -109,14 +127,16 @@ impl ReferenceStateMachine for Steps {
 }
 
 /// A request a port took and has not answered: what it asks, the value a write sets or a report
-/// reads, whether its port announced that write, and the announcements it had lost when taken.
-#[derive(Clone, Copy, Debug)]
+/// reads, whether its port announced that write, the announcements it had lost when taken, and the
+/// outcome of the worker that served it.
+#[derive(Clone, Debug)]
 struct Asked {
     id: RpcRequestId,
     ask: Ask,
     value: u32,
     announced: bool,
     lost: u32,
+    outcome: Option<Result<Vec<u8>, RpcError>>,
 }
 
 /// What the driver's worker holds for the host.
@@ -141,7 +161,7 @@ struct Boot {
     vouched: bool,
     confirmed: bool,
     restored: u32,
-    loaded_ms: u32,
+    loaded_ms: Vec<u32>,
     checkpoint: Option<u64>,
     unasked: u32,
 }
@@ -154,7 +174,8 @@ struct Heard {
 }
 
 /// A board's driver around the host: its clock, boot, links, flash and hub, what each port's
-/// host asked, was excused from and heard, and the fence a reboot set.
+/// host asked, was excused from and heard, what waits for each worker and what each serves, and the
+/// fence a reboot set.
 struct Driver {
     host: Tested,
     now: u64,
@@ -167,10 +188,13 @@ struct Driver {
     excused: [BTreeSet<RpcRequestId>; PORTS],
     routed: [VecDeque<RpcRequestId>; PORTS],
     heard: [Heard; PORTS],
+    waiting: [VecDeque<(usize, RpcRequestId, &'static str)>; 2],
+    serving: [Vec<(usize, RpcRequestId)>; 2],
     fence: Option<(u64, [bool; PORTS])>,
     stored: Option<Entries>,
     hours: u32,
     ids: u16,
+    took: Option<RpcRequestId>,
     values: u32,
     samples: u32,
     logs: u32,
@@ -233,10 +257,13 @@ impl Driver {
             excused: Default::default(),
             routed: Default::default(),
             heard: Default::default(),
+            waiting: Default::default(),
+            serving: Default::default(),
             fence: None,
             stored: None,
             hours: 0,
             ids: 0,
+            took: None,
             values: 100,
             samples: 0,
             logs: 0,
@@ -259,8 +286,11 @@ impl Driver {
                 listening: true,
             },
         };
-        self.host.handle(input, self.now, &());
+        self.host.handle(input, self.now);
         if holder == Holder::Absent {
+            let boxed = self.host.inbox.as_ref().and(self.took);
+            (self.waiting.iter_mut())
+                .for_each(|waiting| waiting.retain(|&(at, id, _)| at != port || Some(id) == boxed));
             let asked = self.asked[port].drain(..).map(|asked| asked.id);
             self.excused[port].extend(asked);
             self.inbound[port].clear();
@@ -315,11 +345,30 @@ impl Driver {
                         boot.confirmed,
                         "a flash operation waits for the image's confirmation"
                     );
+                    self.handed(
+                        FLASH,
+                        match op {
+                            FlashOp::ConfSave(_) => SAVE,
+                            FlashOp::ConfLoad => "dev.conf.load",
+                            FlashOp::ConfReset => "dev.conf.reset",
+                            FlashOp::Upload(_) => "dev.firmware.upload",
+                            FlashOp::Upgrade => "dev.firmware.upgrade",
+                            FlashOp::Abort => "dev.firmware.abort",
+                        },
+                    );
                     Work::Flash(op)
                 }
-                Output::Acquire(_) => {
+                Output::Acquire(request) => {
                     let asked = boot.acquired.replace(self.now);
                     assert!(asked.is_none(), "one acquisition waits at a time");
+                    self.handed(
+                        ACQUISITION,
+                        match request {
+                            SyncRequest::Start => "dev.start",
+                            SyncRequest::Stop => "dev.stop",
+                            SyncRequest::Restart => "dev.restart",
+                        },
+                    );
                     continue;
                 }
                 Output::Withdraw => {
@@ -335,7 +384,7 @@ impl Driver {
                 Output::Call { port, id, .. } => {
                     let result = Err(RpcError::NotFound);
                     let answered = Input::Answered { port, id, result };
-                    self.host.handle(answered, self.now, &());
+                    self.host.handle(answered, self.now);
                     continue;
                 }
                 Output::Route { port, len } => {
@@ -361,6 +410,19 @@ impl Driver {
                         (self.fence).is_none_or(|(_, drained)| drained.contains(&false)),
                         "idle with every port drained past the fence"
                     );
+                    let loaded = !matches!(boot.work, Some(Work::Load));
+                    assert!(
+                        boot.acquired.is_none_or(|at| {
+                            boot.withdrawing || self.now < at + ANSWER_TIMEOUT_NS
+                        }),
+                        "idle with an acquisition past its timeout not asked back"
+                    );
+                    let idle = [boot.work.is_none(), loaded && boot.acquired.is_none()];
+                    assert!(
+                        (idle.iter().zip(&self.waiting))
+                            .all(|(idle, waiting)| !idle || waiting.is_empty()),
+                        "idle with a request waiting for a free worker"
+                    );
                     let free = boot.work.is_none();
                     assert!(
                         !free || boot.confirmed || !boot.vouched,
@@ -374,7 +436,7 @@ impl Driver {
                 }
             };
             assert!(
-                boot.work.replace(work).is_none(),
+                self.boot.work.replace(work).is_none(),
                 "a storage operation starts while another is under way"
             );
         }
@@ -403,6 +465,7 @@ impl Driver {
             self.excused[port].clear();
             self.routed[port].clear();
         });
+        (self.waiting, self.serving) = Default::default();
         self.hold(1, parent);
     }
 
@@ -435,8 +498,8 @@ impl Driver {
         let packet = match ask {
             Ask::Read => request(id, "board.first", &[], None),
             Ask::Write => request(id, "board.first", &value, None),
-            Ask::Save => request(id, "dev.conf.save", &[], None),
-            Ask::Start => request(id, "dev.start", &[], None),
+            Ask::Work(_, name) => request(id, name, &[], None),
+            Ask::Beat => numbered(PacketType::HEARTBEAT, 1),
             Ask::Reboot => request(id, "dev.reboot", &[], None),
             Ask::Child => request(id, "dev.name", &[], Some(CHILD)),
             Ask::Lagged => request(id, "dev.egress.data.lag", &[], None),
@@ -467,7 +530,7 @@ impl Driver {
                 port,
                 packet: &packet,
             };
-            if !self.host.handle(received, self.now, &()) {
+            if !self.host.handle(received, self.now) {
                 self.inbound[port].push_front((ask, packet));
                 break;
             }
@@ -475,7 +538,7 @@ impl Driver {
             self.run();
         }
         if core::mem::take(&mut self.flushing[port]) {
-            self.host.handle(Input::Flushed(port), self.now, &());
+            self.host.handle(Input::Flushed(port), self.now);
             if let Some((_, drained)) = &mut self.fence {
                 drained[port] = true;
             }
@@ -498,7 +561,7 @@ impl Driver {
                     true => Input::Room(port),
                     false => Input::Uncollected(port),
                 };
-                self.host.handle(sent, self.now, &());
+                self.host.handle(sent, self.now);
             }
             Outgoing::Flush => self.flushing[port] = true,
             Outgoing::Discontinuity => self.hold(port, Holder::Absent),
@@ -512,9 +575,11 @@ impl Driver {
     fn took(&mut self, port: usize, ask: Ask, packet: &[u8]) {
         let (view, _) = PacketView::parse_prefix(packet).unwrap();
         let Ok(Payload::RpcRequest(taken)) = view.payload() else {
-            panic!("a host sends requests");
+            return;
         };
-        self.boot.vouched |= ask != Ask::Child;
+        if ask != Ask::Child {
+            (self.took, self.boot.vouched) = (Some(taken.id), true);
+        }
         if ask == Ask::Reboot {
             match self.boot.work {
                 Some(Work::Load) => self.boot.held = true,
@@ -528,13 +593,17 @@ impl Driver {
             value: match ask {
                 Ask::Lagged => lost.map(|losses| losses.data).sum(),
                 Ask::Dropped => lost.map(|losses| losses.replies).sum::<u32>() + self.boot.unasked,
-                Ask::Read | Ask::Write | Ask::Save | Ask::Start | Ask::Reboot | Ask::Child => {
+                Ask::Read | Ask::Write | Ask::Work(..) | Ask::Beat | Ask::Reboot | Ask::Child => {
                     (taken.args.first_chunk()).map_or(0, |value| u32::from_le_bytes(*value))
                 }
             },
             announced: false,
             lost: self.host.port(port).losses().announcements,
+            outcome: None,
         });
+        if let Ask::Work(worker, name) = ask {
+            self.waiting[worker].push_back((port, taken.id, name));
+        }
         let outstanding = self.asked[port].len();
         assert!(
             outstanding <= DEPTH,
@@ -582,9 +651,9 @@ impl Driver {
                     return;
                 };
                 if RESTORED.map(str::as_bytes).contains(&log.message) {
-                    assert_eq!(
-                        log.data, self.boot.loaded_ms,
-                        "a boot's load logs the milliseconds since boot"
+                    assert!(
+                        self.boot.loaded_ms.contains(&log.data),
+                        "a load logs the milliseconds since boot"
                     );
                 }
                 if collected && log.message == LOGGED.as_bytes() {
@@ -627,15 +696,54 @@ impl Driver {
             !matches!(asked.ask, Ask::Lagged | Ask::Dropped) || reported,
             "dev.egress reports what the ports lost by the last heartbeat"
         );
+        let said = match answer {
+            Answer::Reply(reply) => Ok(reply.value.to_vec()),
+            Answer::Error(error) => Err(error.error()),
+        };
+        assert!(
+            !matches!(asked.ask, Ask::Work(..)) || asked.outcome.as_ref() == Some(&said),
+            "port {port} answers {asked:?} with {said:?}"
+        );
+    }
+
+    /// The host hands `worker` the request `name`, the oldest it took for it, and with a save every
+    /// save directly behind it, or a save nothing asked for.
+    fn handed(&mut self, worker: usize, name: &str) {
+        let waiting = &mut self.waiting[worker];
+        let served = (waiting.iter().enumerate())
+            .take_while(|&(at, &(.., asked))| asked == name && (at == 0 || name == SAVE))
+            .count();
+        assert!(
+            served > 0 || (waiting.is_empty() && name == SAVE),
+            "{name} goes ahead of {waiting:?}"
+        );
+        self.serving[worker] = waiting
+            .drain(..served)
+            .map(|(port, id, _)| (port, id))
+            .collect();
+    }
+
+    /// `worker` is done, each request it served to be answered its `outcome`.
+    fn done(&mut self, worker: usize, outcome: Result<&[u8], RpcError>) {
+        for (port, id) in core::mem::take(&mut self.serving[worker]) {
+            if let Some(asked) = self.asked[port].iter_mut().find(|asked| asked.id == id) {
+                asked.outcome = Some(outcome.map(<[u8]>::to_vec));
+            }
+        }
     }
 
     /// The worker finishes what the host handed it, the flash and acquisition having `failed`
-    /// or not, a withdrawn acquisition taken back if it failed and answered after if not.
-    fn finish(&mut self, failed: bool) {
+    /// or not, a withdrawn acquisition taken back if it failed and answered after if not, or
+    /// before if its answer `crossed` the withdrawal.
+    fn finish(&mut self, failed: bool, crossed: bool) {
         let acquired = self.boot.acquired.take().is_some();
         let withdrawn = core::mem::take(&mut self.boot.withdrawing);
         let answers = match (acquired, withdrawn, failed) {
             (true, true, true) => [Some(Input::Withdrawn { unserved: true }), None],
+            (true, true, false) if crossed => [
+                Some(Input::Acquired(Ok(()))),
+                Some(Input::Withdrawn { unserved: false }),
+            ],
             (true, true, false) => [
                 Some(Input::Withdrawn { unserved: false }),
                 Some(Input::Acquired(Ok(()))),
@@ -645,9 +753,23 @@ impl Driver {
             (false, true, true | false) => panic!("a withdrawal with no acquisition"),
             (false, false, true | false) => [None, None],
         };
+        match (withdrawn, failed) {
+            (true, true) => self.done(ACQUISITION, Err(RpcError::Timeout)),
+            (false, true) => self.done(ACQUISITION, Err(RpcError::State)),
+            (true | false, false) => self.done(ACQUISITION, Ok(&[])),
+        }
         (answers.into_iter().flatten()).for_each(|input| {
-            self.host.handle(input, self.now, &());
+            self.host.handle(input, self.now);
+            if crossed {
+                self.run();
+            }
         });
+        let loaded = matches!(self.boot.work, Some(Work::Flash(FlashOp::ConfLoad)));
+        let mut upgraded = false;
+        let since_ms = u32::try_from((self.now - self.boot.at) / 1_000_000).unwrap();
+        if loaded {
+            self.boot.loaded_ms.push(since_ms);
+        }
         let flashed = match (self.boot.work.take(), failed) {
             (None, true | false) => return self.run(),
             (Some(Work::Load), failed) => {
@@ -658,8 +780,7 @@ impl Driver {
                         Ok(self.hours),
                     ),
                 };
-                let since_ms = (self.now - self.boot.at) / 1_000_000;
-                self.boot.loaded_ms = u32::try_from(since_ms).unwrap();
+                self.boot.loaded_ms.push(since_ms);
                 self.boot.restored = self.hours;
                 self.boot.checkpoint = (!failed).then_some(self.boot.at + CHECKPOINT_NS);
                 let restart = Restart::Power;
@@ -668,7 +789,7 @@ impl Driver {
                     hours,
                     restart,
                 };
-                self.host.handle(loaded, self.now, &());
+                self.host.handle(loaded, self.now);
                 if core::mem::take(&mut self.boot.held) {
                     self.fence();
                 }
@@ -679,6 +800,10 @@ impl Driver {
                 Err(RpcError::State)
             }
             (Some(Work::Confirm | Work::Flash(_)), true) => Err(RpcError::State),
+            (Some(Work::Flash(FlashOp::Upgrade)), false) => {
+                upgraded = true;
+                Ok(Vec::new())
+            }
             (Some(Work::Confirm), false) => Ok(Vec::new()),
             (Some(Work::Lifetime(hours)), false) => {
                 self.hours = hours;
@@ -698,12 +823,22 @@ impl Driver {
                 .as_deref()
                 .map(<[u8]>::to_vec)
                 .ok_or(RpcError::State),
-            (Some(Work::Flash(FlashOp::Upload(_) | FlashOp::Upgrade | FlashOp::Abort)), false) => {
-                Err(RpcError::State)
-            }
+            (Some(Work::Flash(FlashOp::Upload(_))), false) => Ok(vec![1, 2, 3, 4]),
+            (Some(Work::Flash(FlashOp::Abort)), false) => Ok(Vec::new()),
         };
         let flashed = flashed.as_deref().map_err(|&error| error);
-        self.host.handle(Input::Flashed(flashed), self.now, &());
+        self.done(
+            FLASH,
+            if loaded {
+                flashed.map(|_| &[][..])
+            } else {
+                flashed
+            },
+        );
+        self.host.handle(Input::Flashed(flashed), self.now);
+        if upgraded {
+            self.fence();
+        }
         self.run();
     }
 
@@ -717,7 +852,7 @@ impl Driver {
         rpc::write_reply(&mut buf, id, b"child").unwrap();
         let len = route::push_hop(&mut buf, CHILD).unwrap();
         if !answered {
-            self.host.handle(Input::Refund(port), self.now, &());
+            self.host.handle(Input::Refund(port), self.now);
             self.asked[port].retain(|asked| asked.id != id);
             self.excused[port].remove(&id);
             self.boot.unasked += 1;
@@ -726,7 +861,7 @@ impl Driver {
             packet: &buf[..len],
             asking: answered.then_some(port),
         };
-        self.host.handle(forwarded, self.now, &());
+        self.host.handle(forwarded, self.now);
         self.run();
     }
 
@@ -749,7 +884,7 @@ impl Driver {
                 .flat_map(|port| [port; 8])
                 .fold(false, |sending, port| self.serve(port, true) | sending);
             let working = self.boot.work.is_some();
-            self.finish(false);
+            self.finish(false, false);
             self.wait(10_000_000);
             (0..PORTS).for_each(|port| self.hold(port, Holder::Listening));
             let inbound = self.inbound.iter().any(|inbound| !inbound.is_empty());
@@ -797,7 +932,7 @@ impl Driver {
                         port,
                         packet: &packet,
                     };
-                    let took = self.host.handle(received, self.now, &());
+                    let took = self.host.handle(received, self.now);
                     if took {
                         self.took(port, Ask::Read, &packet);
                     }
@@ -827,7 +962,7 @@ impl StateMachineTest for Driver {
             Step::Serve { port, collected } => {
                 driver.serve(port, collected);
             }
-            Step::Finish { failed } => driver.finish(failed),
+            Step::Finish { failed, crossed } => driver.finish(failed, crossed),
             Step::Wait(ns) => driver.wait(ns),
             Step::Toggle(port) => driver.toggle(port),
             Step::Sample(count) => {
@@ -856,7 +991,7 @@ fn garbled_requests_toward_a_child_leave_their_port_every_credit() {
     impl Sink for Asking<'_> {
         fn send(&mut self, packet: &[u8]) {
             let asking = Some(0);
-            self.0.handle(Input::Forward { packet, asking }, 0, &());
+            self.0.handle(Input::Forward { packet, asking }, 0);
         }
     }
     struct Nowhere;
@@ -880,15 +1015,14 @@ fn garbled_requests_toward_a_child_leave_their_port_every_credit() {
             restart,
         },
         0,
-        &(),
     );
     let listening = false;
-    host.handle(Input::Connected { port: 0, listening }, 0, &());
+    host.handle(Input::Connected { port: 0, listening }, 0);
     let ask = |id| request(RpcRequestId::new(id), "dev.name", &[], Some(CHILD));
     for id in 1..=3 * DEPTH as u16 {
         let packet = &mut ask(id);
         packet[Header::SIZE + 2..][..2].fill(u8::MAX);
-        assert!(host.handle(Input::Received { port: 0, packet }, 0, &()));
+        assert!(host.handle(Input::Received { port: 0, packet }, 0));
         let Output::Route { port: 0, len } = host.poll(0, &(), &mut out) else {
             panic!("a request toward a child goes to the hub");
         };
@@ -896,12 +1030,12 @@ fn garbled_requests_toward_a_child_leave_their_port_every_credit() {
         let up = &mut Asking(&mut host);
         hub.handle(routed, 0, up, &mut Nowhere, &mut Nowhere);
         while let Outgoing::Transmit { .. } = host.poll_port(0, &mut out) {
-            host.handle(Input::Room(0), 0, &());
+            host.handle(Input::Room(0), 0);
         }
     }
     assert_eq!(host.credits(0), DEPTH);
     let packet = &ask(0);
-    assert!(host.handle(Input::Received { port: 0, packet }, 0, &()));
+    assert!(host.handle(Input::Received { port: 0, packet }, 0));
     assert!(matches!(
         host.poll(0, &(), &mut out),
         Output::Route { port: 0, .. }
@@ -913,9 +1047,9 @@ fn garbled_requests_toward_a_child_leave_their_port_every_credit() {
 fn a_port_past_marking_resets_its_link_until_its_host_lets_it_go() {
     let (mut host, mut out) = (powered(1, 0), [0; Packet::MAX_SIZE]);
     let listening = true;
-    host.handle(Input::Connected { port: 0, listening }, 0, &());
+    host.handle(Input::Connected { port: 0, listening }, 0);
     while let Outgoing::Transmit { .. } = host.poll_port(0, &mut out) {
-        host.handle(Input::Room(0), 0, &());
+        host.handle(Input::Room(0), 0);
     }
     let (name, seq, reply, ends) = (&b"x"[..], Some(1), &[][..], true);
     Setting {
@@ -932,8 +1066,8 @@ fn a_port_past_marking_resets_its_link_until_its_host_lets_it_go() {
         .for_each(|_| host.wires.buffers.push(Lane::Control, &unknown).unwrap());
     assert_eq!(host.poll_port(0, &mut out), Outgoing::Discontinuity);
     assert_eq!(host.poll_port(0, &mut out), Outgoing::Idle);
-    host.handle(Input::Disconnected(0), 0, &());
-    host.handle(Input::Connected { port: 0, listening }, 0, &());
+    host.handle(Input::Disconnected(0), 0);
+    host.handle(Input::Connected { port: 0, listening }, 0);
     let lane = Lane::Control;
     assert_eq!(
         host.poll_port(0, &mut out),
@@ -1023,7 +1157,6 @@ fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
             restart,
         },
         0,
-        &(),
     );
     run(&mut host);
     let unsaved = "no saved configuration; using compiled defaults";
@@ -1031,7 +1164,7 @@ fn the_event_lane_carries_each_log_its_level_lets_through_as_it_is_written() {
     let levels = [L::DEBUG, L::CRITICAL, L::ERROR, L::INFO, L::WARNING];
     for (id, now) in (1..).zip(levels) {
         let packet = &request(RpcRequestId::new(id), "dev.loglevel", &[now.value()], None);
-        assert!(host.handle(Input::Received { port: 0, packet }, 0, &()));
+        assert!(host.handle(Input::Received { port: 0, packet }, 0));
         run(&mut host);
         (0..=4).for_each(|at| host.log(L::new(at), 0, "said"));
         written.extend((0..=4).map(|at| (now, L::new(at), "said")));

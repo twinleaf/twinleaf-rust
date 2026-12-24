@@ -353,14 +353,14 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                         hours: Ok(self.hours),
                         restart: self.restart,
                     };
-                    self.host.handle(loaded, now_ns, &self.streams[..]);
+                    self.host.handle(loaded, now_ns);
                 }
                 Output::Confirm => {
-                    (self.host).handle(Input::Flashed(Ok(&[])), now_ns, &self.streams[..]);
+                    (self.host).handle(Input::Flashed(Ok(&[])), now_ns);
                 }
                 Output::Lifetime(hours) => {
                     self.hours = hours;
-                    (self.host).handle(Input::Flashed(Ok(&[])), now_ns, &self.streams[..]);
+                    (self.host).handle(Input::Flashed(Ok(&[])), now_ns);
                 }
                 Output::Flash(op) => {
                     assert!(self.flashing.is_none(), "the flash already runs a job");
@@ -372,7 +372,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                 }
                 Output::Withdraw => {
                     let withdrawn = Input::Withdrawn { unserved: false };
-                    self.host.handle(withdrawn, now_ns, &self.streams[..]);
+                    self.host.handle(withdrawn, now_ns);
                 }
                 Output::Call {
                     port,
@@ -430,7 +430,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         let mut read = false;
         while let Some(packet) = self.ports[port].inbound.front() {
             let received = Input::Received { port, packet };
-            if !self.host.handle(received, now_ns, &self.streams[..]) {
+            if !self.host.handle(received, now_ns) {
                 break;
             }
             self.ports[port].inbound.pop_front();
@@ -443,8 +443,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// flush found the link empty; whether there was either.
     fn transmit(&mut self, port: usize, now_ns: u64) -> bool {
         if core::mem::take(&mut self.ports[port].flushing) {
-            self.host
-                .handle(Input::Flushed(port), now_ns, &self.streams[..]);
+            self.host.handle(Input::Flushed(port), now_ns);
             return true;
         }
         let mut out = [0; Packet::MAX_SIZE];
@@ -454,8 +453,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                 self.ports[port]
                     .outbound
                     .push_back((lost, out[..len].to_vec()));
-                self.host
-                    .handle(Input::Room(port), now_ns, &self.streams[..]);
+                self.host.handle(Input::Room(port), now_ns);
                 true
             }
             Outgoing::Flush => {
@@ -473,14 +471,14 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 
     /// Gives back a credit of `port` whose request a child will not answer.
     pub fn refund(&mut self, port: usize) {
-        (self.host).handle(Input::Refund(port), 0, &self.streams[..]);
+        (self.host).handle(Input::Refund(port), 0);
     }
 
     /// Answers `call` on the port that asked.
     pub fn answer(&mut self, call: &Call, result: Result<&[u8], RpcError>) {
         let (port, id) = (call.port, call.id);
         let answered = Input::Answered { port, id, result };
-        self.host.handle(answered, 0, &self.streams[..]);
+        self.host.handle(answered, 0);
     }
 
     /// The oldest packet on `port`'s link, which its host collects.
@@ -613,14 +611,14 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             port,
             listening: true,
         };
-        self.host.handle(connected, now_ns, &self.streams[..]);
+        self.host.handle(connected, now_ns);
         self.ports[port].collected = overwritten(self.host.port(port).losses());
     }
 
     /// The host lets `port` go, its link losing what either end had not read, and the port drops
     /// what it queued and the requests waiting or served, and discards what comes.
     pub fn disconnect(&mut self, port: usize, now_ns: u64) {
-        (self.host).handle(Input::Disconnected(port), now_ns, &self.streams[..]);
+        (self.host).handle(Input::Disconnected(port), now_ns);
         self.ports[port] = Port::new(self.ports[port].link);
         self.transmit(port, now_ns);
     }
@@ -629,7 +627,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
     /// reply to `asking`, as a hub forwards it.
     pub fn forward(&mut self, packet: &[u8], asking: Option<usize>) {
         let forwarded = Input::Forward { packet, asking };
-        self.host.handle(forwarded, 0, &self.streams[..]);
+        self.host.handle(forwarded, 0);
     }
 
     /// Hands the synchronizer, each at its instant, every edge of the reference with its SYNC
@@ -690,7 +688,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                     .for_each(|stream| stream.relabel(from, to.clone(), data)),
                 Effect::Status(status) => {
                     let code = status.announced.code();
-                    data.handle(Input::Status(code), at, &self.streams[..]);
+                    data.handle(Input::Status(code), at);
                 }
                 Effect::Holdover(held) => self
                     .streams
@@ -719,12 +717,10 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
         if let Some((op, _)) = self.flashing.take_if(|(_, taken)| *taken < now_ns) {
             let flashed = self.flash(op, now_ns);
             let flashed = flashed.as_deref().map_err(|&error| error);
-            self.host
-                .handle(Input::Flashed(flashed), now_ns, &self.streams[..]);
+            self.host.handle(Input::Flashed(flashed), now_ns);
         }
         if let Some((outcome, _)) = self.acquiring.take_if(|(_, taken)| *taken < now_ns) {
-            self.host
-                .handle(Input::Acquired(outcome), now_ns, &self.streams[..]);
+            self.host.handle(Input::Acquired(outcome), now_ns);
         }
     }
 
