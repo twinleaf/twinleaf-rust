@@ -2,15 +2,14 @@
 //! moves, announces, hands its tasks and answers is what the device's laws say of it.
 
 use core::fmt::Debug;
-use core::marker::PhantomData;
+use core::ops::RangeInclusive;
 
 use proptest::prelude::*;
-use proptest::strategy::ValueTree;
-use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use twinleaf_proto::rpc::RpcError;
 
 use super::{cell, taken, Draw, Drawn, Pool, Pooled};
 use crate::declare::{entry, Board, Found, Reached};
+use crate::device::tests::steps::{choices, near, reached, weighted, Choice, Taken, Targets};
 use crate::device::tests::{harnessed, identity, opened, table, Harness, Heard, BOOT, PASSWORD};
 use crate::device::{Reason, Refusal};
 use crate::device::{AUTOSAVE_INTERVAL, PRIVILEGED};
@@ -368,218 +367,36 @@ impl Chaining {
     }
 }
 
-/// A combination of group and session states at which a law of a commit is at risk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    /// A write clears a hold.
-    ClearedHold,
-    /// A write the refusing rule breaks.
-    RefusedWrite,
-    /// A refusal that names a privileged request, while locked.
-    LockedRefusal,
-    /// A write past a request's range.
-    PastRange,
-    /// A write of a share a group listed before it reads.
-    ReaderFirst,
-    /// A write while locked holds the group whose conflict names a privileged request.
-    LockedConflict,
-    /// A view that is no number.
-    NoNumber,
-    /// A write of a share a refusing group reads, which its rule breaks.
-    RefusedShare,
-}
+/// The requests and views a step writes but the lock.
+const WRITES: [Name; 10] = [
+    Name::Total,
+    Name::Part,
+    Name::Margin,
+    Name::Half,
+    Name::NudgedTotal,
+    Name::NudgedPart,
+    Name::Pool,
+    Name::Draw,
+    Name::Supply,
+    Name::Demand,
+];
 
-/// A bench as the steps leave it: each group's requests, whether the session is unlocked, and
-/// the targets reached.
-#[derive(Debug, Clone, Default)]
-struct Bench {
-    guarding: Guarding,
-    drawing: Drawing,
-    chain: Chaining,
-    refusing: Refusing,
-    unlocked: bool,
-    reached: Vec<Target>,
-}
-
-impl Bench {
-    fn reach(&mut self, target: Target, when: bool) {
-        if when {
-            self.reached.push(target);
-        }
-    }
-
-    /// Whether each holding group holds.
-    fn held(&self) -> [bool; 2] {
-        [self.guarding.room().is_err(), self.drawing.held()]
-    }
-}
-
-/// The steps a bench of table `B` takes next, drawn toward the targets its state is near.
-struct Benches<B>(PhantomData<B>);
-
-impl<B: Table> ReferenceStateMachine for Benches<B> {
-    type State = Bench;
-    type Transition = Step;
-
-    fn init_state() -> BoxedStrategy<Bench> {
-        Just(Bench::default()).boxed()
-    }
-
-    fn transitions(bench: &Bench) -> BoxedStrategy<Step> {
-        let near = |when: bool, weight: u32| if when { weight } else { 1 };
-        let Bench {
-            guarding,
-            drawing,
-            refusing,
-            unlocked,
-            ..
-        } = bench;
-        let defaults = Guarding::default();
-        let held = guarding.room().is_err();
-        let moved = guarding.margin != defaults.margin;
-        let read = prop::sample::select(
-            &[
-                "guarded.lock",
-                "guarded.total",
-                "guarded.margin",
-                "guarded.margin.half",
-                "guarded.room",
-                "guarded.conflict",
-                "nudged.total",
-                "nudged.part",
-                "nudged.room",
-                "nudged.ratio",
-                "pool.conflict",
-                "draw.room",
-                "draw.conflict",
-            ][..],
-        );
-        let names = prop::sample::select(
-            &[
-                Name::Total,
-                Name::Part,
-                Name::Margin,
-                Name::Half,
-                Name::NudgedTotal,
-                Name::NudgedPart,
-                Name::Pool,
-                Name::Draw,
-                Name::Supply,
-                Name::Demand,
-            ][..],
-        );
-        prop_oneof![
-            8 => (names.clone(), 0..12u32).prop_map(|(name, value)| Step::Write(name, value)),
-            near(!held, 3) => (1..6u32).prop_map(|value| Step::Write(Name::Total, value)),
-            near(held, 6) => (6..=100u32).prop_map(|value| Step::Write(Name::Total, value)),
-            near(drawing.held(), 6) => (4..=100u32).prop_map(|value| Step::Write(Name::Pool, value)),
-            near(*unlocked, 3) => (0..2u32).prop_map(|value| Step::Write(Name::Lock, value)),
-            near(*unlocked && refusing.part == 0, 4) => Just(Step::Write(Name::NudgedTotal, 0)),
-            near(*unlocked, 2) => Just(Step::Write(Name::NudgedPart, 0)),
-            near(!unlocked, 3) => (11..=14u32).prop_map(|value| Step::Write(Name::NudgedPart, value)),
-            near(*unlocked && moved, 4) => Just(Step::Reset(Reset::Margin)),
-            near(guarding.total != defaults.total, 3) => Just(Step::Reset(Reset::Total)),
-            near(*unlocked && !moved, 4) => (3..=8u32).prop_map(|value| Step::Write(Name::Margin, value)),
-            near(!unlocked, 3) => Just(Step::Unlock),
-            near(*unlocked && moved, 4) => Just(Step::Lock),
-            2 => read.prop_map(Step::Read),
-            3 => (0..6u32).prop_map(|value| Step::Write(Name::Supply, value)),
-        ]
-        .boxed()
-    }
-
-    fn apply(mut bench: Bench, step: &Step) -> Bench {
-        let held = bench.held();
-        let unlocked = bench.unlocked;
-        match *step {
-            Step::Write(Name::Lock, value) => {
-                if unlocked {
-                    bench.guarding.lock = value == 1;
-                }
-            }
-            Step::Write(Name::Total, value) => match (1..=100).contains(&value) {
-                true => bench.guarding.total = value,
-                false => bench.reach(Target::PastRange, true),
-            },
-            Step::Write(Name::Part, value) => match value <= 8 {
-                true => bench.guarding.part = value,
-                false => bench.reach(Target::PastRange, true),
-            },
-            Step::Write(Name::Margin, value) => match (unlocked, value <= 8) {
-                (true, true) => bench.guarding.margin = value,
-                (true, false) => bench.reach(Target::PastRange, true),
-                (false, true) | (false, false) => {}
-            },
-            Step::Write(Name::Half, value) => match (unlocked, value * 2 <= 8) {
-                (true, true) => bench.guarding.margin = value * 2,
-                (true, false) => bench.reach(Target::PastRange, true),
-                (false, true) | (false, false) => {}
-            },
-            Step::Write(Name::NudgedTotal, value) => {
-                let mut asked = bench.refusing;
-                asked.total = value as u16;
-                match (unlocked, asked.room().is_ok()) {
-                    (true, true) => bench.refusing = asked,
-                    (true, false) => bench.reach(Target::RefusedWrite, true),
-                    (false, true) | (false, false) => {}
-                }
-            }
-            Step::Write(Name::NudgedPart, value) => {
-                let mut asked = bench.refusing;
-                asked.part = value as u16;
-                match (value <= 100, asked.room().is_ok()) {
-                    (true, true) => bench.refusing = asked,
-                    (true, false) => {
-                        bench.reach(Target::RefusedWrite, true);
-                        bench.reach(Target::LockedRefusal, !unlocked);
-                    }
-                    (false, true) | (false, false) => bench.reach(Target::PastRange, true),
-                }
-            }
-            Step::Write(Name::Pool, value) => match (1..=100).contains(&value) {
-                true => {
-                    let moved = bench.drawing.pool != value;
-                    bench.reach(Target::ReaderFirst, B::READER_FIRST && moved);
-                    bench.drawing.pool = value;
-                }
-                false => bench.reach(Target::PastRange, true),
-            },
-            Step::Write(Name::Draw, value) => bench.drawing.part = value,
-            Step::Write(Name::Supply, value) => {
-                match ((1..=100).contains(&value), bench.chain.demand <= value) {
-                    (true, true) => bench.chain.supply = value,
-                    (true, false) => bench.reach(Target::RefusedShare, true),
-                    (false, true) | (false, false) => bench.reach(Target::PastRange, true),
-                }
-            }
-            Step::Write(Name::Demand, value) => match (value <= 100, value <= bench.chain.supply) {
-                (true, true) => bench.chain.demand = value,
-                (true, false) => bench.reach(Target::RefusedWrite, true),
-                (false, true) | (false, false) => bench.reach(Target::PastRange, true),
-            },
-            Step::Read(_) => {}
-            Step::Reset(Reset::Margin) => {
-                if unlocked {
-                    bench.guarding.margin = Guarding::default().margin;
-                }
-            }
-            Step::Reset(Reset::Total) => bench.guarding.total = Guarding::default().total,
-            Step::Unlock => bench.unlocked = true,
-            Step::Lock => bench.unlocked = false,
-        }
-        let now = bench.held();
-        let written = matches!(step, Step::Write(..));
-        let guarded = matches!(step, Step::Write(Name::Total | Name::Part, _));
-        let cleared = held.iter().zip(now).any(|(&was, now)| was && !now);
-        bench.reach(Target::ClearedHold, written && cleared);
-        bench.reach(Target::LockedConflict, guarded && !bench.unlocked && now[0]);
-        bench.reach(
-            Target::NoNumber,
-            bench.refusing.total == 0 && bench.refusing.part == 0,
-        );
-        bench
-    }
-}
+/// The entries a step reads.
+const READS: [&str; 13] = [
+    "guarded.lock",
+    "guarded.total",
+    "guarded.margin",
+    "guarded.margin.half",
+    "guarded.room",
+    "guarded.conflict",
+    "nudged.total",
+    "nudged.part",
+    "nudged.room",
+    "nudged.ratio",
+    "pool.conflict",
+    "draw.room",
+    "draw.conflict",
+];
 
 /// Whether a session, `unlocked` or not, hears the entry `spec` declares.
 fn heard(spec: &RpcSpec, unlocked: bool) -> bool {
@@ -743,29 +560,28 @@ enum Answer {
     Refused(RpcError, Vec<u8>),
 }
 
-/// What the laws promise of a step from the state before it: its answer, what it logs, and the
-/// value a request it writes holds after it.
+/// What the laws promise of a step from the state before it: its answer, and the value a request
+/// it writes holds after it.
 struct Promise {
     answer: Answer,
-    logged: Vec<Vec<u8>>,
     kept: Option<(&'static str, Vec<u8>)>,
 }
 
 impl Promise {
-    /// Refused with `error` and `why`, moving and logging nothing.
+    /// Refused with `error` and `why`, moving nothing.
     fn refused(error: RpcError, why: Reason) -> Self {
         Self {
             answer: Answer::Refused(error, text(why)),
-            logged: Vec::new(),
             kept: None,
         }
     }
 }
 
-/// A device serving a bench of table `B`, whether its session is unlocked, and the number of
-/// its last announcement.
+/// A device serving a bench of table `B`, whether its session is unlocked, the number of its last
+/// announcement, and the steps it took.
 struct World<B: Table> {
     device: Harness<B>,
+    taken: Taken<Step>,
     unlocked: bool,
     version: u32,
     runs: Runs,
@@ -785,6 +601,7 @@ impl<B: Table> World<B> {
         device.heard();
         Self {
             device,
+            taken: Taken(Vec::new()),
             unlocked: false,
             version: u32::from_le_bytes(version.unwrap()),
             runs: Runs::default(),
@@ -984,7 +801,6 @@ impl<B: Table> World<B> {
             Some(refusal) => Promise::refused(refusal.error, refusal.why),
             None => Promise {
                 answer,
-                logged: Vec::new(),
                 kept: Some((request, staged)),
             },
         }
@@ -1004,7 +820,6 @@ impl<B: Table> World<B> {
             Step::Read(name) => match heard(&before.entry(name).spec, unlocked) {
                 true => Promise {
                     answer: Answer::Reads(name),
-                    logged: Vec::new(),
                     kept: None,
                 },
                 false => Promise::refused(RpcError::NotFound, Reason::NONE),
@@ -1012,7 +827,6 @@ impl<B: Table> World<B> {
             Step::Lock if !unlocked => Promise::refused(RpcError::NotFound, Reason::NONE),
             Step::Unlock | Step::Lock => Promise {
                 answer: Answer::Empty,
-                logged: Vec::new(),
                 kept: None,
             },
         }
@@ -1035,28 +849,61 @@ impl<B: Table> World<B> {
         };
         self.device.ask(name, &args);
     }
-}
 
-/// The laws one commit keeps on a bench of table `B`.
-struct Commits<B>(PhantomData<B>);
-
-impl<B: Table> StateMachineTest for Commits<B> {
-    type SystemUnderTest = World<B>;
-    type Reference = Benches<B>;
-
-    fn init_test(_: &Bench) -> World<B> {
-        World::new()
+    /// The step `choice` picks from the state `now`, drawn toward the targets it is near.
+    fn pick(&self, now: &Reading, [which, what, much, _]: Choice) -> Step {
+        let Asked {
+            guarding,
+            drawing,
+            refusing,
+            ..
+        } = now.asked;
+        let (defaults, unlocked) = (Guarding::default(), self.unlocked);
+        let held = guarding.room().is_err();
+        let moved = guarding.margin != defaults.margin;
+        let value = |range: RangeInclusive<u32>| {
+            range.start() + u32::from(much) % (range.end() - range.start() + 1)
+        };
+        let write = |name, range| Step::Write(name, value(range));
+        let steps = [
+            (8, write(WRITES[usize::from(what) % WRITES.len()], 0..=11)),
+            (near(!held, 3), write(Name::Total, 1..=5)),
+            (near(held, 6), write(Name::Total, 6..=100)),
+            (near(drawing.held(), 6), write(Name::Pool, 4..=100)),
+            (near(unlocked, 3), write(Name::Lock, 0..=1)),
+            (
+                near(unlocked && refusing.part == 0, 4),
+                write(Name::NudgedTotal, 0..=0),
+            ),
+            (near(unlocked, 2), write(Name::NudgedPart, 0..=0)),
+            (near(!unlocked, 3), write(Name::NudgedPart, 11..=14)),
+            (near(unlocked && moved, 4), Step::Reset(Reset::Margin)),
+            (
+                near(guarding.total != defaults.total, 3),
+                Step::Reset(Reset::Total),
+            ),
+            (near(unlocked && !moved, 4), write(Name::Margin, 3..=8)),
+            (near(!unlocked, 3), Step::Unlock),
+            (near(unlocked && moved, 4), Step::Lock),
+            (2, Step::Read(READS[usize::from(what) % READS.len()])),
+            (3, write(Name::Supply, 0..=5)),
+        ];
+        weighted(&steps, which)
     }
 
-    fn apply(mut world: World<B>, _: &Bench, step: Step) -> World<B> {
-        let (before, unlocked) = (world.read(), world.unlocked);
-        let promise = world.promise(&before, &step);
-        world.take(&step);
-        let [asker, listener] = world.device.heard();
-        let after = world.read();
-        let owed = world.device.tick(BOOT + AUTOSAVE_INTERVAL).is_some();
-        let (locked, unlocking) = (!world.unlocked, !unlocked && world.unlocked);
-        let privileged = privileged(world.device.device.table());
+    /// Take the step `choice` picks, which keeps the laws of a commit, and the states at which one
+    /// is at risk, each with whether the step reached it.
+    fn step(&mut self, choice: Choice) -> Targets<8> {
+        let (before, unlocked) = (self.read(), self.unlocked);
+        let step = self.pick(&before, choice);
+        self.taken.0.push(step.clone());
+        let promise = self.promise(&before, &step);
+        self.take(&step);
+        let [asker, listener] = self.device.heard();
+        let after = self.read();
+        let owed = self.device.tick(BOOT + AUTOSAVE_INTERVAL).is_some();
+        let (locked, unlocking) = (!self.unlocked, !unlocked && self.unlocked);
+        let privileged = privileged(self.device.device.table());
         let said = |said: Vec<u8>| match locked && leaks(&said, &privileged) {
             true => PRIVILEGED.as_bytes().to_vec(),
             false => said,
@@ -1087,20 +934,11 @@ impl<B: Table> StateMachineTest for Commits<B> {
         );
         let (announced, numbers): (Vec<_>, Vec<_>) = everywhere
             .iter()
-            .filter_map(|heard| match heard {
-                Heard::Announced(name, value, number) => {
-                    Some(((name.clone(), value.clone()), *number))
-                }
-                Heard::Logged(_) | Heard::Answered(_) => None,
+            .map(|heard| match heard {
+                Heard::Announced(name, value, number) => ((name.clone(), value.clone()), *number),
+                Heard::Logged(_) | Heard::Answered(_) => panic!("{step:?} only announces"),
             })
             .unzip();
-        let logged: Vec<Vec<u8>> = everywhere
-            .iter()
-            .filter_map(|heard| match heard {
-                Heard::Logged(said) => Some(said.clone()),
-                Heard::Announced(..) | Heard::Answered(_) => None,
-            })
-            .collect();
         let pairs = || after.entries.iter().zip(&before.entries);
         let moved = |which: fn(&Value) -> bool| {
             pairs().any(|(now, was)| which(now) && now.bytes != was.bytes)
@@ -1116,7 +954,7 @@ impl<B: Table> StateMachineTest for Commits<B> {
         let mut announced = rest.to_vec();
         let mut expected: Vec<(String, Vec<u8>)> = pairs()
             .filter(|(now, was)| {
-                heard(&now.spec, world.unlocked)
+                heard(&now.spec, self.unlocked)
                     && (now.bytes != was.bytes || unlocking && now.spec.access.is_privileged())
             })
             .map(|(now, _)| (now.spec.name.to_owned(), now.bytes.clone()))
@@ -1131,10 +969,10 @@ impl<B: Table> StateMachineTest for Commits<B> {
         assert!(
             numbers
                 .into_iter()
-                .eq(world.version + 1..=world.version + count),
+                .eq(self.version + 1..=self.version + count),
             "{step:?} numbers its announcements in turn"
         );
-        world.version += count;
+        self.version += count;
         let (was, now) = (before.ran, after.ran);
         let pool = was.drawing.pool != now.drawing.pool;
         let draw = pool || was.drawing.part != now.drawing.part;
@@ -1163,11 +1001,6 @@ impl<B: Table> StateMachineTest for Commits<B> {
             }
         };
         assert_eq!(answered, &answer, "{step:?} answers as its laws say");
-        assert_eq!(
-            logged,
-            Vec::from_iter(promise.logged.into_iter().map(said)),
-            "{step:?} logs as its laws say"
-        );
         if let Some((request, value)) = &promise.kept {
             assert_eq!(
                 &after.entry(request).bytes,
@@ -1175,60 +1008,72 @@ impl<B: Table> StateMachineTest for Commits<B> {
                 "{step:?} leaves {request} as its laws say"
             );
         }
-        world
+        let name = match step {
+            Step::Write(name, _) => Some(name),
+            Step::Read(_) | Step::Reset(_) | Step::Unlock | Step::Lock => None,
+        };
+        let held = |now: &Reading| [now.asked.guarding.room().is_err(), now.asked.drawing.held()];
+        let cleared = (held(&before).iter().zip(held(&after))).any(|(&was, now)| was && !now);
+        let past = matches!(answered, Err((RpcError::Range, why)) if why.is_empty());
+        let ruled = matches!(answered, Err((RpcError::Range, why)) if !why.is_empty());
+        let share = name == Some(Name::Supply);
+        let guarded = matches!(name, Some(Name::Total | Name::Part));
+        let pooled = before.asked.drawing.pool != after.asked.drawing.pool;
+        let Refusing { total, part } = after.asked.refusing;
+        [
+            ("a write clears a hold", name.is_some() && cleared),
+            ("a write the refusing rule breaks", ruled && !share),
+            (
+                "a refusal that names a privileged request, while locked",
+                ruled && locked && name == Some(Name::NudgedPart),
+            ),
+            ("a write past a request's range", past),
+            (
+                "a write while locked holds the group whose conflict names a privileged request",
+                guarded && locked && held(&after)[0],
+            ),
+            ("a view that is no number", total == 0 && part == 0),
+            (
+                "a write of a share a refusing group reads, which its rule breaks",
+                ruled && share,
+            ),
+            (
+                "a write of a share a group listed before it reads",
+                B::READER_FIRST && pooled,
+            ),
+        ]
     }
 }
 
-prop_state_machine! {
+/// A bench of table `B` takes the steps `choices` pick; the targets each reached.
+fn run<B: Table>(choices: Vec<Choice>) -> Vec<Targets<8>> {
+    let mut world = World::<B>::new();
+    (choices.into_iter())
+        .map(|choice| world.step(choice))
+        .collect()
+}
+
+proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Every commit keeps its laws with groups listed in the order their shares flow.
     #[test]
-    fn a_commit_keeps_its_laws_on_a_table_listed_as_its_shares_flow(sequential 1..40 => Commits<Forward>);
+    fn a_commit_keeps_its_laws_on_a_table_listed_as_its_shares_flow(choices in choices(40)) {
+        run::<Forward>(choices);
+    }
 
     /// And with every group listed before the one whose share it reads.
     #[test]
-    fn a_commit_keeps_its_laws_on_a_table_listed_against_its_shares(sequential 1..40 => Commits<Backward>);
-}
-
-/// How many of a fixed sample of runs of `Benches<B>` reach each of `targets`.
-fn reached<B: Table>(targets: &[Target]) -> Vec<(Target, usize)> {
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    let cases = Benches::<B>::sequential_strategy(1..40);
-    let runs: Vec<Vec<Target>> = (0..200)
-        .map(|_| {
-            let (bench, steps, _) = cases.new_tree(&mut runner).unwrap().current();
-            steps.iter().fold(bench, Benches::<B>::apply).reached
-        })
-        .collect();
-    targets
-        .iter()
-        .map(|&target| {
-            (
-                target,
-                runs.iter().filter(|run| run.contains(&target)).count(),
-            )
-        })
-        .collect()
+    fn a_commit_keeps_its_laws_on_a_table_listed_against_its_shares(choices in choices(40)) {
+        run::<Backward>(choices);
+    }
 }
 
 /// Each target is reached in a tenth of the runs or more, by the tables that can reach it.
 #[test]
 fn every_target_is_reached() {
-    let every = [
-        Target::ClearedHold,
-        Target::RefusedWrite,
-        Target::LockedRefusal,
-        Target::PastRange,
-        Target::LockedConflict,
-        Target::NoNumber,
-        Target::RefusedShare,
-    ];
-    let reached = [
-        reached::<Forward>(&every),
-        reached::<Backward>(&[&every[..], &[Target::ReaderFirst]].concat()),
-    ]
-    .concat();
+    let (forward, backward) = (reached(40, run::<Forward>), reached(40, run::<Backward>));
+    let reached = [&forward[..7], &backward].concat();
     assert!(
         reached.iter().all(|&(_, runs)| runs >= 20),
         "runs of 200 per target: {reached:?}"

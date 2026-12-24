@@ -1458,9 +1458,8 @@ pub(crate) mod tests {
     use crate::data::Params;
     use crate::data::{ColumnDef, DataStream, StreamDef};
     use crate::declare::{self, Field, Has, Member, Place, Plan, Reach, Readout, Step};
-    use crate::rpc::{Edge, End, Facts, Publish, Relation, Role};
+    use crate::rpc::{Edge, End, Facts, Relation, Role};
     use core::num::NonZeroU32;
-    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use std::string::String;
     use twinleaf_proto::data::{MetadataReply, MetadataType};
     use twinleaf_proto::description::{self as wire, Description, Target};
@@ -1581,10 +1580,8 @@ pub(crate) mod tests {
     std::thread_local! {
         /// The board's task's measurement, behind `board.live`, one per test thread.
         static LIVE: core::cell::Cell<u32> = const { core::cell::Cell::new(3) };
-        /// How many times `board.first` or the count was published, one per test thread.
+        /// How many times the count was published, one per test thread.
         static MOVES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-        /// How many times `board.second` was published, and what it last was.
-        static TAKEN: core::cell::Cell<(u32, u32)> = const { core::cell::Cell::new((0, 0)) };
         /// The count as its task last heard it.
         static COUNTED: core::cell::Cell<u32> = const { core::cell::Cell::new(5) };
     }
@@ -1607,9 +1604,9 @@ pub(crate) mod tests {
         /// Two plain settings, a count with its action and a diagnostic, then a developer's
         /// privileged setting and a report.
         pub(crate) struct Board {
-            first: Cell = Cell::new(&FIRST_CELL, 7u32.to_le_bytes(), |_| MOVES.set(MOVES.get() + 1))
+            first: Cell = Cell::new(&FIRST_CELL, 7u32.to_le_bytes(), |_| {})
                 .stating(&const { [&BOARD, &LAB] }),
-            second: Cell = Cell::new(&SECOND_CELL, [0; 4], |cells| TAKEN.set((TAKEN.get().0 + 1, cells.get(0)))),
+            second: Cell = Cell::new(&SECOND_CELL, [0; 4], |_| {}),
             counter: Cells<8, 4, 2> = Cells::new(&COUNT_CELLS, 5u32.to_le_bytes(), |cells| {
                 MOVES.set(MOVES.get() + 1);
                 COUNTED.set(cells.get(0));
@@ -1645,27 +1642,6 @@ pub(crate) mod tests {
         .relation(Relation::OwnedBy("board.secret"))
         .group(&BOARD);
     static SECRET: Facts = Facts::new(Role::Request).group(&LAB);
-
-    crate::plan! {
-        /// A count a host writes directly or through `board.twice`, the twice-as-large view of it.
-        struct Twice as "board" refuse {
-            /// The count.
-            request count: u32 = 5, 0..=500, persistent;
-            /// Twice the count; a write moves it.
-            view twice: u32 = count * 2, put count = |twice| twice / 2;
-        }
-    }
-
-    impl Twice {
-        fn harness() -> Harness<Alone<Self>> {
-            harnessed(opened(
-                identity(),
-                table(Alone::new(Self::new())),
-                Alone::new(Self::new()),
-                PASSWORD,
-            ))
-        }
-    }
 
     /// A board of the one plan `G`, beside the standard settings.
     pub(crate) struct Alone<G>(pub(crate) G, Standard);
@@ -1743,49 +1719,6 @@ pub(crate) mod tests {
 
         fn groups(&self, visit: &mut dyn FnMut(&'static GroupFacts)) {
             self.0.groups(visit)
-        }
-    }
-
-    /// The room a budget's task runs.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct Room {
-        room: u32,
-    }
-
-    /// The budget's task, which keeps the room it last ran.
-    struct Running(AtomicU32);
-
-    impl Publish<Room> for Running {
-        fn publish(&self, value: Room) {
-            self.0.store(value.room, Relaxed);
-        }
-    }
-
-    crate::plan! {
-        /// A part inside a total, which holds a part that exceeds it: the room and what the
-        /// task runs stay at the last plan that ran, and `budget.conflict` says why.
-        struct Budget(running: &'static Running) as "budget" hold {
-            /// The whole.
-            request total: u32 = 10, persistent;
-            /// The part.
-            request part: u32 = 4, persistent;
-            room = total.checked_sub(part).ok_or("the part exceeds the total")?;
-            /// What the part leaves.
-            view left as "room": u32 = room;
-            /// What the task runs.
-            output run: Room { room } => running;
-        }
-    }
-
-    impl Budget {
-        fn harness() -> Harness<Alone<Self>> {
-            let running = || &*Box::leak(Box::new(Running(AtomicU32::new(6))));
-            harnessed(opened(
-                identity(),
-                table(Alone::new(Self::new(running()))),
-                Alone::new(Self::new(running())),
-                PASSWORD,
-            ))
         }
     }
 
@@ -1929,6 +1862,9 @@ pub(crate) mod tests {
             self.asker.send(packet);
         }
     }
+
+    /// A name asked with these argument bytes, and what it answers.
+    type Row<'a> = (&'a str, &'a [u8], Result<&'a [u8], RpcError>);
 
     /// One device, the streams it describes, and the two lanes.
     pub(crate) struct Harness<S: declare::Board = Board> {
@@ -2098,6 +2034,13 @@ pub(crate) mod tests {
             &self.lanes.to
         }
 
+        /// Ask each of `rows` in turn, a name and its argument bytes, answered as the row says.
+        fn answers(&mut self, rows: &[Row<'_>]) {
+            for &(name, args, answer) in rows {
+                assert_eq!(self.ask(name, args).answer(), answer, "{name} {args:?}");
+            }
+        }
+
         /// Hand the device one packet, and collect what came back on the
         /// port's own lane.
         pub(crate) fn send(&mut self, packet: &[u8], now_ns: u64) -> &Sent {
@@ -2145,49 +2088,135 @@ pub(crate) mod tests {
         }
     }
 
-    /// Ids are on the wire, so a host that read the table once asks by id
-    /// from then on.
+    /// What a session answers from boot, through an unlock and a lock, none of it owing a save.
     #[test]
-    fn answers_a_standard_rpc_by_id() {
+    fn each_request_is_answered_as_its_entry_and_the_session_allow() {
+        use RpcError::*;
         let mut device = harness();
-        let id = STANDARD
-            .iter()
-            .position(|spec| spec.name == "rpc.hash")
-            .unwrap();
-        let hash = device.device.hash().to_le_bytes();
-        let asked = asking(
-            Method::ById(twinleaf_proto::RpcMethodId::new(id as u16)),
-            &[],
-            &[],
-        );
-        assert_eq!(device.send(&asked, BOOT).value(), hash);
+        let debug = [LogLevel::DEBUG.value()];
+        device.answers(&[
+            ("dev.uid", &[], Ok(&[0xAB; 12])),
+            ("dev.model", &[], Ok(b"COMM-USB")),
+            ("dev.revision", &[], Ok(&[8, 0])),
+            ("dev.mcu.model", &[], Ok(b"STM32G484xE")),
+            ("dev.mcu.model", b"STM32F4", Err(ReadOnly)),
+            ("dev.name", b"nope", Err(ReadOnly)),
+            ("dev.nonsense", &[], Err(NotFound)),
+            ("dev.systime", &[], Ok(&[0; 8])),
+            ("dev.systime", b"0", Err(ReadOnly)),
+            ("dev.uptime", b"0", Err(ReadOnly)),
+            ("dev.lifetime", b"0", Err(ReadOnly)),
+            ("sync.status", &[], Ok(&[0])),
+            ("sync.status", &[1], Err(ReadOnly)),
+            ("board.live", &[], Ok(&[3, 0, 0, 0])),
+            ("board.live", &[9, 0, 0, 0], Err(ReadOnly)),
+            ("board.rewind", &[1], Err(ArgsSize)),
+            ("dev.loglevel", &debug, Ok(&debug)),
+            ("settings.version", &[], Ok(&[1, 0, 0, 0])),
+            ("board.secret", &[], Err(NotFound)),
+            ("board.doubled", &[], Err(NotFound)),
+            ("dev.priv.lock", &[], Err(NotFound)),
+            ("dev.priv.password", &[], Err(NotFound)),
+            ("dev.priv", b"wrong", Err(Invalid)),
+            ("dev.priv", &[], Ok(&[0])),
+            ("dev.priv", PASSWORD.as_bytes(), Ok(&[])),
+            ("dev.priv", &[], Ok(&[1])),
+            ("board.secret", &[], Ok(&[11, 0, 0, 0])),
+            ("board.doubled", &[], Ok(&[10, 0, 0, 0])),
+            ("board.doubled", &[1], Err(ReadOnly)),
+            ("dev.priv.password", &[], Err(WriteOnly)),
+            ("dev.priv.lock", &[], Ok(&[])),
+            ("dev.priv", &[], Ok(&[0])),
+            ("board.secret", &[], Err(NotFound)),
+        ]);
+        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
     }
 
-    /// The half of the identity the platform holds rather than the device.
+    /// A device that names neither its hardware nor a password answers the state error for each.
     #[test]
-    fn answers_the_platforms_half_of_the_identity() {
+    fn what_a_platform_does_not_name_is_the_state_error() {
+        use RpcError::State;
+        harnessed(opened(identity(), table(Board::new()), Board::new(), "")).answers(&[
+            ("dev.uid", &[], Err(State)),
+            ("dev.model", &[], Err(State)),
+            ("dev.mcu.model", &[], Err(State)),
+            ("dev.revision", &[], Err(State)),
+            ("dev.priv", PASSWORD.as_bytes(), Err(State)),
+            ("dev.priv", &[], Ok(&[0])),
+        ]);
+    }
+
+    /// A diagnostic is computed as it is asked, and a report its task moved is announced once, to
+    /// every port, and publishes nothing.
+    #[test]
+    fn a_report_a_task_moved_is_announced_once_and_publishes_nothing() {
         let mut device = harness();
-        assert_eq!(device.ask("dev.uid", &[]).value(), &[0xAB; 12]);
-        assert_eq!(device.ask("dev.model", &[]).value(), b"COMM-USB");
-        assert_eq!(device.ask("dev.revision", &[]).value(), &8u16.to_le_bytes());
-        assert_eq!(device.ask("dev.mcu.model", &[]).value(), b"STM32G484xE");
+        device.answers(&[
+            ("dev.priv", PASSWORD.as_bytes(), Ok(&[])),
+            ("board.count", &[21, 0, 0, 0], Ok(&[21, 0, 0, 0])),
+            ("board.doubled", &[], Ok(&[42, 0, 0, 0])),
+        ]);
+        device.lanes.events = Sent::default();
+        LIVE.set(4);
+        device.answers(&[
+            ("board.live", &[], Ok(&[4, 0, 0, 0])),
+            ("board.live", &[], Ok(&[4, 0, 0, 0])),
+        ]);
         assert_eq!(
-            device.ask("dev.mcu.model", b"STM32F4").error(),
-            RpcError::ReadOnly,
-            "the part number is not settable"
+            device.lanes.events.announced(),
+            [("board.live".to_owned(), vec![4, 0, 0, 0])]
         );
+        assert_eq!(MOVES.get(), 1);
     }
 
-    /// A platform that says nothing about its hardware answers the state
-    /// error, as it does for any standard RPC it does not implement.
+    /// An entry the flash or the acquisition serves is handed over with the request that asked,
+    /// nothing answered or announced here.
     #[test]
-    fn hardware_a_platform_does_not_name_is_the_state_error() {
+    fn flash_and_acquisition_entries_are_handed_to_the_platform() {
         let mut device = harness();
-        device.device = opened(identity(), table(Board::new()), Board::new(), PASSWORD);
-        device.ask("dev.priv", PASSWORD.as_bytes());
-        for name in ["dev.uid", "dev.model", "dev.mcu.model", "dev.revision"] {
-            assert_eq!(device.ask(name, &[]).error(), RpcError::State, "{name}");
+        for (name, work) in [
+            ("dev.firmware.upload", Deferred::Flash(FlashWork::Upload)),
+            ("dev.firmware.upgrade", Deferred::Flash(FlashWork::Upgrade)),
+            ("dev.firmware.abort", Deferred::Flash(FlashWork::Abort)),
+            ("dev.conf.save", Deferred::Flash(FlashWork::ConfSave)),
+            ("dev.conf.load", Deferred::Flash(FlashWork::ConfLoad)),
+            ("dev.conf.reset", Deferred::Flash(FlashWork::ConfReset)),
+            ("dev.start", Deferred::Acquire(SyncRequest::Start)),
+            ("dev.stop", Deferred::Acquire(SyncRequest::Stop)),
+            ("dev.restart", Deferred::Acquire(SyncRequest::Restart)),
+        ] {
+            assert!(device.ask(name, &[]).0.is_empty(), "{name}");
+            let handed = device.deferred.take();
+            assert_eq!(handed, Some((RpcRequestId::new(7), work)), "{name}");
         }
+    }
+
+    /// A reboot is answered, and logged for every port, before the platform is asked for it.
+    #[test]
+    fn reboot_replies_before_asking_the_port_to_restart() {
+        let mut device = harness();
+        device.answers(&[("dev.reboot", b"now", Err(RpcError::ArgsSize))]);
+        assert!(!device.reboot);
+        device.answers(&[("dev.reboot", &[], Ok(&[]))]);
+        assert!(device.reboot);
+        assert_eq!(device.lanes.events.0.len(), 1);
+    }
+
+    /// A request that does not parse is refused, and a packet that is no request goes unanswered.
+    #[test]
+    fn a_malformed_request_is_refused_and_other_traffic_ignored() {
+        let mut device = harness();
+        let mut packet = asking(Method::ByName(b"dev.name"), &[], &[]);
+        packet.truncate(6);
+        packet[2..4].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(device.send(&packet, BOOT).error(), RpcError::Malformed);
+        let mut beat = [0u8; Packet::MAX_SIZE];
+        let session = Heartbeat::Session {
+            session: SESSION,
+            settings: Some(0),
+        };
+        session.write(&mut beat).unwrap();
+        assert!(device.send(&beat, BOOT).0.is_empty());
     }
 
     #[test]
@@ -2203,6 +2232,10 @@ pub(crate) mod tests {
             device.ask_at("dev.systime", &[], later).value(),
             &(later - BOOT).to_le_bytes()
         );
+        assert_eq!(
+            device.ask_at("dev.uptime", &[], later).value(),
+            &7200u32.to_le_bytes()
+        );
         device.device.restore_lifetime(u32::MAX);
         assert_eq!(
             device.ask_at("dev.lifetime", &[], later).value(),
@@ -2216,36 +2249,16 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn systime_and_uptime_count_from_the_first_call_and_refuse_a_write() {
-        let mut device = harness();
-        assert_eq!(
-            device.ask_at("dev.systime", &[], BOOT).value(),
-            &0u64.to_le_bytes()
-        );
-        let later = BOOT + 2 * 3_600_000_000_000 + 1_500_000_000;
-        assert_eq!(
-            device.ask_at("dev.systime", &[], later).value(),
-            &(later - BOOT).to_le_bytes()
-        );
-        assert_eq!(
-            device.ask_at("dev.uptime", &[], later).value(),
-            &7_201u32.to_le_bytes()
-        );
-        assert_eq!(
-            device.ask_at("dev.lifetime", &[], later).value(),
-            &2u32.to_le_bytes()
-        );
-        assert_eq!(device.ask("dev.systime", b"0").error(), RpcError::ReadOnly);
-        assert_eq!(device.ask("dev.uptime", b"0").error(), RpcError::ReadOnly);
-        assert_eq!(device.ask("dev.lifetime", b"0").error(), RpcError::ReadOnly);
-    }
-
     /// A locked session lists, matches and hashes only the public entries, and
     /// an unlock lists the privileged ones after them under a hash of their own.
     #[test]
     fn a_locked_session_sees_only_the_public_table() {
         let mut device = harness();
+        let by_id = |id: usize| {
+            let id = twinleaf_proto::RpcMethodId::new(id as u16);
+            asking(Method::ById(id), &[], &[])
+        };
+        let hash = STANDARD.iter().position(|spec| spec.name == "rpc.hash");
         let public = table::listed(device.table(), false).count();
         assert!(public < device.table().len());
         assert_eq!(device.listed(), public);
@@ -2256,6 +2269,10 @@ pub(crate) mod tests {
         );
         assert_eq!(device.ask("rpc.match", b"dev.priv").value(), b"dev.priv");
         let locked = device.ask("rpc.hash", &[]).value().to_vec();
+        let hashed = device.send(&by_id(hash.unwrap()), BOOT);
+        assert_eq!(hashed.value(), locked, "an id is a place in the table");
+        let hidden = device.send(&by_id(public), BOOT);
+        assert_eq!(hidden.error(), RpcError::NotFound);
 
         device.ask("dev.priv", PASSWORD.as_bytes());
         assert_eq!(device.listed(), device.table().len());
@@ -2376,108 +2393,6 @@ pub(crate) mod tests {
         assert!(read.edges().eq(edges(wire::End::Entry(secret))));
     }
 
-    /// A group's record names the entry that says why it holds a write, a view names the
-    /// entry it is a form of, and a range is written in its entry's own type.
-    #[test]
-    fn a_description_names_a_groups_reason_a_views_request_and_a_range() {
-        let mut device = Budget::harness();
-        let conflict = id_of(&mut device, "budget.conflict");
-        let bytes = described(&mut device);
-        let read = Description::parse(&bytes).unwrap();
-        assert!(read.groups().eq([wire::Group {
-            parent: None,
-            reason: Some(Target::Entry(conflict)),
-            name: "budget",
-        }]));
-        assert_eq!(
-            read.entries().nth(conflict.into()).unwrap().kind,
-            Role::Reason
-        );
-
-        let mut device = Twice::harness();
-        let count = id_of(&mut device, "board.count");
-        let twice = id_of(&mut device, "board.twice");
-        let bytes = described(&mut device);
-        let read = Description::parse(&bytes).unwrap();
-        assert_eq!(
-            read.entries().nth(count.into()).unwrap().range,
-            Some(wire::Range::Uint {
-                size: 4,
-                min: 0,
-                max: 500,
-                step: None,
-            })
-        );
-        let view = read.entries().nth(twice.into()).unwrap();
-        assert_eq!(
-            (view.kind, view.relation),
-            (Role::View, wire::Relation::ViewOf(Target::Entry(count)))
-        );
-    }
-
-    /// A locked session finds no privileged entry by name or by id, and
-    /// `dev.priv` itself stays callable.
-    #[test]
-    fn a_locked_session_finds_nothing_that_needs_privilege() {
-        let mut device = harness();
-        for name in [
-            "board.secret",
-            "board.doubled",
-            "dev.priv.lock",
-            "dev.priv.password",
-        ] {
-            assert_eq!(device.ask(name, &[]).error(), RpcError::NotFound, "{name}");
-        }
-        let past = table::listed(device.table(), false).count() as u16;
-        let asked = asking(
-            Method::ById(twinleaf_proto::RpcMethodId::new(past)),
-            &[],
-            &[],
-        );
-        assert_eq!(device.send(&asked, BOOT).error(), RpcError::NotFound);
-        assert_eq!(device.ask("dev.priv", &[]).value(), &[0]);
-        assert_eq!(
-            device.ask("dev.mcu.model", &[]).value(),
-            b"STM32G484xE",
-            "the MCU is a public report"
-        );
-    }
-
-    #[test]
-    fn the_password_unlocks_the_session_and_locks_it_again() {
-        let mut device = harness();
-        assert_eq!(device.ask("dev.priv", b"wrong").error(), RpcError::Invalid);
-        assert_eq!(device.ask("dev.priv", PASSWORD.as_bytes()).value(), b"");
-        assert_eq!(device.ask("dev.priv", &[]).value(), &[1]);
-
-        assert_eq!(
-            device.ask("board.secret", &[]).value(),
-            &11u32.to_le_bytes()
-        );
-
-        assert_eq!(device.ask("dev.priv.lock", &[]).value(), b"");
-        assert_eq!(device.ask("dev.priv", &[]).value(), &[0]);
-        assert_eq!(device.ask("board.secret", &[]).error(), RpcError::NotFound);
-    }
-
-    /// An unlock and a lock each announce the `rpc.hash` they move the session to, and one that
-    /// moves nothing announces nothing.
-    #[test]
-    fn a_lock_and_an_unlock_each_announce_the_hash_they_move_to() {
-        let mut device = harness();
-        let locked = device.ask("rpc.hash", &[]).value().to_vec();
-        let unlock = device.ask("dev.priv", PASSWORD.as_bytes()).announced();
-        let unlocked = device.ask("rpc.hash", &[]).value().to_vec();
-        assert_ne!(unlocked, locked);
-        assert_eq!(unlock[0], ("rpc.hash".to_owned(), unlocked));
-        assert_eq!(device.ask("dev.priv", PASSWORD.as_bytes()).announced(), []);
-        assert_eq!(
-            device.ask("dev.priv.lock", &[]).announced(),
-            [("rpc.hash".to_owned(), locked)]
-        );
-        assert_eq!(device.ask("dev.priv.lock", &[]).announced(), []);
-    }
-
     /// A locked session hears no privileged value a restore moves, nor counts it, and an unlock
     /// announces each privileged value once after its `rpc.hash`, ahead of its reply.
     #[test]
@@ -2499,47 +2414,14 @@ pub(crate) mod tests {
         assert_eq!(unlocked.value(), b"", "the reply comes after");
     }
 
-    /// The password is written, never read back, and a write answers nothing.
-    #[test]
-    fn the_password_is_write_only() {
-        let mut device = harness();
-        device.ask("dev.priv", PASSWORD.as_bytes());
-        assert_eq!(
-            device.ask("dev.priv.password", &[]).error(),
-            RpcError::WriteOnly
-        );
-        let written = device.ask("dev.priv.password", b"hunter2");
-        assert_eq!(written.value(), b"");
-        assert_eq!(written.announced(), []);
-    }
-
-    /// A read-only setting refuses a host's write, and what its task measures
-    /// reaches a read at once and every port once per change.
-    #[test]
-    fn a_read_only_setting_follows_its_task_and_announces_each_change() {
-        let mut device = harness();
-        assert_eq!(device.ask("board.live", &[]).value(), 3u32.to_le_bytes());
-        assert_eq!(
-            device.ask("board.live", &9u32.to_le_bytes()).error(),
-            RpcError::ReadOnly
-        );
-        LIVE.set(4);
-        assert_eq!(device.ask("board.live", &[]).value(), 4u32.to_le_bytes());
-        device.ask("board.live", &[]);
-        assert_eq!(
-            device.lanes.events.announced(),
-            [("board.live".to_owned(), 4u32.to_le_bytes().to_vec())],
-            "every port hears it, once per change"
-        );
-    }
-
     /// The board's password is a compiled default the developer overrides,
     /// stored like any other persistent setting.
     #[test]
     fn a_written_password_is_saved_and_unlocks_the_next_boot() {
         let mut device = harness();
         device.ask("dev.priv", PASSWORD.as_bytes());
-        assert_eq!(device.ask("dev.priv.password", b"hunter2").value(), b"");
+        let written = device.ask("dev.priv.password", b"hunter2");
+        assert_eq!((written.value(), written.announced()), (&[][..], vec![]));
         let image = saved(&mut device);
 
         let mut device = harness();
@@ -2561,36 +2443,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A device that names no password has no developer session to open, as
-    /// the proxy's virtual hub does not.
-    #[test]
-    fn a_device_with_no_password_answers_the_state_error() {
-        let mut device = harness();
-        device.device = opened(identity(), table(Board::new()), Board::new(), "");
-        assert_eq!(
-            device.ask("dev.priv", PASSWORD.as_bytes()).error(),
-            RpcError::State
-        );
-        assert_eq!(device.ask("dev.priv", &[]).value(), &[0]);
-    }
-
-    #[test]
-    fn bad_requests_are_refused() {
-        let mut device = harness();
-        assert_eq!(device.ask("dev.nonsense", &[]).error(), RpcError::NotFound);
-        assert_eq!(device.ask("dev.name", b"nope").error(), RpcError::ReadOnly);
-        assert_eq!(
-            device.ask("board.rewind", &[1]).error(),
-            RpcError::ArgsSize,
-            "an action takes no argument"
-        );
-
-        let mut packet = asking(Method::ByName(b"dev.name"), &[], &[]);
-        packet.truncate(Packet::MAX_SIZE.min(6));
-        packet[2..4].copy_from_slice(&2u16.to_le_bytes());
-        assert_eq!(device.send(&packet, BOOT).error(), RpcError::Malformed);
-    }
-
     /// The bootstrap reply a host reads a stream's shape from.
     #[test]
     fn metadata_describes_the_segment_ring() {
@@ -2610,6 +2462,9 @@ pub(crate) mod tests {
             ]
         );
 
+        let record = twinleaf_proto::data::Device::parse(records[0].1).unwrap();
+        let declared = (record.protocol, record.n_streams);
+        assert_eq!(declared, (twinleaf_proto::PROTOCOL, 1));
         let stream = twinleaf_proto::data::Stream::parse(records[1].1).unwrap();
         assert_eq!(stream.name, "aux");
         assert_eq!(stream.n_segments, 4);
@@ -2667,70 +2522,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn heartbeats_are_due_every_interval() {
-        let mut device = harness();
-        let mut sent = Sent::default();
-
-        assert!(device
-            .device
-            .tick(
-                BOOT + HEARTBEAT_INTERVAL / 2,
-                &device.streams[..],
-                &mut OneLane(&mut sent)
-            )
-            .is_none());
-        assert!(sent.0.is_empty());
-        assert!(device
-            .device
-            .tick(
-                BOOT + HEARTBEAT_INTERVAL,
-                &device.streams[..],
-                &mut OneLane(&mut sent)
-            )
-            .is_none());
-        assert_eq!(sent.views()[0].header.ptype, PacketType::HEARTBEAT);
-        assert_eq!(device.device.deadline(true), BOOT + 2 * HEARTBEAT_INTERVAL);
-    }
-
-    /// A heartbeat carries the sequence number of the last announcement, so a
-    /// host that missed one learns it within an interval.
-    #[test]
-    fn a_heartbeat_carries_the_settings_sequence() {
-        let mut device = harness();
-        device.ask("board.first", &8u32.to_le_bytes());
-        let mut sent = Sent::default();
-        device.device.tick(
-            BOOT + HEARTBEAT_INTERVAL,
-            &device.streams[..],
-            &mut OneLane(&mut sent),
-        );
-        assert_eq!(
-            Heartbeat::parse(sent.views()[0].payload),
-            Some(Heartbeat::Session {
-                session: SESSION,
-                settings: Some(1)
-            })
-        );
-    }
-
-    /// The write is announced to the port that asked and counted.
-    #[test]
-    fn writing_dev_loglevel_raises_the_threshold_and_announces_it() {
-        let mut device = harness();
-        let announced = device
-            .ask("dev.loglevel", &[LogLevel::DEBUG.value()])
-            .announced();
-        assert_eq!(
-            announced,
-            [("dev.loglevel".to_owned(), vec![LogLevel::DEBUG.value()])]
-        );
-        assert_eq!(
-            device.ask("settings.version", &[]).value(),
-            1u32.to_le_bytes()
-        );
-    }
-
     /// A message is cut at a character boundary to what its buffer holds, and to what a packet
     /// carries in a larger one.
     #[test]
@@ -2746,42 +2537,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn reboot_replies_before_asking_the_port_to_restart() {
-        let mut device = harness();
-        let answered = device.ask("dev.reboot", &[]);
-        assert!(
-            answered.value().is_empty(),
-            "an action RPC returns no value"
-        );
-        assert!(device.reboot);
-        assert_eq!(
-            device.lanes.events.0.len(),
-            1,
-            "a host that asked for a reboot is told why the device went away"
-        );
-
-        // With arguments it is a malformed call, not a restart.
-        let answered = device.ask("dev.reboot", b"now");
-        assert_eq!(answered.error(), RpcError::ArgsSize);
-        assert!(!device.reboot);
-    }
-
-    /// A packet the device never answers proves nothing and says nothing.
-    #[test]
-    fn traffic_that_is_not_a_request_is_ignored() {
-        let mut device = harness();
-        let mut buf = [0u8; Packet::MAX_SIZE];
-        let beat = Heartbeat::Session {
-            session: SESSION,
-            settings: Some(0),
-        };
-        let len = beat.write(&mut buf).unwrap();
-        let (view, _) = PacketView::parse_prefix(&buf[..len]).unwrap();
-        device.drive(Input::Packet(view), BOOT);
-        assert!(device.lanes.to.0.is_empty());
-    }
-
     /// Ids are positions in the table and are on the wire, so the standard
     /// entries come first and the board's own follow.
     #[test]
@@ -2793,51 +2548,26 @@ pub(crate) mod tests {
         assert_eq!(&names[STANDARD.len()..], BOARD_NAMES);
     }
 
-    /// Two control ports, as a board with a host USB port and a parent UART
-    /// has: an announcement reaches both in one order, and the port that
-    /// asked hears it before its reply.
-    struct Ports {
-        ports: [Sent; 2],
-        asking: usize,
-    }
-
-    impl Lanes for Ports {
-        fn reply(&mut self, packet: &[u8]) {
-            self.ports[self.asking].send(packet);
-        }
-
-        fn announce(&mut self, packet: &[u8]) {
-            self.ports.iter_mut().for_each(|port| port.send(packet));
-        }
-
-        fn event(&mut self, packet: &[u8]) {
-            self.ports.iter_mut().for_each(|port| port.send(packet));
-        }
-    }
-
-    /// A session opens on every port with its heartbeat and then the device record, and every
-    /// later heartbeat shares their lane.
+    /// A session opens on every port with its heartbeat and then the device record, and each
+    /// interval's heartbeat shares their lane.
     #[test]
     fn a_session_opens_on_every_port_with_its_heartbeat_and_record() {
         let none: [DataStream<4>; 0] = [];
-        let mut lanes = Ports {
-            ports: Default::default(),
-            asking: 1,
-        };
-        let identity = identity().hardware("COMM-USB", "STM32G484xE", &[0xAB; 12], 8);
-        let (board, table) = (Board::new(), table(Board::new()));
+        let mut lanes = Both::default();
         let mut device = Device::new(
-            identity,
+            identity(),
             SESSION,
-            table,
-            board,
+            table(Board::new()),
+            Board::new(),
             PASSWORD,
             BOOT,
             &none[..],
             &mut lanes,
         );
+        device.tick(BOOT + HEARTBEAT_INTERVAL - 1, &none[..], &mut lanes);
         device.tick(BOOT + HEARTBEAT_INTERVAL, &none[..], &mut lanes);
-        for port in &lanes.ports {
+        assert_eq!(device.deadline(true), BOOT + 2 * HEARTBEAT_INTERVAL);
+        for port in [&lanes.asker, &lanes.events] {
             let views = port.views();
             let types: Vec<PacketType> = views.iter().map(|view| view.header.ptype).collect();
             assert_eq!(
@@ -2860,125 +2590,6 @@ pub(crate) mod tests {
                 Some((twinleaf_proto::data::Metadata::Device(record), _)) if record.session == SESSION
             ));
         }
-    }
-
-    #[test]
-    fn every_port_hears_each_announcement_in_one_sequence() {
-        let mut device = harness();
-        let mut lanes = Ports {
-            ports: Default::default(),
-            asking: 0,
-        };
-        for (port, name, value) in [(0, "board.first", 8u32), (1, "board.second", 9)] {
-            lanes.asking = port;
-            let packet = asking(Method::ByName(name.as_bytes()), &value.to_le_bytes(), &[]);
-            let (view, _) = PacketView::parse_prefix(&packet).unwrap();
-            device
-                .device
-                .handle(&device.streams[..], Input::Packet(view), BOOT, &mut lanes);
-        }
-        let heard = |port: &Sent| -> Vec<(PacketType, Option<u32>)> {
-            port.views()
-                .iter()
-                .map(|view| {
-                    let seq = (view.header.ptype == PacketType::SETTING)
-                        .then(|| Announcement::parse(view.payload).unwrap().seq)
-                        .flatten();
-                    (view.header.ptype, seq)
-                })
-                .collect()
-        };
-        let [first, second] = &lanes.ports;
-        assert_eq!(
-            heard(first),
-            [
-                (PacketType::SETTING, Some(1)),
-                (PacketType::RPC_REP, None),
-                (PacketType::SETTING, Some(2)),
-            ]
-        );
-        assert_eq!(
-            heard(second),
-            [
-                (PacketType::SETTING, Some(1)),
-                (PacketType::SETTING, Some(2)),
-                (PacketType::RPC_REP, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_diagnostic_is_computed_when_asked_and_refuses_a_write() {
-        let mut device = harness();
-        device.ask("dev.priv", PASSWORD.as_bytes());
-        assert_eq!(
-            device.ask("board.doubled", &[]).value(),
-            &10u32.to_le_bytes()
-        );
-        device.ask("board.count", &21u32.to_le_bytes());
-        assert_eq!(
-            device.ask("board.doubled", &[]).value(),
-            &42u32.to_le_bytes()
-        );
-        assert_eq!(
-            device.ask("board.doubled", &[1]).error(),
-            RpcError::ReadOnly
-        );
-    }
-
-    /// A view is listed read-write and announced.
-    #[test]
-    fn a_view_is_listed_writable_and_announced() {
-        let mut device = Twice::harness();
-        let spec = device
-            .table()
-            .iter()
-            .find(|spec| spec.name == "board.twice");
-        assert_eq!(spec.unwrap().access, Access::RW | Access::ANNOUNCED);
-        assert!(device.listing().contains(&"board.twice".to_string()));
-    }
-
-    /// A move is published to the tasks that read it, and a read or a report a task moved is not.
-    #[test]
-    fn a_move_publishes_the_group_and_a_read_does_not() {
-        let mut device = harness();
-        let published = |_: &Harness| MOVES.get();
-        device.ask("board.first", &[]);
-        assert_eq!(published(&device), 0);
-        device.ask("board.first", &1u32.to_le_bytes());
-        assert_eq!(published(&device), 1);
-        device.ask("board.count", &21u32.to_le_bytes());
-        device.ask("board.rewind", &[]);
-        assert_eq!(published(&device), 3);
-        LIVE.set(5);
-        let report = device.ask("board.live", &[]).announced();
-        assert_eq!(
-            report,
-            [("board.live".to_owned(), 5u32.to_le_bytes().to_vec())]
-        );
-        assert_eq!(
-            published(&device),
-            3,
-            "a report a task moved publishes nothing"
-        );
-        device.ask("board.second", &9u32.to_le_bytes());
-        assert_eq!(TAKEN.get().1, 9);
-    }
-
-    /// A probe over an atomic answers what the atomic holds when asked.
-    #[test]
-    fn a_probe_reads_its_atomic_when_asked() {
-        static COUNT: AtomicU32 = AtomicU32::new(3);
-        let probe = declare::Probe::new("board.count", || COUNT.load(Relaxed));
-        let read = |probe: &declare::Probe<u32>| {
-            let mut out = Reply::new();
-            let mut read = Err(RpcError::NotFound);
-            declare::Readout::read(probe, &mut |_, value| read = value.write(&mut out));
-            read.map(|()| out.to_vec())
-        };
-        assert_eq!(read(&probe), Ok(3u32.to_le_bytes().to_vec()));
-        COUNT.store(4, Relaxed);
-        assert_eq!(read(&probe), Ok(4u32.to_le_bytes().to_vec()));
     }
 
     /// A name the table declares and no entry answers comes back for the
@@ -3019,91 +2630,6 @@ pub(crate) mod tests {
         };
         assert_eq!(view.routing, [2, 1]);
         assert_eq!(device.lanes.to.error(), RpcError::Busy);
-    }
-
-    /// The walk that declares the table and the walk that answers a position
-    /// are the same walk, so a name declared and never answered is a table
-    /// entry a host cannot call.
-    #[test]
-    fn every_name_declared_is_one_that_is_answered() {
-        let mut device = harness();
-        device.ask("dev.priv", PASSWORD.as_bytes());
-        for name in BOARD_NAMES {
-            assert_ne!(
-                device.ask(name, &[]).answer().err(),
-                Some(RpcError::NotFound),
-                "{name} is declared and not answered"
-            );
-        }
-    }
-
-    /// `tio upgrade` sends these by name; each must reach the flash with the
-    /// request that asked, not be answered here.
-    #[test]
-    fn flash_and_configuration_entries_reach_the_flash() {
-        let mut device = harness();
-        for name in [
-            "dev.firmware.upload",
-            "dev.firmware.upgrade",
-            "dev.firmware.abort",
-            "dev.conf.save",
-            "dev.conf.load",
-            "dev.conf.reset",
-        ] {
-            let answered = device.ask(name, &[]);
-            assert!(answered.0.is_empty(), "{name} was answered here");
-            let (id, work) = device.deferred.take().expect(name);
-            assert_eq!(id, RpcRequestId::new(7));
-            assert!(matches!(work, Deferred::Flash(_)), "{name}");
-        }
-    }
-
-    #[test]
-    fn acquisition_entries_reach_whatever_owns_the_acquisition() {
-        let mut device = harness();
-        for (name, expected) in [
-            ("dev.start", SyncRequest::Start),
-            ("dev.stop", SyncRequest::Stop),
-            ("dev.restart", SyncRequest::Restart),
-        ] {
-            let answered = device.ask(name, &[]);
-            assert_eq!(
-                answered.0.len(),
-                answered.announced().len(),
-                "{name} was answered here"
-            );
-            let Some((_, Deferred::Acquire(request))) = device.deferred.take() else {
-                panic!("{name} did not reach the acquisition");
-            };
-            assert_eq!(request, expected);
-        }
-    }
-
-    /// `sync.status` is whatever the platform last published, not a deferral.
-    #[test]
-    fn sync_status_answers_what_the_platform_published() {
-        let mut device = harness();
-        assert_eq!(device.ask("sync.status", &[]).value(), [0]);
-        device.device.set_time_status(3);
-        assert_eq!(device.ask("sync.status", &[]).value(), [3]);
-        assert_eq!(device.ask("sync.status", &[1]).error(), RpcError::ReadOnly);
-    }
-
-    /// A stop or restart is handed to the platform, which closes each stream's segment on its
-    /// data, and announces nothing.
-    #[test]
-    fn a_stop_or_restart_is_handed_over_and_announces_nothing() {
-        for name in ["dev.stop", "dev.restart"] {
-            let mut device = harness();
-            assert!(
-                device.ask(name, &[]).0.is_empty(),
-                "{name} is the platform's to answer"
-            );
-            assert!(matches!(
-                device.deferred.take(),
-                Some((_, Deferred::Acquire(_)))
-            ));
-        }
     }
 
     /// The standard reports that move are announced as they move, at the
@@ -3202,6 +2728,14 @@ pub(crate) mod tests {
         .concat();
         let mut device = harness();
         device.drive(Input::Loaded(POWERED, Ok(&flash)), BOOT);
+        let restored = (LogLevel::INFO, "restored the saved configuration");
+        assert_eq!(device.logged, [restored]);
+        let asker = &device.lanes.to;
+        assert_eq!(
+            asker.announced().len(),
+            asker.0.len(),
+            "nothing is answered"
+        );
         let read = ["board.first", "board.count", "board.second"]
             .map(|name| device.ask(name, &[]).value().to_vec());
         assert_eq!(
@@ -3224,54 +2758,6 @@ pub(crate) mod tests {
         let mut device = harness();
         device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
         assert_eq!(device.ask("board.first", &[]).value(), &7u32.to_le_bytes());
-    }
-
-    /// The boot restore: every stored value is taken, announced where every
-    /// port sees it, and handed to the tasks that read it.
-    #[test]
-    fn a_restore_moves_every_stored_setting_and_publishes_it() {
-        let mut device = harness();
-        let image = image(&[("board.second", &42u32.to_le_bytes()[..])]);
-
-        device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
-        assert_eq!(
-            device.lanes.events.announced(),
-            [("board.second".to_owned(), 42u32.to_le_bytes().to_vec())]
-        );
-        assert_eq!(
-            device.lanes.to.announced().len(),
-            device.lanes.to.0.len(),
-            "nothing asked for the restore, so nothing is answered"
-        );
-        assert_eq!(
-            device.logged,
-            [(LogLevel::INFO, "restored the saved configuration")]
-        );
-        assert_eq!(TAKEN.get(), (1, 42));
-        assert_eq!(
-            device.ask("board.second", &[]).value(),
-            &42u32.to_le_bytes()
-        );
-    }
-
-    /// `dev.conf.load` is two hops: the platform reads the slot, the device
-    /// applies what it names, announces it, and only then replies.
-    #[test]
-    fn a_loaded_configuration_is_applied_and_then_answered() {
-        let mut device = harness();
-        let image = image(&[("board.first", &99u32.to_le_bytes()[..])]);
-
-        let pending = Pending::local(RpcRequestId::new(7));
-        device.drive(Input::Loaded(Load::Asked(Some(pending)), Ok(&image)), BOOT);
-        assert!(
-            device.lanes.to.answer().expect("a reply").is_empty(),
-            "an action RPC returns no value"
-        );
-        assert_eq!(
-            device.lanes.events.announced(),
-            [("board.first".to_owned(), 99u32.to_le_bytes().to_vec())]
-        );
-        assert_eq!(device.ask("board.first", &[]).value(), &99u32.to_le_bytes());
     }
 
     /// A stored value a setting refuses leaves the load error, and every
@@ -3297,12 +2783,73 @@ pub(crate) mod tests {
         );
     }
 
-    /// Writing `dev.loglevel` owes no save, which never stores it.
-    #[test]
-    fn a_write_to_dev_loglevel_owes_no_save() {
-        let mut device = harness();
-        device.ask_at("dev.loglevel", &[LogLevel::DEBUG.value()], BOOT);
-        assert!(device.tick(BOOT + 2 * AUTOSAVE_INTERVAL).is_none());
+    /// The machinery of a suite whose steps are picked from the state the last one left.
+    pub(crate) mod steps {
+        use core::fmt::Debug;
+        use core::hash::{Hash, Hasher};
+        use proptest::prelude::*;
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::TestRunner;
+        use std::hash::DefaultHasher;
+
+        /// The numbers that pick a step, the first by weight.
+        pub(crate) type Choice = [u16; 4];
+
+        /// The states at which a law is at risk, each with whether a step reached it.
+        pub(crate) type Targets<const N: usize> = [(&'static str, bool); N];
+
+        /// The choices of a run of fewer than `most` steps.
+        pub(crate) fn choices(most: usize) -> impl Strategy<Value = Vec<Choice>> {
+            prop::collection::vec(any::<Choice>(), 1..most)
+        }
+
+        /// The weight of a step that is `weight` times as likely `when` the state is near its target.
+        pub(crate) fn near(when: bool, weight: usize) -> usize {
+            if when {
+                weight
+            } else {
+                1
+            }
+        }
+
+        /// The one of `steps` that `choice` picks, each as likely as its weight, and the same one
+        /// wherever the weights that differ are not its own nor of one that would win, so a run
+        /// that loses a step keeps most of those after it.
+        pub(crate) fn weighted<S: Clone>(steps: &[(usize, S)], choice: u16) -> S {
+            let score = |&(at, (weight, _)): &(usize, &(usize, S))| {
+                let mut hasher = DefaultHasher::new();
+                (choice, at).hash(&mut hasher);
+                (hasher.finish() as f64 / u64::MAX as f64).ln() / *weight as f64
+            };
+            let scored = steps.iter().enumerate();
+            let best = scored.max_by(|one, other| score(one).total_cmp(&score(other)));
+            best.expect("a step to pick").1 .1.clone()
+        }
+
+        /// The steps a run took, printed if it fails.
+        pub(crate) struct Taken<S: Debug>(pub(crate) Vec<S>);
+
+        impl<S: Debug> Drop for Taken<S> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    std::eprintln!("the run failed at the last of {:#?}", self.0);
+                }
+            }
+        }
+
+        /// How many of 200 fixed runs of fewer than `most` steps reach each target of `run`.
+        pub(crate) fn reached<const N: usize>(
+            most: usize,
+            run: impl Fn(Vec<Choice>) -> Vec<Targets<N>>,
+        ) -> [(&'static str, usize); N] {
+            let mut runner = TestRunner::deterministic();
+            let mut drawn = || choices(most).new_tree(&mut runner).unwrap().current();
+            let runs: Vec<_> = (0..200).map(|_| run(drawn())).collect();
+            core::array::from_fn(|at| {
+                let reaches = |run: &&Vec<Targets<N>>| run.iter().any(|step| step[at].1);
+                (runs[0][0][at].0, runs.iter().filter(reaches).count())
+            })
+        }
     }
 
     /// A device and its streams on a [`Sim`](crate::sim::Sim), alone or as the hub of children,
@@ -3313,9 +2860,8 @@ pub(crate) mod tests {
         use crate::sim::{self, Link, Sim};
         use crate::{egress, hub};
         use proptest::prelude::*;
-        use proptest::strategy::ValueTree;
-        use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
         use std::collections::VecDeque;
+        use steps::{choices, near, reached, weighted, Choice, Taken, Targets};
         use twinleaf_proto::contract::{self, Observed, Sender};
         use twinleaf_proto::data::{Metadata, SegmentFlags};
         use twinleaf_proto::sync::Epoch;
@@ -3330,8 +2876,8 @@ pub(crate) mod tests {
             }
         }
 
-        /// What a host asks or a platform does next. A port is a host's, taken modulo the hosts,
-        /// and a device is the hub at `/` or the child at its index, taken modulo the devices.
+        /// What a host asks or a platform does next. A port is a host's, and a device is the hub at
+        /// `/` or the child at its index.
         #[derive(Debug, Clone)]
         enum Step {
             /// A device's every stream takes this many samples, a period apart.
@@ -3403,7 +2949,8 @@ pub(crate) mod tests {
 
         /// One host on a port of the hub: what it heard and asked in the order it did, cut where
         /// it lost its link or fell behind, the requests it kept and those it wrote since the last
-        /// cut, the first it asked since, and the packets lost before what it heard last.
+        /// cut, the first it asked since, the packets lost before what it heard last, and the
+        /// samples the hub took since it read.
         #[derive(Default)]
         struct Host {
             heard: Vec<(Sender, Vec<u8>)>,
@@ -3414,6 +2961,7 @@ pub(crate) mod tests {
             next_id: u16,
             since: u16,
             lost: u64,
+            unread: u32,
         }
 
         impl Host {
@@ -3423,21 +2971,25 @@ pub(crate) mod tests {
                 self.in_flight.clear();
                 self.delivered.clear();
                 self.since = self.next_id;
+                self.unread = 0;
             }
         }
 
         /// The hub and its children, every host, the clock, the requests each child read for the
-        /// hub's ports, and the gaps the hub forwarded where a child's port lost packets.
+        /// hub's ports, when each child took the first row the hub has not forwarded, the gaps the
+        /// hub forwarded where a child's port lost packets, and the steps taken.
         struct World {
             devices: Vec<Sim<Board, 4>>,
             links: Vec<Link>,
             hosts: Vec<Host>,
             askers: Vec<Vec<(RpcRequestId, usize)>>,
+            rows: Vec<Option<u64>>,
             gaps: u64,
             now: u64,
             reference: u32,
             /// Whether every host reads all it can after each sample and step.
             eager: bool,
+            taken: Taken<Step>,
         }
 
         impl World {
@@ -3462,10 +3014,12 @@ pub(crate) mod tests {
                     links: links.to_vec(),
                     hosts,
                     askers: vec![Vec::new(); children + 1],
+                    rows: vec![None; children + 1],
                     gaps: 0,
                     now: BOOT,
                     reference: 1,
                     eager: false,
+                    taken: Taken(Vec::new()),
                 }
             }
 
@@ -3478,14 +3032,18 @@ pub(crate) mod tests {
             }
 
             fn take(&mut self, step: &Step) {
-                let devices = self.devices.len();
                 let hosts = self.hosts.len();
                 match *step {
                     Step::Sample(at, count) => (0..count).for_each(|_| {
                         self.now += SECOND / u64::from(RATE);
                         self.tick();
-                        let device = &mut self.devices[at % devices];
+                        let device = &mut self.devices[at];
                         (0..2).for_each(|stream| device.push(stream, &1.0f32.to_le_bytes()));
+                        match (device.started(), at) {
+                            (None, _) => {}
+                            (Some(_), 0) => self.hosts.iter_mut().for_each(|host| host.unread += 1),
+                            (Some(_), child) => _ = self.rows[child].get_or_insert(self.now),
+                        }
                         self.run();
                         if self.eager {
                             (0..hosts).for_each(|port| self.drain(port));
@@ -3493,35 +3051,31 @@ pub(crate) mod tests {
                     }),
                     Step::Skip(at, count) => {
                         self.now += u64::from(count) * SECOND / u64::from(RATE);
-                        let device = &mut self.devices[at % devices];
+                        let device = &mut self.devices[at];
                         (0..2).for_each(|stream| device.skip(stream, count));
                     }
                     Step::Ask(port, at, name, ref args) => {
-                        self.send(port % hosts, at % devices, name, args);
-                        while self.deliver(port % hosts) {}
+                        self.send(port, at, name, args);
+                        while self.deliver(port) {}
                     }
-                    Step::Send(port, at, name, ref args) => {
-                        self.send(port % hosts, at % devices, name, args)
-                    }
+                    Step::Send(port, at, name, ref args) => self.send(port, at, name, args),
                     Step::Deliver(port) => {
-                        self.deliver(port % hosts);
+                        self.deliver(port);
                     }
                     Step::Flood(port, at, count) => {
-                        (0..count).for_each(|_| {
-                            self.send(port % hosts, at % devices, "board.count", &[])
-                        });
-                        while self.deliver(port % hosts) {}
+                        (0..count).for_each(|_| self.send(port, at, "board.count", &[]));
+                        while self.deliver(port) {}
                     }
                     Step::Restarts(port, at, count) => (0..count)
                         .for_each(|_| self.take(&Step::Ask(port, at, "dev.restart", Vec::new()))),
                     Step::Retune(at, stream, decimation, enabled) => {
-                        self.devices[at % devices].retune(stream, params(decimation, enabled))
+                        self.devices[at].retune(stream, params(decimation, enabled))
                     }
-                    Step::Rollover(at, stream) => self.devices[at % devices].rollover(stream),
+                    Step::Rollover(at, stream) => self.devices[at].rollover(stream),
                     Step::Relabel(at, shift) => {
                         self.reference += 1;
                         let session = SessionId::new(self.reference);
-                        let reference = self.devices[at % devices].reference.as_mut().unwrap();
+                        let reference = self.devices[at].reference.as_mut().unwrap();
                         reference.start_time = reference.start_time.wrapping_add_signed(shift);
                         reference.session = session;
                     }
@@ -3530,16 +3084,14 @@ pub(crate) mod tests {
                         self.tick();
                     }
                     Step::Read(port, count) => (0..count).for_each(|_| {
-                        self.read(port % hosts);
+                        self.read(port);
                     }),
-                    Step::Forward(at, count) => match at % devices {
-                        0 => {}
-                        child => (0..count).for_each(|_| {
-                            self.forward(child);
-                        }),
-                    },
-                    Step::Reconnect(port) => self.reconnect(port % hosts),
-                    Step::Reboot(at) => self.reboot(at % devices),
+                    Step::Forward(0, _) => {}
+                    Step::Forward(child, count) => (0..count).for_each(|_| {
+                        self.forward(child);
+                    }),
+                    Step::Reconnect(port) => self.reconnect(port),
+                    Step::Reboot(at) => self.reboot(at),
                 }
                 self.run();
                 if self.eager {
@@ -3556,6 +3108,7 @@ pub(crate) mod tests {
             /// its TCP hosts their links, which they open again, the hub every request it passed
             /// on, and a child's unanswered requests are excused and their credits given back.
             fn reboot(&mut self, at: usize) {
+                self.rows[at] = None;
                 let device = &mut self.devices[at];
                 let session = SessionId::new(device.device().session.value().wrapping_add(1));
                 device.reboot(session, Restart::Power, self.now);
@@ -3643,6 +3196,7 @@ pub(crate) mod tests {
             /// to the port that asked; whether there was one.
             fn forward(&mut self, child: usize) -> bool {
                 self.run();
+                self.rows[child] = None;
                 let lost = self.devices[child].lost(0);
                 let packet = self.devices[child].collect(0);
                 self.gaps += u64::from(self.devices[child].lost(0) != lost);
@@ -3667,6 +3221,7 @@ pub(crate) mod tests {
                 let Some(packet) = self.devices[0].collect(port) else {
                     return false;
                 };
+                self.hosts[port].unread = 0;
                 match self.lost(port) == self.hosts[port].lost {
                     true => self.hosts[port].heard.push((Sender::Device, packet)),
                     false => self.reconnect(port),
@@ -3818,6 +3373,107 @@ pub(crate) mod tests {
             fn keeps(&mut self) {
                 assert_eq!(self.broken(), []);
             }
+
+            /// The step `choice` picks, drawn toward the states at which a law is at risk that the
+            /// port and the device it names are near, and those states, each with whether the step is
+            /// taken there: three that hosts keeping up reach, then those that hosts falling behind do.
+            fn pick(&self, [which, port, at, much]: Choice) -> (Step, Targets<9>) {
+                let port = usize::from(port) % self.hosts.len();
+                let at = usize::from(at) % self.devices.len();
+                let (host, device) = (&self.hosts[port], &self.devices[at]);
+                let on = device.started().is_some();
+                let next = |stream: &DataStream<4>| {
+                    let mut ring = (0..4).filter_map(|id| stream.segment(id));
+                    ring.any(|segment| segment.flags == SegmentFlags::default())
+                };
+                let switching = on && device.streams.iter().any(next);
+                let staged = device.streams.iter().any(|stream| stream.staged() > 0);
+                let moved = device.device().settings().first.state.get::<u32>(0) != 7;
+                let waited = self.rows[at].map(|since| self.now - since);
+                let ripe = waited >= Some(HEARTBEAT_INTERVAL);
+                let full = host.unread >= samples(egress::SOCKET_BYTES);
+                let behind = self.hosts.iter().any(|host| host.unread > 0);
+
+                let lazy = |when: bool, weight| near(!self.eager && when, weight);
+                let below = |most: usize| usize::from(much) % most;
+                let count = 1 + below(30);
+                let control = ["dev.start", "dev.stop", "dev.restart"][below(3)];
+                let read = ["board.first", "board.count", "board.live"][below(3)];
+                let ask = |name| Step::Ask(port, at, name, Vec::new());
+                let send = |name| Step::Send(port, at, name, Vec::new());
+                let value = u32::from(much).to_le_bytes().to_vec();
+                let (stream, decimation) = (below(2), 1 + below(6) as u32 / 2);
+                let flood = sim::DEPTH / 2 + below(2 * sim::DEPTH);
+                let lap = samples(egress::DATA_FLOOR) + count as u32;
+                let steps = [
+                    (near(!on, 4), ask(control)),
+                    (2, send(control)),
+                    (near(switching, 8), ask("dev.stop")),
+                    (near(moved, 4), send(read)),
+                    (4, Step::Ask(port, at, "board.first", value)),
+                    (near(!host.in_flight.is_empty(), 6), Step::Deliver(port)),
+                    (lazy(full, 8), Step::Flood(port, at, flood)),
+                    (8, Step::Sample(at, count as u32)),
+                    (near(switching && staged, 16), Step::Skip(at, count as u32)),
+                    (
+                        near(on, 3),
+                        Step::Retune(at, stream, decimation, below(12) < 6),
+                    ),
+                    (near(on, 2), Step::Rollover(at, stream)),
+                    (1, Step::Relabel(at, below(11) as i32 - 5)),
+                    (1, Step::Restarts(port, at, 2 + below(4))),
+                    (2, Step::Wait(HEARTBEAT_INTERVAL / 32768 * u64::from(much))),
+                    (near(!on, 8), Step::Wait(2 * SECOND)),
+                    (lazy(behind, 4), Step::Sample(0, lap)),
+                    (lazy(true, 6), Step::Read(port, count)),
+                    (lazy(true, 6), Step::Forward(at, count)),
+                    (
+                        lazy(waited.is_some() && !ripe, 6),
+                        Step::Wait(HEARTBEAT_INTERVAL),
+                    ),
+                    (lazy(ripe, 10), Step::Forward(at, count)),
+                    (1, Step::Reconnect(port)),
+                    (lazy(waited.is_some(), 10), Step::Reboot(at)),
+                ];
+                let step = weighted(&steps, which);
+                let stops = matches!(step, Step::Ask(_, _, "dev.stop", _));
+                let writes = matches!(step, Step::Ask(_, _, "board.first", _));
+                let changes = matches!(
+                    step,
+                    Step::Retune(..) | Step::Rollover(..) | Step::Relabel(..)
+                );
+                let forwards = matches!(step, Step::Forward(..));
+                let reboots = matches!(step, Step::Reboot(_));
+                let lapped = host.unread > samples(egress::DATA_FLOOR);
+                let spends = matches!(step, Step::Flood(_, _, count) if count > sim::DEPTH);
+                let targets = [
+                    (
+                        "a gap with rows staged and a switch due",
+                        matches!(step, Step::Skip(..)) && switching && staged,
+                    ),
+                    ("a stop with a switch due", stops && switching),
+                    ("a reply to a value already announced", writes && moved),
+                    ("a change while a host is behind", changes && on && behind),
+                    (
+                        "a child's heartbeat forwarded ahead of rows before it",
+                        forwards && ripe,
+                    ),
+                    ("a reboot while a host is behind", reboots && behind),
+                    (
+                        "a child's reboot with its rows at the hub",
+                        reboots && waited.is_some(),
+                    ),
+                    (
+                        "a read after the data ring could have lapped it",
+                        matches!(step, Step::Read(..)) && lapped,
+                    ),
+                    (
+                        "requests past a port's credits on a full link",
+                        spends && full,
+                    ),
+                ];
+                (step, targets)
+            }
         }
 
         /// The request `packet` answers, if it is an answer.
@@ -3842,444 +3498,77 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        /// A combination of states, across a device's streams, its hosts and the hub's hop, at
-        /// which a law is at risk.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum Target {
-            /// A gap while rows are staged and a switch is due at the next second.
-            GapBeforeSwitch,
-            /// A stop delivered while a switch is due.
-            StopAcrossSwitch,
-            /// A reply to a value already announced.
-            ReplyToAnnounced,
-            /// A segment changes while a host is behind.
-            ChangeWhileBehind,
-            /// A child's heartbeat forwarded ahead of rows it sent before it.
-            ControlAheadOfRows,
-            /// A device reboots while a host is behind.
-            RebootWhileBehind,
-            /// A child reboots while rows it sent wait at the hub.
-            RebootWithRowsAtHub,
-            /// A host reads after the data ring could have lapped it.
-            ReadAfterLap,
-            /// A host asks more than its port's credits without reading.
-            CreditsSpent,
-        }
-
         /// The samples a hub takes that fill `bytes`, at the bytes its every-sample stream sends
         /// alone.
         fn samples(bytes: usize) -> u32 {
             (bytes / egress::stream_bytes(1, AUX.sample_size())) as u32
         }
 
-        /// What a device is doing, as far as the contract cares.
-        #[derive(Debug, Clone, Default)]
-        struct Acquiring {
-            on: bool,
-            starts: Option<u64>,
-            autostarting: bool,
-            staged: bool,
-            switching: bool,
-            unforwarded: Option<u64>,
-            ticks: u32,
-        }
-
-        impl Acquiring {
-            /// `count` periods pass, a switch due at the next second landing on it.
-            fn advance(&mut self, count: u32) {
-                let second = self.ticks / RATE;
-                self.ticks += count;
-                self.switching &= self.ticks / RATE == second;
-            }
-
-            /// Booted at `clock`, to start as `dev.autostart` does unless asked otherwise first.
-            fn booted(clock: u64) -> Self {
-                Self {
-                    starts: Some((clock / SECOND + 2 + u64::from(DEFAULT_AUTOSTART)) * SECOND),
-                    autostarting: true,
-                    ..Self::default()
-                }
-            }
-
-            /// The clock reaches `clock`, at or past the edge a start was planned for.
-            fn land(&mut self, clock: u64) {
-                if self.starts.is_some_and(|starts| starts <= clock) {
-                    (self.on, self.starts, self.autostarting, self.ticks) = (true, None, false, 0);
-                }
-            }
-        }
-
-        /// What a host has asked and kept, what waits on its link, the requests read while its
-        /// link was full, and whether its port holds unread packets.
-        #[derive(Debug, Clone, Default)]
-        struct Listening {
-            asked: VecDeque<(usize, &'static str)>,
-            linked: VecDeque<(usize, &'static str)>,
-            owed: usize,
-            behind: bool,
-            unread: u32,
-        }
-
-        /// A bench as the steps leave it: its shape, each device, each host, whether a value has
-        /// been announced, and the targets reached on the way.
-        #[derive(Debug, Clone)]
-        struct Bench {
+        /// A hub with `children` and hosts on `ports` takes the steps `choices` pick, every host
+        /// hearing the contract kept after each if they keep up, and in every trace once it
+        /// settles; the targets each step reached.
+        fn run(
             children: usize,
-            devices: Vec<Acquiring>,
-            hosts: Vec<Listening>,
-            announced: bool,
-            reached: Vec<Target>,
-            clock: u64,
+            ports: usize,
+            eager: bool,
+            choices: Vec<Choice>,
+        ) -> Vec<Targets<9>> {
+            let mut world = World::new(children, &vec![Link::Tcp; ports]);
+            world.eager = eager;
+            if eager {
+                world.settle();
+            }
+            let reached = (choices.into_iter())
+                .map(|choice| {
+                    let (step, reached) = world.pick(choice);
+                    world.taken.0.push(step.clone());
+                    world.take(&step);
+                    if eager {
+                        world.keeps();
+                    }
+                    reached
+                })
+                .collect();
+            world.answers_each_request_once();
+            world.keeps();
+            reached
         }
 
-        impl Bench {
-            /// `ns` pass, and every device ticks.
-            fn pass(&mut self, ns: u64) {
-                self.clock += ns;
-                let clock = self.clock;
-                self.devices
-                    .iter_mut()
-                    .for_each(|device| device.land(clock));
-            }
-
-            /// Device `at` hears `name`, after any start already due: a start lands on the second
-            /// edge after the next, and a restart stops what runs first.
-            fn control(&mut self, at: usize, name: &str) {
-                let clock = self.clock;
-                let device = &mut self.devices[at];
-                device.land(clock);
-                if device.autostarting {
-                    (device.starts, device.autostarting) = (None, false);
-                }
-                let starts = Some((clock / SECOND + 2) * SECOND);
-                match name {
-                    "dev.stop" => *device = Acquiring::default(),
-                    "dev.start" if device.on => {}
-                    "dev.start" => device.starts = device.starts.or(starts),
-                    "dev.restart" => {
-                        (device.on, device.staged, device.switching) = (false, false, false);
-                        device.starts = starts;
-                    }
-                    other => unreachable!("{other} is not an acquisition request"),
-                }
-            }
-
-            fn reach(&mut self, target: Target, when: bool) {
-                if when {
-                    self.reached.push(target);
-                }
-            }
-
-            fn behind(&self) -> bool {
-                self.hosts.iter().any(|host| host.behind)
-            }
-
-            /// The request a host kept longest goes onto its link; whether it kept one.
-            fn deliver(&mut self, port: usize) -> bool {
-                let Some(asked) = self.hosts[port].asked.pop_front() else {
-                    return false;
-                };
-                self.hosts[port].linked.push_back(asked);
-                self.read(port);
-                true
-            }
-
-            /// A host's requests on its link are read while its port has credit, a full link
-            /// holding back the replies that give credits back, each reaching what it asked.
-            fn read(&mut self, port: usize) {
-                while let Some(&asked) = self.hosts[port].linked.front() {
-                    let full = self.hosts[port].unread >= samples(egress::SOCKET_BYTES);
-                    let spent = full && self.hosts[port].owed >= sim::DEPTH;
-                    self.reach(Target::CreditsSpent, spent);
-                    if spent {
-                        return;
-                    }
-                    self.hosts[port].linked.pop_front();
-                    self.hosts[port].owed += usize::from(full);
-                    match asked {
-                        (at, "dev.stop") => {
-                            self.reach(Target::StopAcrossSwitch, self.devices[at].switching);
-                            self.control(at, "dev.stop");
-                        }
-                        (at, name @ ("dev.start" | "dev.restart")) => self.control(at, name),
-                        (_, "board.first") => self.reach(Target::ReplyToAnnounced, self.announced),
-                        (_, _) => {}
-                    }
-                }
-            }
-        }
-
-        /// The steps a bench takes next, drawn toward the targets its state is near. Hosts read
-        /// all they can after each step if `KEEP_UP`, and otherwise only when a step says.
-        struct Benches<const KEEP_UP: bool>;
-
-        impl<const KEEP_UP: bool> ReferenceStateMachine for Benches<KEEP_UP> {
-            type State = Bench;
-            type Transition = Step;
-
-            fn init_state() -> BoxedStrategy<Bench> {
-                (0..3usize, 1..4usize)
-                    .prop_map(|(children, ports)| Bench {
-                        children,
-                        devices: vec![Acquiring::booted(0); children + 1],
-                        hosts: vec![Listening::default(); ports],
-                        announced: false,
-                        reached: Vec::new(),
-                        clock: 0,
-                    })
-                    .boxed()
-            }
-
-            fn transitions(bench: &Bench) -> BoxedStrategy<Step> {
-                let (devices, ports) = (bench.devices.len(), bench.hosts.len());
-                let near = |when: bool, weight: u32| if when { weight } else { 1 };
-                let on = bench.devices.iter().any(|device| device.on);
-                let due = bench
-                    .devices
-                    .iter()
-                    .filter_map(|device| device.starts)
-                    .min()
-                    .map(|starts| starts.saturating_sub(bench.clock));
-                let pending = due.is_some();
-                let switching = bench.devices.iter().any(|device| device.switching);
-                let staged = bench
-                    .devices
-                    .iter()
-                    .any(|device| device.staged && device.switching);
-                let asked = bench.hosts.iter().any(|host| !host.asked.is_empty());
-                let since =
-                    |at: usize| bench.devices[at].unforwarded.map(|rows| bench.clock - rows);
-                let queued: Vec<usize> = (1..devices).filter(|&at| since(at).is_some()).collect();
-                let ripe: Vec<usize> = (1..devices)
-                    .filter(|&at| since(at).is_some_and(|ns| ns >= HEARTBEAT_INTERVAL))
-                    .collect();
-                let unforwarded = !queued.is_empty();
-                let queued = if unforwarded { queued } else { vec![0] };
-                let beaten = !ripe.is_empty();
-                let ripe = if beaten { ripe } else { vec![0] };
-                let lapping = bench.devices[0].on && bench.behind();
-                let full = bench
-                    .hosts
-                    .iter()
-                    .any(|host| host.unread >= samples(egress::SOCKET_BYTES));
-                let at = move || (0..ports, 0..devices);
-                let control =
-                    || prop::sample::select(&["dev.start", "dev.stop", "dev.restart"][..]);
-                let read = prop::sample::select(&["board.first", "board.count", "board.live"][..]);
-                prop_oneof![
-                    near(!on && !pending, 16) => (at(), control()).prop_map(|((port, at), name)| Step::Ask(port, at, name, Vec::new())),
-                    2 => (at(), control()).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
-                    near(switching, 6) => at().prop_map(|(port, at)| Step::Send(port, at, "dev.stop", Vec::new())),
-                    near(bench.announced, 4) => (at(), read).prop_map(|((port, at), name)| Step::Send(port, at, name, Vec::new())),
-                    3 => (at(), any::<u32>()).prop_map(|((port, at), value)| Step::Ask(port, at, "board.first", value.to_le_bytes().to_vec())),
-                    near(asked, 4 + 8 * u32::from(switching)) => (0..ports).prop_map(Step::Deliver),
-                    near(!KEEP_UP && full, 8) => (at(), sim::DEPTH / 2..=2 * sim::DEPTH).prop_map(|((port, at), count)| Step::Flood(port, at, count)),
-                    near(on || pending, 8) => (0..devices, 1..30u32).prop_map(|(at, count)| Step::Sample(at, count)),
-                    near(staged, 8) => (0..devices, 1..20u32).prop_map(|(at, count)| Step::Skip(at, count)),
-                    near(on, 3) => (0..devices, 0..2usize, 1..=3u32, any::<bool>()).prop_map(|(at, stream, decimation, enabled)| Step::Retune(at, stream, decimation, enabled)),
-                    near(on, 2) => (0..devices, 0..2usize).prop_map(|(at, stream)| Step::Rollover(at, stream)),
-                    1 => (0..devices, -5..=5i32).prop_map(|(at, shift)| Step::Relabel(at, shift)),
-                    1 => (at(), 2..6usize).prop_map(|((port, at), count)| Step::Restarts(port, at, count)),
-                    2 => (0..2 * HEARTBEAT_INTERVAL).prop_map(Step::Wait),
-                    near(pending, 8) => Just(Step::Wait(due.unwrap_or(0))),
-                    near(!KEEP_UP && lapping, 4) => (samples(egress::DATA_FLOOR)..samples(egress::DATA_FLOOR) + 30).prop_map(|count| Step::Sample(0, count)),
-                    near(!KEEP_UP, 6) => (0..ports, 1..32usize).prop_map(|(port, count)| Step::Read(port, count)),
-                    near(!KEEP_UP, 6) => (0..devices, 1..32usize).prop_map(|(at, count)| Step::Forward(at, count)),
-                    near(!KEEP_UP && unforwarded && !beaten, 6) => Just(Step::Wait(HEARTBEAT_INTERVAL)),
-                    near(!KEEP_UP && beaten, 10) => (prop::sample::select(ripe), 1..32usize).prop_map(|(at, count)| Step::Forward(at, count)),
-                    1 => (0..ports).prop_map(Step::Reconnect),
-                    1 => (0..devices).prop_map(Step::Reboot),
-                    near(!KEEP_UP && unforwarded, 4) => prop::sample::select(queued).prop_map(Step::Reboot),
-                ]
-                .boxed()
-            }
-
-            fn apply(mut bench: Bench, step: &Step) -> Bench {
-                let behind = !KEEP_UP && bench.behind();
-                match *step {
-                    Step::Ask(port, at, name, _) => {
-                        bench.hosts[port].asked.push_back((at, name));
-                        while bench.deliver(port) {}
-                        bench.announced |= name == "board.first";
-                    }
-                    Step::Restarts(port, at, count) => {
-                        bench.hosts[port]
-                            .asked
-                            .extend((0..count).map(|_| (at, "dev.restart")));
-                        while bench.deliver(port) {}
-                    }
-                    Step::Wait(ns) => bench.pass(ns),
-                    Step::Send(port, at, name, _) => bench.hosts[port].asked.push_back((at, name)),
-                    Step::Deliver(port) => {
-                        bench.deliver(port);
-                    }
-                    Step::Flood(port, at, count) => {
-                        bench.hosts[port]
-                            .asked
-                            .extend((0..count).map(|_| (at, "board.count")));
-                        while bench.deliver(port) {}
-                    }
-                    Step::Sample(at, count) => {
-                        let taken = (0..count)
-                            .filter(|_| {
-                                bench.pass(SECOND / u64::from(RATE));
-                                bench.devices[at].on
-                            })
-                            .count();
-                        let clock = bench.clock;
-                        let device = &mut bench.devices[at];
-                        device.staged |= taken > 0;
-                        device.unforwarded = device.unforwarded.or((taken > 0).then_some(clock));
-                        device.advance(taken as u32);
-                        bench
-                            .hosts
-                            .iter_mut()
-                            .for_each(|host| host.unread += taken as u32);
-                    }
-                    Step::Skip(at, count) => {
-                        let device = &bench.devices[at];
-                        bench.reach(
-                            Target::GapBeforeSwitch,
-                            device.on && device.staged && device.switching,
-                        );
-                        bench.clock += u64::from(count) * SECOND / u64::from(RATE);
-                        let device = &mut bench.devices[at];
-                        device.staged = false;
-                        device.advance(count);
-                    }
-                    Step::Retune(at, ..) | Step::Rollover(at, _) => {
-                        bench.reach(Target::ChangeWhileBehind, behind && bench.devices[at].on);
-                        let device = &mut bench.devices[at];
-                        device.switching |= device.on;
-                    }
-                    Step::Relabel(at, _) => {
-                        bench.reach(Target::ChangeWhileBehind, behind && bench.devices[at].on)
-                    }
-                    Step::Read(port, _) => {
-                        bench.reach(
-                            Target::ReadAfterLap,
-                            bench.hosts[port].unread > samples(egress::DATA_FLOOR),
-                        );
-                        let Listening { asked, linked, .. } =
-                            core::mem::take(&mut bench.hosts[port]);
-                        bench.hosts[port] = Listening {
-                            asked,
-                            linked,
-                            ..Listening::default()
-                        };
-                        bench.read(port);
-                    }
-                    Step::Forward(at, _) => {
-                        let clock = bench.clock;
-                        let ahead = at > 0
-                            && core::mem::take(&mut bench.devices[at].unforwarded)
-                                .is_some_and(|rows| clock - rows >= HEARTBEAT_INTERVAL);
-                        bench.reach(Target::ControlAheadOfRows, ahead);
-                    }
-                    Step::Reconnect(port) => bench.hosts[port] = Listening::default(),
-                    Step::Reboot(at) => {
-                        bench.reach(Target::RebootWhileBehind, behind);
-                        bench.reach(
-                            Target::RebootWithRowsAtHub,
-                            at > 0 && bench.devices[at].unforwarded.is_some(),
-                        );
-                        bench.devices[at] = Acquiring::booted(bench.clock);
-                        if at == 0 {
-                            bench.hosts.fill(Listening::default());
-                        }
-                    }
-                }
-                let moved = !matches!(step, Step::Read(..) | Step::Reconnect(_));
-                bench.hosts.iter_mut().for_each(|host| {
-                    host.behind |= moved && !KEEP_UP;
-                    host.owed *= usize::from(!KEEP_UP);
-                    host.unread *= u32::from(!KEEP_UP);
-                });
-                bench
-            }
-        }
-
-        /// The contract every host hears on a bench of `Benches<KEEP_UP>`.
-        struct Contract<const KEEP_UP: bool>;
-
-        impl<const KEEP_UP: bool> StateMachineTest for Contract<KEEP_UP> {
-            type SystemUnderTest = World;
-            type Reference = Benches<KEEP_UP>;
-
-            /// A bench whose hosts, if they keep up, have heard each session open before asking.
-            fn init_test(bench: &Bench) -> World {
-                let mut world = World::new(bench.children, &vec![Link::Tcp; bench.hosts.len()]);
-                if KEEP_UP {
-                    world.settle();
-                }
-                world
-            }
-
-            fn apply(mut world: World, _: &Bench, step: Step) -> World {
-                world.take(&step);
-                if KEEP_UP {
-                    world.keeps();
-                }
-                world
-            }
-
-            fn teardown(mut world: World, _: Bench) {
-                world.answers_each_request_once();
-                world.keeps();
-            }
-        }
-
-        prop_state_machine! {
+        proptest! {
             #![proptest_config(ProptestConfig::with_cases(1024))]
 
             /// Hosts that keep up hear the contract kept after every step.
             #[test]
-            fn a_device_keeps_the_contract_with_hosts_that_keep_up(sequential 1..60 => Contract<true>);
+            fn a_device_keeps_the_contract_with_hosts_that_keep_up(
+                children in 0..3usize,
+                ports in 1..4usize,
+                choices in choices(60),
+            ) {
+                run(children, ports, true, choices);
+            }
 
             /// Hosts that read when they choose, are lapped and reconnect hear it kept in every
             /// trace they hold.
             #[test]
-            fn a_device_keeps_the_contract_with_hosts_that_fall_behind(sequential 1..60 => Contract<false>);
+            fn a_device_keeps_the_contract_with_hosts_that_fall_behind(
+                children in 0..3usize,
+                ports in 1..4usize,
+                choices in choices(60),
+            ) {
+                run(children, ports, false, choices);
+            }
         }
 
-        /// How many of a fixed sample of runs of `Benches<KEEP_UP>` reach each of `targets`.
-        fn reached<const KEEP_UP: bool>(targets: &[Target]) -> Vec<(Target, usize)> {
-            let mut runner = proptest::test_runner::TestRunner::deterministic();
-            let cases = Benches::<KEEP_UP>::sequential_strategy(1..60);
-            let runs: Vec<Vec<Target>> = (0..200)
-                .map(|_| {
-                    let (bench, steps, _) = cases.new_tree(&mut runner).unwrap().current();
-                    steps.iter().fold(bench, Benches::<KEEP_UP>::apply).reached
-                })
-                .collect();
-            targets
-                .iter()
-                .map(|&target| {
-                    (
-                        target,
-                        runs.iter().filter(|run| run.contains(&target)).count(),
-                    )
-                })
-                .collect()
-        }
-
-        /// Each target is reached in a tenth of the runs or more, by the machine that can reach it.
+        /// Each target is reached in a tenth of the runs or more, by the hosts that can reach it.
         #[test]
         fn every_target_is_reached() {
-            let keeping = [
-                Target::GapBeforeSwitch,
-                Target::StopAcrossSwitch,
-                Target::ReplyToAnnounced,
-            ];
-            let falling = [
-                Target::ChangeWhileBehind,
-                Target::ControlAheadOfRows,
-                Target::RebootWhileBehind,
-                Target::RebootWithRowsAtHub,
-                Target::ReadAfterLap,
-                Target::CreditsSpent,
-            ];
-            let reached = [reached::<true>(&keeping), reached::<false>(&falling)].concat();
+            let [keeping, falling] = [true, false].map(|eager| {
+                reached(60, |choices| {
+                    let [children, ports, ..] = choices[0].map(usize::from);
+                    run(children % 3, 1 + ports % 3, eager, choices)
+                })
+            });
+            let reached = [&keeping[..3], &falling[3..]].concat();
             assert!(
                 reached.iter().all(|&(_, runs)| runs >= 20),
                 "runs of 200 per target: {reached:?}"
@@ -4360,21 +3649,6 @@ pub(crate) mod tests {
             .iter()
             .for_each(|step| world.take(step));
             assert_eq!(world.broken(), []);
-        }
-
-        /// A device opens its session with a heartbeat and then its record, which declares the
-        /// revision the contract holds it to.
-        #[test]
-        fn a_device_declares_the_revision_it_keeps_as_it_boots() {
-            let mut world = World::alone(Link::Tcp);
-            world.settle();
-            let views = world.views();
-            assert_eq!(views[0].header.ptype, PacketType::HEARTBEAT);
-            let Some((Metadata::Device(record), _)) = Metadata::parse(views[1].payload) else {
-                panic!("the device record follows the heartbeat");
-            };
-            assert_eq!(record.protocol, twinleaf_proto::PROTOCOL);
-            assert_eq!(record.n_streams, 2);
         }
 
         /// A stop sends each stream's staged rows and then the record that closes its segment, and

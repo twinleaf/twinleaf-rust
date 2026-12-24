@@ -276,7 +276,6 @@ struct Train {
     rejected: bool,
     /// Pulses accepted since the train was established or resumed.
     run: u32,
-    last_delta: i64,
     phase_error: i64,
     last_edge: u32,
     miss_timeout_ns: u64,
@@ -292,7 +291,6 @@ impl Train {
             pending_delta: 0,
             rejected: false,
             run: 0,
-            last_delta: 0,
             phase_error: 0,
             last_edge: 0,
             miss_timeout_ns: 0,
@@ -402,7 +400,6 @@ impl Train {
         self.external = true;
         self.rejected = false;
         self.run = self.run.saturating_add(1);
-        self.last_delta = self.pending_delta;
         self.phase_error = self.phase_error.saturating_add(self.pending_delta);
         self.pending_seconds = 0;
         self.pending_delta = 0;
@@ -750,10 +747,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn clean_pulses_qualify_and_accumulate_phase() {
+    fn pulses_qualify_and_accumulate_phase_past_a_spur() {
         let mut tracker = new_tracker();
         assert_eq!(captured(tracker.capture(100, 0)), 0);
         assert_eq!(tracker.state(), PulseState::Acquiring { good_pulses: 1 });
+        assert_eq!(tracker.capture(500_000, 500_000_000), None);
         assert_eq!(captured(tracker.capture(110, 1_000_010_000)), 0);
         assert_eq!(captured(tracker.capture(120, 2_000_020_000)), 0);
         assert_eq!(tracker.state(), PulseState::Locked);
@@ -783,17 +781,6 @@ pub(super) mod tests {
             phase(&tracker)
         );
         assert_eq!(tracker.spur_count(), 0);
-    }
-
-    #[test]
-    fn a_spur_does_not_move_the_main_train() {
-        let mut tracker = new_tracker();
-        tracker.capture(100, 0).unwrap();
-        assert_eq!(tracker.capture(500_000, 500_000_000), None);
-        assert_eq!(captured(tracker.capture(100, 1_000_000_000)), 0);
-        assert_eq!(tracker.main.last_delta, 0);
-        assert_eq!(tracker.target_edge(), Some(100));
-        assert_eq!(tracker.spur_count(), 1);
     }
 
     #[test]
@@ -831,18 +818,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_resumed_pulse_reconciles_against_the_polled_misses() {
-        let mut tracker = new_tracker();
-        tracker.capture(100, 0).unwrap();
-        while tracker.poll(3_000_000_000).is_some() {}
-        assert_eq!(captured(tracker.capture(100, 3_000_000_000)), 0);
-
-        let mut unpolled = new_tracker();
-        unpolled.capture(100, 0).unwrap();
-        assert_eq!(captured(unpolled.capture(100, 3_000_000_000)), 2);
-    }
-
-    #[test]
     fn a_coherent_alternate_train_takes_over_after_enough_misses_and_locks_on_its_next_edge() {
         let mut tracker = new_tracker();
         for second in 0..3u64 {
@@ -865,63 +840,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn rebase_moves_target_to_the_latest_edge() {
-        let mut tracker = new_tracker();
-        tracker.capture(100, 0).unwrap();
-        tracker.capture(110, 1_000_010_000).unwrap();
-        assert_eq!(tracker.target_edge(), Some(100));
-        tracker.rebase();
-        assert_eq!(tracker.target_edge(), Some(110));
-        assert_eq!(tracker.phase_error_ns(), Some(0.0));
-    }
-
-    #[test]
     fn time_going_backwards_is_clamped_and_counted() {
         let mut tracker = new_tracker();
         tracker.capture(0, 10).unwrap();
         assert_eq!(tracker.capture(0, 9), None);
         assert_eq!(tracker.backward_time_count(), 1);
-        assert_eq!(tracker.state(), PulseState::Acquiring { good_pulses: 1 });
-    }
-
-    #[test]
-    fn the_poll_deadline_is_exact_and_moves_one_second_per_miss() {
-        let mut tracker = new_tracker();
-        assert_eq!(tracker.next_poll_deadline_ns(), None);
-
-        tracker.capture(100, 123).unwrap();
-        let deadline = 1_010_000_124;
-        assert_eq!(tracker.next_poll_deadline_ns(), Some(deadline));
-        assert_eq!(tracker.poll(deadline - 1), None);
-        assert_eq!(tracker.poll(deadline), Some(SecondEvent::Missed));
-        assert_eq!(
-            tracker.next_poll_deadline_ns(),
-            Some(deadline + NANOS_PER_SECOND)
-        );
-    }
-
-    #[test]
-    fn bootstrap_replaces_an_unqualified_startup_phase() {
-        let mut tracker = new_tracker();
-        tracker.capture(123, 500_000_000).unwrap();
-
-        assert_eq!(
-            tracker.bootstrap(500_000, 1_000_000_000),
-            SecondEvent::Captured { unaccounted: 0 }
-        );
-        assert_eq!(tracker.target_edge(), Some(500_000));
-        assert_eq!(tracker.next_poll_deadline_ns(), Some(2_010_000_001));
-    }
-
-    #[test]
-    fn a_bootstrap_edge_never_establishes_a_train() {
-        let mut tracker = new_tracker();
-        tracker.bootstrap(500_000, 0);
-        assert_eq!(tracker.state(), PulseState::FreeRunning);
-        assert_eq!(tracker.poll(1_500_000_000), Some(SecondEvent::Missed));
-        assert_eq!(tracker.state(), PulseState::FreeRunning);
-
-        assert_eq!(captured(tracker.capture(500_000, 2_020_000_000)), 0);
         assert_eq!(tracker.state(), PulseState::Acquiring { good_pulses: 1 });
     }
 

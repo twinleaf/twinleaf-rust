@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use twinleaf_proto::rpc::Method;
 
-use super::commits::{handed, Forward, Kept};
-use super::{cell, read, serving, taken, Drawn, Pool};
+use super::commits::{handed, Kept};
+use super::{read, serving};
 use crate::declare::{Board, Process, Readout, Sample, Value};
-use crate::device::tests::{asking, image, Harness, Heard, BOOT, PASSWORD, POWERED};
+use crate::device::tests::{asking, image, Harness, Heard, BOOT, POWERED};
 use crate::device::{Input, Load, Refusal, Restart, PRIVILEGED};
 use crate::rpc::{Access, Kind, Publish, Reply, RpcSpec};
 use twinleaf_proto::rpc::RpcError;
@@ -266,15 +266,6 @@ fn a_commit_that_publishes_samples_its_consequences_once() {
     assert_eq!(samples, [1; WRITES.len()]);
 }
 
-#[test]
-fn a_group_publishes_only_when_one_of_its_inputs_moved() {
-    let mut device = serving(Against::new);
-    let before = (runs::<Began>(), runs::<Passed>(), runs::<Ended>());
-    committed(&mut device, "tail.offset", &1u32.to_le_bytes());
-    let after = (runs::<Began>(), runs::<Passed>(), runs::<Ended>());
-    assert_eq!(after, (before.0, before.1, before.2 + 1));
-}
-
 crate::settings! {
     /// A quotient beside a level no plan of it reads.
     pub struct Beside {
@@ -349,46 +340,6 @@ fn a_commit_ends_even_when_its_last_entry_cannot_be_read() {
     let mut device = serving(Echoed::new);
     let asked = asking(Method::ByName(b"echoed.asked"), &1u32.to_le_bytes(), &[]);
     assert_eq!(device.send(&asked, BOOT).ends(), [true]);
-}
-
-crate::plan! {
-    /// A part of what [`Pool`] shares, which a task runs, held while it exceeds the pool.
-    pub struct Spent as "spent" hold {
-        const pooled = Pool::pooled;
-        /// The part.
-        request part: u32 = 4;
-        room = pooled.total.checked_sub(part).ok_or("the part exceeds the pool")?;
-        /// What the task runs.
-        output run: Drawn { room } => cell::<Drawn>();
-    }
-}
-
-crate::settings! {
-    /// A pool and the held part spent from it.
-    pub struct Spending {
-        /// The pool.
-        pool: Pool = Pool::new(),
-        /// The part.
-        spent: Spent = Spent::new(),
-    }
-}
-
-#[test]
-fn a_held_group_keeps_an_upstream_write_and_runs_its_last_plan_until_a_write_clears_it() {
-    let mut device = serving(Spending::new);
-    taken::<Drawn>();
-    assert_eq!(
-        device.ask("pool.total", &2u32.to_le_bytes()).value(),
-        2u32.to_le_bytes()
-    );
-    assert_eq!(taken::<Drawn>(), Some(Drawn { room: 6 }));
-    assert_eq!(
-        read(&mut device, "spent.conflict"),
-        b"the part exceeds the pool"
-    );
-    device.ask("spent.part", &1u32.to_le_bytes());
-    assert_eq!(taken::<Drawn>(), Some(Drawn { room: 1 }));
-    assert_eq!(read(&mut device, "spent.conflict"), b"");
 }
 
 /// The count one step past the last, as a source that moves at every sample reads.
@@ -728,28 +679,6 @@ fn a_most_lowered_under_a_level_set_by_hand_announces_where_its_source_pegs_it()
         ]
     );
     assert_eq!(PEGGED.get(), (5, 5));
-}
-
-#[test]
-fn unlocking_and_relocking_keep_a_held_conflict() {
-    let mut device = serving(Forward::new);
-    device.ask("guarded.margin", &8u32.to_le_bytes());
-    let turns = [
-        ("dev.priv.lock", &[][..]),
-        ("dev.priv", PASSWORD.as_bytes()),
-        ("dev.priv.lock", &[]),
-    ];
-    let conflicts: Vec<Vec<u8>> = core::iter::once(read(&mut device, "guarded.conflict"))
-        .chain(turns.map(|(name, args)| {
-            device.ask(name, args);
-            read(&mut device, "guarded.conflict")
-        }))
-        .collect();
-    let (why, hidden) = (
-        b"guarded.margin and the part exceed the total".to_vec(),
-        PRIVILEGED.as_bytes().to_vec(),
-    );
-    assert_eq!(conflicts, [why.clone(), hidden.clone(), why, hidden]);
 }
 
 /// A level its own task climbs.

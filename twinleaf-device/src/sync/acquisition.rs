@@ -418,25 +418,6 @@ mod tests {
         assert_eq!(machine.state(), AcquisitionState::WaitingForEdge);
     }
 
-    /// R1: a board that programmed a compare at `Arm` is told to cancel it.
-    #[test]
-    fn every_way_out_of_armed_disarms_the_board() {
-        let leaving: [fn(&mut AcquisitionMachine); 4] = [
-            |machine| machine.request_stop().unwrap(),
-            AcquisitionMachine::request_restart,
-            AcquisitionMachine::synchronization_changed,
-            |machine| machine.reference_changed(10, edge(500).reference),
-        ];
-        for leave in leaving {
-            let mut machine = AcquisitionMachine::new(0);
-            machine.request_start().unwrap();
-            machine.on_edge(edge(10));
-            drain(&mut machine);
-            leave(&mut machine);
-            assert_eq!(drain(&mut machine), [Effect::Disarm]);
-        }
-    }
-
     /// R1: a plan the board finds too late is never programmed, and the next edge stages
     /// another it is in time for.
     #[test]

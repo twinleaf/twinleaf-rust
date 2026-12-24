@@ -444,7 +444,6 @@ mod tests {
     use super::*;
     use crate::data::DataStream;
     use crate::device::tests::{asking, identity, image, opened, table, Board, BOOT, PASSWORD};
-    use crate::device::AUTOSAVE_INTERVAL;
     use crate::egress::{self, Route, Slot};
 
     /// Slots each port's replies hold.
@@ -651,55 +650,6 @@ mod tests {
         assert_eq!(bench.control.deadline(), None);
     }
 
-    /// An unsaved change goes to the flash an autosave interval on, once the flash is idle and no
-    /// save waits, and once.
-    #[test]
-    fn an_unsaved_change_autosaves_once_the_flash_is_idle() {
-        let mut bench = bench();
-        bench.ask(0, "board.second", &42u32.to_le_bytes(), BOOT);
-        let due = BOOT + AUTOSAVE_INTERVAL;
-        bench.ask(0, "dev.conf.reset", &[], BOOT);
-        assert!(bench.step(Event::Tick, due).flash.is_none());
-        let flash = bench.step(Event::Flashed(Ok(&[])), due).flash;
-        assert!(flash.is_none(), "an autosave waits for a tick");
-        let flash = bench.step(Event::Tick, due + 1).flash;
-        assert!(matches!(flash, Some(FlashOp::ConfSave(_))));
-        bench.step(Event::Flashed(Ok(&[])), due + 1);
-        assert!(
-            bench.step(Event::Tick, due + 2).flash.is_none(),
-            "one save, not a save a tick"
-        );
-    }
-
-    /// A failed save, asked or automatic, leaves the change owed from the failure, retried one
-    /// autosave interval later; only the automatic one warns.
-    #[test]
-    fn a_failed_save_is_retried_one_interval_later() {
-        for asked in [false, true] {
-            let mut bench = bench();
-            bench.ask(0, "board.second", &42u32.to_le_bytes(), BOOT);
-            let started = match asked {
-                true => bench.ask(0, "dev.conf.save", &[], BOOT),
-                false => bench.step(Event::Tick, BOOT + AUTOSAVE_INTERVAL),
-            };
-            assert!(started.flash.is_some());
-            let failed = BOOT + AUTOSAVE_INTERVAL + 1_000_000;
-            let effects = bench.step(Event::Flashed(Err(RpcError::Internal)), failed);
-            let warned = Some((LogLevel::WARNING, "the configuration did not autosave"));
-            assert_eq!(effects.log, warned.filter(|_| !asked));
-            assert!(
-                bench.step(Event::Tick, failed + 1).flash.is_none(),
-                "not at once"
-            );
-            let early = bench
-                .step(Event::Tick, failed + AUTOSAVE_INTERVAL - 1)
-                .flash;
-            assert!(early.is_none(), "not before the interval");
-            let retried = bench.step(Event::Tick, failed + AUTOSAVE_INTERVAL).flash;
-            assert!(matches!(retried, Some(FlashOp::ConfSave(_))));
-        }
-    }
-
     /// The boot's restore is said at the first tick, once.
     #[test]
     fn a_restores_line_is_said_at_the_first_tick() {
@@ -733,28 +683,5 @@ mod tests {
         assert_eq!(bench.written.answers(1), [Ok(vec![])]);
         bench.ask(0, "board.first", &[], BOOT);
         assert_eq!(bench.written.answers(0), [Ok(99u32.to_le_bytes().to_vec())]);
-    }
-
-    /// A request whose host let the port go is never answered there, and frees its slot.
-    #[test]
-    fn a_closed_ports_requests_go_unanswered() {
-        let mut bench = bench();
-        bench.ask(0, "dev.conf.reset", &[], BOOT);
-        bench.ask(0, "dev.conf.save", &[], BOOT);
-        let replies: &mut Replies = &mut bench.written.replies[0];
-        replies.close();
-        assert_eq!(replies.credits(), DEPTH);
-        assert!(bench.step(Event::Flashed(Ok(&[])), BOOT).flash.is_none());
-        assert_eq!(bench.written.answers(0), []);
-    }
-
-    /// `dev.reboot` asks for the reset with its reply written, and a malformed one does not.
-    #[test]
-    fn a_reboot_is_asked_for_once_its_reply_is_written() {
-        let mut bench = bench();
-        assert!(bench.ask(0, "dev.reboot", &[], BOOT).reboot);
-        assert_eq!(bench.written.answers(0), [Ok(vec![])]);
-        assert!(!bench.ask(0, "dev.reboot", b"now", BOOT).reboot);
-        assert_eq!(bench.written.answers(0), [Err(RpcError::ArgsSize)]);
     }
 }

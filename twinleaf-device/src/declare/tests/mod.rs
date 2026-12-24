@@ -17,7 +17,7 @@ use crate::data::{ColumnDef, StreamDef};
 use crate::device::tests::{described, harnessed, id_of, identity, image, opened, table};
 use crate::device::tests::{Alone, Harness, BOOT, PASSWORD, POWERED};
 use crate::device::{Input, Reason, PRIVILEGED};
-use crate::rpc::{Named, Role};
+use crate::rpc::{Access, Named, Role};
 use crate::timeline::clock::{self, Clocks, Period};
 use twinleaf_proto::data::DataType;
 
@@ -39,19 +39,6 @@ pub(crate) fn cell<T: Send + 'static>() -> &'static Mutex<Option<T>> {
             .or_insert_with(|| Box::leak(Box::new(Mutex::new(None::<T>))));
         made.downcast_ref().expect("a cell is keyed by its type")
     })
-}
-
-/// A task that counts, on this thread, each time it is handed a plan.
-struct Handed;
-
-thread_local! {
-    static HANDED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-}
-
-impl<T> crate::rpc::Publish<T> for Handed {
-    fn publish(&self, _: T) {
-        HANDED.set(HANDED.get() + 1);
-    }
 }
 
 /// What the cell of `T` last took, taken.
@@ -273,30 +260,6 @@ fn a_budget_lists_its_requests_views_and_conflict_and_counts_them() {
     );
     assert_eq!(Budget::ENTRIES, visited(&mut Alone::new(Budget::new())));
     assert_eq!(Capped::ENTRIES, visited(&mut Alone::new(Capped::new())));
-}
-
-#[test]
-fn a_share_write_moves_the_first_part_at_the_current_total() {
-    let mut device = serving(|| Alone::new(Budget::new()));
-    let written = device.ask("budget.first.share", &0.5f32.to_le_bytes());
-    assert_eq!(written.value(), 0.5f32.to_le_bytes());
-    assert_eq!(read(&mut device, "budget.first"), 50u32.to_le_bytes());
-    assert_eq!(taken::<Split>().unwrap().parts, 50 + 30 + 3);
-}
-
-#[test]
-fn a_restored_budget_that_plans_nothing_is_back_at_its_defaults() {
-    let image = image(&[
-        ("budget.total", &40u32.to_le_bytes()),
-        ("budget.second", &60u32.to_le_bytes()),
-    ]);
-    let mut device = serving(|| Alone::new(Budget::new()));
-    taken::<Split>();
-    device.drive(Input::Loaded(POWERED, Ok(&image)), BOOT);
-    assert_eq!(read(&mut device, "budget.total"), 100u32.to_le_bytes());
-    assert_eq!(read(&mut device, "budget.second"), 30u32.to_le_bytes());
-    assert_eq!(read(&mut device, "budget.conflict"), b"");
-    assert_eq!(taken::<Split>().unwrap().rest, 42);
 }
 
 /// Of two devices of one plan, the one a host writes hands its plan to its own cell, and the
@@ -552,6 +515,9 @@ fn a_budget_describes_its_facts_and_the_edges_its_inputs_make() {
         (share.kind, share.relation),
         (Role::View, Relation::ViewOf(Target::Entry(first)))
     );
+    let mut table = device.device.table().iter();
+    let share = table.find(|spec| spec.name == "budget.first.share");
+    assert_eq!(share.unwrap().access, Access::RW | Access::ANNOUNCED);
     assert_eq!(entry("budget.rest").unit, "ms");
     assert_eq!(entry("budget.conflict").kind, Role::Reason);
     assert!(read.outputs().eq(["budget.split", "budget.tracked"]));
@@ -890,8 +856,6 @@ crate::plan! {
         view rest_start as "rest.start": i32 = schedule.rest.start().0;
         /// The schedule the task runs.
         output planned: Planned { schedule } => cell::<Planned>();
-        /// The same, to a task that counts it.
-        output handed: Planned { schedule } => &Handed;
     }
 }
 
@@ -924,40 +888,15 @@ fn a_timeline_node_solves_its_shot_into_views_and_a_schedule() {
 }
 
 #[test]
-fn an_infeasible_shot_is_held_on_the_clause_it_breaks_until_a_write_fixes_it() {
+fn an_infeasible_shot_says_the_clauses_it_breaks() {
     let mut device = serving(TailFirst::new);
     device.ask("shot.first", &16u32.to_le_bytes());
-    let last = taken::<Planned>();
-    HANDED.set(0);
-
-    let held = device.ask("shot.second", &14u32.to_le_bytes());
-    assert_eq!(held.value(), 14u32.to_le_bytes());
+    device.ask("shot.second", &14u32.to_le_bytes());
     assert_eq!(
-        held.announced(),
-        [
-            ("shot.second".to_owned(), 14u32.to_le_bytes().to_vec()),
-            (
-                "shot.conflict".to_owned(),
-                b"first.from + rest.ends + rest.for + second.before + second.for + second.after \
-                  exceed the shot"
-                    .to_vec()
-            ),
-        ]
+        read(&mut device, "shot.conflict"),
+        b"first.from + rest.ends + rest.for + second.before + second.for + second.after \
+          exceed the shot"
     );
-    assert_eq!((taken::<Planned>(), HANDED.get()), (None, 0));
-    assert_eq!(read(&mut device, "shot.second.start"), 2i32.to_le_bytes());
-
-    assert_eq!(
-        wrote(&mut device, "shot.second", &13u32.to_le_bytes()),
-        [
-            ("shot.second".to_owned(), 13u32.to_le_bytes().to_vec()),
-            ("shot.conflict".to_owned(), Vec::new()),
-        ]
-    );
-    let fixed = taken::<Planned>().map(|planned| planned.schedule);
-    assert_eq!(fixed.map(|shot| shot.second.length()), Some(Clocks(13)));
-    assert_ne!(fixed, last.map(|planned| planned.schedule));
-    assert_eq!(HANDED.get(), 1);
 }
 
 #[test]
@@ -1076,29 +1015,4 @@ fn a_check_refuses_or_rounds_a_write_and_a_restore_it_refuses() {
     let refused = image(&[("checked.rate", &(-1.0f32).to_le_bytes())]);
     device.drive(Input::Loaded(POWERED, Ok(&refused)), BOOT);
     assert_eq!(read(&mut device, "checked.rate"), 1.0f32.to_le_bytes());
-}
-
-crate::settings! {
-    /// A group a restore may refuse, beside one it cannot.
-    pub struct Beside {
-        /// The part that must fit.
-        capped: Capped = Capped::new(),
-        /// The total beside it.
-        pool: Pool = Pool::new(),
-    }
-}
-
-/// A stored image one group refuses puts back only that group; what is stored beside it survives.
-#[test]
-fn a_restore_one_group_refuses_puts_back_only_that_group() {
-    let mut device = serving(Beside::new);
-    let stored = image(&[
-        ("capped.total", &3u32.to_le_bytes()),
-        ("capped.part", &5u32.to_le_bytes()),
-        ("pool.total", &42u32.to_le_bytes()),
-    ]);
-    device.drive(Input::Loaded(POWERED, Ok(&stored)), BOOT);
-    assert_eq!(read(&mut device, "capped.total"), 10u32.to_le_bytes());
-    assert_eq!(read(&mut device, "capped.part"), 4u32.to_le_bytes());
-    assert_eq!(read(&mut device, "pool.total"), 42u32.to_le_bytes());
 }

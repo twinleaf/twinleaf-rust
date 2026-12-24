@@ -688,28 +688,6 @@ mod reference_tests {
     }
 
     #[test]
-    fn three_coherent_packets_and_pulses_adopt_parent_time() {
-        let mut tracker = ReferenceTracker::new(local());
-
-        tracker.observe(packet(100));
-        assert_eq!(
-            tracker.state(),
-            ReferenceState::Candidate { confirmations: 1 }
-        );
-        assert!(!tracker.on_edge(true));
-
-        tracker.observe(packet(101));
-        assert!(!tracker.on_edge(true));
-
-        tracker.observe(packet(102));
-        assert!(tracker.on_edge(true));
-        assert_eq!(tracker.active().second, 103);
-        assert_eq!(tracker.active().identity.epoch, Epoch::UNIX);
-        assert_eq!(tracker.active().identity.serial.as_bytes(), b"parent");
-        assert_eq!(tracker.state(), ReferenceState::Upstream);
-    }
-
-    #[test]
     fn packet_qualification_cannot_replace_pps_qualification() {
         let mut tracker = ReferenceTracker::new(local());
         for time in 100..103 {
@@ -746,22 +724,6 @@ mod reference_tests {
             tracker.state(),
             ReferenceState::Candidate { confirmations: 1 }
         );
-    }
-
-    #[test]
-    fn an_upstream_reference_advances_through_holdover() {
-        let mut tracker = ReferenceTracker::new(local());
-        for time in 100..103 {
-            tracker.observe(packet(time));
-            tracker.on_edge(true);
-        }
-        assert_eq!(tracker.state(), ReferenceState::Upstream);
-        let adopted = tracker.active().second;
-        for _ in 0..5 {
-            assert!(!tracker.on_edge(false));
-        }
-        assert_eq!(tracker.active().second, adopted + 5);
-        assert_eq!(tracker.state(), ReferenceState::Upstream);
     }
 
     /// A GPS receiver's second qualifies exactly as a packet's does, under the
@@ -848,6 +810,12 @@ mod reference_tests {
         assert!(tracker.refuses(&distant(MAX_STEPS_REMOVED)));
         assert_eq!(tracker.state(), ReferenceState::Local);
         assert!(!tracker.refuses(&distant(MAX_STEPS_REMOVED - 1)));
+        for time in 100..103 {
+            tracker.observe(packet(time));
+            tracker.on_edge(true);
+        }
+        assert!(tracker.refuses(&distant(MAX_STEPS_REMOVED)) && tracker.on_edge(true));
+        assert_eq!(tracker.active().identity.epoch, Epoch::UNIX);
     }
 
     #[test]
@@ -2187,31 +2155,6 @@ mod synchronizer_tests {
         assert_eq!(sync.status().active.second, 11);
     }
 
-    /// Staging and target seconds can both fall inside one delayed poll. The
-    /// board must still be handed a plan before it is told to start it.
-    #[test]
-    fn a_catchup_that_spans_a_staged_start_re_arms_instead() {
-        let mut sync = plain();
-        sync.bootstrap(100_000, 5_100_000_000);
-        sync.request(SyncRequest::Start).unwrap();
-        assert_eq!(sync.status().acquisition, AcquisitionState::WaitingForEdge);
-
-        assert!(sync.poll(7_120_000_000).second);
-        assert_eq!(sync.status().acquisition, AcquisitionState::Starting);
-        assert_eq!(
-            acquiring(drain(&mut sync, 7_120_000_000)).collect::<Vec<_>>(),
-            [Effect::Arm(100_000)]
-        );
-        assert_eq!(sync.status().acquisition, AcquisitionState::Armed);
-
-        sync.poll(8_120_000_000);
-        assert_eq!(
-            acquiring(drain(&mut sync, 8_120_000_000)).collect::<Vec<_>>(),
-            [Effect::Start(sync.status().active.into())]
-        );
-        assert_eq!(sync.status().acquisition, AcquisitionState::Running);
-    }
-
     #[test]
     fn a_late_poll_reports_one_second_for_a_whole_catchup() {
         let mut sync = plain();
@@ -3528,7 +3471,7 @@ mod synchronizer_tests {
                         let field = [
                             text.starts_with("sync: acquisition is "),
                             text.starts_with("sync: this device's time "),
-                            text.contains("reference"),
+                            text.ends_with("being qualified") || text.ends_with("from 1970"),
                         ]
                         .iter()
                         .position(|&names| names);

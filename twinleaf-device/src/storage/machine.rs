@@ -6,22 +6,20 @@ use std::sync::OnceLock;
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
-use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
+use proptest::test_runner::TestRunner;
 
 use twinleaf_proto::log::LogLevel;
+use twinleaf_proto::packet::{PacketView, Payload};
 use twinleaf_proto::rpc::{Method, RpcError};
-use twinleaf_proto::RpcRequestId;
+use twinleaf_proto::SessionId;
 
 use super::conf;
 use crate::data::DataStream;
-use crate::declare::{Board, Holds};
-use crate::device::tests::PASSWORD;
-use crate::device::tests::{
-    asking, harnessed, identity, opened, table, Harness, Sent, BOOT, POWERED,
-};
-use crate::device::{Deferred, Entries, FlashOp, Input, Load, OneLane, Pending};
-use crate::device::{AUTOSAVE_INTERVAL, IMAGE_MAX};
-use crate::rpc::{put, Access, Kind, Reply, RpcSpec, Scalar};
+use crate::device::tests::{asking, identity, table, BOOT, PASSWORD};
+use crate::device::{Entries, Restart, AUTOSAVE_INTERVAL, IMAGE_MAX};
+use crate::rpc::{put, Access, Kind, Reply, Role, RpcSpec, Scalar};
+use crate::sim::steps::{drawn, seeds, Taken};
+use crate::sim::{self, Link, Sim};
 
 crate::plan! {
     /// A part inside a stored total, and a gain no boot keeps.
@@ -189,173 +187,55 @@ fn persistent(table: &[RpcSpec], name: &str) -> bool {
         .any(|spec| spec.name == name && spec.access.contains(Access::PERSISTENT))
 }
 
-/// What a save of `values` hands the flash: the standard settings, and each persistent request of
-/// every group in `moved`.
-fn image(table: &[RpcSpec], moved: &BTreeSet<String>, values: &Values) -> Values {
-    values
-        .iter()
-        .filter(|(name, _)| {
-            leaf(name) == "standard" || moved.contains(leaf(name)) && persistent(table, name)
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
-}
-
-/// Whether `image` takes more than an image holds.
-fn large(image: &Values) -> bool {
-    image
-        .iter()
-        .map(|(name, value)| 2 + name.len() + value.len())
-        .sum::<usize>()
-        > IMAGE_MAX
-}
-
-/// `values` with each that `stored` holds a value for at that value.
-fn overlaid(values: Values, stored: Option<&Values>) -> Values {
-    values
-        .into_iter()
-        .map(|(name, value)| {
-            let held = stored.and_then(|stored| stored.get(&name)).cloned();
-            (name, held.unwrap_or(value))
-        })
-        .collect()
-}
-
-/// The entries `image` stores.
-fn stored(image: &[u8]) -> Values {
-    conf::entries(image)
-        .map(|entry| {
-            entry.map(|entry| {
-                (
-                    String::from_utf8_lossy(entry.name).into_owned(),
-                    entry.value.to_vec(),
-                )
-            })
-        })
-        .collect::<Result<_, _>>()
-        .expect("a stored image reads")
-}
-
-/// The number `values` holds for `name`.
-fn number(values: &Values, name: &str) -> u32 {
-    u32::from_le_bytes(
-        values[name][..]
-            .try_into()
-            .expect("a request of four bytes"),
-    )
-}
-
-/// A firmware a device boots: its table, and what each group's rule refuses of `values`.
-trait Firmware: Board {
-    fn new() -> Self;
-    fn table() -> &'static [RpcSpec];
-    fn refusals(values: &Values) -> [(&'static str, Option<&'static str>); 2];
-}
-
-impl Firmware for Loose {
-    fn new() -> Self {
-        Loose::new()
-    }
-
-    fn table() -> &'static [RpcSpec] {
-        static TABLE: OnceLock<&'static [RpcSpec]> = OnceLock::new();
-        TABLE.get_or_init(|| table(Loose::new()))
-    }
-
-    fn refusals(values: &Values) -> [(&'static str, Option<&'static str>); 2] {
-        let total = number(values, "pair.total");
-        [
-            (
-                "pair",
-                (number(values, "pair.part") > total).then_some(PAIR),
-            ),
-            ("trim", (number(values, "trim.offset") > 50).then_some(TRIM)),
-        ]
+impl sim::Board<4> for Loose {
+    fn streams(&self) -> Vec<DataStream<4>> {
+        Vec::new()
     }
 }
 
-impl Firmware for Strict {
-    fn new() -> Self {
-        Strict::new()
-    }
-
-    fn table() -> &'static [RpcSpec] {
-        static TABLE: OnceLock<&'static [RpcSpec]> = OnceLock::new();
-        TABLE.get_or_init(|| table(Strict::new()))
-    }
-
-    fn refusals(values: &Values) -> [(&'static str, Option<&'static str>); 2] {
-        let total = number(values, "pair.total");
-        [
-            (
-                "pair",
-                (2 * number(values, "pair.part") > total).then_some(TIGHT),
-            ),
-            (
-                "trim",
-                (number(values, "trim.offset") > 20).then_some(NARROW),
-            ),
-        ]
+impl sim::Board<4> for Strict {
+    fn streams(&self) -> Vec<DataStream<4>> {
+        Vec::new()
     }
 }
 
-/// A firmware booted on a harness, as the steps drive it.
+/// A board of either firmware, as the steps drive it.
 trait Booted {
-    /// Ask `name` with `args` at `now`, handing back the work it left the flash.
-    fn request(&mut self, name: &str, args: &[u8], now: u64) -> Option<(RpcRequestId, FlashOp)>;
-    /// Hand it what the flash read back for `load`.
-    fn loaded(&mut self, load: Load<'static>, image: Option<&[u8]>, now: u64);
-    fn tick(&mut self, now: u64) -> Option<Entries>;
-    fn saved(&mut self);
+    /// Every packet its host hears once it has sent each of `asks`, the clock moving on from `now`
+    /// while the flash works.
+    fn run(&mut self, asks: &[Vec<u8>], now: &mut u64) -> Vec<Vec<u8>>;
+    /// What its flash holds, and how many images it has stored.
+    fn flash(&self) -> (Option<Entries>, usize);
+    /// Whether its flash refuses the next image a save hands it.
+    fn refusing(&mut self) -> &mut bool;
+    /// When its device next wakes.
     fn deadline(&self) -> u64;
-    /// Every request and stored standard setting, as a host reads it.
-    fn requests(&mut self) -> Values;
-    /// What it told its platform to log since last asked.
-    fn logged(&mut self) -> Vec<(LogLevel, &'static str)>;
 }
 
-impl<F: Firmware> Booted for Harness<F> {
-    fn request(&mut self, name: &str, args: &[u8], now: u64) -> Option<(RpcRequestId, FlashOp)> {
-        self.send(&asking(Method::ByName(name.as_bytes()), args, &[]), now);
-        let (id, work) = self.deferred.take()?;
-        match work {
-            Deferred::Flash(work) => self.device.op(work, Reply::new()).ok().map(|op| (id, op)),
-            Deferred::Acquire(_) => panic!("{name} reaches the flash"),
+impl<B: sim::Board<4>> Booted for Sim<B, 4> {
+    fn run(&mut self, asks: &[Vec<u8>], now: &mut u64) -> Vec<Vec<u8>> {
+        asks.iter().for_each(|packet| self.send(0, packet));
+        let mut heard = Vec::new();
+        loop {
+            assert_eq!(self.run(*now), None, "an entry answers every request here");
+            match self.collect(0) {
+                Some(packet) => heard.push(packet),
+                None if self.busy() => *now += 1,
+                None => return heard,
+            }
         }
     }
 
-    fn loaded(&mut self, load: Load<'static>, image: Option<&[u8]>, now: u64) {
-        self.drive(Input::Loaded(load, image.ok_or(RpcError::State)), now);
+    fn flash(&self) -> (Option<Entries>, usize) {
+        (self.stored.clone(), self.writes)
     }
 
-    fn tick(&mut self, now: u64) -> Option<Entries> {
-        self.device
-            .tick(now, &[] as &[DataStream<4>], &mut OneLane(Sent::default()))
-    }
-
-    fn saved(&mut self) {
-        self.device.saved();
+    fn refusing(&mut self) -> &mut bool {
+        &mut self.refusing
     }
 
     fn deadline(&self) -> u64 {
-        self.device.deadline(true)
-    }
-
-    fn requests(&mut self) -> Values {
-        let names: Vec<&'static str> = F::PLANS
-            .iter()
-            .flat_map(|plan| plan(self.device.settings_mut()).parts().fields)
-            .filter(|field| matches!(field.holds, Holds::Request(..)))
-            .map(|field| field.spec.name)
-            .collect();
-        names
-            .into_iter()
-            .map(|name| (name.to_owned(), self.ask(name, &[]).value().to_vec()))
-            .collect()
-    }
-
-    fn logged(&mut self) -> Vec<(LogLevel, &'static str)> {
-        core::mem::take(&mut self.logged)
+        self.device().deadline(true)
     }
 }
 
@@ -368,51 +248,61 @@ enum Firm {
 
 impl Firm {
     fn table(self) -> &'static [RpcSpec] {
-        match self {
-            Self::Loose => Loose::table(),
-            Self::Strict => Strict::table(),
-        }
+        static TABLES: OnceLock<[&[RpcSpec]; 2]> = OnceLock::new();
+        TABLES.get_or_init(|| [table(Loose::new()), table(Strict::new())])[self as usize]
     }
 
-    fn boot(self) -> Box<dyn Booted> {
-        fn booted<F: Firmware>() -> Harness<F> {
-            harnessed(opened(identity(), F::table(), F::new(), PASSWORD))
+    /// Its board powered on at `now`, its flash holding `stored`.
+    fn boot(self, stored: Option<Entries>, now: u64) -> Box<dyn Booted> {
+        fn booted<B: sim::Board<4>>(
+            fresh: fn() -> B,
+            table: &'static [RpcSpec],
+            stored: Option<Entries>,
+            now: u64,
+        ) -> Box<dyn Booted> {
+            let (session, links) = (SessionId::new(1), [Link::Uart]);
+            let mut sim = Sim::new(identity(), session, table, fresh, PASSWORD, now, links);
+            sim.stored = stored;
+            sim.reboot(session, Restart::Power, now);
+            Box::new(sim)
         }
         match self {
-            Self::Loose => Box::new(booted::<Loose>()),
-            Self::Strict => Box::new(booted::<Strict>()),
+            Self::Loose => booted(Loose::new, self.table(), stored, now),
+            Self::Strict => booted(Strict::new, self.table(), stored, now),
         }
     }
 
     /// What a boot starts from, before it restores anything.
-    fn defaults(self) -> Values {
-        self.boot().requests()
+    fn defaults(self) -> &'static Values {
+        static DEFAULTS: [OnceLock<Values>; 2] = [const { OnceLock::new() }; 2];
+        DEFAULTS[self as usize].get_or_init(|| World::boot(self, None, BOOT).running)
     }
 
-    /// `values` as a restore leaves them: each group whose rule refuses them at its defaults, and
-    /// each such group with what its rule refuses.
-    fn restored(self, values: Values) -> (Values, Vec<(&'static str, &'static str)>) {
-        let refusals = match self {
-            Self::Loose => Loose::refusals(&values),
-            Self::Strict => Strict::refusals(&values),
+    /// `values` as a restore of `stored` leaves them, each group whose rule refuses them at its
+    /// defaults, and each such group with what its rule refuses.
+    fn restored(
+        self,
+        mut values: Values,
+        stored: &Values,
+    ) -> (Values, Vec<(&'static str, &'static str)>) {
+        for (name, value) in &mut values {
+            *value = stored.get(name).unwrap_or(value).clone();
+        }
+        let [total, part, offset] = ["pair.total", "pair.part", "trim.offset"]
+            .map(|name| u32::from_le_bytes(values[name][..].try_into().unwrap()));
+        let rules = match self {
+            Self::Loose => [("pair", part > total, PAIR), ("trim", offset > 50, TRIM)],
+            Self::Strict => [
+                ("pair", 2 * part > total, TIGHT),
+                ("trim", offset > 20, NARROW),
+            ],
         };
-        let broken: Vec<(&str, &str)> = refusals
-            .into_iter()
-            .filter_map(|(group, refusal)| Some((group, refusal?)))
+        let broken: Vec<_> = (rules.into_iter())
+            .filter_map(|(group, breaks, why)| breaks.then_some((group, why)))
             .collect();
-        let defaults = self.defaults();
-        let values = values
-            .into_iter()
-            .map(
-                |(name, value)| match broken.iter().any(|&(group, _)| group == leaf(&name)) {
-                    true => {
-                        let default = defaults[&name].clone();
-                        (name, default)
-                    }
-                    false => (name, value),
-                },
-            )
-            .collect();
+        (values.iter_mut())
+            .filter(|(name, _)| broken.iter().any(|&(group, _)| group == leaf(name)))
+            .for_each(|(name, value)| value.clone_from(&self.defaults()[name]));
         (values, broken)
     }
 }
@@ -455,20 +345,6 @@ impl Name {
             }
         }
     }
-
-    /// The request a write of `value` moves, and what it gives it.
-    fn request(self, value: u32) -> (&'static str, Vec<u8>) {
-        match self {
-            Self::Twice => ("pair.part", (value / 2).to_le_bytes().to_vec()),
-            Self::Total
-            | Self::Part
-            | Self::Gain
-            | Self::Offset
-            | Self::Level
-            | Self::Autostart
-            | Self::Delay => (self.rpc(), self.args(value)),
-        }
-    }
 }
 
 /// What a host, the flash or the clock does next.
@@ -486,9 +362,9 @@ enum Step {
     Reset,
     /// `dev.conf.load`.
     Load,
-    /// The clock moves this many nanoseconds on, and the device ticks.
+    /// The clock moves this many nanoseconds on.
     Wait(u64),
-    /// The flash refuses the next autosave it is handed.
+    /// The flash refuses the next image it is handed.
     Refuse,
     /// The device boots again as this firmware.
     Reboot(Firm),
@@ -507,7 +383,7 @@ enum Target {
     RefusedAgain,
     /// A boot after a reset forgot what was stored.
     BootAfterReset,
-    /// A write to a group the boot's restore repaired.
+    /// A write to a group the last restore repaired.
     RepairedWrite,
     /// A load whose rule refuses what it restores.
     RepairedLoad,
@@ -515,113 +391,242 @@ enum Target {
     TooLarge,
 }
 
-/// A bench as the steps leave it: the firmware, its requests, what the flash stores, what a save
-/// owes and when, and the targets reached.
-#[derive(Debug, Clone)]
-struct Bench {
+/// A device running either firmware as its host sees it, and what the steps it took owe.
+struct World {
+    device: Box<dyn Booted>,
     firm: Firm,
+    now: u64,
+    /// Every request and stored standard setting, as its host last read them.
     running: Values,
-    stored: Option<Values>,
+    /// What it warned of since the last step.
+    warned: Vec<String>,
+    /// The groups a persistent change moved since boot.
     moved: BTreeSet<String>,
+    /// When the save it owes falls due.
     due: Option<u64>,
-    clock: u64,
-    refusing: bool,
     /// A save the flash refused is owed.
     retrying: bool,
     /// A reset forgot what was stored, since the last save or boot.
     forgot: bool,
     /// A save by the firmware that lacks a name the flash stores, since the last boot of the other.
     lacked: bool,
-    /// The groups the boot's restore repaired.
-    repaired: BTreeSet<String>,
+    /// The groups the last restore repaired.
+    repaired: Vec<&'static str>,
     reached: Vec<Target>,
+    steps: Taken<Step>,
 }
 
-impl Bench {
+impl World {
+    fn boot(firm: Firm, stored: Option<Entries>, now: u64) -> Self {
+        let mut world = Self {
+            device: firm.boot(stored, now),
+            firm,
+            now,
+            running: Values::new(),
+            warned: Vec::new(),
+            moved: BTreeSet::new(),
+            due: None,
+            retrying: false,
+            forgot: false,
+            lacked: false,
+            repaired: Vec::new(),
+            reached: Vec::new(),
+            steps: Taken(Vec::new()),
+        };
+        world.running = world.requests();
+        world
+    }
+
     fn reach(&mut self, target: Target, when: bool) {
         if when {
             self.reached.push(target);
         }
     }
 
-    /// A host writes `value` to `name`, which moves it unless the firmware lacks it, it holds it
-    /// already, or a refusing rule breaks; a persistent move owes a save a period on.
-    fn write(&mut self, name: &str, value: Vec<u8>) {
-        let mut asked = self.running.clone();
-        if asked
-            .insert(name.to_owned(), value.clone())
-            .is_none_or(|held| held == value)
-        {
-            return;
+    /// The entries the flash holds, none until it stores an image, and how many it has stored.
+    fn flash(&self) -> (Values, usize) {
+        let (flash, writes) = self.device.flash();
+        let entries = conf::entries(flash.as_deref().unwrap_or_default())
+            .map(|entry| entry.expect("a stored image reads"))
+            .map(|entry| {
+                (
+                    String::from_utf8_lossy(entry.name).into(),
+                    entry.value.into(),
+                )
+            });
+        (entries.collect(), writes)
+    }
+
+    /// What the host is answered as it asks each of `names` with `args` at once, by the time the
+    /// device waits with its flash idle.
+    fn ask(&mut self, names: &[&str], args: &[u8]) -> Vec<Result<Vec<u8>, RpcError>> {
+        let ask = |name: &&str| asking(Method::ByName(name.as_bytes()), args, &[]);
+        let asks: Vec<_> = names.iter().map(ask).collect();
+        let mut answered = Vec::new();
+        for packet in self.device.run(&asks, &mut self.now) {
+            let (view, _) = PacketView::parse_prefix(&packet).unwrap();
+            match view.payload().unwrap() {
+                Payload::RpcReply(reply) => answered.push(Ok(reply.value.to_vec())),
+                Payload::RpcError(error) => answered.push(Err(error.error())),
+                Payload::Log(log) if log.level == LogLevel::WARNING => {
+                    (self.warned).push(String::from_utf8(log.message.to_vec()).unwrap())
+                }
+                _ => {}
+            }
         }
-        let refusals = match self.firm {
-            Firm::Loose => Loose::refusals(&asked),
-            Firm::Strict => Strict::refusals(&asked),
-        };
-        let refused = refusals
-            .iter()
-            .any(|(group, refusal)| *group == "trim" && *group == leaf(name) && refusal.is_some());
-        if refused {
-            return;
+        answered
+    }
+
+    /// Every request and stored standard setting, as the host reads it now.
+    fn requests(&mut self) -> Values {
+        let names: Vec<&str> = (self.firm.table().iter())
+            .filter(|spec| spec.access.contains(Access::READ))
+            .filter(|spec| {
+                spec.access.contains(Access::PERSISTENT) || spec.facts.role == Role::Request
+            })
+            .map(|spec| spec.name)
+            .collect();
+        let values = self
+            .ask(&names, &[])
+            .into_iter()
+            .map(|value| value.unwrap());
+        names.into_iter().map(String::from).zip(values).collect()
+    }
+
+    /// The host asks each of `names` with `args`, which owes a save a period on of each group a
+    /// persistent request of moves.
+    fn write(&mut self, names: &[&str], args: &[u8]) {
+        self.ask(names, args);
+        let running = self.requests();
+        let mut moved = running.clone();
+        moved.retain(|name, value| self.running[name] != *value);
+        let repaired = moved.keys().any(|name| self.repaired.contains(&leaf(name)));
+        self.reach(Target::RepairedWrite, repaired);
+        moved.retain(|name, _| persistent(self.firm.table(), name));
+        if !moved.is_empty() {
+            self.due = Some(self.now + AUTOSAVE_INTERVAL);
         }
-        self.running = asked;
-        self.reach(Target::RepairedWrite, self.repaired.contains(leaf(name)));
-        if persistent(self.firm.table(), name) {
-            self.moved.insert(leaf(name).to_owned());
-            self.due = Some(self.clock + AUTOSAVE_INTERVAL);
+        (self.moved).extend(moved.keys().map(|name| leaf(name).to_owned()));
+        self.running = running;
+    }
+
+    /// A restore of `flash` over `from`: each stored value the rules accept, each group they refuse
+    /// at its defaults, and what the device warns of.
+    fn restore(&mut self, from: Values, flash: &Values) -> Option<&'static str> {
+        let (running, broken) = self.firm.restored(from, flash);
+        self.running = running;
+        self.repaired = broken.iter().map(|&(group, _)| group).collect();
+        let why = broken.first().map(|&(_, why)| why);
+        why.filter(|_| !flash.is_empty())
+    }
+
+    /// Takes `step`, holding the device to every law of storage.
+    fn take(&mut self, step: Step) {
+        self.steps.0.push(step.clone());
+        let (mut flash, mut writes) = self.flash();
+        let mut image = self.running.clone();
+        image.retain(|name, _| {
+            let moved = self.moved.contains(leaf(name)) && persistent(self.firm.table(), name);
+            moved || leaf(name) == "standard"
+        });
+        let size = |(name, value): (&String, &Vec<u8>)| 2 + name.len() + value.len();
+        let fits = image.iter().map(size).sum::<usize>() <= IMAGE_MAX;
+        let refused = *self.device.refusing();
+        let (mut saves, mut warns) = (false, None);
+        match step {
+            Step::Write(name, value) => self.write(&[name.rpc()], &name.args(value)),
+            Step::Bulk(byte) => self.write(&BULK, &[byte; 250]),
+            Step::Rewind => self.write(&["pair.rewind"], &[]),
+            Step::Save => {
+                self.reach(Target::SaveWhileRefused, self.retrying);
+                saves = fits;
+                let taken = self.ask(&["dev.conf.save"], &[])[0].is_ok();
+                assert_eq!(taken, fits && !refused, "a save is answered as it went");
+            }
+            Step::Reset => {
+                assert_eq!(self.ask(&["dev.conf.reset"], &[]), [Ok(vec![])]);
+                (self.forgot, self.lacked) = (!flash.is_empty(), false);
+                flash.clear();
+            }
+            Step::Load => {
+                let taken = self.ask(&["dev.conf.load"], &[])[0].is_ok();
+                assert_eq!(taken, !flash.is_empty(), "a load takes what is stored");
+                warns = self.restore(self.running.clone(), &flash);
+                self.reach(Target::RepairedLoad, warns.is_some());
+            }
+            Step::Wait(ns) => {
+                self.now += ns;
+                let due = self.due.is_some_and(|due| due <= self.now);
+                saves = due && fits;
+                self.reach(Target::TooLarge, due && !fits);
+                self.reach(Target::RefusedAgain, saves && !refused && self.retrying);
+                if due {
+                    self.due = Some(self.now + AUTOSAVE_INTERVAL);
+                }
+                self.ask(&[], &[]);
+                warns = (saves && refused).then_some("the configuration did not autosave");
+            }
+            Step::Refuse => *self.device.refusing() = true,
+            Step::Reboot(firm) => {
+                self.reach(Target::NameSurvives, firm == Firm::Loose && self.lacked);
+                self.reach(Target::BootAfterReset, self.forgot);
+                *self = Self {
+                    lacked: self.lacked && firm == Firm::Strict,
+                    reached: core::mem::take(&mut self.reached),
+                    steps: core::mem::replace(&mut self.steps, Taken(Vec::new())),
+                    ..Self::boot(firm, self.device.flash().0, self.now)
+                };
+                warns = self.restore(firm.defaults().clone(), &flash);
+                self.reach(
+                    Target::StricterBoot,
+                    firm == Firm::Strict && warns.is_some(),
+                );
+                writes = 0;
+            }
         }
+        if saves && refused {
+            (self.due, self.retrying) = (Some(self.now + AUTOSAVE_INTERVAL), true);
+        } else if saves {
+            flash.extend(image);
+            writes += 1;
+            self.lacked |= self.firm == Firm::Strict && flash.contains_key("extra.level");
+            (self.due, self.retrying, self.forgot) = (None, false, false);
+        }
+        assert_eq!(
+            self.requests(),
+            self.running,
+            "a restore takes each stored value the rule accepts and resets each group it refuses, \
+             and only a write or a restore moves a request"
+        );
+        assert_eq!(
+            self.flash(),
+            (flash, writes),
+            "a save, asked or once a period ends, stores each group a persistent change moved since \
+             boot, whole, and keeps every other entry"
+        );
+        assert_eq!(
+            core::mem::take(&mut self.warned),
+            Vec::from_iter(warns),
+            "a restore says why it reset a group and an autosave that it failed, and nothing else warns"
+        );
+        assert!(
+            self.due.is_none_or(|due| self.device.deadline() <= due),
+            "a device wakes by the save it owes"
+        );
     }
 
-    fn image(&self) -> Values {
-        image(self.firm.table(), &self.moved, &self.running)
-    }
-
-    /// The flash takes a save of what moved, and nothing is owed.
-    fn save(&mut self) {
-        let mut stored = self.stored.take().unwrap_or_default();
-        stored.extend(self.image());
-        self.lacked |= self.firm == Firm::Strict && stored.contains_key("extra.level");
-        self.stored = Some(stored);
-        (self.due, self.retrying) = (None, false);
-        self.forgot = false;
-    }
-}
-
-/// The steps a bench takes next, drawn toward the targets its state is near.
-struct Benches;
-
-impl ReferenceStateMachine for Benches {
-    type State = Bench;
-    type Transition = Step;
-
-    fn init_state() -> BoxedStrategy<Bench> {
-        Just(Bench {
-            firm: Firm::Loose,
-            running: Firm::Loose.defaults(),
-            stored: None,
-            moved: BTreeSet::new(),
-            due: None,
-            clock: 0,
-            refusing: false,
-            retrying: false,
-            forgot: false,
-            lacked: false,
-            repaired: BTreeSet::new(),
-            reached: Vec::new(),
-        })
-        .boxed()
-    }
-
-    fn transitions(bench: &Bench) -> BoxedStrategy<Step> {
+    /// The step `seed` draws, toward the targets the world is near.
+    fn pick(&mut self, seed: u128) -> Step {
         let near = |when: bool, weight: u32| if when { weight } else { 1 };
-        let loose = bench.firm == Firm::Loose;
-        let stored = bench.stored.clone().unwrap_or_default();
-        let strict = overlaid(Firm::Strict.defaults(), Some(&stored));
-        let breaks = !Firm::Strict.restored(strict).1.is_empty();
-        let wide = bench.moved.contains("bulk");
+        let loose = self.firm == Firm::Loose;
+        let stored = self.flash().0;
+        let strict = Firm::Strict.defaults().clone();
+        let breaks = !Firm::Strict.restored(strict, &stored).1.is_empty();
+        let wide = self.moved.contains("bulk");
         let level = stored.contains_key("extra.level");
-        let lacking = !loose && level && !bench.lacked;
-        let due = bench.due.map(|due| due.saturating_sub(bench.clock));
+        let lacking = !loose && level && !self.lacked;
+        let refusing = *self.device.refusing();
+        let due = self.due.map(|due| due.saturating_sub(self.now));
         let names = prop::sample::select(
             &[
                 Name::Total,
@@ -636,340 +641,62 @@ impl ReferenceStateMachine for Benches {
         );
         let repaired = prop::sample::select(&[Name::Part, Name::Offset, Name::Total][..]);
         let firms = || prop::sample::select(&[Firm::Loose, Firm::Strict][..]);
-        prop_oneof![
+        let steps = prop_oneof![
             8 => (names, 0..=12u32).prop_map(|(name, value)| Step::Write(name, value)),
             near(loose && !breaks, 3) => (21..=50u32).prop_map(|value| Step::Write(Name::Offset, value)),
             near(loose && !breaks, 3) => (6..=12u32).prop_map(|value| Step::Write(Name::Part, value)),
-            near(!bench.repaired.is_empty(), 6) => (repaired, 0..=12u32).prop_map(|(name, value)| Step::Write(name, value)),
+            near(!self.repaired.is_empty(), 6) => (repaired, 0..=12u32).prop_map(|(name, value)| Step::Write(name, value)),
             2 => Just(Step::Rewind),
             near(loose && !level, 3) => (1..=12u32).prop_map(|value| Step::Write(Name::Level, value)),
             near(!wide, 3) => (1..=3u8).prop_map(Step::Bulk),
-            near(loose && stored.get("extra.level") != bench.running.get("extra.level"), 6) => Just(Step::Save),
+            near(loose && stored.get("extra.level") != self.running.get("extra.level"), 6) => Just(Step::Save),
             near(loose && level, 3) => Just(Step::Reboot(Firm::Strict)),
             2 => Just(Step::Save),
-            near(bench.retrying, 6) => Just(Step::Save),
+            near(self.retrying, 6) => Just(Step::Save),
             near(lacking, 8) => Just(Step::Save),
-            near(bench.stored.is_some(), 2) => Just(Step::Reset),
+            near(!stored.is_empty(), 2) => Just(Step::Reset),
             1 => Just(Step::Load),
             3 => (0..2 * AUTOSAVE_INTERVAL).prop_map(Step::Wait),
             near(due.is_some(), 6 + 8 * u32::from(wide)) => Just(Step::Wait(due.unwrap_or(0))),
-            near(due.is_some() && !bench.refusing, 6) => Just(Step::Refuse),
-            near(bench.retrying, 12) => (0..AUTOSAVE_INTERVAL).prop_map(Step::Wait),
+            near(due.is_some() && !refusing, 6) => Just(Step::Refuse),
+            near(self.retrying, 12) => (0..AUTOSAVE_INTERVAL).prop_map(Step::Wait),
             1 => firms().prop_map(Step::Reboot),
             near(loose && breaks, 6) => Just(Step::Reboot(Firm::Strict)),
-            near(bench.lacked, 10) => Just(Step::Reboot(Firm::Loose)),
-            near(bench.forgot, 6) => firms().prop_map(Step::Reboot),
-        ]
-        .boxed()
-    }
-
-    fn apply(mut bench: Bench, step: &Step) -> Bench {
-        match *step {
-            Step::Write(name, value) => {
-                let (request, value) = name.request(value);
-                bench.write(request, value);
-            }
-            Step::Bulk(byte) => BULK.iter().for_each(|name| {
-                bench.write(name, vec![byte; 250]);
-            }),
-            Step::Rewind => {
-                let default = Firm::Loose.defaults()["pair.part"].clone();
-                bench.write("pair.part", default);
-            }
-            Step::Save => {
-                bench.reach(Target::SaveWhileRefused, bench.retrying);
-                if !large(&bench.image()) {
-                    bench.save();
-                }
-            }
-            Step::Reset => {
-                bench.forgot = bench.stored.take().is_some_and(|stored| !stored.is_empty());
-                bench.lacked = false;
-            }
-            Step::Load => {
-                let running = overlaid(bench.running.clone(), bench.stored.as_ref());
-                let (running, broken) = bench.firm.restored(running);
-                bench.running = running;
-                bench.reach(
-                    Target::RepairedLoad,
-                    !broken.is_empty() && bench.stored.is_some(),
-                );
-            }
-            Step::Wait(ns) => {
-                bench.clock += ns;
-                if bench.due.is_some_and(|due| due <= bench.clock) {
-                    match (large(&bench.image()), bench.refusing) {
-                        (true, true) | (true, false) => {
-                            bench.reach(Target::TooLarge, true);
-                            bench.due = Some(bench.clock + AUTOSAVE_INTERVAL);
-                        }
-                        (false, true) => (bench.refusing, bench.retrying) = (false, true),
-                        (false, false) => {
-                            bench.reach(Target::RefusedAgain, bench.retrying);
-                            bench.save();
-                        }
-                    }
-                }
-            }
-            Step::Refuse => bench.refusing = true,
-            Step::Reboot(firm) => {
-                let starts = overlaid(firm.defaults(), bench.stored.as_ref());
-                let (running, broken) = firm.restored(starts);
-                bench.reach(
-                    Target::StricterBoot,
-                    firm == Firm::Strict && !broken.is_empty(),
-                );
-                bench.reach(Target::NameSurvives, firm == Firm::Loose && bench.lacked);
-                bench.reach(Target::BootAfterReset, bench.forgot);
-                bench.repaired = broken.iter().map(|&(group, _)| group.to_owned()).collect();
-                (bench.firm, bench.running, bench.moved) = (firm, running, BTreeSet::new());
-                (bench.due, bench.retrying) = (None, false);
-                bench.forgot = false;
-                bench.lacked &= firm == Firm::Strict;
-            }
-        }
-        bench
+            near(self.lacked, 10) => Just(Step::Reboot(Firm::Loose)),
+            near(self.forgot, 6) => firms().prop_map(Step::Reboot),
+        ];
+        drawn(steps, seed)
     }
 }
 
-/// A device booted as either firmware, the flash it stores into, and what the steps it took owe.
-struct World {
-    device: Box<dyn Booted>,
-    firm: Firm,
-    flash: Option<Entries>,
-    refusing: bool,
-    now: u64,
-    /// The groups a persistent change moved since boot.
-    moved: BTreeSet<String>,
-    /// When the save a persistent change owes falls due.
-    due: Option<u64>,
+/// The targets reached by the steps `seeds` draw, each keeping the laws of storage.
+fn run(seeds: Vec<u128>) -> Vec<Target> {
+    let mut world = World::boot(Firm::Loose, None, BOOT);
+    for seed in seeds {
+        let step = world.pick(seed);
+        world.take(step);
+    }
+    world.reached
 }
 
-impl World {
-    fn new() -> Self {
-        Self {
-            device: Firm::Loose.boot(),
-            firm: Firm::Loose,
-            flash: None,
-            refusing: false,
-            now: BOOT,
-            moved: BTreeSet::new(),
-            due: None,
-        }
-    }
-
-    /// Owe a save a period on of each group a persistent request of moved since `before`.
-    fn owe(&mut self, before: &Values) {
-        let table = self.firm.table();
-        let moved: BTreeSet<String> = self
-            .device
-            .requests()
-            .into_iter()
-            .filter(|(name, value)| before.get(name) != Some(value) && persistent(table, name))
-            .map(|(name, _)| leaf(&name).to_owned())
-            .collect();
-        if !moved.is_empty() {
-            self.due = Some(self.now + AUTOSAVE_INTERVAL);
-        }
-        self.moved.extend(moved);
-    }
-
-    /// The laws of an image a save hands the flash, of `values`.
-    fn handed(&self, bytes: &[u8], values: &Values) {
-        let handed = stored(bytes);
-        let requests = |name: &String| {
-            [Firm::Loose, Firm::Strict]
-                .into_iter()
-                .any(|firm| persistent(firm.table(), name))
-        };
-        assert!(
-            handed.keys().all(requests),
-            "a stored image holds only persistent requests, not {handed:?}"
-        );
-        assert_eq!(
-            handed,
-            image(self.firm.table(), &self.moved, values),
-            "a save stores each group a persistent change moved since boot, whole"
-        );
-    }
-
-    /// The flash takes `image`, merging it into what it stores.
-    fn store(&mut self, image: &[u8]) {
-        let mut flash = self.flash.take().unwrap_or_default();
-        let kept = stored(&flash);
-        conf::merge(&mut flash, image).expect("the flash has room for a save");
-        assert_eq!(
-            stored(&flash),
-            kept.into_iter().chain(stored(image)).collect::<Values>(),
-            "a save keeps every stored entry it didn't change"
-        );
-        (self.flash, self.due) = (Some(flash), None);
-    }
-
-    /// The laws of a restore of the flash over `from`.
-    fn restores(&mut self, from: Values) {
-        let flash = self.flash.as_deref().map(stored);
-        let (expected, broken) = self.firm.restored(overlaid(from, flash.as_ref()));
-        assert_eq!(
-            self.device.requests(),
-            expected,
-            "a restore takes each stored value the rule accepts, and resets each group it refuses"
-        );
-        let warned: Vec<&str> = self
-            .device
-            .logged()
-            .into_iter()
-            .filter(|&(level, _)| level == LogLevel::WARNING)
-            .map(|(_, said)| said)
-            .collect();
-        let why = flash.and(broken.first()).map(|&(_, why)| why);
-        assert_eq!(
-            warned,
-            Vec::from_iter(why),
-            "a restore says why it reset a group, and warns of nothing else"
-        );
-    }
-
-    fn take(&mut self, step: &Step) {
-        let before = self.device.requests();
-        match *step {
-            Step::Write(name, value) => {
-                self.device.request(name.rpc(), &name.args(value), self.now);
-                self.owe(&before);
-            }
-            Step::Bulk(byte) => {
-                BULK.iter().for_each(|name| {
-                    self.device.request(name, &[byte; 250], self.now);
-                });
-                self.owe(&before);
-            }
-            Step::Rewind => {
-                self.device.request("pair.rewind", &[], self.now);
-                self.owe(&before);
-            }
-            Step::Save => {
-                let large = large(&image(self.firm.table(), &self.moved, &before));
-                match self.device.request("dev.conf.save", &[], self.now) {
-                    Some((_, FlashOp::ConfSave(image))) => {
-                        assert!(!large, "a save too large for its image reaches no flash");
-                        self.handed(&image, &before);
-                        self.store(&image);
-                    }
-                    None => assert!(large, "a save reaches the flash"),
-                    Some((
-                        _,
-                        FlashOp::Upload(_)
-                        | FlashOp::Upgrade
-                        | FlashOp::Abort
-                        | FlashOp::ConfLoad
-                        | FlashOp::ConfReset,
-                    )) => panic!("a save hands the flash an image"),
-                }
-            }
-            Step::Reset => {
-                let reset = self.device.request("dev.conf.reset", &[], self.now);
-                assert!(
-                    matches!(reset, Some((_, FlashOp::ConfReset))),
-                    "a reset reaches the flash"
-                );
-                self.flash = None;
-            }
-            Step::Load => {
-                let Some((id, FlashOp::ConfLoad)) =
-                    self.device.request("dev.conf.load", &[], self.now)
-                else {
-                    panic!("a load reaches the flash");
-                };
-                let flash = self.flash.clone();
-                self.device.loaded(
-                    Load::Asked(Some(Pending::local(id))),
-                    flash.as_deref(),
-                    self.now,
-                );
-                self.restores(before);
-            }
-            Step::Wait(ns) => {
-                self.now += ns;
-                let due = self.due.filter(|&due| due <= self.now);
-                match (due, self.device.tick(self.now)) {
-                    (None, None) => {}
-                    (None, Some(_)) => {
-                        panic!("nothing is saved before a persistent change's period ends")
-                    }
-                    (Some(_), None) => {
-                        assert!(
-                            large(&image(self.firm.table(), &self.moved, &before)),
-                            "a persistent change, or a save the flash refused, is saved once its period ends"
-                        );
-                        self.due = Some(self.now + AUTOSAVE_INTERVAL);
-                    }
-                    (Some(_), Some(image)) => {
-                        self.handed(&image, &before);
-                        match self.refusing {
-                            true => self.refusing = false,
-                            false => {
-                                self.store(&image);
-                                self.device.saved();
-                            }
-                        }
-                    }
-                }
-            }
-            Step::Refuse => self.refusing = true,
-            Step::Reboot(firm) => {
-                (self.firm, self.device) = (firm, firm.boot());
-                (self.moved, self.due) = (BTreeSet::new(), None);
-                let flash = self.flash.clone();
-                self.device.loaded(POWERED, flash.as_deref(), self.now);
-                self.restores(firm.defaults());
-            }
-        }
-        if let Some(due) = self.due {
-            assert!(
-                self.device.deadline() <= due,
-                "a device wakes by the save it owes"
-            );
-        }
-    }
-}
-
-/// The laws of storage, after every step of a bench.
-struct Storage;
-
-impl StateMachineTest for Storage {
-    type SystemUnderTest = World;
-    type Reference = Benches;
-
-    fn init_test(_: &Bench) -> World {
-        World::new()
-    }
-
-    fn apply(mut world: World, _: &Bench, step: Step) -> World {
-        world.take(&step);
-        world
-    }
-}
-
-prop_state_machine! {
+proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
 
     /// What the flash holds and what each boot restores keep their laws across every step.
     #[test]
-    fn storage_keeps_its_laws_across_saves_and_boots(sequential 1..60 => Storage);
+    fn storage_keeps_its_laws_across_saves_and_boots(seeds in seeds()) {
+        run(seeds);
+    }
 }
 
 /// Each target is reached in a tenth of a fixed sample of runs or more.
 #[test]
 fn every_target_is_reached() {
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    let cases = Benches::sequential_strategy(1..60);
+    let mut runner = TestRunner::deterministic();
     let runs: Vec<Vec<Target>> = (0..200)
-        .map(|_| {
-            let (bench, steps, _) = cases.new_tree(&mut runner).unwrap().current();
-            steps.iter().fold(bench, Benches::apply).reached
-        })
+        .map(|_| run(seeds().new_tree(&mut runner).unwrap().current()))
         .collect();
-    let reached: Vec<(Target, usize)> = [
+    for target in [
         Target::StricterBoot,
         Target::NameSurvives,
         Target::SaveWhileRefused,
@@ -978,43 +705,8 @@ fn every_target_is_reached() {
         Target::RepairedWrite,
         Target::RepairedLoad,
         Target::TooLarge,
-    ]
-    .into_iter()
-    .map(|target| {
-        (
-            target,
-            runs.iter().filter(|run| run.contains(&target)).count(),
-        )
-    })
-    .collect();
-    assert!(
-        reached.iter().all(|&(_, runs)| runs >= 20),
-        "runs of 200 per target: {reached:?}"
-    );
-}
-
-/// A save the flash refuses is owed again, whether a host asked for it or a period ended.
-#[test]
-#[ignore = "a host's save stops owing once it reaches the flash, taken or not"]
-fn a_save_the_flash_refuses_is_owed_again() {
-    let mut device = Firm::Loose.boot();
-    device.request("pair.part", &5u32.to_le_bytes(), BOOT);
-    device.request("dev.conf.save", &[], BOOT);
-    assert!(device.tick(BOOT + AUTOSAVE_INTERVAL).is_some());
-}
-
-/// A load that resets a held group says why, whether or not anything is stored.
-#[test]
-#[ignore = "a load with nothing stored resets a held group and warns of nothing"]
-fn a_load_with_nothing_stored_says_why_it_reset_a_group() {
-    let mut device = Firm::Loose.boot();
-    device.request("pair.part", &12u32.to_le_bytes(), BOOT);
-    let Some((id, FlashOp::ConfLoad)) = device.request("dev.conf.load", &[], BOOT) else {
-        panic!("a load reaches the flash");
-    };
-    device.loaded(Load::Asked(Some(Pending::local(id))), None, BOOT);
-    assert_eq!(
-        device.logged(),
-        [(LogLevel::WARNING, "the part exceeds the total")]
-    );
+    ] {
+        let reached = runs.iter().filter(|run| run.contains(&target)).count();
+        assert!(reached >= 20, "{target:?} is reached in {reached} runs");
+    }
 }

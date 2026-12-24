@@ -223,6 +223,8 @@ pub struct Sim<B: Board<N>, const N: usize> {
     pub stored: Option<Entries>,
     /// How many images the flash has stored.
     pub writes: usize,
+    /// Whether the flash refuses the next image a save hands it.
+    pub refusing: bool,
     /// The firmware slot, or `None` for a device that refuses an upload.
     pub slot: Option<Slot>,
     /// The identity a firmware upgrade boots into, or `None` to keep this one.
@@ -279,6 +281,7 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
             streams,
             stored: None,
             writes: 0,
+            refusing: false,
             slot: None,
             upgraded: None,
             reference: None,
@@ -391,7 +394,18 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                     let session = self.device().session.value().wrapping_add(1);
                     self.reboot(SessionId::new(session), Restart::Software, now_ns);
                 }
-                Output::Idle => return None,
+                Output::Idle => {
+                    if cfg!(debug_assertions) {
+                        let due = self.host.deadline_ns();
+                        let early = due.map_or(now_ns, |due| due.saturating_sub(1));
+                        let idle = self.host.poll(early, &self.streams[..], &mut out);
+                        assert!(
+                            early >= now_ns && matches!(idle, Output::Idle),
+                            "the host idles at {now_ns} with work due before {due:?}"
+                        );
+                    }
+                    return None;
+                }
             }
         }
     }
@@ -689,6 +703,9 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
 
     /// Merge what a save hands the flash into what it stores.
     fn store(&mut self, image: &[u8]) -> Result<(), RpcError> {
+        if core::mem::take(&mut self.refusing) {
+            return Err(RpcError::Internal);
+        }
         let mut stored = self.stored.clone().unwrap_or_default();
         conf::merge(&mut stored, image)?;
         self.stored = Some(stored);
@@ -857,4 +874,37 @@ fn data_capacity<const N: usize>(streams: &[DataStream<N>]) -> usize {
             })
             .sum(),
     )
+}
+
+/// Steps drawn from the state of the world they are taken in, for a suite of random steps.
+#[cfg(test)]
+pub(crate) mod steps {
+    use proptest::prelude::*;
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
+    use std::fmt::Debug;
+    use std::vec::Vec;
+
+    /// A seed for each step of a run, which only drops steps as it shrinks.
+    pub(crate) fn seeds() -> impl Strategy<Value = Vec<u128>> {
+        prop::collection::vec(any::<u128>().no_shrink(), 1..60)
+    }
+
+    /// What `seed` draws of `steps`.
+    pub(crate) fn drawn<S: Strategy>(steps: S, seed: u128) -> S::Value {
+        let rng = TestRng::from_seed(RngAlgorithm::XorShift, &seed.to_le_bytes());
+        let mut runner = TestRunner::new_with_rng(ProptestConfig::default(), rng);
+        steps.new_tree(&mut runner).unwrap().current()
+    }
+
+    /// The steps a world took, printed if the last breaks a law.
+    pub(crate) struct Taken<S: Debug>(pub(crate) Vec<S>);
+
+    impl<S: Debug> Drop for Taken<S> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                std::println!("a law breaks at the last of {:?}", self.0);
+            }
+        }
+    }
 }

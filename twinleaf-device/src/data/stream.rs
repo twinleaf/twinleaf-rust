@@ -410,12 +410,13 @@ mod tests {
     use super::*;
     use crate::data::filter::{self, Butterworth4};
     use crate::data::SegmentState;
+    use crate::sim::steps::{drawn, seeds, Taken};
     use core::cell::Cell;
     use core::num::NonZeroU32;
     use core::ops::Range;
     use proptest::prelude::*;
     use proptest::strategy::ValueTree;
-    use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
+    use proptest::test_runner::TestRunner;
     use std::collections::BTreeMap;
     use std::rc::Rc;
     use twinleaf_proto::contract::{self, Observed, Sender};
@@ -590,174 +591,14 @@ mod tests {
         StartWhileAcquiring,
     }
 
-    /// A stream as the steps leave it: its shape, its segment, the switch due, and the targets
-    /// reached on the way.
-    #[derive(Debug, Clone)]
-    struct Bench {
-        capacity: usize,
-        kind: FilterType,
-        on: bool,
-        issued: u64,
-        tune: Params,
-        switched: bool,
-        pending: Option<(u64, Params)>,
-        /// Whether the segment issuing has issued its last sample before the switch due.
-        done: bool,
-        staged: bool,
-        opened: usize,
-        reached: Vec<Target>,
-    }
+    /// A stream's rate, packet capacity, filter and first decimation.
+    type Shape = (u32, usize, FilterType, u32);
 
-    impl Bench {
-        fn reach(&mut self, target: Target, when: bool) {
-            if when {
-                self.reached.push(target);
-            }
-        }
-
-        /// The next whole second of the segment issuing.
-        fn second(&self) -> u64 {
-            let rate = u64::from(self.tune.rate.get());
-            self.issued.div_ceil(rate) * rate
-        }
-
-        /// Whether the segment issuing has issued whole seconds, and nothing is due.
-        fn on_second(&self) -> bool {
-            self.on && self.pending.is_none() && self.issued > 0 && self.issued == self.second()
-        }
-
-        fn open(&mut self) {
-            self.opened += 1;
-            self.reach(Target::RingWrap, self.opened > RING);
-        }
-
-        /// A change lands on the next segment, `tune` retuning it.
-        fn change(&mut self, tune: Option<Params>) {
-            if !self.on {
-                self.tune = tune.unwrap_or(self.tune);
-                return;
-            }
-            match self.pending {
-                Some((at, next)) => self.pending = Some((at, tune.unwrap_or(next))),
-                None if self.issued == 0 => self.tune = tune.unwrap_or(self.tune),
-                None => self.pending = Some((self.second(), tune.unwrap_or(self.tune))),
-            }
-        }
-
-        /// The stream issues one sample, publishing it if `pushing`.
-        fn sample(&mut self, pushing: bool) {
-            if let Some((_, tune)) = self.pending.filter(|&(at, _)| at == self.issued) {
-                (self.issued, self.tune, self.pending) = (0, tune, None);
-                (self.switched, self.staged, self.done) = (true, false, false);
-                self.open();
-            }
-            let rate = u64::from(self.tune.rate.get());
-            let decimation = u64::from(self.tune.decimation.get());
-            self.staged &= self.issued == 0 || !self.issued.is_multiple_of(rate);
-            self.issued += 1;
-            let row = pushing && self.tune.enabled && self.issued.is_multiple_of(decimation);
-            self.reach(
-                Target::DecimatedFirstRow,
-                row && self.switched && self.issued == decimation && decimation > 1,
-            );
-            self.staged |= row;
-            self.done = self.pending.is_some_and(|(at, _)| at == self.issued);
-            self.staged &= !self.done;
-        }
-    }
-
-    /// The steps a board takes next, drawn toward the targets its stream is near.
-    struct Benches;
-
-    impl ReferenceStateMachine for Benches {
-        type State = Bench;
-        type Transition = Step;
-
-        fn init_state() -> BoxedStrategy<Bench> {
-            let rates = prop::sample::select(&[1u32, 10, 100][..]);
-            let capacities = prop::sample::select(&[1, 2 * SIZE + 3, Packet::MAX_SIZE][..]);
-            let kinds = prop::sample::select(&[FilterType::NONE, FilterType::IIR_BW_LPF4][..]);
-            (rates, capacities, kinds, 1..=3u32)
-                .prop_map(|(rate, capacity, kind, decimation)| Bench {
-                    capacity,
-                    kind,
-                    on: false,
-                    issued: 0,
-                    tune: params(rate, decimation, true),
-                    switched: false,
-                    pending: None,
-                    done: false,
-                    staged: false,
-                    opened: 0,
-                    reached: Vec::new(),
-                })
-                .boxed()
-        }
-
-        fn transitions(bench: &Bench) -> BoxedStrategy<Step> {
-            let near = |when: bool, weight: u32| if when { weight } else { 1 };
-            let (on, switching) = (bench.on, bench.pending.is_some());
-            let rate = bench.tune.rate.get();
-            let retune = || {
-                (1..=3u32, prop::bool::weighted(0.8)).prop_map(move |(decimation, enabled)| {
-                    Step::Retune(params(rate, decimation, enabled))
-                })
-            };
-            prop_oneof![
-                near(!on, 8) => Just(Step::Start),
-                near(on, 10) => (1..16u32).prop_map(Step::Push),
-                near(bench.staged, 4) => (1..4u32).prop_map(Step::Skip),
-                near(on, 3) => retune(),
-                near(bench.on_second(), 16) => retune(),
-                near(bench.staged && !switching, 3) => Just(Step::Rollover),
-                near(switching, 4) => (-5..=5i32).prop_map(Step::Relabel),
-                near(switching, 3) => any::<bool>().prop_map(Step::Holdover),
-                near(switching, 3) => Just(Step::Stop),
-                1 => Just(Step::Flush),
-            ]
-            .boxed()
-        }
-
-        fn apply(mut bench: Bench, step: &Step) -> Bench {
-            let (on, switching) = (bench.on, bench.pending.is_some());
-            match *step {
-                Step::Push(count) => (0..count).filter(|_| on).for_each(|_| bench.sample(true)),
-                Step::Skip(count) => {
-                    bench.reach(Target::GapWhileStaged, bench.staged);
-                    bench.staged = false;
-                    (0..count).filter(|_| on).for_each(|_| bench.sample(false));
-                }
-                Step::Retune(params) => {
-                    bench.reach(Target::RetuneOnSecond, bench.on_second());
-                    bench.change(Some(params));
-                }
-                Step::Rollover => {
-                    bench.reach(Target::RolloverWhileStaged, bench.staged && !switching);
-                    bench.change(None);
-                }
-                Step::Relabel(_) => {
-                    bench.reach(Target::RelabelWhileSwitching, switching);
-                    bench.change(None);
-                }
-                Step::Holdover(_) => bench.reach(Target::HoldoverWhileSwitching, switching),
-                Step::Start => {
-                    bench.reach(Target::StartWhileAcquiring, on);
-                    if !on {
-                        (bench.on, bench.issued, bench.switched, bench.done) =
-                            (true, 0, false, false);
-                        bench.open();
-                    }
-                }
-                Step::Stop => {
-                    bench.reach(Target::StopWhileSwitching, switching);
-                    bench.tune = bench.pending.map_or(bench.tune, |(_, tune)| tune);
-                    (bench.on, bench.pending, bench.staged, bench.done) =
-                        (false, None, false, false);
-                }
-                Step::Flush => bench.staged = false,
-            }
-            bench
-        }
+    fn shapes() -> impl Strategy<Value = Shape> {
+        let rates = prop::sample::select(&[1u32, 10, 100][..]);
+        let capacities = prop::sample::select(&[1, 2 * SIZE + 3, Packet::MAX_SIZE][..]);
+        let kinds = prop::sample::select(&[FilterType::NONE, FilterType::IIR_BW_LPF4][..]);
+        (rates, capacities, kinds, 1..=3u32)
     }
 
     /// A board's stream, all it sent, and what the board knows of its samples and changes.
@@ -785,23 +626,29 @@ mod tests {
         judged: usize,
         latest: Option<usize>,
         populated: Option<usize>,
-        /// Whether a change has yet to open its segment.
-        due: bool,
-        /// Whether the segment issuing has issued nothing.
-        fresh: bool,
+        /// The first sample of the segment issuing.
+        origin: u64,
+        /// The first sample of the segment a change has yet to open.
+        due: Option<u64>,
+        /// Whether the segment issuing has issued its last sample before the change due.
+        done: bool,
+        opened: usize,
+        reached: Vec<Target>,
+        steps: Taken<Step>,
     }
 
     impl World {
-        fn new(bench: &Bench) -> Self {
+        fn new((rate, capacity, kind, decimation): Shape) -> Self {
+            let tune = params(rate, decimation, true);
             let primes = Rc::new(Cell::new(0));
             let spy = Box::leak(Box::new(Spy {
-                kind: bench.kind,
+                kind,
                 corner: 0.0,
                 primes: primes.clone(),
             }));
-            let stream = DataStream::new(STREAM, &ROW, spy, bench.tune)
+            let stream = DataStream::new(STREAM, &ROW, spy, tune)
                 .unwrap()
-                .batched(bench.capacity);
+                .batched(capacity);
             let device = Metadata::Device(data::Device {
                 session: SessionId::new(1),
                 n_streams: 1,
@@ -822,16 +669,14 @@ mod tests {
                 stream,
                 sent: Sent::default(),
                 prelude,
-                rate: bench.tune.rate.get(),
-                room: bench
-                    .capacity
-                    .clamp(SIZE, Packet::MAX_PAYLOAD - SAMPLE_HEADER_SIZE),
+                rate,
+                room: capacity.clamp(SIZE, Packet::MAX_PAYLOAD - SAMPLE_HEADER_SIZE),
                 acquiring: false,
                 input: 0,
                 zeros: BTreeMap::from([(0, 0)]),
                 reference: Timeref::default(),
                 sessions: 0,
-                tune: bench.tune,
+                tune,
                 holdover: false,
                 holdovers: vec![false],
                 expected: Vec::new(),
@@ -842,9 +687,45 @@ mod tests {
                 judged: 0,
                 latest: None,
                 populated: None,
-                due: false,
-                fresh: false,
+                origin: 0,
+                due: None,
+                done: false,
+                opened: 0,
+                reached: Vec::new(),
+                steps: Taken(Vec::new()),
             }
+        }
+
+        /// Whether the segment issuing has issued whole seconds, and nothing is due.
+        fn on_second(&self) -> bool {
+            let issued = self.input - self.origin;
+            let whole = issued > 0 && issued.is_multiple_of(u64::from(self.rate));
+            self.acquiring && self.due.is_none() && whole
+        }
+
+        /// The step `seed` draws, toward the targets the stream is near.
+        fn pick(&self, seed: u128) -> Step {
+            let near = |when: bool, weight: u32| if when { weight } else { 1 };
+            let (on, staged, rate) = (self.acquiring, self.stream.staged() > 0, self.rate);
+            let switching = self.due.is_some();
+            let retune = || {
+                (1..=3u32, prop::bool::weighted(0.8)).prop_map(move |(decimation, enabled)| {
+                    Step::Retune(params(rate, decimation, enabled))
+                })
+            };
+            let steps = prop_oneof![
+                near(!on, 8) => Just(Step::Start),
+                near(on, 10) => (1..16u32).prop_map(Step::Push),
+                near(staged, 4) => (1..4u32).prop_map(Step::Skip),
+                near(on, 3) => retune(),
+                near(self.on_second(), 16) => retune(),
+                near(staged && !switching, 3) => Just(Step::Rollover),
+                near(switching, 4) => (-5..=5i32).prop_map(Step::Relabel),
+                near(switching, 3) => any::<bool>().prop_map(Step::Holdover),
+                near(switching, 3) => Just(Step::Stop),
+                1 => Just(Step::Flush),
+            ];
+            drawn(steps, seed)
         }
 
         /// A time reference of a session of its own, naming sample zero second `start_time`.
@@ -889,14 +770,30 @@ mod tests {
             };
             if self.stream.current().params().enabled && offset % decimation == 0 {
                 self.expected.push(row);
+                let switched = !record.flags.contains(SegmentFlags::START);
+                if switched && row.number == 0 && decimation > 1 {
+                    self.reached.push(Target::DecimatedFirstRow);
+                }
             }
         }
 
         /// The board takes `step`, and the stream keeps its laws.
-        fn take(&mut self, step: &Step) {
+        fn take(&mut self, step: Step) {
+            self.steps.0.push(step.clone());
             let (before, acquiring) = (self.sent.packets.len(), self.acquiring);
+            let (staged, switching) = (self.stream.staged() > 0, self.due.is_some());
+            self.reached.extend(match step {
+                Step::Skip(_) if staged => Some(Target::GapWhileStaged),
+                Step::Retune(_) if self.on_second() => Some(Target::RetuneOnSecond),
+                Step::Rollover if staged && !switching => Some(Target::RolloverWhileStaged),
+                Step::Stop if switching => Some(Target::StopWhileSwitching),
+                Step::Relabel(_) if switching => Some(Target::RelabelWhileSwitching),
+                Step::Holdover(_) if switching => Some(Target::HoldoverWhileSwitching),
+                Step::Start if acquiring => Some(Target::StartWhileAcquiring),
+                _ => None,
+            });
             self.sent.at = self.input..self.input + 1;
-            match *step {
+            match step {
                 Step::Push(count) => (0..count).for_each(|_| self.push()),
                 Step::Skip(count) => {
                     self.sent.at = self.input..self.input + u64::from(count);
@@ -938,12 +835,13 @@ mod tests {
                         self.zeros.insert(timeref.session.value(), zero);
                         (self.reference, self.acquiring) = (timeref, true);
                         self.holdovers = vec![self.holdover];
+                        self.due = Some(self.input);
                         self.starts += 1;
                     }
                 }
                 Step::Stop => {
                     self.stream.stop(&mut self.sent);
-                    self.acquiring = false;
+                    (self.acquiring, self.due) = (false, None);
                 }
                 Step::Flush => self.stream.flush(&mut self.sent),
             }
@@ -958,14 +856,31 @@ mod tests {
                 "{step:?} sends nothing"
             );
             let moves = matches!(step, Step::Retune(..) | Step::Rollover | Step::Relabel(_));
+            let fresh = self.input == self.origin;
             assert!(
-                !moves || !acquiring || (self.sent.packets.len() > before) == self.fresh,
+                !moves || !acquiring || (self.sent.packets.len() > before) == fresh,
                 "a change lands at once on a segment that has issued nothing"
             );
-            self.fresh = matches!(step, Step::Start) && !acquiring
-                || self.fresh && !matches!(step, Step::Push(_) | Step::Skip(_));
-            self.due |= moves && acquiring;
+            if moves && acquiring {
+                let rate = u64::from(self.rate);
+                let second = (self.input - self.origin).div_ceil(rate) * rate;
+                self.due.get_or_insert(self.origin + second);
+            }
             self.judge(moves || matches!(step, Step::Start));
+            self.done = match step {
+                Step::Push(_) | Step::Skip(_) => self.due == Some(self.input),
+                _ => self.done && self.acquiring,
+            };
+            assert_eq!(
+                self.stream.current().state(),
+                match (self.acquiring, self.starts) {
+                    (true, _) if self.done => SegmentState::Done,
+                    (true, _) => SegmentState::Issuing,
+                    (false, 0) => SegmentState::Next,
+                    (false, _) => SegmentState::Inactive,
+                },
+                "the current segment stands where its samples leave it"
+            );
             assert_eq!(
                 self.stream.staged(),
                 (self.expected.len() - self.matched) * SIZE,
@@ -1042,16 +957,21 @@ mod tests {
                         let last =
                             latest.map_or(RING as u8 - 1, |latest| latest.segment_id.value());
                         let opens = record.segment_id.value() != last;
+                        self.opened += usize::from(opens);
+                        if self.opened > RING {
+                            self.reached.push(Target::RingWrap);
+                        }
                         assert!(
                             !opens || record.segment_id.value() == (last + 1) % RING as u8,
                             "segment ids advance by one around the ring"
                         );
-                        assert!(
-                            !opens || changes || self.due,
-                            "a segment ends only at a change"
-                        );
                         if opens || changes {
-                            self.due = false;
+                            self.origin =
+                                (self.due.take()).expect("a segment ends only at a change");
+                            assert_eq!(
+                                base, self.origin as i64,
+                                "a change lands on the next whole second"
+                            );
                             assert_eq!(
                                 (
                                     record.decimation,
@@ -1156,57 +1076,35 @@ mod tests {
         }
     }
 
-    /// The laws a stream keeps on the steps of `Benches`.
-    struct Laws;
-
-    impl StateMachineTest for Laws {
-        type SystemUnderTest = World;
-        type Reference = Benches;
-
-        fn init_test(bench: &Bench) -> World {
-            World::new(bench)
+    /// The targets reached by the steps `seeds` draw for a stream of `shape`, which keeps its laws.
+    fn run(shape: Shape, seeds: Vec<u128>) -> Vec<Target> {
+        let mut world = World::new(shape);
+        for seed in seeds {
+            let step = world.pick(seed);
+            world.take(step);
         }
-
-        fn apply(mut world: World, bench: &Bench, step: Step) -> World {
-            world.take(&step);
-            let state = if bench.on && bench.done {
-                SegmentState::Done
-            } else if bench.on {
-                SegmentState::Issuing
-            } else if bench.opened > 0 {
-                SegmentState::Inactive
-            } else {
-                SegmentState::Next
-            };
-            assert_eq!(
-                world.stream.current().state(),
-                state,
-                "the current segment stands where its samples leave it"
-            );
-            world
-        }
+        world.reached
     }
 
-    prop_state_machine! {
+    proptest! {
         #![proptest_config(ProptestConfig::with_cases(1024))]
 
         /// Every step a board takes keeps its stream's laws.
         #[test]
-        fn a_stream_keeps_its_laws(sequential 1..60 => Laws);
+        fn a_stream_keeps_its_laws(shape in shapes(), seeds in seeds()) {
+            run(shape, seeds);
+        }
     }
 
     /// Each target is reached in a tenth or more of a fixed sample of 200 runs.
     #[test]
     fn every_target_is_reached() {
-        let mut runner = proptest::test_runner::TestRunner::deterministic();
-        let cases = Benches::sequential_strategy(1..60);
+        let mut runner = TestRunner::deterministic();
         let runs: Vec<Vec<Target>> = (0..200)
-            .map(|_| {
-                let (bench, steps, _) = cases.new_tree(&mut runner).unwrap().current();
-                steps.iter().fold(bench, Benches::apply).reached
-            })
+            .map(|_| (shapes(), seeds()).new_tree(&mut runner).unwrap().current())
+            .map(|(shape, seeds)| run(shape, seeds))
             .collect();
-        let reached: Vec<(Target, usize)> = [
+        for target in [
             Target::GapWhileStaged,
             Target::RetuneOnSecond,
             Target::RolloverWhileStaged,
@@ -1216,19 +1114,10 @@ mod tests {
             Target::RingWrap,
             Target::DecimatedFirstRow,
             Target::StartWhileAcquiring,
-        ]
-        .into_iter()
-        .map(|target| {
-            (
-                target,
-                runs.iter().filter(|run| run.contains(&target)).count(),
-            )
-        })
-        .collect();
-        assert!(
-            reached.iter().all(|&(_, runs)| runs >= 20),
-            "runs of 200 per target: {reached:?}"
-        );
+        ] {
+            let reached = runs.iter().filter(|run| run.contains(&target)).count();
+            assert!(reached >= 20, "{target:?} is reached in {reached} runs");
+        }
     }
 
     /// A stream whose sample is empty, or too wide for a packet, or whose float columns are more
