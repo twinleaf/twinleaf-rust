@@ -173,16 +173,12 @@ struct Device {
     without: bool,
     /// The session in which something it sent did not come up, or came twice.
     unsure: Option<u32>,
-    /// The hash of its table, if it told that ahead of its session. The engine keeps it until the
-    /// device connects, though the device may have restarted since, and takes no other table.
-    early: Option<u32>,
 }
 
 impl Device {
     /// Takes it as connected at `now`.
     fn connect(&mut self, now: Instant) {
         (self.connected, self.newest, self.settled) = (Some(now), None, false);
-        self.early = None;
     }
 
     /// Whether `told`, a watch of its table, shows settings of it as of count `newest` or later.
@@ -700,8 +696,8 @@ impl World {
                 if was.is_some_and(|was| device.beat.is_some_and(|beat| beat != was)) {
                     self.met.insert("a table is read in another session");
                 } else if device.loads > 0 {
-                    // One that failed may have loaded again as the link went down.
-                    let two = self.backlog && device.failed.is_some_and(|due| due <= now);
+                    // One that failed may be due again just as it says that it has another.
+                    let two = device.failed.is_some_and(|due| due <= now);
                     (device.loads, device.failed) = (device.loads - usize::from(!two), None);
                 } else if device.unheard > 0 {
                     device.unheard -= 1;
@@ -824,18 +820,16 @@ impl World {
         let before = device.presence(now);
         let (held, lost) = (before.ok().flatten(), matches!(before, Err(Some(_))));
         let other = |was: Option<u32>| beat.is_some() && was.is_some() && was != beat;
-        let taken = |table: &Of| device.early.is_none_or(|hash| hash == table.1);
-        let table = device.table.filter(taken);
-        if lost || other(held) || other(table.map(|table| table.0)) {
+        if lost || other(held) || other(device.table.map(|table| table.0)) {
             device.connect(now);
         }
         if lost || other(held) {
             device.loads += 1;
             device.asked_in = None;
         }
-        device.loads += usize::from(hash);
         if hash {
-            device.early = held.is_none().then_some(flight.from.1);
+            // A read of its settings under way may show the other table first.
+            device.loads += 1 + usize::from(!device.settled);
         }
         device.beat = beat.or(device.beat);
         if device.newest.is_some_and(|newest| count > Some(newest + 1)) {

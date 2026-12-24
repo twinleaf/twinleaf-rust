@@ -28,10 +28,8 @@ pub(super) struct Tracker {
     held: VecDeque<DeviceEvent>,
     /// The table its last load read, or why it failed.
     table: Option<RegistryState>,
-    /// Whether the device has reconnected since that load.
+    /// Whether another load is to replace it.
     outdated: bool,
-    /// The last `rpc.hash` the device announced since it last reconnected.
-    announced: Option<u32>,
     /// The settings it last published, unless the table was loaded since.
     settings: Option<Settings>,
     /// The number of the device's latest numbered announcement or heartbeat.
@@ -92,7 +90,6 @@ impl Tracker {
             held: VecDeque::new(),
             table: None,
             outdated: false,
-            announced: None,
             settings: None,
             newest: None,
             shown: false,
@@ -113,17 +110,20 @@ impl Tracker {
     /// Takes the table it has out of force and loads it again, keeping the
     /// events held back.
     fn load_again(&mut self, shared: &mut Shared) {
-        (self.outdated, self.announced) = (true, None);
+        self.outdated = true;
         shared.load(self.route);
         self.state = Tracking::Loading;
     }
 
-    /// Returns the table in force. That is the table loaded since the device
-    /// last reconnected, while it has the hash the device last announced
-    /// since then.
+    /// Returns the table in force. That is the table last loaded, unless the
+    /// device reconnected or announced another one since.
     pub(super) fn in_force(&self) -> Option<&Arc<RpcRegistry>> {
         let table = self.table.as_ref()?.as_ref().ok()?;
-        let same_hash = self.announced.is_none_or(|hash| table.hash == Some(hash));
+        let announced = self.held.iter().rev().find_map(|event| match event {
+            DeviceEvent::NewHash(hash) => Some(*hash),
+            _ => None,
+        });
+        let same_hash = announced.is_none_or(|hash| table.hash == Some(hash));
         (!self.outdated && same_hash).then_some(table)
     }
 
@@ -132,12 +132,6 @@ impl Tracker {
     pub(super) fn restarted(&self, session: Option<SessionId>) -> bool {
         let read_in = self.in_force().and_then(|table| table.session);
         matches!((read_in, session), (Some(read_in), Some(session)) if read_in != session)
-    }
-
-    /// Takes `hash`, that of the table the device announced it has now.
-    pub(super) fn announced(&mut self, shared: &mut Shared, hash: u32) {
-        self.announced = Some(hash);
-        self.tell(shared, DeviceEvent::NewHash(hash));
     }
 
     /// Returns the updates of the table and, while that is in force, the
@@ -260,8 +254,7 @@ impl Tracker {
             }
             Tracking::Loaded { registry, .. } if matches!(event, DeviceEvent::NewHash(hash) if Some(hash) != registry.hash) =>
             {
-                shared.load(self.route);
-                self.state = Tracking::Loading;
+                self.load_again(shared);
             }
             Tracking::Loaded { cache, .. } => {
                 let before = cache.version();

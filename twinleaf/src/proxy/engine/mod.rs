@@ -399,7 +399,7 @@ impl Engine {
             ),
             packet::Payload::Setting(setting) => {
                 if let Some(hash) = rpc_hash(setting.name, setting.reply) {
-                    self.tracked(route, |tracker, shared| tracker.announced(shared, hash));
+                    self.tell(route, DeviceEvent::NewHash(hash));
                 }
                 if let Some(name) = setting.name_str() {
                     let tracker = self

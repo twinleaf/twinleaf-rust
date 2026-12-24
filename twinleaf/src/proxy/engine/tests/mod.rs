@@ -102,7 +102,12 @@ fn each_case_that_the_laws_are_about_comes_up() {
     let client = |name| Ask(AT, name, Some(0));
     let device = |name| Ask(AT, name, None);
     let [one, two] = [device("test.amplitude"), device("load.current")];
-    let [unlock, watch] = [device("dev.priv"), Watch(0, AT, false)];
+    let [unlock, lock, watch] = [
+        device("dev.priv"),
+        device("dev.priv.lock"),
+        Watch(0, AT, false),
+    ];
+    let deep = |table| Watch(0, "/1/0", table);
     let [stop, fail] = [Stopped, FailedToConnect].map(|of| Cut(AT, Some(of), 1, true));
     let [miss, vain] = [Fail(Loss, 1), Fail(GiveUp, 1)];
     let cut = |millis| Cut(AT, None, millis, false);
@@ -123,6 +128,17 @@ fn each_case_that_the_laws_are_about_comes_up() {
         vec![unlock, Wait(38), table],
         // The hash of another table is lost, and a read of the settings shows it.
         vec![Fail(Loss, 9), unlock, Wait(5), Fail(Loss, 0)],
+        vec![watch, unlock, cut(1), lock, Wait(2)],
+        // Another table is announced while the settings are read, of a table that a client had and
+        // of one that loads for the first time.
+        vec![watch, unlock, Wait(40), lock],
+        vec![
+            deep(false),
+            Ask("/1/0", "dev.priv", None),
+            deep(true),
+            Wait(75),
+            Ask("/1/0", "dev.priv.lock", None),
+        ],
         // A client comes while a device below is lost, and one while the link is.
         vec![below, Wait(2), Open(0)],
         vec![Ask("/", "dev.reboot", None), Wait(2), Open(0)],

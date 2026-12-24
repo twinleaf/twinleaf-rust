@@ -346,9 +346,7 @@ impl World {
                     let mut tables = watches(&self.clients).filter(|told| told.table);
                     let table = tables.any(|told| told.device == Some(at));
                     let named = Some(table.then_some(device.is));
-                    let early = device.early.is_some_and(|hash| hash != device.is.1);
-                    let none = early && told.named == Some(None);
-                    let its = !announced || none || told.named == named;
+                    let its = !announced || told.named == named;
                     assert!(its, "9: the table settings are under");
                     let samples = at.is_empty() && !device.without;
                     let read = client.read > Some(mended);
