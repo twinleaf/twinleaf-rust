@@ -5,10 +5,10 @@
 //! [`codec::udp`](super::codec::udp) frames it.
 
 use super::task::Rules;
+use crate::net::UdpSocket;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
-use tokio::net::UdpSocket;
 
 /// The rules of a UDP port's task. The port sends a heartbeat when it has
 /// sent nothing for 200 ms.
@@ -18,7 +18,7 @@ pub(super) const RULES: Rules = Rules {
 };
 
 /// Binds a UDP socket of the address family needed to reach `address`.
-/// `UdpFramed` supplies each destination. Leaving the socket unconnected
+/// The task names each destination. Leaving the socket unconnected
 /// supports its send-to operation on macOS, and the task filters the peer.
 ///
 /// # Errors

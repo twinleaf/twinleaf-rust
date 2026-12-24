@@ -12,24 +12,24 @@
 //! [`run_stream`](Task::run_stream) drives a TCP or serial byte stream, and
 //! [`run_datagram`](Task::run_datagram) drives a UDP socket.
 
-use super::codec::udp as datagram;
+use super::codec;
 use super::{
     Delivery, KeepAlive, PacketOrControl, ReceiveResult, RecvError, TransportEvent, DRAIN_TIMEOUT,
 };
+use crate::net::UdpSocket;
 use crate::proto::DeviceRoute;
 use crate::rt::{self, sleep_until_some};
 use crate::tio::packet::Packet;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{timeout_at, Instant};
 use tokio_util::codec::{Decoder, Encoder, Framed};
-use tokio_util::udp::UdpFramed;
 
 /// What a port's task does beside moving packets, which depends on its link.
 pub(super) struct Rules {
@@ -307,61 +307,45 @@ impl Task {
         }
     }
 
-    /// Runs a UDP link through Tokio's datagram stream and sink.
+    /// Runs a UDP link, each packet in a datagram of its own.
     /// Advisory ICMP errors leave the device watchdog to judge the link.
-    pub(super) async fn run_datagram(mut self, socket: UdpSocket, peer: std::net::SocketAddr) {
-        let (mut sink, mut source) = UdpFramed::new(socket, datagram::Codec::default()).split();
-        let mut writing = false;
-        let mut write_by = Instant::now();
+    pub(super) async fn run_datagram(mut self, socket: UdpSocket, peer: SocketAddr) {
+        let mut datagram = vec![0; usize::from(u16::MAX)];
+        let mut writing: Option<(Packet, Instant)> = None;
         loop {
             let now = Instant::now();
-            if !writing && self.heartbeat_due(now) {
-                if let Err(error) = sink.feed(((self.beat)(), peer)).await {
-                    self.deliver(Err(error));
-                    break;
-                }
-                writing = true;
-                write_by = now + DRAIN_TIMEOUT;
+            if writing.is_none() && self.heartbeat_due(now) {
+                writing = Some(((self.beat)(), now + DRAIN_TIMEOUT));
             }
-            let wake = self.next_wake(writing);
+            let wake = self.next_wake(writing.is_some());
             tokio::select! {
-                received = source.next() => {
+                received = socket.recv_from(&mut datagram) => {
                     let result = match received {
-                        Some(Ok((_, from))) if from != peer => continue,
-                        Some(Ok((event, _))) => {
+                        Ok((_, from)) if from != peer => continue,
+                        Ok((len, _)) => {
                             self.heard = Instant::now();
-                            Ok(event)
+                            codec::udp::event(&datagram[..len])
                         }
-                        Some(Err(RecvError::IO(error))) if is_advisory_network_error(&error) => continue,
-                        Some(Err(error)) => Err(error),
-                        None => break,
+                        Err(error) if is_advisory_network_error(&error) => continue,
+                        Err(error) => Err(error.into()),
                     };
                     if !self.deliver(result) { break; }
                 }
-                flushed = flush_by(&mut sink, write_by), if writing => {
-                    match flushed {
-                        Ok(()) => {}
-                        Err(RecvError::IO(error)) if is_advisory_network_error(&error) => {
-                            // UdpFramed retains an unsent datagram after an error.
-                            // Drop that datagram while keeping the socket.
-                            let socket = sink.reunite(source)
-                                .unwrap_or_else(|_| unreachable!("matching datagram halves"))
-                                .into_inner();
-                            (sink, source) = UdpFramed::new(socket, datagram::Codec::default()).split();
+                sent = send_by(&socket, writing.as_ref(), peer) => {
+                    match sent {
+                        Err(error) if !is_advisory_network_error(&error) => {
+                            self.deliver(Err(error.into()));
+                            break;
                         }
-                        Err(error) => { self.deliver(Err(error)); break; }
+                        Ok(()) | Err(_) => {}
                     }
-                    writing = false;
+                    writing = None;
                     self.wrote(Instant::now());
                 }
-                message = self.queue.recv(), if !writing && self.holdoff.is_none() => {
+                message = self.queue.recv(), if writing.is_none() && self.holdoff.is_none() => {
                     match message {
                         Some(PacketOrControl::Pkt(packet)) => {
-                            if let Err(error) = sink.feed((packet, peer)).await {
-                                self.deliver(Err(error)); break;
-                            }
-                            writing = true;
-                            write_by = Instant::now() + DRAIN_TIMEOUT;
+                            writing = Some((packet, Instant::now() + DRAIN_TIMEOUT));
                         }
                         Some(PacketOrControl::SetRate(_, result)) => {
                             let _ = result.send(Err(rate_unsupported()));
@@ -376,6 +360,27 @@ impl Task {
     }
 }
 
+/// Sends the packet of `writing` to `peer`, failing as timed out once its time passes, or waits
+/// forever while there is none.
+async fn send_by(
+    socket: &UdpSocket,
+    writing: Option<&(Packet, Instant)>,
+    peer: SocketAddr,
+) -> io::Result<()> {
+    let Some((packet, write_by)) = writing else {
+        return std::future::pending().await;
+    };
+    let sending = socket.send_to(codec::udp::encode(packet), peer);
+    let sent = timeout_at(*write_by, sending).await;
+    sent.unwrap_or_else(|_elapsed| Err(write_expired()))
+        .map(drop)
+}
+
+/// The error of a write that took longer than [`DRAIN_TIMEOUT`].
+fn write_expired() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "port write deadline expired")
+}
+
 /// Flushes `sink`, failing as timed out once `write_by` passes.
 async fn flush_by<I>(
     sink: &mut (impl Sink<I, Error = RecvError> + Unpin),
@@ -383,9 +388,7 @@ async fn flush_by<I>(
 ) -> Result<(), RecvError> {
     timeout_at(write_by, sink.flush())
         .await
-        .unwrap_or_else(|_elapsed| {
-            Err(io::Error::new(io::ErrorKind::TimedOut, "port write deadline expired").into())
-        })
+        .unwrap_or_else(|_elapsed| Err(write_expired().into()))
 }
 
 /// Finishes the framed sink, then consumes the peer's stream until EOF or

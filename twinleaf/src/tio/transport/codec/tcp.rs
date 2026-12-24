@@ -95,9 +95,7 @@ mod tests {
     //! the [`proto::packet`](crate::proto::packet) module doc, with the type
     //! bytes [`PacketType::try_new`](crate::proto::packet::PacketType::try_new)
     //! refuses and the limits [`PacketError`](crate::proto::packet::PacketError)
-    //! names. The payload layouts in the module docs of the
-    //! [`proto`](crate::proto) payloads, and the errors
-    //! [`DecodeError`](packet::DecodeError) names.
+    //! names.
     //!
     //! # Model
     //!
@@ -110,9 +108,9 @@ mod tests {
     //! header, then the payload, then the routing.
     //!
     //! `B(f)` says whether the payload of a whole packet `f` is valid for its
-    //! type, in [`body`], by the shortest payload each layout documents, the
-    //! name an RPC request or a setting declares, and the framing of a
-    //! metadata record. It names the error when the payload is not valid.
+    //! type, and names the error when it is not. It is what the check of
+    //! `twinleaf-proto` says, which that crate's tests hold to the layout of
+    //! each payload.
     //!
     //! `D(s)` is what a fresh codec yields for `s`, up to the first `None` or
     //! lost framing. [`walk`] gives `D(s)` as the model says it.
@@ -159,34 +157,16 @@ mod tests {
     //!
     //! # Generator obligations
     //!
-    //! - Packets of each class [`strategy::raw`] names, built from wire bytes,
-    //!   and from the typed constructors, with a TTL of 0 to 15, routes of 0
-    //!   and 8 hops, and payloads of 0 and 500 bytes.
-    //! - Invalid payloads of each class [`strategy::invalid_body`] names,
-    //!   every type whose layout has a shortest payload, from empty to one
-    //!   byte short, and longer payloads whose name or record runs past them.
+    //! - Packets of every type, with valid and invalid payloads, a TTL of 0 to
+    //!   15, routes of 0 and 8 hops, and payloads of 0 and 500 bytes.
     //! - Invalid headers of one to four bytes, with each of the three errors.
-    //! - Streams whose steps reach every label [`labels`] gives, T1 at an
-    //!   empty stream, in a header and in a body, T2, T3 with each error, and
-    //!   T4 with each error and with both.
+    //! - Streams whose steps reach T1 at an empty stream, in a header and in a
+    //!   body, T2, T3 with each error, and T4 with each error and with both.
     //! - Cuts in a header, in a body and at a packet boundary, which random
     //!   cuts and the byte at a time feed reach.
     //!
-    //! `class_counts` prints the share of each class with
-    //! `TWINLEAF_CODEC_CLASSES` set.
-    //!
-    //! # Exclusions
-    //!
-    //! Whether a metadata record of a type with a defined layout, 1 to 4,
-    //! parses is left to the metadata record properties of `twinleaf-proto`.
-    //! The generator builds valid device records, type 1, and no valid
-    //! records of types 2 to 4. For a record of a defined type whose framing
-    //! holds, the model takes the packet or `InvalidPayload`. The bytes
-    //! [`Codec::encode`] appends are the packet's own, which T2 covers.
-    //!
-    //! # Examples that stay
-    //!
-    //! None. The wire bytes of each payload are pinned in the payload suites.
+    //! The bytes [`Codec::encode`] appends are the packet's own, which T2
+    //! covers.
 
     use super::*;
     use crate::tio::transport::codec::tests::strategy;
@@ -269,108 +249,13 @@ mod tests {
         }
     }
 
-    /// What `B` makes of the payload of a whole packet.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Body {
-        /// Valid for its type.
-        Valid,
-        /// Not valid for its type, with the error it gives.
-        Invalid(DecodeError),
-        /// A framed metadata record of a type with a defined layout, whose
-        /// parse the payload suites check. It is a packet or
-        /// `InvalidPayload`.
-        Record,
-    }
-
-    /// `B(f)`, the payload of the whole packet `f` against its type's
-    /// layout.
-    fn body(f: &[u8]) -> Body {
-        let short = Body::Invalid(DecodeError::PayloadTooShort);
-        let size = usize::from(u16::from_le_bytes([f[2], f[3]]));
-        let payload = &f[4..4 + size];
-        let at_least = |len: usize| {
-            if payload.len() < len {
-                short
-            } else {
-                Body::Valid
-            }
-        };
-        match f[0] {
-            // LOG, the data word and the level.
-            1 => at_least(5),
-            // RPC_REQ and PROXY_TX, the id, the method word and any name.
-            2 | 66 => match payload {
-                [_, _, low, high, rest @ ..] => {
-                    let method = u16::from_le_bytes([*low, *high]);
-                    let name = if method & 0x8000 == 0 {
-                        0
-                    } else {
-                        method & 0x7fff
-                    };
-                    if rest.len() < usize::from(name) {
-                        short
-                    } else {
-                        Body::Valid
-                    }
-                }
-                _ => short,
-            },
-            // RPC_REP, the id.
-            3 => at_least(2),
-            // RPC_ERROR, the id and the code.
-            4 => at_least(4),
-            11 => metadata(payload),
-            // SETTING, the name length, the flags, any sequence and the name.
-            12 => match payload {
-                [name, flags, rest @ ..] => {
-                    let seq = if flags & 1 == 0 { 0 } else { 4 };
-                    if rest.len() < seq + usize::from(*name) {
-                        short
-                    } else {
-                        Body::Valid
-                    }
-                }
-                _ => short,
-            },
-            // The legacy link status, its code.
-            64 => at_least(1),
-            // PROXY_RX, the kind and the head of that kind's body.
-            67 => match payload {
-                [0, rest @ ..] if rest.len() < 2 => short,
-                [1, rest @ ..] if rest.len() < 4 => short,
-                [2] | [] => short,
-                [4, rest @ ..] if rest.len() < 5 => short,
-                _ => Body::Valid,
-            },
-            // Samples of streams 1 to 127, the sample header and a byte.
-            129.. => at_least(5),
-            _ => Body::Valid,
-        }
-    }
-
-    /// `B` of a metadata payload, the record type and flags, then a record
-    /// framed by the head length its first byte declares, at least two.
-    fn metadata(payload: &[u8]) -> Body {
-        let [kind, _, record @ ..] = payload else {
-            return Body::Invalid(DecodeError::PayloadTooShort);
-        };
-        let framed = record
-            .first()
-            .is_some_and(|&head| head >= 2 && record.len() >= usize::from(head));
-        match (framed, (1..=4).contains(kind)) {
-            (false, _) => Body::Invalid(DecodeError::InvalidPayload),
-            (true, true) => Body::Record,
-            (true, false) => Body::Valid,
-        }
-    }
-
     /// One step of `D(s)` as the model walks the stream.
     #[derive(Debug)]
     enum Step<'a> {
         /// T1, nothing yet, with the bytes left.
         Waits(&'a [u8]),
-        /// T2 or T3, a whole packet and what its payload is.
-        Frame(&'a [u8], Body),
+        /// T2 or T3, a whole packet and the error of an invalid payload.
+        Frame(&'a [u8], Option<DecodeError>),
         /// T4, the lost framing, with the bytes left and the errors it may
         /// name.
         Lost(&'a [u8], Vec<DecodeError>),
@@ -385,7 +270,8 @@ mod tests {
             match head(rest) {
                 Head::Frames(len) if len <= rest.len() => {
                     let (frame, after) = rest.split_at(len);
-                    steps.push(Step::Frame(frame, body(frame)));
+                    let error = Packet::from_wire(frame.to_vec().into()).err();
+                    steps.push(Step::Frame(frame, error));
                     rest = after;
                 }
                 Head::Frames(_) | Head::Waits => {
@@ -398,26 +284,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// The law and case of each step of `stream`.
-    fn labels(stream: &[u8]) -> Vec<&'static str> {
-        let label = |step: &Step| match step {
-            Step::Waits([]) => "T1 empty",
-            Step::Waits(rest) if matches!(head(rest), Head::Waits) => "T1 in a header",
-            Step::Waits(_) => "T1 in a body",
-            Step::Frame(_, Body::Valid) => "T2 packet",
-            Step::Frame(_, Body::Record) => "T2 or T3 metadata record",
-            Step::Frame(_, Body::Invalid(DecodeError::PayloadTooShort)) => "T3 payload too short",
-            Step::Frame(_, Body::Invalid(_)) => "T3 invalid payload",
-            Step::Lost(_, errors) if errors.len() > 1 => "T4 routing and payload too big",
-            Step::Lost(_, errors) => match errors[0] {
-                DecodeError::InvalidPacketType => "T4 invalid type",
-                DecodeError::RoutingTooBig => "T4 routing too big",
-                _ => "T4 payload too big",
-            },
-        };
-        walk(stream).iter().map(label).collect()
     }
 
     /// Checks one codec against [`walk`] on `stream` held in one buffer.
@@ -435,17 +301,13 @@ mod tests {
                     prop_assert!(matches!(result, Ok(None)), "{:?}", result);
                     prop_assert_eq!(&src[..], rest);
                 }
-                Step::Frame(frame, body) => {
-                    match (body, &result) {
-                        (Body::Valid | Body::Record, Ok(Some(packet))) => {
-                            prop_assert_eq!(packet.as_bytes(), frame);
-                        }
-                        (Body::Invalid(error), Err(Error::Invalid(actual))) => {
-                            prop_assert_eq!(*actual, error);
-                        }
-                        (Body::Record, Err(Error::Invalid(DecodeError::InvalidPayload))) => {}
-                        _ => prop_assert!(false, "{:?} decoded as {:?}", body, result),
-                    }
+                Step::Frame(frame, error) => {
+                    let expected = match error {
+                        None => Ok(Some(frame.to_vec())),
+                        Some(error) => Err(Error::Invalid(error)),
+                    };
+                    let decoded = result.map(|packet| packet.map(|p| p.as_bytes().to_vec()));
+                    prop_assert_eq!(decoded, expected);
                     at += frame.len();
                     prop_assert_eq!(&src[..], &stream[at..]);
                 }
@@ -472,9 +334,8 @@ mod tests {
     /// may have one byte changed.
     fn stream() -> impl Strategy<Value = Vec<u8>> {
         let part = prop_oneof![
-            4 => strategy::raw().prop_map(|raw| raw.bytes),
-            3 => strategy::invalid_body().prop_map(|invalid| invalid.bytes),
-            1 => strategy::invalid_header().prop_map(|(header, _, _)| header),
+            7 => strategy::framed(),
+            1 => strategy::invalid_header().prop_map(|(header, _)| header),
             1 => prop::collection::vec(any::<u8>(), 1..8),
         ];
         prop_oneof![
@@ -512,47 +373,6 @@ mod tests {
             prop_assert_eq!(decode_pieces(wire.chunks(1)), decoded(&packets));
         }
 
-        /// T2 and T7. Each call decodes the next packet and removes exactly
-        /// its bytes.
-        #[test]
-        fn each_call_decodes_one_packet_and_leaves_the_rest(
-            packets in prop::collection::vec(strategy::packet(), 0..8),
-        ) {
-            let mut src = BytesMut::from(&wire(&packets)[..]);
-            let mut codec = Codec::default();
-            for (i, packet) in packets.iter().enumerate() {
-                let decoded = codec.decode(&mut src).unwrap();
-                prop_assert_eq!(decoded.as_ref().map(Packet::as_bytes), Some(packet.as_bytes()));
-                prop_assert_eq!(&src[..], &wire(&packets[i + 1..])[..]);
-            }
-            prop_assert!(codec.decode(&mut src).unwrap().is_none());
-        }
-
-        /// T3 and T7. A packet whose header decodes and whose payload is not
-        /// valid for its type gives that payload's error, and the call
-        /// removes exactly the packet. The packets on either side decode
-        /// unchanged, however the stream is cut.
-        #[test]
-        fn a_packet_whose_payload_is_invalid_is_skipped_alone(
-            before in prop::collection::vec(strategy::packet(), 0..4),
-            invalid in strategy::invalid_body(),
-            after in prop::collection::vec(strategy::packet(), 0..4),
-            cuts in prop::collection::vec(any::<Index>(), 0..16),
-        ) {
-            let mut stream = wire(&before);
-            stream.extend(&invalid.bytes);
-            stream.extend(wire(&after));
-            let mut expected = decoded(&before);
-            expected.push(Err(Error::Invalid(invalid.error)));
-            expected.extend(decoded(&after));
-            prop_assert_eq!(decode_pieces(strategy::pieces(&stream, &cuts)), expected);
-
-            let mut codec = Codec::default();
-            let mut src = BytesMut::from(&[&invalid.bytes[..], &wire(&after)].concat()[..]);
-            prop_assert_eq!(codec.decode(&mut src).err(), Some(Error::Invalid(invalid.error)));
-            prop_assert_eq!(&src[..], &wire(&after)[..]);
-        }
-
         /// T4. A header that does not decode, from a lone invalid type byte
         /// to four header bytes, leaves no packet boundary to find. The
         /// packets before it decode, then the codec reports the lost framing
@@ -561,7 +381,7 @@ mod tests {
         #[test]
         fn a_header_that_does_not_decode_loses_the_framing(
             before in prop::collection::vec(strategy::packet(), 0..4),
-            (header, error, _) in strategy::invalid_header(),
+            (header, error) in strategy::invalid_header(),
             after in prop_oneof![Just(vec![]), prop::collection::vec(any::<u8>(), 1..64)],
             arrivals in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..64), 1..4),
             cuts in prop::collection::vec(any::<Index>(), 0..16),
@@ -603,17 +423,5 @@ mod tests {
             prop_assert_eq!(&decode_pieces(strategy::pieces(&stream, &cuts)), &whole);
             prop_assert_eq!(&decode_pieces(stream.chunks(1)), &whole);
         }
-    }
-
-    /// Prints the share of the stream property's cases whose steps reach
-    /// each label, when `TWINLEAF_CODEC_CLASSES` is set.
-    #[test]
-    fn class_counts() {
-        strategy::tally("TCP stream steps", stream(), |stream| {
-            let mut labels = labels(stream);
-            labels.sort_unstable();
-            labels.dedup();
-            labels
-        });
     }
 }

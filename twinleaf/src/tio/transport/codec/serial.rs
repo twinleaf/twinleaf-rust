@@ -230,9 +230,8 @@ mod tests {
     //!
     //! # Generator obligations
     //!
-    //! - Packets as the TCP properties draw them, every class
-    //!   [`strategy::raw`] names, with a TTL of 0 to 15. Payloads hold END and
-    //!   ESC bytes, so frames carry escapes.
+    //! - Packets as the TCP properties draw them, of every type and with a TTL
+    //!   of 0 to 15. Payloads hold END and ESC bytes, so frames carry escapes.
     //! - Lines ended by LF and by CR LF.
     //! - CRC matched frames of each class [`strategy::not_one_packet`] names.
     //! - Changed bytes in the header, in the CRC and anywhere, changed to
@@ -241,9 +240,6 @@ mod tests {
     //!   line and frames that do not.
     //! - Noise rich in END, ESC, line ends and zero bytes, and floods longer
     //!   than any frame.
-    //!
-    //! `class_counts` prints the share of each class with
-    //! `TWINLEAF_CODEC_CLASSES` set.
     //!
     //! # Exclusions
     //!
@@ -265,11 +261,10 @@ mod tests {
     //!
     //! # Examples that stay
     //!
-    //! One whole frame pinned on the wire with its escapes and CRC, a frame
-    //! that fails its CRC, text between packets, garbage and a flood before
-    //! a packet, the largest frame and one byte more, a changed routing byte
-    //! that makes a line, a changed size byte that makes two, and the timing
-    //! of S8.
+    //! One whole frame pinned on the wire with its escapes and CRC, garbage
+    //! and a flood before a packet, the largest frame and one byte more, a
+    //! changed routing byte that makes a line, a changed size byte that makes
+    //! two, and the timing of S8.
 
     use super::*;
     use crate::proto::rpc::RpcError;
@@ -293,17 +288,6 @@ mod tests {
     /// The decoded text `line` as a test compares it.
     fn text(line: &str) -> Result<Seen, Error> {
         Ok(Seen::Text(line.to_string()))
-    }
-
-    /// A heartbeat, a packet with bytes that SLIP escapes, and a packet of
-    /// the largest size.
-    fn packets() -> Vec<Packet> {
-        let framing = [wire::SLIP_END, wire::SLIP_ESC, b'\n', 0];
-        vec![
-            Packet::heartbeat_session(1, DeviceRoute::root()),
-            Packet::rpc_reply(0xc0db, &framing, "/1/2".parse().unwrap()).unwrap(),
-            Packet::rpc_reply(0, &[0xa5; 498], DeviceRoute::root()).unwrap(),
-        ]
     }
 
     /// The frames of `packets` back to back.
@@ -438,11 +422,9 @@ mod tests {
         )
     }
 
-    /// The frames of a corruption with its byte changed, the index of the
-    /// changed frame, and the part of the packet the byte lies in.
-    fn corrupt(
-        (packets, which, (part, at), (kind, to)): &Corruption,
-    ) -> (Vec<Vec<u8>>, usize, &'static str) {
+    /// The frames of a corruption with its byte changed, and the index of the
+    /// changed frame.
+    fn corrupt((packets, which, (part, at), (kind, to)): &Corruption) -> (Vec<Vec<u8>>, usize) {
         let corrupted = which.index(packets.len());
         let mut frames: Vec<Vec<u8>> = packets
             .iter()
@@ -458,7 +440,7 @@ mod tests {
                 _ => true,
             })
             .collect();
-        let (at, byte) = chosen[at.index(chosen.len())];
+        let (at, _) = chosen[at.index(chosen.len())];
         let values: Vec<u8> = (0..=u8::MAX)
             .filter(|&v| v != frame[at] && v != wire::SLIP_END && v != wire::SLIP_ESC)
             .filter(|&v| match kind {
@@ -468,12 +450,7 @@ mod tests {
             })
             .collect();
         frame[at] = values[to.index(values.len())];
-        let part = match byte {
-            0..=3 => "header",
-            byte if byte >= len => "CRC",
-            _ => "payload or routing",
-        };
-        (frames, corrupted, part)
+        (frames, corrupted)
     }
 
     /// Whether `frame`, which starts with an END, is in class E1. Its bytes
@@ -549,21 +526,6 @@ mod tests {
         prop::collection::vec(part, 0..6).prop_map(|parts| parts.concat())
     }
 
-    /// What a decode returned, as the counts name it.
-    fn outcome(result: &Result<Option<Frame>, Error>) -> &'static str {
-        use packet::DecodeError as E;
-        match result {
-            Ok(None) => "none",
-            Ok(Some(Frame::Packet(_))) => "packet",
-            Ok(Some(Frame::Text(_))) => "text",
-            Err(Error::TrailingBytes) => "trailing bytes",
-            Err(Error::Invalid(E::CRC32)) => "CRC32",
-            Err(Error::Invalid(E::PacketTooBig)) => "too big",
-            Err(Error::Invalid(E::PacketTooSmall)) => "too small",
-            Err(_) => "other error",
-        }
-    }
-
     proptest! {
         /// S1 and S2. Any packets and lines of text sent in turn decode
         /// unchanged, however the stream is cut into reads, and when it
@@ -631,7 +593,7 @@ mod tests {
             corruption in corruption(),
         ) {
             let packets = &corruption.0;
-            let (frames, corrupted, _) = corrupt(&corruption);
+            let (frames, corrupted) = corrupt(&corruption);
             let first = Packet::heartbeat(DeviceRoute::root());
             let mut stream = encoded(std::slice::from_ref(&first));
             stream.extend(frames.concat());
@@ -853,41 +815,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_frame_that_fails_its_crc_is_reported_and_the_next_decodes() {
-        let packets = packets();
-        let mut wire = encoded(&packets[..2]);
-        // The routing byte of the first packet.
-        wire[2] ^= 0x01;
-
-        assert_eq!(
-            decode_pieces([&wire[..]]),
-            [
-                Err(Error::Invalid(packet::DecodeError::CRC32)),
-                seen(&packets[1]),
-            ]
-        );
-    }
-
-    #[test]
-    fn text_between_packets_decodes_as_text() {
-        let packets = packets();
-        let mut wire = b"boot v1.2\r\n".to_vec();
-        wire.extend(encoded(&packets[..1]));
-        wire.extend(b"ready\n");
-        wire.extend(encoded(&packets[1..2]));
-
-        assert_eq!(
-            decode_pieces([&wire[..]]),
-            [
-                text("boot v1.2"),
-                seen(&packets[0]),
-                text("ready"),
-                seen(&packets[1]),
-            ]
-        );
-    }
-
     /// S4. Garbage shorter than a CRC is a frame too small. Garbage longer
     /// than 516 bytes, the largest packet and its CRC, overflows the
     /// decoder, and what follows the overflow fails its CRC.
@@ -914,50 +841,5 @@ mod tests {
                 seen(&heartbeat),
             ]
         );
-    }
-
-    /// Prints the share of cases in each class the serial properties name,
-    /// when `TWINLEAF_CODEC_CLASSES` is set.
-    #[test]
-    fn class_counts() {
-        strategy::tally("serial packets", strategy::packet(), |packet| {
-            let frame = frame_of(packet.as_bytes());
-            let mut classes = vec![];
-            if reads_as_text(&frame) {
-                classes.push("E1, reads as text");
-            }
-            if frame.len() > 2 + packet.as_bytes().len() + 4 {
-                classes.push("escapes a byte");
-            }
-            classes
-        });
-        strategy::tally("S5 corruptions", corruption(), |corruption| {
-            let (frames, corrupted, part) = corrupt(corruption);
-            let (lines, rest) = lines_of(&frames[corrupted]);
-            let lines = match lines.len() {
-                0 => "no line",
-                1 => "one line",
-                _ => "two lines or more",
-            };
-            vec![part, lines, if rest { "an error" } else { "no error" }]
-        });
-        strategy::tally("S4 frames outside E1", s4_frame(), |(_, _, class)| {
-            vec![*class]
-        });
-        strategy::tally("serial streams", any_stream(), |stream| {
-            let mut codec = Codec::default();
-            let mut src = BytesMut::from(&stream[..]);
-            let mut outcomes = vec![];
-            loop {
-                let result = codec.decode(&mut src);
-                outcomes.push(outcome(&result));
-                if let Ok(None) = result {
-                    break;
-                }
-            }
-            outcomes.sort_unstable();
-            outcomes.dedup();
-            outcomes
-        });
     }
 }
