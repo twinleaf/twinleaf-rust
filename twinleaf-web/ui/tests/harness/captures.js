@@ -60,9 +60,14 @@ export const keyOf = (rpc, route = '/') => captureKey({ route, rpc });
 export function asKind(page, id, kind, more = {}) {
   if (kind !== 'capture') return page.history.group('Prepare', () => page.ws.setPlot(id, { kind, ...more }));
   const captures = page.ws.plots[id].items.map(({ key }) => ({ rpc: `${key}.capture`, label: { name: key, units: 'V', x_name: 'Time', x_units: 's' }, shot: () => ({ type: 0x42, calibration: 1, x0: 0, dx: 1e-3, elements: Float32Array.from({ length: 400 }, (_, i) => Math.sin((i / 400) * 6 * Math.PI)) }) }));
-  serveCaptures(page.hub, captures);
-  for (const c of captures) page.hub.binary(encodeCapture({ route: '/', rpc: c.rpc, number: 1, name: c.label.name, units: 'V', xName: 'Time', xUnits: 's', ...c.shot(1) }));
+  showCaptures(page.hub, captures);
   page.history.group('Prepare', () => page.ws.setPlot(id, { kind, items: captures.map((c) => chip(keyOf(c.rpc))), ...more }));
+}
+
+/** Serves `captures` on hub `hub`, as serveCaptures does, one shot of each sent already. */
+export function showCaptures(hub, captures) {
+  serveCaptures(hub, captures);
+  for (const { rpc, label, shot } of captures) hub.binary(encodeCapture({ route: '/', rpc, number: 1, name: label.name, units: label.units, xName: label.x_name, xUnits: label.x_units, ...shot(1) }));
 }
 
 /** Where the spectrum `fid` gives a shot peaks, as a bin of FID_BINS, near the sine's 2 MHz / (24π), 26.5 kHz. */
@@ -87,7 +92,7 @@ export const fid = (n = 1500, amplitude = 20000) => (number) => ({
 });
 
 /**
- * Has stub hub `hub` (page.js `stubHub`) list `captures` as the capture
+ * Has stub hub `hub` (hub.js `stubHub`) list `captures` as the capture
  * RPCs of the device at `route`, alive, each {rpc, label, shot}: `label`
  * {name, units, x_name, x_units} or null, and `shot(number)` what capture
  * `number` of it holds, as `encodeCapture` takes it. The hub then takes
@@ -117,6 +122,19 @@ export function serveCaptures(hub, captures, route = '/') {
     send(`capture-${state}`, { route, rpc: slot.rpc, number: slot.number, repeat: slot.repeat, ...more });
   };
   const wanted = (slot) => slot.once || slot.repeat !== null;
+  /**
+   * @type {{
+   *   posted: { type: string; rpc: string; delay?: number }[];
+   *   latency: number;
+   *   failing: Record<string, string | { error: string }>;
+   *   lost: boolean;
+   *   asks: (rpc: string) => { once: boolean; repeat: number | null };
+   *   number: (rpc: string) => number;
+   *   reading: (rpc: string, read: number, size: number) => void;
+   *   lose: () => void;
+   *   find: () => void;
+   * }}
+   */
   const api = { posted: [], latency: 100, failing: {}, lost: false };
   /** Takes one capture of `slot`, and the next while the page asks for them again and again. */
   const run = (slot) => {

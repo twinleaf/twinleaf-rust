@@ -100,8 +100,6 @@ export class Drags {
   closePlot = (id: string) => this.ws.closePlot(id);
   /** Told as a plot takes none of a signal dropped on it (tabs.ts `kindWith`): set by the page, which says why. */
   refused = () => {};
-  /** Runs `fn`, a signal's move, which may change a plot's kind, as one view step: set by the page, whose ViewHistory holds a plot's kind with its view. */
-  step = <T>(fn: () => T): T => fn();
 
   declare ws: Workspace;
   declare changed: () => void;
@@ -433,17 +431,15 @@ export class Drags {
       ws.setPlot(p.id, to.edge === 'axis' ? { kind, items, axisSides: { ...p.axisSides, [item.key]: to.side! } } : { kind, items });
       return p.id;
     };
-    const id = this.step(() =>
-      this.group('Move signal', () => {
-        const id = place();
-        if (id && from && from.id !== id) {
-          const left = from.items.filter((i) => i.id !== item.id);
-          if (left.length) ws.setPlot(from.id, { items: left });
-          else this.closePlot(from.id);
-        }
-        return id;
-      }),
-    );
+    const id = this.group('Move signal', () => {
+      const id = place();
+      if (id && from && from.id !== id) {
+        const left = from.items.filter((i) => i.id !== item.id);
+        if (left.length) ws.setPlot(from.id, { items: left });
+        else this.closePlot(from.id);
+      }
+      return id;
+    });
     if (id && opens) this.flash([id]);
     return id;
   }

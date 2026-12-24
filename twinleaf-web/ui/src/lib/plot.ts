@@ -1,6 +1,6 @@
 // One plot: turns its settings into lanes, y ranges and draw calls on the
-// shared renderer, and draws its own axes, gaps, cursor and legend on a 2D
-// canvas above the WebGL one.
+// shared renderer, and draws its own axes, gaps, cursors (cursorlayer.ts) and
+// legend on a 2D canvas above the WebGL one.
 //
 // Modes, and their lanes, as `lanesOf` counts them:
 //   overlay      every trace on one lane and one y axis
@@ -27,11 +27,12 @@ import type { Hub } from './hub.svelte.ts';
 import type { Capture, Detail, Points, Session, Trace } from './session.svelte.ts';
 import type { TraceInfo } from './protocol.ts';
 import type { ShotMode } from './shots.ts';
-import type { Candidate, SnapSignal } from './snap.ts';
+import type { CursorFrame, LaidTag, Snapped } from './cursorlayer.ts';
+import type { SnapSignal } from './snap.ts';
 import type { AxisSettings, AxisSide, At, Plot } from './tabs.ts';
 import type { AxisFormat, Form } from './units.ts';
 import type { Ease, Wheel } from './wheelzoom.ts';
-import type { ViewHistory } from './viewhistory.svelte.ts';
+import type { History } from './history.svelte.ts';
 import type { Kind, Mode } from './constants.ts';
 import { DRAG_START, isSlice } from './constants.ts';
 import { prefs } from './prefs.svelte.ts';
@@ -41,7 +42,8 @@ import { WINDOW_LIMITS, windowText } from './window.ts';
 import { placedIn, withX, withY, withoutX, withoutY, xOf, yOf } from './cursors.ts';
 import * as clock from './clock.ts';
 import { aimed, eased, LINE_PX, STILL, turn } from './wheelzoom.ts';
-import { pickSnap, SNAP, snapCandidates, STAND } from './snap.ts';
+import { CLEAR, layCursors, overlaps, paintCursors, snapTarget, TAB, TAG_HELD, tagSlot } from './cursorlayer.ts';
+import { STAND } from './snap.ts';
 import { watchShift } from './keys.ts';
 
 /** A signal that streams, as a plot holds one. */
@@ -53,6 +55,7 @@ export type PlotSignal = TraceSignal | CaptureSignal;
 /** An axis's ends, or a stretch of one. */
 export type Span = [lo: number, hi: number];
 export type Side = 'left' | 'right';
+const SIDES: readonly Side[] = ['left', 'right'];
 export type YScale = ScaleContinuousNumeric<number, number>;
 
 /** A plot's settings as it draws them, of its tab's (tabs.ts `Plot`). */
@@ -76,15 +79,17 @@ export interface Slice {
   number?: number; // The hub's number of its newest shot.
 }
 
+/** Where a frame draws a signal: the range key of its y axis, its lane, and the y range that shows (`onAxes`). */
+interface OnAxis { key: string; lane: Rect; range: Span; }
 /** What a frame draws a time plot's signal from: points [a0, a1) of `src`, with y from `lo` to `hi`. */
-export interface TimePlan {
+export interface TimePlan extends OnAxis {
   t: TraceSignal; src: (Points & { ratio?: number }) | Detail;
   fromWindow: boolean; // Whether `src` is a window of the hub's history rather than the live level.
   level: number; a0: number; a1: number; lo: number; hi: number;
   index: number; // The signal's place in the plot.
   s?: undefined;
 }
-export interface SlicePlan {
+export interface SlicePlan extends OnAxis {
   t: PlotSignal; s: Slice; lo: number; hi: number; index: number; src?: undefined; a0?: undefined; a1?: undefined; fromWindow?: undefined; level?: undefined;
 }
 export type Plan = TimePlan | SlicePlan;
@@ -101,9 +106,8 @@ export interface AxisBand {
 }
 
 /** A y axis as last drawn. */
-export interface Axis extends AxisBand {
-  key: string; // Its range key.
-  lane: Rect; range: Span; color: string; plans: Plan[]; format: AxisFormat; units: string;
+export interface Axis extends AxisBand, OnAxis {
+  color: string; plans: Plan[];
   ticks: number[]; // What a Y cursor dragged with Shift snaps to.
 }
 
@@ -111,7 +115,8 @@ export interface Axis extends AxisBand {
 export interface Geometry {
   plot: Rect; lanes: Rect[];
   head: number; // The foot of a floating header, or -Infinity.
-  tabs: number[]; // How many tabs of Y cursors each lane has room for (`tabRoom`).
+  tabs: number[]; // How many of its two Y cursors' tabs each lane has room for, one above the other from its foot, below a floating header.
+  xTabs: Record<CursorName, Rect>; // Where the X cursors' tabs rest: under the y axis, or with no room there on the x axis's left end.
   widths: Record<Side, number[]>; // Each y axis's width by side, from the plot outward.
   labels: Map<string, AxisName>;
 }
@@ -208,12 +213,6 @@ function cssRgba(css: string): Rgba {
   return [r / 255, g / 255, b / 255, a / 255];
 }
 const LANE_GAP = 6;
-/**
- * The least room, in px, between two of a y axis's numbers, between a lane's
- * numbers and the next lane's, and about the tabs of the Y cursors resting
- * in a lane.
- */
-const CLEAR = 2;
 /** How far past its lane, in px, a lane's numbers may reach into the gap to the next lane: half the gap, less half the clearance. */
 const LABEL_REACH = (LANE_GAP - CLEAR) / 2;
 /**
@@ -250,7 +249,7 @@ const LABEL_EVERY = [1, 2, 5, 10, 20, 50, 100];
  */
 export function laneTicks(sy: YScale, lane: Pick<Rect, 'y' | 'h'>, numbered: (v: number) => boolean = () => true, reach = { above: LABEL_REACH, below: LABEL_REACH }) {
   const count = Math.max(3, lane.h / 40), grid = sy.ticks(count);
-  const within = (r: { above: number; below: number }) => (v: number) => numbered(v) && sy(v) + 4 - LABEL.up >= lane.y - r.above && sy(v) + 1 + 4 + LABEL.down <= lane.y + lane.h + r.below;
+  const within = (r: { above: number; below: number }) => (v: number) => numbered(v) && sy(v) + LABEL.line - LABEL.up >= lane.y - r.above && sy(v) + 1 + LABEL.line + LABEL.down <= lane.y + lane.h + r.below;
   const fits = within({ above: Math.min(LABEL_REACH, reach.above), below: Math.min(LABEL_REACH, reach.below) }), reaches = within(reach);
   const room = LABEL.up + LABEL.down + CLEAR + 1;
   const spaced = (vs: number[]) => vs.every((v, i) => i === 0 || Math.abs(sy(v) - sy(vs[i - 1])) >= room);
@@ -807,7 +806,8 @@ export interface PlotViewOptions {
   onFollow: () => void; // Has the page follow live on the plots of `targets`, back at the windows they had before they paused.
   /** Given the `legend` a frame drew whose cursors read other than the last one's, as a cursor is placed, moved or cleared. */
   onReadout?: (legend: Legend) => void;
-  viewHistory: Pick<ViewHistory, 'burst' | 'step' | 'begin' | 'end'>; // Each drag, burst of wheel turns and command here that moves the views is a step of it.
+  /** Each drag, burst of wheel turns and command here that moves the views is a step of it. */
+  steps: Pick<History, 'burst' | 'step' | 'begin' | 'end'>;
   cursors: Pick<CursorEdits, 'get' | 'saved' | 'draft' | 'commit' | 'cancel'>; // Holds the cursors the plot draws and writes those a drag here moves.
   colors: ColorSource; // Its signals' colours.
 }
@@ -817,34 +817,29 @@ export class PlotView {
   declare hub: PlotViewOptions['hub']; declare view: View; declare targets: PlotViewOptions['targets'];
   declare cursorTargets: NonNullable<PlotViewOptions['cursorTargets']>; declare hoverTime: HoverTime; declare plotId: string; declare renderer: Renderer;
   declare onFocus: PlotViewOptions['onFocus']; declare onFrequencies: PlotViewOptions['onFrequencies']; declare onFitY: PlotViewOptions['onFitY'];
-  declare onFollow: PlotViewOptions['onFollow']; declare onReadout: PlotViewOptions['onReadout']; declare viewHistory: PlotViewOptions['viewHistory'];
+  declare onFollow: PlotViewOptions['onFollow']; declare onReadout: PlotViewOptions['onReadout']; declare steps: PlotViewOptions['steps'];
   declare cursors: PlotViewOptions['cursors']; declare colors: ColorSource; declare ctx: CanvasRenderingContext2D;
   declare zoomBand: Span | null; // [x0, x1] in client px while a Ctrl+drag marks a range to zoom to.
-  declare specHover: number | null;
   declare yAxes: Axis[]; // The y axes, as last drawn.
   /** What the plot last drew that a press lands on, in the order drawn: the last one at a point is on top there and takes the press (`pressAt`). */
   declare pressable: Pressable[];
-  /** What the cursor being dragged with Shift snapped to (`snapAt`), with the cursor's. */
-  declare snapped: (Candidate & { kind: 'x' | 'y'; name: CursorName; axisKey?: string }) | null;
+  declare snapped: Snapped | null; // What the cursor being dragged with Shift snapped to (`snapTarget`).
   declare drawnOn: Rect | null; // Where the plot's body was as it last drew.
-  declare tagsParted: Record<string, boolean>; // The pairs of tags that are on their outer sides, by pair (`parted`).
-  declare tagsPlaced: { lane?: Rect; side: Side | null; cy: number; x: number; w: number; h: number }[]; // The tags laid along the lanes' sides (`tagSlot`).
+  declare cursorFrame?: CursorFrame; // What the last frame laid its cursors out by.
   declare tickLabels: (Rect & { axis?: string; text: string })[]; // Each tick label as last drawn, its box in client px, and a y label's axis, its range key.
   declare labelBoxes: (Rect & { axis: string; text: string })[]; // Each y axis's label as last drawn.
   /** Each gap in a trace as last drawn: the trace's place in the plot, and the px it runs from and to, one place unless it is a band. */
   declare gaps: { index: number; x0: number; x1: number; band: boolean }[];
-  declare cursorStubs: { x0: number; y0: number; x1: number; y1: number }[]; // Each cursor line's run past the plot's edge into the axis.
   declare axisHover: number | null; // clientX over the x axis, where a drag seeks.
   declare phosphor: Map<string, Float32Array>; // Signal key to the shares its axis column shows, eased frame to frame.
   declare drawnLevel: Map<Trace, number>; // The level of each trace the plot drew last (`pickLevel`).
   declare gutter: Record<Side, number[]>; // Each y axis's width, in px, from the plot outward, fitted to its labels.
   declare hover: { x: number; y: number } | null; // The pointer over the plot, in client px, for the crosshair.
-  declare hidden: boolean;
   declare geo?: Geometry; // As the last frame drew it, unset before the first, as `xd` and `drawn`.
   declare xd?: Span; declare drawn?: { x0: number; x1: number; plans: Plan[] }; declare legend?: Legend; declare slice?: SliceAxes | null;
-  declare spectrum?: boolean; declare logX?: boolean; declare logY?: boolean; declare xTicks?: number[];
+  declare xTicks?: number[];
   declare fExtent?: Span | null; // The x a slice plot has bins for.
-  declare history?: Span | null; declare extents?: Map<string, Span>; declare axisBands?: AxisBand[]; declare dpr: number;
+  declare history?: Span | null; declare extents?: Map<string, Span>; declare axisBands?: AxisBand[];
   declare timeZoom?: {
     wheel: Readonly<Wheel>;
     eases: Map<View, Ease & { mark: string }>; // Each view's ease, with what it was set to as the ease last left it (`viewMark`).
@@ -857,28 +852,23 @@ export class PlotView {
   declare readoutPlace?: { at: string; box: ReadoutBox | 'hidden' | null }; declare readoutShown?: string | null; declare frameEdges?: number[];
   declare letGo: () => void;
 
-  constructor({ body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, viewHistory, cursors, colors }: PlotViewOptions) {
+  constructor({ body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, steps, cursors, colors }: PlotViewOptions) {
     cursorTargets ??= (key?: string) => [[this, key]];
-    Object.assign(this, { body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, viewHistory, cursors, colors });
+    Object.assign(this, { body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, steps, cursors, colors });
     this.zoomBand = null;
     this.ctx = overlay.getContext('2d')!;
-    this.specHover = null;
     this.yAxes = [];
     this.pressable = [];
     this.snapped = null;
     this.drawnOn = null;
-    this.tagsParted = {};
-    this.tagsPlaced = [];
     this.tickLabels = [];
     this.labelBoxes = [];
     this.gaps = [];
-    this.cursorStubs = [];
     this.axisHover = null;
     this.phosphor = new Map();
     this.drawnLevel = new Map();
     this.gutter = { left: [], right: [] };
     this.hover = null;
-    this.hidden = false;
     this.bindInput();
   }
 
@@ -899,7 +889,7 @@ export class PlotView {
     if ((na === a && nb === b) || nb - na < (hi - lo) / 100) return;
     // An end that has reached its last bin is that bin's frequency itself.
     const lower = na === lo ? ext[0] : from(na), upper = nb === hi ? ext[1] : from(nb);
-    this.viewHistory.burst('zoom', this.targets(), () => this.onFrequencies?.(lower, upper));
+    this.steps.burst('zoom', this.targets(), () => this.onFrequencies?.(lower, upper));
   }
 
   /**
@@ -923,7 +913,7 @@ export class PlotView {
     const step = (t: number) => {
       z.frame = null;
       const edge = this.liveEdge();
-      this.viewHistory.burst('zoom', z.targets, () => {
+      this.steps.burst('zoom', z.targets, () => {
         for (const [v, e] of z.eases) {
           if (viewMark(v) !== e.mark) {
             z.eases.delete(v);
@@ -968,13 +958,6 @@ export class PlotView {
     return out;
   }
 
-  /** The y axes' places: how many on each side. */
-  axisCounts(cfg: PlotConfig): Record<Side, number> {
-    if (cfg.mode !== 'independent') return { left: 1, right: 0 };
-    const slots = axisSlots(cfg.keys, cfg.sides);
-    return { left: slots.left.length, right: slots.right.length };
-  }
-
   /**
    * Plot area and lanes, in CSS px relative to the viewport, and what the
    * frame draws in the gutters by them. Each y axis is as wide as its numbers
@@ -986,16 +969,18 @@ export class PlotView {
     const count = lanesOf(cfg.mode, n), h = (height - LANE_GAP * (count - 1)) / count;
     const ys = Array.from({ length: count }, (_, i) => ({ y: top + i * (h + LANE_GAP), h }));
     const head = this.body.closest('.plot-card.monitor')?.querySelector('.plot-head')?.getBoundingClientRect().bottom ?? -Infinity;
-    const tabs = ys.map((lane) => this.tabRoom(lane, head));
+    // As with an axis's numbers (`laneTicks`), a tab that does not fit in its lane with CLEAR px about it is not drawn.
+    const tabs = ys.map((lane) => Math.min(2, Math.max(0, Math.floor((lane.y + lane.h - Math.max(lane.y, head) - CLEAR) / TAB.step))));
     const least = tabs.some((room) => room > 0) ? GUTTER.min : GUTTER.bare;
-    const counts = this.axisCounts(cfg), labels = this.axisLabels(cfg, ys, tabs, head);
+    const slots: AxisSlots = cfg.mode === 'independent' ? axisSlots(cfg.keys, cfg.sides) : { left: ['shared'], right: [] }, labels = this.axisLabels(cfg, slots, ys, tabs, head);
     const labelled = (side: Side, i: number) => [...labels.values()].some((l) => l.side === side && l.slot === i);
-    const widths = Object.fromEntries((['left', 'right'] as const).map((side) => [side, Array.from({ length: counts[side] }, (_, i) => Math.max(this.gutter[side][i] ?? GUTTER.min, least) + (labelled(side, i) ? AXIS_LABEL : 0))])) as Record<Side, number[]>;
+    const widths = Object.fromEntries(SIDES.map((side) => [side, slots[side].map((_, i) => Math.max(this.gutter[side][i] ?? GUTTER.min, least) + (labelled(side, i) ? AXIS_LABEL : 0))])) as Record<Side, number[]>;
     const width = (side: Side) => Math.max(widths[side].reduce((a, b) => a + b, 0), GUTTER.bare);
     const left = width('left'), right = width('right');
     const plot = { x: body.x + left, y: top, w: body.w - left - right, h: height };
     const lanes = count === 1 ? [plot] : ys.map(({ y }) => ({ x: plot.x, y, w: plot.w, h }));
-    return { plot, lanes, head, tabs, widths, labels };
+    const xTab = { x: left >= 2 * TAB.w + 6 ? plot.x - 2 * TAB.w - 4 : plot.x + 2, y: top + height + AXIS_BELOW + 3, w: TAB.w, h: TAB.h };
+    return { plot, lanes, head, tabs, xTabs: { a: xTab, b: { ...xTab, x: xTab.x + TAB.w + 2 } }, widths, labels };
   }
 
   /**
@@ -1011,15 +996,10 @@ export class PlotView {
    * from each. A label longer than that room is the units alone, and where
    * those are longer too, or there are none, the axis has no label.
    */
-  axisLabels(cfg: PlotConfig, ys: Pick<Rect, 'y' | 'h'>[], tabs: number[], head: number): Map<string, AxisName> {
-    const out = new Map<string, AxisName>(), traces = this.traces(), spectrum = cfg.kind === 'spectrum';
-    let axes: [key: string, traces: PlotSignal[], lane: number, side: Side, slot: number][];
-    if (cfg.mode === 'overlay') axes = [['shared', traces, 0, 'left', 0]];
-    else if (cfg.mode === 'stacked') axes = traces.map((t, i) => [t.key, [t], i, 'left', 0]);
-    else {
-      const slots = axisSlots(cfg.keys, cfg.sides);
-      axes = (['left', 'right'] as const).flatMap((side) => slots[side].map((key, slot): (typeof axes)[number] => [key, traces.filter((t) => t.key === key), 0, side, slot]));
-    }
+  axisLabels(cfg: PlotConfig, slots: AxisSlots, ys: Pick<Rect, 'y' | 'h'>[], tabs: number[], head: number): Map<string, AxisName> {
+    const out = new Map<string, AxisName>(), traces = this.traces();
+    const axes: [key: string, traces: PlotSignal[], lane: number, side: Side, slot: number][] =
+      cfg.mode === 'stacked' ? traces.map((t, i) => [t.key, [t], i, 'left', 0]) : SIDES.flatMap((side) => slots[side].map((key, slot): (typeof axes)[number] => [key, traces.filter((t) => this.rangeKey(cfg, t) === key), 0, side, slot]));
     this.ctx.font = `11px ${this.theme().dataFont}`;
     for (const [key, ts, i, side, slot] of axes) {
       const f = axisFormat(cfg.yFormat?.[key]), lane = ys[i];
@@ -1028,7 +1008,7 @@ export class PlotView {
       const unitOf = (t: PlotSignal) => shownUnit(cfg, t.key, (k) => traces.find((x) => x.key === k)?.meta.units ?? '');
       const units = [...new Set(ts.map(unitOf).filter(Boolean))];
       const named = units.length > 1 ? ts.map((t) => (unitOf(t) ? `${titleOf(t)} (${unitOf(t)})` : titleOf(t))).join(', ') : `${ts.map(titleOf).join(', ')}${units.length ? ` (${units[0]})` : ''}`;
-      const y0 = Math.max(lane.y, head + CLEAR) + CLEAR, y1 = lane.y + lane.h - Math.min(2, tabs[i]) * (TAB.h + CLEAR) - CLEAR;
+      const y0 = Math.max(lane.y, head + CLEAR) + CLEAR, y1 = lane.y + lane.h - tabs[i] * TAB.step - CLEAR;
       const text = [f.label === 'name' && named, units.join(', ')].find((s) => s && this.ctx.measureText(s).width <= y1 - y0);
       if (text) out.set(key, { text, side, slot, y0, y1 });
     }
@@ -1047,6 +1027,16 @@ export class PlotView {
     let ranges = this.view.yByKind.get(kind);
     if (!ranges) this.view.yByKind.set(kind, (ranges = new Map()));
     return ranges;
+  }
+
+  /** Whether the x axis last drawn is log. */
+  get logX() {
+    return !!this.slice?.log.x;
+  }
+
+  /** Whether the y axes last drawn are log. */
+  get logY() {
+    return !!this.slice?.log.y;
   }
 
   /** The plot's cursors as it draws them: the tab's, or those of the drag that is moving one (cursors.ts). */
@@ -1090,15 +1080,14 @@ export class PlotView {
    */
   draw(perf: number, still = false) {
     if (still) {
-      const kept: Pick<PlotView, 'hover' | 'axisHover' | 'specHover' | 'windowUntil'> & { t?: HoverTime['t'] } = { hover: this.hover, axisHover: this.axisHover, specHover: this.specHover, windowUntil: this.windowUntil, t: this.hoverTime.t };
-      Object.assign(this, { hover: null, axisHover: null, specHover: null, windowUntil: -Infinity });
+      const { hover, axisHover, windowUntil } = this, { t } = this.hoverTime;
+      Object.assign(this, { hover: null, axisHover: null, windowUntil: -Infinity });
       this.hoverTime.t = null;
       try {
         this.draw(perf);
       } finally {
-        this.hoverTime.t = kept.t!;
-        delete kept.t;
-        Object.assign(this, kept);
+        Object.assign(this, { hover, axisHover, windowUntil });
+        this.hoverTime.t = t;
       }
       return;
     }
@@ -1129,7 +1118,8 @@ export class PlotView {
    * lies under it, it takes the place nearest that covers none: its own
    * moved along an edge out of the way of what is in it, across the way
    * those parts move, up or down past an X cursor's and aside past a Y
-   * cursor's; or a corner, or a corner moved so. It stays where it moved to
+   * cursor's; or a corner, or a corner moved so; or where each of those
+   * covers one, past any of them both ways. It stays where it moved to
    * while that covers none, and comes back once its own place is TAG_HELD
    * px clear of them all, so a cursor dragged past it moves it once away
    * and once back. Where no place covers none it is not drawn: the tags
@@ -1159,8 +1149,10 @@ export class PlotView {
       else {
         const corners = [home, ...[{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 0, y: 1 }, { x: 1, y: 1 }].map(placed)];
         const ways = corners.flatMap((c) => [c, ...parts.flatMap((p) => (p.kind === 'x' ? [{ ...c, y: p.y + p.h + READOUT_GAP }, { ...c, y: p.y - READOUT_GAP - h }] : [{ ...c, x: p.x + p.w + READOUT_GAP }, { ...c, x: p.x - READOUT_GAP - w }]))]);
+        const xs = [...corners.map((c) => c.x), ...parts.flatMap((p) => [p.x + p.w + READOUT_GAP, p.x - READOUT_GAP - w])], ys = [...corners.map((c) => c.y), ...parts.flatMap((p) => [p.y + p.h + READOUT_GAP, p.y - READOUT_GAP - h])];
         const d = (b: Rect) => Math.hypot(b.x - home.x, b.y - home.y);
-        to = ways.filter((b) => inRoom(b) && clear(b)).reduce<Rect | null>((best, b) => (!best || d(b) < d(best) ? b : best), null) ?? 'hidden';
+        const nearest = (of: Rect[]) => of.filter((b) => inRoom(b) && clear(b)).reduce<Rect | null>((best, b) => (!best || d(b) < d(best) ? b : best), null);
+        to = nearest(ways) ?? nearest(xs.flatMap((x) => ys.map((y) => ({ x, y, w, h })))) ?? 'hidden';
       }
     }
     const box = to && to !== 'hidden' ? { ax: right ? body.x + body.w - to.x - w : to.x - body.x, ay: foot ? body.y + body.h - to.y - h : to.y - body.y, from: `${right ? 'right' : 'left'} ${foot ? 'bottom' : 'top'}` } : to;
@@ -1195,9 +1187,21 @@ export class PlotView {
     ['l', 't', 'r', 'b'].forEach((side, i) => this.body.style.setProperty(`--frame-${side}`, `${edges[i]}px`));
   }
 
-  /** The lane of the plot's `i`th trace, one of `lanesOf(cfg.mode, n)`. */
-  laneOf(cfg: PlotConfig, i: number) {
-    return cfg.mode === 'stacked' ? i : 0;
+  /**
+   * `plans` each on its y axis: its range key, its lane and the y range
+   * drawn there, which follows all that the plans of the key show this frame.
+   */
+  onAxes<P extends Pick<Plan, 't' | 'lo' | 'hi' | 'index'>>(cfg: PlotConfig, geo: Geometry, plans: P[], perf: number): (P & OnAxis)[] {
+    const ext = (this.extents = new Map<string, Span>());
+    for (const p of plans) {
+      const k = this.rangeKey(cfg, p.t), e = ext.get(k) ?? [Infinity, -Infinity];
+      ext.set(k, [Math.min(e[0], p.lo), Math.max(e[1], p.hi)]);
+    }
+    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, perf)]));
+    return plans.map((p) => {
+      const key = this.rangeKey(cfg, p.t);
+      return { ...p, key, lane: geo.lanes[cfg.mode === 'stacked' ? p.index : 0], range: ranges.get(key)! };
+    });
   }
 
   drawTime(cfg: PlotConfig, traces: TraceSignal[], geo: Geometry, body: Rect, perf: number) {
@@ -1206,7 +1210,7 @@ export class PlotView {
     // pixels of its pictures, so a preview drawn coarser shows their range.
     const [x0, x1] = onPixelGrid(...this.view.range(this.hub.now(perf)), Math.max(1, Math.round(geo.plot.w * this.renderer.grid())));
     const session = this.hub.session;
-    const plans = traces.map((t, index) => {
+    const plans = this.onAxes(cfg, geo, traces.map((t, index) => {
       // Live, it draws the level of the live points that suits the window.
       // Paused, it draws from whichever of the hub's history the page holds
       // shows the view best (`pickSource`): the detail window, the overview
@@ -1221,32 +1225,22 @@ export class PlotView {
       const a1 = Math.min(src.absEnd, src.lowerBound(x1) + 1);
       const [lo, hi] = a1 > a0 ? src.extent(a0, a1) : [Infinity, -Infinity];
       return { t, src, fromWindow: src !== live, level, a0, a1, lo, hi, index };
-    });
+    }), perf);
     // What this frame draws: the times, and what each trace is drawn from.
     this.drawn = { x0, x1, plans };
     // The history the plot moves through, oldest to newest: what its view can show.
     this.history = this.view.limits(perf);
-    // Shared ranges take the union of their traces. A fit fits to what this frame shows.
-    const ext = new Map<string, Span>();
-    for (const p of plans) {
-      const k = this.rangeKey(cfg, p.t), e = ext.get(k) ?? [Infinity, -Infinity];
-      ext.set(k, [Math.min(e[0], p.lo), Math.max(e[1], p.hi)]);
-    }
-    this.extents = ext;
-    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, perf)]));
-    plans.forEach((p) => {
-      const lane = geo.lanes[this.laneOf(cfg, p.index)];
-      const [y0, y1] = ranges.get(this.rangeKey(cfg, p.t))!;
-      if (p.fromWindow) {
-        const st = this.renderer.detailBuffer(this.slotOf(p.t), p.src as Detail);
-        if (this.renderer.lane(lane, st.base, x0, x1, y0, y1, prefs.traceWidth, rgbaOf(p.t, this.colors)))
-          this.renderer.drawDetail(st, p.src as Detail, p.a0, p.a1);
-        return;
+    for (const { t, src, fromWindow, lane, range: [y0, y1], a0, a1 } of plans) {
+      if (fromWindow) {
+        const st = this.renderer.detailBuffer(this.slotOf(t), src as Detail);
+        if (this.renderer.lane(lane, st.base, x0, x1, y0, y1, prefs.traceWidth, rgbaOf(t, this.colors)))
+          this.renderer.drawDetail(st, src as Detail, a0, a1);
+        continue;
       }
-      const ring = this.renderer.ring(p.src);
-      if (this.renderer.lane(lane, ring.base, x0, x1, y0, y1, prefs.traceWidth, rgbaOf(p.t, this.colors))) this.renderer.drawTrace(p.src, ring, p.a0, p.a1);
-    });
-    this.drawOverlay(cfg, geo, body, plans, ranges, [x0, x1], null);
+      const ring = this.renderer.ring(src);
+      if (this.renderer.lane(lane, ring.base, x0, x1, y0, y1, prefs.traceWidth, rgbaOf(t, this.colors))) this.renderer.drawTrace(src, ring, a0, a1);
+    }
+    this.drawOverlay(cfg, geo, body, traces, plans, [x0, x1], null);
   }
 
   /**
@@ -1273,7 +1267,7 @@ export class PlotView {
     const slice = this.sliceAxes(cfg);
     // Each axis is log or linear: a log axis's GL coordinates are log10.
     const lx = slice.log.x ? Math.log10 : (v: number) => v, ly = slice.log.y ? Math.log10 : (v: number) => v;
-    const plans: SlicePlan[] = [];
+    const found: Omit<SlicePlan, keyof OnAxis>[] = [];
     let fmin = Infinity, fmax = -Infinity;
     for (const t of traces) {
       const s = this.sliceOf(t);
@@ -1289,22 +1283,15 @@ export class PlotView {
         fmin = Math.min(fmin, line.f[0]);
         fmax = Math.max(fmax, line.f.at(-1)!);
       }
-      plans.push({ t, s, lo: ly(lo), hi: ly(hi), index: traces.indexOf(t) });
+      found.push({ t, s, lo: ly(lo), hi: ly(hi), index: traces.indexOf(t) });
     }
-    const ext = new Map<string, Span>();
-    for (const p of plans) {
-      const k = this.rangeKey(cfg, p.t), e = ext.get(k) ?? [Infinity, -Infinity];
-      ext.set(k, [Math.min(e[0], p.lo), Math.max(e[1], p.hi)]);
-    }
-    this.extents = ext;
-    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, perf)]));
+    const plans = this.onAxes(cfg, geo, found, perf);
     // The frequencies shown: those the plot was set to, or every bin.
     const [f0, f1] = cfg.fRange ?? [fmin, fmax];
     const lx0 = lx(f0), lx1 = lx(f1);
     const variant = `slice:${slice.log.x}:${slice.log.y}`;
     for (const p of plans) {
-      const lane = geo.lanes[this.laneOf(cfg, p.index)];
-      const [y0, y1] = ranges.get(this.rangeKey(cfg, p.t))!;
+      const { lane, range: [y0, y1] } = p;
       const rgba = rgbaOf(p.t, this.colors);
       // Each line from a buffer of its own, uploaded once: the slice's by the signal, a shot's beneath it by the shot.
       const line = ({ f, a }: Pick<Slice, 'f' | 'a'>, of: object, source: unknown, alpha: number) => {
@@ -1321,15 +1308,14 @@ export class PlotView {
       for (const under of p.s.under ?? []) line(under, under.of!, under.of, under.alpha);
       line(p.s, p.t, p.s, 1);
     }
-    const xd: Span | null = plans.length ? [f0, f1] : null;
     // What this frame draws: the stretch of x, and each signal's slice.
     this.drawn = { x0: f0, x1: f1, plans };
     this.fExtent = plans.length ? [fmin, fmax] : null;
-    this.drawOverlay(cfg, geo, body, plans, ranges, xd, slice, traces);
+    this.drawOverlay(cfg, geo, body, traces, plans, plans.length ? [f0, f1] : null, slice);
   }
 
   /**
-   * Moves a spectrum's frequencies by \`fraction\` of the plot's width, higher
+   * Moves a spectrum's frequencies by `fraction` of the plot's width, higher
    * for a positive one, along its scale, within the frequencies it has bins
    * for. Showing every frequency, it has nowhere to go.
    */
@@ -1351,7 +1337,6 @@ export class PlotView {
       this.overlay.width = w;
       this.overlay.height = h;
     }
-    this.dpr = dpr;
   }
 
   /**
@@ -1416,15 +1401,13 @@ export class PlotView {
    * `cfg.grid` false the grid is not drawn, and with `cfg.xTime`
    * 'seconds' a time axis reads the seconds from its left end.
    */
-  drawOverlay(cfg: PlotConfig, geo: Geometry, body: Rect, plans: Plan[], ranges: Map<string, Span>, xd: Span | null, slice: SliceAxes | null, allTraces?: PlotSignal[]) {
-    const spectrum = !!slice?.density, logX = !!slice?.log.x, logY = !!slice?.log.y, kind = spectrum ? 'spectrum' : 'time';
-    const ctx = this.ctx;
+  drawOverlay(cfg: PlotConfig, geo: Geometry, body: Rect, traces: PlotSignal[], plans: Plan[], xd: Span | null, slice: SliceAxes | null) {
+    const ctx = this.ctx, { dpr } = this.renderer, spectrum = !!slice?.density;
     const T = cfg.grid === false ? { ...this.theme(), grid: 'rgb(0 0 0 / 0)' } : this.theme();
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, -body.x * this.dpr, -body.y * this.dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, -body.x * dpr, -body.y * dpr);
     ctx.clearRect(body.x, body.y, body.w, body.h);
     ctx.font = `11px ${T.dataFont}`;
     ctx.lineWidth = 1;
-    const traces = allTraces ?? plans.map((p) => p.t);
     if (!xd || plans.length === 0) {
       this.showLegend({ rows: {}, cursors: null });
       this.pressable = [];
@@ -1435,8 +1418,15 @@ export class PlotView {
       ctx.fillText(msg, body.x + body.w / 2, body.y + body.h / 2);
       return;
     }
-    const P = geo.plot;
-    const sx = ((logX ? scaleLog() : scaleLinear()) as YScale).domain(xd).range([P.x, P.x + P.w]);
+    this.xd = xd;
+    this.slice = slice;
+    const P = geo.plot, { logX, logY } = this, sx = this.xScale()!;
+    const line = (x0: number, y0: number, x1: number, y1: number) => {
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+    };
     const time = timeAxis(plans[0]?.t.meta.epoch, cfg.xTime === 'seconds' ? xd[0] : null);
 
     // The live edge, while the pointer is over it on a live time plot, where
@@ -1461,8 +1451,6 @@ export class PlotView {
       ctx.fillStyle = g;
       for (const lane of geo.lanes) ctx.fillRect(from, lane.y, P.x + P.w - from, lane.h);
     }
-    const unlog = (r: Span) => (logY ? [10 ** r[0], 10 ** r[1]] : r);
-    const yScale = (range: Span, lane: Rect) => ((logY ? scaleLog() : scaleLinear()) as YScale).domain(unlog(range)).range([lane.y + lane.h, lane.y]);
     // A log axis labels its decades only.
     const decade = (v: number) => Number.isInteger(Math.round(Math.log10(v) * 1e6) / 1e6);
 
@@ -1478,9 +1466,9 @@ export class PlotView {
     ctx.textAlign = 'center';
     this.tickLabels = [];
     this.labelBoxes = [];
-    // With no room beside the plot, the X cursors' tabs rest on the axis's left end.
-    const xTabsBeside = P.x - body.x >= 2 * TAB.w + 6;
-    let labelEnd = xTabsBeside ? -Infinity : P.x + 2 * TAB.w + 4;
+    // Where the X cursors' tabs rest on the axis's left end, its numbers begin after them.
+    const tabsEnd = geo.xTabs.b.x + TAB.w;
+    let labelEnd = tabsEnd > P.x ? tabsEnd : -Infinity;
     // A slice's x as its x axis's settings write it.
     const xFormat = axisFormat(slice ? cfg.xFormat : null), fTicks = slice ? xticks.filter((f) => !logX || labelled(f)) : [];
     const fTexts = new Map(tickTexts(fTicks, xFormat, xTickText(slice?.unit), { x: slice?.unit ?? null, log: logX }).map((text, i) => [fTicks[i], text]));
@@ -1488,53 +1476,28 @@ export class PlotView {
       const px = Math.round(sx(tv)) + 0.5;
       if (px < P.x || px > P.x + P.w) continue;
       ctx.strokeStyle = T.grid;
-      for (const lane of geo.lanes) {
-        ctx.beginPath();
-        ctx.moveTo(px, lane.y);
-        ctx.lineTo(px, lane.y + lane.h);
-        ctx.stroke();
-      }
+      for (const lane of geo.lanes) line(px, lane.y, px, lane.y + lane.h);
       const label = slice ? (fTexts.get(tv) ?? '') : time.label(tv);
       if (!label) continue;
-      const half = ctx.measureText(label).width / 2;
+      const half = ctx.measureText(label).width / 2, y = P.y + P.h + AXIS_BELOW + 15;
       if (px - half < labelEnd + X_LABEL_GAP || px + half > body.x + body.w) continue;
-      ctx.fillText(label, px, P.y + P.h + AXIS_BELOW + 15);
-      this.tickLabels.push({ text: label, x: px - half, y: P.y + P.h + AXIS_BELOW + 15 - LABEL.up, w: 2 * half, h: LABEL.up + LABEL.down });
+      ctx.fillText(label, px, y);
+      this.tickLabels.push({ text: label, x: px - half, y: y - LABEL.up, w: 2 * half, h: LABEL.up + LABEL.down });
       labelEnd = px + half;
     }
 
-    // Y axes: which range each lane's grid and labels follow, and the plans
-    // that range scales.
-    const axes: Axis[] = [];
-    if (cfg.mode === 'stacked') {
-      plans.forEach((p) => {
-        const lane = geo.lanes[this.laneOf(cfg, p.index)];
-        axes.push({ key: p.t.key, lane, range: ranges.get(p.t.key), side: 'left', color: colorOf(p.t, this.colors), plans: [p] } as unknown as Axis);
-      });
-    } else if (cfg.mode === 'independent') {
-      const slots = axisSlots(plans.map((p) => p.t.key), cfg.sides);
-      for (const side of ['left', 'right'] as const)
-        slots[side].forEach((key, slot) => {
-          const p = plans.find((p) => p.t.key === key)!;
-          axes.push({ key, lane: geo.lanes[0], range: ranges.get(key), side, slot, color: colorOf(p.t, this.colors), plans: [p], keys: [key] } as unknown as Axis);
-        });
-    } else {
-      axes.push({ key: 'shared', lane: geo.lanes[0], range: ranges.get('shared'), side: 'left', color: T.axisText, plans } as unknown as Axis);
-    }
-    // Each axis's band of the gutter, from the plot outward; the outermost
-    // reaches the plot's edge. Each writes its numbers as its settings say,
-    // in the units of its signals.
-    for (const a of axes) {
-      a.format = axisFormat(cfg.yFormat?.[a.key]);
-      a.units = unitsOf(a.plans.map((p) => p.t.meta.units), spectrum);
-      a.slot ??= 0;
-      let inner = 0;
-      for (let i = 0; i < a.slot; i++) inner += geo.widths[a.side][i];
-      const w = geo.widths[a.side][a.slot];
-      const outermost = !axes.some((b) => b.side === a.side && b.slot > a.slot);
-      if (a.side === 'left') [a.x0, a.x1] = [outermost ? body.x : P.x - inner - w, P.x - inner];
-      else [a.x0, a.x1] = [P.x + P.w + inner, outermost ? body.x + body.w : P.x + P.w + inner + w];
-    }
+    // The y axes, each with the plans it scales and its band of the gutter,
+    // from the plot outward; the outermost of a side reaches the plot's edge.
+    const axis = (of: Plan[], side: Side = 'left', slot = 0, outermost = true): Axis => {
+      const [{ t, key, lane, range }] = of, w = geo.widths[side], inner = w.slice(0, slot).reduce((a, b) => a + b, 0);
+      const [x0, x1] = side === 'left' ? [outermost ? body.x : P.x - inner - w[slot], P.x - inner] : [P.x + P.w + inner, outermost ? body.x + body.w : P.x + P.w + inner + w[slot]];
+      return { key, lane, range, side, slot, x0, x1, plans: of, color: cfg.mode === 'overlay' ? T.axisText : colorOf(t, this.colors), keys: cfg.mode === 'independent' ? [key] : undefined, ticks: [] };
+    };
+    const slots = axisSlots(plans.map((p) => p.key), cfg.sides);
+    const axes =
+      cfg.mode === 'overlay' ? [axis(plans)]
+      : cfg.mode === 'stacked' ? plans.map((p) => axis([p]))
+      : SIDES.flatMap((side) => slots[side].map((key, slot, all) => axis([plans.find((p) => p.key === key)!], side, slot, slot === all.length - 1)));
     this.axisBands = axes.map(({ side, slot, x0, x1, keys }) => ({ side, slot, x0, x1, keys }));
     // The regions a press lands on, under everything drawn over them.
     this.pressable = [
@@ -1543,30 +1506,26 @@ export class PlotView {
       ...this.axisBands!.map((band) => ({ part: 'yaxis' as const, band, x: band.x0, y: P.y, w: band.x1 - band.x0, h: P.h })),
     ];
     this.yAxes = axes;
-    this.tagsPlaced = []; // the tags laid along the lanes' sides this frame, see tagSlot
     // Over a y axis, the axis's gutter shows behind its labels how often each
     // signal it scales is at each height in view: a column per signal out
     // from the axis line, each overlapping the one before by half.
     const hy = (this.hover?.y ?? null) as number;
     const hoverLane = hy === null ? null : geo.lanes.find((l) => hy >= l.y && hy <= l.y + l.h);
-    const overAxis = this.hover ? this.yAxisAt(this.hover.x, hy) : null; // the band the pointer is on
-    // The source whose samples a strip counts: the plot's own when it is raw
-    // or a live level, else the live level the plot would draw.
-    const rawOf = (p: TimePlan) => (!p.fromWindow || p.src.ratio === 1 ? p.src : p.t.levels[p.level]);
-    const rowsOf = (lane: Rect, sy: YScale): [(y: number) => number, number] => [(y) => Math.floor(sy(y) - lane.y), Math.ceil(lane.h)];
+    const band = hoverLane && this.yAxisAt(this.hover!.x, hy), hoverAxis = band ? axes.find((a) => a.lane === hoverLane && a.side === band.side && a.slot === band.slot) : undefined; // the axis the pointer is on
     // Leaving the axis lets the columns go, so the next hover fades them in.
-    if (!hoverLane || !overAxis || slice) this.phosphor.clear();
+    if (!hoverLane || !hoverAxis || slice) this.phosphor.clear();
     else {
-      const axis = axes.find((a) => a.lane === hoverLane && a.side === overAxis.side && a.slot === overAxis.slot);
-      const scaled = (axis?.plans ?? []) as TimePlan[];
-      scaled.forEach((p, i) => {
-        const hist = rowCounts(rawOf(p), xd[0], xd[1], ...rowsOf(hoverLane, yScale(ranges.get(this.rangeKey(cfg, p.t))!, hoverLane)));
+      const sy = this.axisScale(hoverAxis);
+      (hoverAxis.plans as TimePlan[]).forEach((p, i) => {
+        // It counts the plot's own source when that is raw or a live level, else the live level the plot would draw.
+        const of = !p.fromWindow || p.src.ratio === 1 ? p.src : p.t.levels[p.level];
+        const hist = rowCounts(of, xd[0], xd[1], (y) => Math.floor(sy(y) - hoverLane.y), Math.ceil(hoverLane.h));
         const target = hist ? blurred(hist.counts, AXIS_STRIP.blur) : new Float32Array(Math.ceil(hoverLane.h));
         let shown = this.phosphor.get(p.t.key);
         if (!shown || shown.length !== target.length) this.phosphor.set(p.t.key, (shown = new Float32Array(target.length)));
         for (let r = 0; r < shown.length; r++) shown[r] += (target[r] - shown[r]) * AXIS_STRIP.ease;
         const out = i * AXIS_STRIP.step;
-        const x = axis!.side === 'left' ? axis!.x1 - out - AXIS_STRIP.w : axis!.x0 + out;
+        const x = hoverAxis.side === 'left' ? hoverAxis.x1 - out - AXIS_STRIP.w : hoverAxis.x0 + out;
         drawStrip(ctx, shown, colorOf(p.t, this.colors), x, AXIS_STRIP.w, hoverLane.y, AXIS_STRIP.alpha);
       });
     }
@@ -1584,29 +1543,26 @@ export class PlotView {
       below: lane === geo.lanes.at(-1) ? EDGE.below : LABEL_REACH,
     });
     axes.forEach((ax, i) => {
-      const sy = yScale(ax.range, ax.lane);
+      const sy = this.axisScale(ax);
       const { grid, labels, count } = laneTicks(sy, ax.lane, logY ? decade : undefined, reachOf(ax.lane));
       // Numbers take the precision of the ticks they label, so no two read the same.
-      const texts = tickTexts(labels, ax.format, logY ? (v) => v.toExponential(0) : sy.tickFormat(count), { log: logY, units: ax.units });
+      const texts = tickTexts(labels, axisFormat(cfg.yFormat?.[ax.key]), logY ? (v) => v.toExponential(0) : sy.tickFormat(count), { log: logY, units: this.axisUnits(ax.key)! });
       // The ticks a Y cursor dragged with Shift snaps to: where the axis draws its grid, or else its numbers.
       ax.ticks = i === 0 || cfg.mode === 'stacked' ? grid : labels;
       if (i === 0 || cfg.mode === 'stacked')
         for (const tv of grid) {
           const py = Math.round(sy(tv)) + 0.5;
           ctx.strokeStyle = T.grid;
-          ctx.beginPath();
-          ctx.moveTo(ax.lane.x, py);
-          ctx.lineTo(ax.lane.x + ax.lane.w, py);
-          ctx.stroke();
+          line(ax.lane.x, py, ax.lane.x + ax.lane.w, py);
         }
       ctx.textAlign = ax.side === 'left' ? 'right' : 'left';
       ctx.fillStyle = ax.color;
       let widest = 0;
       for (const [n, tv] of labels.entries()) {
-        const py = Math.round(sy(tv)) + 0.5, label = texts[n], w = ctx.measureText(label).width;
+        const y = Math.round(sy(tv)) + 0.5 + LABEL.line, label = texts[n], w = ctx.measureText(label).width;
         widest = Math.max(widest, w);
-        ctx.fillText(label, ax.side === 'left' ? ax.x1 - GUTTER.gap : ax.x0 + GUTTER.gap, py + 4);
-        this.tickLabels.push({ axis: ax.key, text: label, x: ax.side === 'left' ? ax.x1 - GUTTER.gap - w : ax.x0 + GUTTER.gap, y: py + 4 - LABEL.up, w, h: LABEL.up + LABEL.down });
+        ctx.fillText(label, ax.side === 'left' ? ax.x1 - GUTTER.gap : ax.x0 + GUTTER.gap, y);
+        this.tickLabels.push({ axis: ax.key, text: label, x: ax.side === 'left' ? ax.x1 - GUTTER.gap - w : ax.x0 + GUTTER.gap, y: y - LABEL.up, w, h: LABEL.up + LABEL.down });
       }
       const want = labels.length ? Math.max(GUTTER.min, Math.ceil(widest + GUTTER.gap + GUTTER.pad)) : GUTTER.bare;
       need[ax.side][ax.slot] = Math.max(need[ax.side][ax.slot] ?? 0, want);
@@ -1624,7 +1580,7 @@ export class PlotView {
         this.labelBoxes.push({ axis: ax.key, text: named.text, x: x - LABEL.up, y: cy - tw / 2, w: LABEL.up + LABEL.down, h: tw });
       }
     });
-    for (const side of ['left', 'right'] as const)
+    for (const side of SIDES)
       this.gutter[side] = need[side].map((want, slot) => {
         const had = this.gutter[side][slot];
         return had !== undefined && want <= had && want >= had - GUTTER.slack ? had : want;
@@ -1641,13 +1597,7 @@ export class PlotView {
       ctx.setLineDash([3, 3]);
       ctx.strokeStyle = ctx.fillStyle = T.gap;
       (plans as TimePlan[]).forEach((p) => {
-        const lane = geo.lanes[this.laneOf(cfg, p.index)];
-        const mark = (px: number) => {
-          ctx.beginPath();
-          ctx.moveTo(px, lane.y);
-          ctx.lineTo(px, lane.y + lane.h);
-          ctx.stroke();
-        };
+        const { lane } = p;
         for (const b of p.src.breaks) {
           if (b <= p.a0 || b >= p.a1) continue;
           const x1 = Math.round(sx(p.src.xAt(b))) + 0.5, from = Math.max(lane.x, Math.round(sx(p.src.xAt(b - 1)))) + 0.5;
@@ -1657,39 +1607,19 @@ export class PlotView {
             ctx.globalAlpha = GAP_BAND_ALPHA;
             ctx.fillRect(x0, lane.y, x1 - x0, lane.h);
             ctx.globalAlpha = 1;
-            mark(x0);
+            line(x0, lane.y, x0, lane.y + lane.h);
           }
-          mark(x1);
+          line(x1, lane.y, x1, lane.y + lane.h);
         }
       });
       ctx.setLineDash([]);
     }
 
-    // Cursors: the hover crosshair, and the placed A and B.
-    this.xd = xd;
-    this.slice = slice;
-    this.spectrum = spectrum;
-    this.logX = logX;
-    this.logY = logY;
     // The hover is where the pointer is now: a live plot scrolls under a still
     // pointer. Beside the plot, over a y axis, it reads no time.
-    const hx = this.hover?.x ?? null;
-    const overTime = hx !== null && hx >= P.x && hx <= P.x + P.w;
-    this.setHover(overTime ? this.dataAt(hx) : null);
-    const marks = this.markers();
-    const inView = (v: number | null): v is number => v !== null && v >= xd[0] && v <= xd[1];
-    const vline = (v: number, style: string, dash: number[] = []) => {
-      const px = Math.round(sx(v)) + 0.5;
-      ctx.strokeStyle = style;
-      ctx.setLineDash(dash);
-      for (const lane of geo.lanes) {
-        ctx.beginPath();
-        ctx.moveTo(px, lane.y);
-        ctx.lineTo(px, lane.y + lane.h);
-        ctx.stroke();
-      }
-      ctx.setLineDash([]);
-    };
+    const hx = this.hover?.x ?? null, under = hx !== null && hx >= P.x && hx <= P.x + P.w ? this.dataAt(hx) : null;
+    if (!slice) this.hoverTime.t = under;
+    const hover = slice ? under : this.hoverTime.t, marks = this.markers();
     // A paused plot's history, as a scrollbar along its foot: what it
     // captured, from the oldest time the hub holds to the moment it paused,
     // and the window a thumb over it, as wide as the window is a share of it.
@@ -1715,7 +1645,7 @@ export class PlotView {
         // milliseconds, then the pause.
         const span = `${spanText(h1 - h0)} captured`, start = time.readout(h0);
         const paused = (t: string) => `paused ${t}`, whole = time.readout(h1), short = whole.replace(/\.\d+(?= s$|$)/, '');
-        const inset = xTabsBeside ? 6 : 2 * TAB.w + 10, room = P.w - inset - 6, gap = 16, w = (s: string) => ctx.measureText(s).width;
+        const inset = Math.max(0, tabsEnd - P.x) + 6, room = P.w - inset - 6, gap = 16, w = (s: string) => ctx.measureText(s).width;
         // The span sits centred between the start and the pause, or beside the pause alone.
         const fits = ([l, c, r]: [string | null, string, string | null]) => (l ? 2 * Math.max(w(l), w(r!)) + w(c) + 2 * gap : r ? w(c) + gap + w(r) : w(c)) <= room;
         const layout =
@@ -1735,7 +1665,18 @@ export class PlotView {
       }
     }
 
-    this.drawCursors(ctx, T, P, body, marks, axes, xd, sx, time, xTabsBeside, hoverLane);
+    // How the x axis writes a place on it.
+    const fx = slice ? this.fText() : time.readout;
+    const cursors: CursorFrame = {
+      geo, body, hover: this.hover, hoverAxis, snapped: this.snapped, labels: this.tickLabels, parted: this.cursorFrame?.parted ?? { name: false, value: false },
+      color: { a: T.cursorA, b: T.cursorB }, width: (text) => ctx.measureText(text).width,
+      x: { pair: marks, scale: sx, ticks: xticks, text: fx },
+      ys: axes.map((axis) => ({ axis, pair: this.yPair(axis.key), scale: this.axisScale(axis), text: this.yValueText(axis.key) })),
+    };
+    const parts = layCursors(cursors);
+    paintCursors(ctx, T, cursors, parts);
+    this.pressable.push(...parts);
+    this.cursorFrame = cursors;
     // A range being marked to zoom to: shaded through every lane, edged.
     if (this.zoomBand) {
       const [l, r] = [Math.min(...this.zoomBand), Math.max(...this.zoomBand)];
@@ -1746,19 +1687,18 @@ export class PlotView {
         ctx.strokeRect(Math.round(l) + 0.5, lane.y + 0.5, Math.round(r - l), lane.h - 1);
       }
     }
-    if (inView(marks.hover)) vline(marks.hover, T.crosshair);
+    if (hover !== null && hover >= xd[0] && hover <= xd[1]) {
+      const px = Math.round(sx(hover)) + 0.5;
+      ctx.strokeStyle = T.crosshair;
+      for (const lane of geo.lanes) line(px, lane.y, px, lane.y + lane.h);
+    }
     if (this.zone > 0) {
       const px = P.x + P.w - 1, top = P.y + TAB.h + 2;
       ctx.save();
       ctx.globalAlpha = this.zone;
       ctx.strokeStyle = T.live;
       ctx.lineWidth = 1.5;
-      for (const lane of geo.lanes) {
-        ctx.beginPath();
-        ctx.moveTo(px, Math.max(lane.y, top));
-        ctx.lineTo(px, lane.y + lane.h);
-        ctx.stroke();
-      }
+      for (const lane of geo.lanes) line(px, Math.max(lane.y, top), px, lane.y + lane.h);
       const w = ctx.measureText('LIVE').width + 8;
       ctx.fillStyle = T.live;
       ctx.fillRect(P.x + P.w - w, P.y + 1, w, TAB.h);
@@ -1773,22 +1713,17 @@ export class PlotView {
     if (hoverLane) {
       const py = Math.round(hy) + 0.5;
       ctx.strokeStyle = T.crosshair;
-      ctx.beginPath();
-      ctx.moveTo(hoverLane.x, py);
-      ctx.lineTo(hoverLane.x + hoverLane.w, py);
-      ctx.stroke();
+      line(hoverLane.x, py, hoverLane.x + hoverLane.w, py);
       // The pointer's tags have one place each: against their side of the
       // lane at the pointer's height, those of several axes side by side. One
       // that would cover a cursor's tag there is not drawn, at whatever
       // height they would touch; it never moves aside.
-      const cursorTags = this.pressable.filter((p) => p.text && (p.alpha ?? 1) > 0);
-      this.tagsPlaced = [];
+      const cursorTags = parts.filter((p) => p.text && (p.alpha ?? 1) > 0), laid: LaidTag[] = [];
       for (const a of axes) {
         if (a.lane !== hoverLane) continue;
-        const v = yScale(a.range, a.lane).invert(hy);
-        const text = numberText(v, formOf(Y_AUTO.tag[kind]!, a.format, a.units));
+        const text = this.yText(a.key, 'tag')(this.axisScale(a).invert(hy));
         const w = ctx.measureText(text).width + 8;
-        const box = { x: this.tagSlot(a.lane, a.side, py, w, 16), y: py - 8, w, h: 16 };
+        const box = { x: tagSlot(laid, a.lane, a.side, py, w, 16), y: py - 8, w, h: 16 };
         if (cursorTags.some((p) => overlaps(p, box))) continue;
         this.pressable.push({ part: 'pointer', through: true, key: a.key, value: text, ...box });
         ctx.fillStyle = a.color;
@@ -1804,17 +1739,13 @@ export class PlotView {
     if (spectrum)
       for (const p of plans as SlicePlan[]) {
         if (!p.s.floor || cfg.floorsHidden?.includes(p.t.key)) continue;
-        const lane = geo.lanes[this.laneOf(cfg, p.index)];
-        const y = Math.round(yScale(ranges.get(this.rangeKey(cfg, p.t))!, lane)(p.s.floor)) + 0.5;
+        const { lane } = p, y = Math.round(this.axisScale(p)(p.s.floor)) + 0.5;
         if (y < lane.y || y > lane.y + lane.h) continue;
         ctx.save();
         ctx.strokeStyle = colorOf(p.t, this.colors);
         ctx.globalAlpha = 0.75;
         ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        ctx.moveTo(P.x, y);
-        ctx.lineTo(P.x + P.w, y);
-        ctx.stroke();
+        line(P.x, y, P.x + P.w, y);
         ctx.restore();
       }
 
@@ -1822,34 +1753,30 @@ export class PlotView {
     // at the hover, or its newest value while live, and its values at A and
     // B with B - A. Each is written as its y axis's settings say, and a
     // slice's x as its x axis's.
-    const fx = slice ? this.fText() : time.readout;
-    const yText = (key: string, place: YPlace, units?: string) => this.yText(key, place, units);
     const rows: Legend['rows'] = {};
     // Where a pixel's column holds several points, the hover reads all of
     // them, lowest to highest, as one point there would be any of them.
-    const halfPx = slice || marks.hover === null ? 0 : (xd[1] - xd[0]) / P.w / 2;
+    const halfPx = slice || hover === null ? 0 : (xd[1] - xd[0]) / P.w / 2;
     const now = clock.now(), held = this.hoverRead;
     const hold = held && this.hover && held.x === this.hover.x && held.y === this.hover.y && now - held.at < READ_MS;
     // What the numbers say, held between reads; the marker reads anew.
     const reads: NonNullable<PlotView['hoverRead']>['reads'] = hold ? held.reads : new Map();
     let near = null as { d: number; t: PlotSignal; read?: { v?: number; span: { lo: number; hi: number } | null } } | null; // the signal whose point at the hover is nearest the pointer, in the pointer's lane
     plans.forEach((p) => {
-      const lane = this.laneOf(cfg, p.index);
-      const sy = yScale(ranges.get(this.rangeKey(cfg, p.t))!, geo.lanes[lane]);
+      const sy = this.axisScale(p);
       const at = (v: number | null) => (v === null ? null : slice ? spectrumAt((p as SlicePlan).s, v) : traceAt((p as TimePlan).src, v));
-      const hover = at(marks.hover);
-      const span = halfPx && hover ? traceSpan((p as TimePlan).src, marks.hover! - halfPx, marks.hover! + halfPx) : null;
-      if (!hold) reads.set(p.t.key, { v: hover?.y, span });
+      const pts = { hover: at(hover), a: at(marks.a), b: at(marks.b) };
+      const span = halfPx && pts.hover ? traceSpan((p as TimePlan).src, hover! - halfPx, hover! + halfPx) : null;
+      if (!hold) reads.set(p.t.key, { v: pts.hover?.y, span });
       const read = reads.get(p.t.key);
-      const pts = { hover, a: at(marks.a), b: at(marks.b) };
-      if (pts.hover && hoverLane && geo.lanes[lane] === hoverLane) {
+      if (pts.hover && hoverLane && p.lane === hoverLane) {
         const top = sy(span ? span.hi : pts.hover.y), bottom = sy(span ? span.lo : pts.hover.y);
         const d = hy < top ? top - hy : hy > bottom ? hy - bottom : 0;
         if (!near || d < near.d) near = { d, t: p.t, read };
       }
       if (span) {
         ctx.fillStyle = colorOf(p.t, this.colors);
-        ctx.fillRect(sx(marks.hover!) - 1.5, sy(span.hi) - 1.5, 3, sy(span.lo) - sy(span.hi) + 3);
+        ctx.fillRect(sx(hover!) - 1.5, sy(span.hi) - 1.5, 3, sy(span.lo) - sy(span.hi) + 3);
       }
       for (const [name, color] of [['hover', colorOf(p.t, this.colors)], ['a', T.cursorA], ['b', T.cursorB]] as [keyof typeof pts, string][]) {
         const pt = pts[name];
@@ -1859,17 +1786,17 @@ export class PlotView {
         ctx.arc(sx(pt.x), sy(pt.y), 3, 0, Math.PI * 2);
         ctx.fill();
       }
-      const key = this.rangeKey(cfg, p.t), fy = yText(key, 'legend');
+      const fy = this.yText(p.key, 'legend');
       let value = '';
       if (pts.hover && read?.v !== undefined) value = fy(read.v);
       else if (!slice && this.view.live && (p as TimePlan).t.length) value = fy((p as TimePlan).t.yAt((p as TimePlan).t.absEnd - 1));
       // Where the points come from: raw samples, or how many raw rows per point; a capture's, how many it is of.
       let info = p.t.shots ? `${p.s!.f.length} points` : `${p.t.meta.rate} Hz`;
       if (!slice) info += p.fromWindow ? ((p as TimePlan).src.ratio === 1 ? ' · raw' : ` · 1:${(p as TimePlan).src.ratio}`) : p.level ? ` · live, level ${p.level}` : ' · live';
-      const fv = yText(key, 'value', p.t.meta.units);
+      const fv = this.yText(p.key, 'value', p.t.meta.units);
       const cell = (pt: { y: number } | null) => (pt ? fv(pt.y) : '—');
       // A spectrum's floor, which its chip shows in place of a value, or a dash while there is none.
-      const floor = spectrum ? (p.s!.floor ? yText(key, 'floor')(p.s!.floor) : '—') : null;
+      const floor = spectrum ? (p.s!.floor ? this.yText(p.key, 'floor')(p.s!.floor) : '—') : null;
       rows[p.t.key] = { value, floor, info, note: p.s?.note ?? '', a: cell(pts.a), b: cell(pts.b), d: pts.a && pts.b ? fv(pts.b.y - pts.a.y) : '—' };
     });
     // The cursors' readout: where X1 and X2 are, with each signal's value
@@ -1886,29 +1813,26 @@ export class PlotView {
             rate: delta && !slice && marks.b !== marks.a ? si(1 / Math.abs(marks.b! - marks.a!), 'Hz') : '',
           };
     const ys: NonNullable<Legend['cursors']>['ys'] = [];
-    for (const a of axes) {
-      const yc = this.yPair(a.key);
-      if (!yc || (yc.a === null && yc.b === null)) continue;
-      const fv = this.yValueText(a.key);
-      const both = yc.a !== null && yc.b !== null;
+    for (const { axis: { key, color }, pair: { a, b }, text: fv } of cursors.ys) {
+      const both = a !== null && b !== null;
+      if (a === null && b === null) continue;
       ys.push({
-        key: a.key,
-        name: a.plans.map((p) => titleOf(p.t)).join(', '),
-        color: a.key === 'shared' ? null : a.color,
-        a: yc.a === null ? '—' : fv(yc.a),
-        b: yc.b === null ? '—' : fv(yc.b),
-        d: both ? fv(yc.b! - yc.a!) : '—',
-        ratio: both && spectrum && yc.a! > 0 && yc.b! > 0 ? `${(20 * Math.log10(yc.b! / yc.a!)).toFixed(2)} dB` : '',
+        key,
+        name: this.axisName(key)!,
+        color: key === 'shared' ? null : color,
+        a: a === null ? '—' : fv(a),
+        b: b === null ? '—' : fv(b),
+        d: both ? fv(b - a) : '—',
+        ratio: both && spectrum && a > 0 && b > 0 ? `${(20 * Math.log10(b / a)).toFixed(2)} dB` : '',
       });
     }
-    const cursors = xs || ys.length ? { x: xs, ys } : null;
-    this.showLegend({ rows, cursors });
+    this.showLegend({ rows, cursors: xs || ys.length ? { x: xs, ys } : null });
     if (!hold) this.hoverRead = this.hover ? { x: this.hover.x, y: this.hover.y, at: now, reads } : null;
     if (near) {
       const u = near.t.meta.units, key = this.rangeKey(cfg, near.t);
       const { v, span } = near.read ?? {};
-      const value = v === undefined ? '' : span ? rangeText(span.lo, span.hi, this.yForm(key, 'value'), u) : yText(key, 'value', u)(v);
-      this.drawTip(ctx, T, hoverLane!, near, value, sx(marks.hover!), hy);
+      const value = v === undefined ? '' : span ? rangeText(span.lo, span.hi, this.yForm(key, 'value'), u) : this.yText(key, 'value', u)(v);
+      this.drawTip(ctx, T, hoverLane!, near, value, sx(hover!), hy);
     }
     if (!slice) this.drawWindow(ctx, T, P, open, frameAt);
   }
@@ -1948,217 +1872,6 @@ export class PlotView {
   }
 
   /**
-   * Lays out the cursors as parts of `pressable`, after the regions under
-   * them, and draws them from it in its order: every line, then the mark on
-   * what a cursor dragged with Shift snapped to, then every tag, then the
-   * tabs, so a tag lies over any line and what lies over another takes the
-   * press there.
-   *
-   * X1 and X2 are lines through every lane, named just above the x axis,
-   * their place at the top of the plot beside the line, and where the tags
-   * of the two would come near each other, each on its line's outer side;
-   * Y1 and Y2 lines across their
-   * axis's lane, named just inside it beside the axis, their level next to
-   * the name; the span between a pair shaded. Every tag is inside the plot,
-   * so none covers a tick label, and each line runs on CURSOR_STUB px past
-   * the plot's edge into its axis, as a tick mark does, to be set against
-   * one. A cursor out of view is named at the edge it lies beyond, with an
-   * arrow, by a tag to drag it back into view by. A cursor not yet placed
-   * rests as a tab to drag out, shown while the pointer is on its axis: X1
-   * and X2 at the x axis's left end, and Y1 with Y2 above it at the foot of
-   * each y axis, at the axis's outer edge, above the time labels and clear
-   * of a header floating over the plot's top. A stacked plot has a pair at
-   * the foot of each lane; a lane with room for one tab alone has that of
-   * the first cursor not placed, and a lane shorter than a tab has none. A
-   * pull across an axis draws a cursor out too.
-   */
-  drawCursors(ctx: CanvasRenderingContext2D, T: Theme, P: Rect, body: Rect, marks: Pair, axes: Axis[], xd: Span, sx: (v: number) => number, time: TimeAxis, xTabsBeside: boolean, hoverLane: Rect | null | undefined) {
-    const color = { a: T.cursorA, b: T.cursorB };
-    const xName = { a: 'X1', b: 'X2' }, yName = { a: 'Y1', b: 'Y2' };
-    const inView = (v: number | null) => v !== null && v >= xd[0] && v <= xd[1];
-    const fx = this.slice ? this.fText() : time.readout;
-    // The box and text of a tag centred on (cx, cy), or, with `align`, beside cx on that side.
-    const tag = (cx: number, cy: number, text: string, align = 'center') => {
-      const w = Math.max(TAB.w, ctx.measureText(text).width + 6);
-      const x = align === 'left' ? cx : align === 'right' ? cx - w : cx - w / 2;
-      return { x: Math.round(x), y: Math.round(cy - TAB.h / 2), w, h: TAB.h, text };
-    };
-    // An X cursor's tag where it is laid: at `box`, or, where that would cover
-    // a tag laid before it, `row` px further into the plot, a row at a time.
-    // The tags laid along the lanes' sides after it stand clear of it (`tagSlot`).
-    const laid = (box: ReturnType<typeof tag>, row: number) => {
-      const covers = (b: Rect) => this.tagsPlaced.some((t) => b.x < t.x + t.w && t.x < b.x + b.w && b.y < t.cy + t.h / 2 && t.cy - t.h / 2 < b.y + b.h);
-      while (covers(box) && box.y + row >= P.y && box.y + row + box.h <= P.y + P.h) box = { ...box, y: box.y + row };
-      const cy = box.y + box.h / 2;
-      this.tagsPlaced.push({ lane: this.geo!.lanes.find((l) => cy >= l.y && cy <= l.y + l.h), side: null, cy, x: box.x, w: box.w, h: box.h });
-      return box;
-    };
-    const ROW = TAB.h + 2;
-    const lines: Pressable[] = [], tags: Pressable[] = [], tabs: Pressable[] = [];
-    this.cursorStubs = [];
-    if (marks.a !== null && marks.b !== null) {
-      const l = Math.max(P.x, sx(Math.min(marks.a, marks.b))), r = Math.min(P.x + P.w, sx(Math.max(marks.a, marks.b)));
-      if (r > l) {
-        ctx.fillStyle = T.span;
-        for (const lane of this.geo!.lanes) ctx.fillRect(l, lane.y, r - l, lane.h);
-      }
-    }
-    for (const a of axes) {
-      const yc = this.yPair(a.key);
-      if (!yc || yc.a === null || yc.b === null) continue;
-      const sy = this.axisScale(a), y0 = sy(yc.a), y1 = sy(yc.b);
-      const t = Math.max(a.lane.y, Math.min(y0, y1)), b = Math.min(a.lane.y + a.lane.h, Math.max(y0, y1));
-      if (b > t) {
-        ctx.fillStyle = T.span;
-        ctx.fillRect(a.lane.x, t, a.lane.w, b - t);
-      }
-    }
-    const xTagY = P.y + P.h - TAB.h / 2 - 1, xValueY = P.y + TAB.h / 2 + 2;
-    const within = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-    // The X cursors in view, each with its tags where they sit with the other cursor away: its name
-    // centred on its line, held inside the plot, and its value right of the line, or left of it at the plot's right edge.
-    const seen = (['a', 'b'] as const).filter((name) => inView(marks[name])).map((name) => {
-      const px = Math.round(sx(marks[name]!)) + 0.5, text = fx(marks[name]!), flip = px + ctx.measureText(text).width + 10 > P.x + P.w;
-      return { name, px, text, nameTag: tag(within(px, P.x + TAB.w / 2, P.x + P.w - TAB.w / 2), xTagY, xName[name]), valueTag: tag(flip ? px - 2 : px + 2, xValueY, text, flip ? 'right' : 'left') };
-    });
-    // Two whose tags would come near each other have them on their outer sides, the left cursor's left of its
-    // line and the right one's right of its, whichever of X1 and X2 each is, so each stays against its own line.
-    // Staying inside the plot comes first: a value with no room on its outer side stays where it sits alone, and
-    // a name is held in at the edge. Tags that still meet there are laid in rows (`laid`).
-    if (seen.length === 2) {
-      const [l, r] = seen[0].px <= seen[1].px ? seen : [seen[1], seen[0]];
-      if (this.parted('x value', l.valueTag, r.valueTag)) {
-        const left = tag(l.px - 2, xValueY, l.text, 'right'), right = tag(r.px + 2, xValueY, r.text, 'left');
-        if (left.x >= P.x) l.valueTag = left;
-        if (right.x + right.w <= P.x + P.w) r.valueTag = right;
-      }
-      if (this.parted('x name', l.nameTag, r.nameTag)) {
-        const left = tag(l.px, xTagY, xName[l.name], 'right'), right = tag(r.px, xTagY, xName[r.name], 'left');
-        const held = (b: ReturnType<typeof tag>) => ({ ...b, x: within(b.x, Math.ceil(P.x), Math.floor(P.x + P.w - b.w)) });
-        [l.nameTag, r.nameTag] = [held(left), held(right)];
-      }
-    } else this.tagsParted = {};
-    for (const name of ['a', 'b'] as const) {
-      const v = marks[name];
-      if (v === null) continue;
-      const cursor = { kind: 'x' as const, name, fill: color[name] };
-      const c = seen.find((s) => s.name === name);
-      if (c) {
-        const px = c.px;
-        const runs = [...this.geo!.lanes.map((lane) => [px, lane.y, px, lane.y + lane.h]), [px, P.y + P.h, px, P.y + P.h + CURSOR_STUB]];
-        lines.push({ part: 'line', ...cursor, at: px, runs, x: px - CURSOR_GRAB, y: P.y, w: 2 * CURSOR_GRAB, h: P.h + CURSOR_STUB });
-        this.cursorStubs.push({ x0: px, y0: P.y + P.h, x1: px, y1: P.y + P.h + CURSOR_STUB });
-        tags.push({ part: 'tag', ...cursor, at: px, ...laid(c.nameTag, -ROW) });
-        tags.push({ part: 'tag', ...cursor, at: px, ...laid(c.valueTag, ROW) });
-      } else {
-        const step = name === 'b' ? TAB.w + 10 : 0;
-        const box = v < xd[0] ? tag(P.x + TAB.w / 2 + 4 + step, xTagY, `‹${xName[name]}`) : tag(P.x + P.w - TAB.w / 2 - 4 - step, xTagY, `${xName[name]}›`);
-        tags.push({ part: 'tag', ...cursor, edge: true, ...laid(box, -ROW) });
-      }
-    }
-    for (const a of axes) {
-      const yc = this.yPair(a.key);
-      if (!yc) continue;
-      const sy = this.axisScale(a);
-      // The lane's edge on the axis's side, which its tags sit just inside and its lines run on past.
-      const left = a.side === 'left', edge = left ? a.lane.x : a.lane.x + a.lane.w;
-      const fv = this.yValueText(a.key);
-      for (const name of ['a', 'b'] as const) {
-        const v = yc[name];
-        const py = v === null ? NaN : sy(v);
-        if (!isFinite(py)) continue;
-        const cursor = { kind: 'y' as const, name, key: a.key, axis: a, fill: color[name] };
-        if (py >= a.lane.y && py <= a.lane.y + a.lane.h) {
-          const y = Math.round(py) + 0.5;
-          const x0 = a.lane.x - (left ? CURSOR_STUB : 0), x1 = a.lane.x + a.lane.w + (left ? 0 : CURSOR_STUB);
-          lines.push({ part: 'line', ...cursor, at: py, runs: [[x0, y, x1, y]], x: x0, y: y - CURSOR_GRAB, w: x1 - x0, h: 2 * CURSOR_GRAB });
-          this.cursorStubs.push({ x0: edge, y0: y, x1: edge + (left ? -CURSOR_STUB : CURSOR_STUB), y1: y });
-          // Its name, then its level, side by side from the axis inward, kept within the lane.
-          const cy = within(py, a.lane.y + TAB.h / 2, a.lane.y + a.lane.h - TAB.h / 2);
-          tags.push({ part: 'tag', ...cursor, at: py, ...tag(this.tagSlot(a.lane, a.side, cy, TAB.w, TAB.h), cy, yName[name], 'left') });
-          const text = fv(v!), w = Math.max(TAB.w, ctx.measureText(text).width + 6);
-          tags.push({ part: 'tag', ...cursor, at: py, ...tag(this.tagSlot(a.lane, a.side, cy, w, TAB.h), cy, text, 'left') });
-        } else {
-          const step = name === 'b' ? TAB.h + 2 : 0;
-          const [cy, text] = py < a.lane.y ? [a.lane.y + TAB.h / 2 + 1 + step, `${yName[name]}˄`] : [a.lane.y + a.lane.h - TAB.h / 2 - 1 - step, `${yName[name]}˅`];
-          const w = Math.max(TAB.w, ctx.measureText(text).width + 6);
-          tags.push({ part: 'tag', ...cursor, edge: true, ...tag(this.tagSlot(a.lane, a.side, cy, w, TAB.h), cy, text, 'left') });
-        }
-      }
-    }
-    // The tabs of the cursors not yet placed, X1 and X2 beside the plot under the y axis when there is room.
-    (['a', 'b'] as const).forEach((name, i) => {
-      if (marks[name] !== null) return;
-      const x = (xTabsBeside ? P.x - 2 * TAB.w - 4 : P.x + 2) + i * (TAB.w + 2);
-      tabs.push({ part: 'tab', kind: 'x', name, fill: color[name], text: xName[name], x, y: P.y + P.h + AXIS_BELOW + 3, w: TAB.w, h: TAB.h });
-    });
-    // As many as the lane has room for below a floating header, as the frame's geometry decided, which made the axis wide enough for them.
-    for (const a of axes) {
-      const yc = this.yPair(a.key);
-      const resting = (['a', 'b'] as const).filter((name) => !yc || yc[name] === null);
-      const room = this.geo!.tabs[this.geo!.lanes.indexOf(a.lane)];
-      const x = a.side === 'left' ? a.x0 + 2 : a.x1 - TAB.w - 2;
-      for (const name of room >= 2 ? resting : resting.slice(0, room)) {
-        const up = room >= 2 && name === 'b' ? TAB.h + 2 : 0;
-        tabs.push({ part: 'tab', kind: 'y', name, key: a.key, axis: a, fill: color[name], text: yName[name], x, y: a.lane.y + a.lane.h - 2 - TAB.h - up, w: TAB.w, h: TAB.h });
-      }
-    }
-    // While a cursor dragged with Shift is snapped, a mark on what it snapped
-    // to: a ring on the signal's point; an outline about the tick's number
-    // or the other cursor's name; or, for a tick with no number or 0, a ring
-    // on the cursor's line at the pointer.
-    const snaps: Pressable[] = [], s = this.snapped, hov = this.hover;
-    if (s) {
-      const axis = s.kind === 'x' ? s.point && axes.find((a) => a.plans.some((p) => p.t.key === s.key)) : axes.find((a) => a.key === s.axisKey);
-      const along = (s.kind === 'x' ? this.pxOf(s.v) : axis && this.axisScale(axis)(s.v)) as number;
-      const mark = { part: 'snap' as const, through: true as const, name: s.name, fill: color[s.name] };
-      const ring = (cx: number, cy: number) => ({ ...mark, cx, cy, x: cx - SNAP_RING, y: cy - SNAP_RING, w: 2 * SNAP_RING, h: 2 * SNAP_RING });
-      const about = (b: Rect) => ({ ...mark, x: b.x - 2, y: b.y - 2, w: b.w + 4, h: b.h + 4 });
-      const label = s.from === 'tick' && this.tickLabels.find((b) => (s.kind === 'x' ? b.axis === undefined && Math.abs(b.x + b.w / 2 - along) < 1 : b.axis === s.axisKey && Math.abs(b.y + b.h / 2 - along) < 2));
-      const named = s.from === 'cursor' && tags.find((t) => t.kind === s.kind && t.name !== s.name && t.key === s.axisKey && !t.edge && t.text === (s.kind === 'x' ? xName : yName)[t.name!]);
-      const pt = s.point && axis && ([this.pxOf(s.point.x), this.axisScale(axis)(s.point.y)] as [number, number]);
-      const it = pt ? ring(...pt) : label ? about(label) : named ? about(named) : hov ? ring(...((s.kind === 'x' ? [along, hov.y] : [hov.x, along]) as [number, number])) : null;
-      if (it && [it.x, it.y].every(Number.isFinite)) snaps.push(it);
-    }
-    this.pressable.push(...lines, ...snaps, ...tags, ...tabs);
-    // A tab shows while the pointer is on it, plainly, or on its axis; or on another tab or edge tag of its y axis.
-    const on = hov ? this.pressAt(hov.x, hov.y) : null;
-    const overXAxis = !!hov && hov.y > P.y + P.h && hov.x >= body.x && hov.x <= body.x + body.w;
-    const overAxis = hov ? this.yAxisAt(hov.x, hov.y) : null;
-    for (const t of tabs) {
-      const beside = t.kind === 'x' ? overXAxis : (overAxis && overAxis.side === t.axis!.side && overAxis.slot === (t.axis!.slot ?? 0) && t.axis!.lane === hoverLane) || ((on?.part === 'tab' || on?.edge) && on.axis === t.axis);
-      t.alpha = t === on ? 1 : beside ? 0.6 : 0;
-    }
-    for (const p of this.pressable) {
-      if (p.part === 'line') {
-        ctx.strokeStyle = p.fill;
-        ctx.beginPath();
-        for (const [x0, y0, x1, y1] of p.runs) {
-          ctx.moveTo(x0, y0);
-          ctx.lineTo(x1, y1);
-        }
-        ctx.stroke();
-      } else if (p.part === 'snap') {
-        ctx.strokeStyle = p.fill;
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        if (p.cx === undefined) ctx.rect(p.x + 0.5, p.y + 0.5, p.w - 1, p.h - 1);
-        else ctx.arc(p.cx, p.cy!, SNAP_RING, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.lineWidth = 1;
-      } else if (p.text && (p.alpha ?? 1) > 0) {
-        ctx.globalAlpha = p.alpha ?? 1;
-        ctx.fillStyle = p.fill!;
-        ctx.fillRect(p.x, p.y, p.w, p.h);
-        ctx.fillStyle = T.tagText;
-        ctx.textAlign = 'center';
-        ctx.fillText(p.text, p.x + p.w / 2, p.y + TAB.h / 2 + 4);
-        ctx.globalAlpha = 1;
-      }
-    }
-  }
-
-  /**
    * The fraction across the plot past which zooming in leaves a live view
    * live: from a little left of the header's actions, so the header's
    * buttons mark the newest stretch with room to spare, though never more
@@ -2180,20 +1893,21 @@ export class PlotView {
 
   /** Zooms to the x range between client px x0 and x1. */
   zoomTo(x0: number, x1: number) {
-    this.showRange(this.dataAt(Math.min(x0, x1)), this.dataAt(Math.max(x0, x1)));
+    this.showRange(this.dataAt(x0), this.dataAt(x1));
   }
 
-  /** Shows x from `a` to `b`: a time plot's views that time, paused; a slice that stretch of its x. */
+  /** Shows x between `a` and `b`, whichever is lower: a time plot's views that time, paused; a slice that stretch of its x. */
   showRange(a: number | null, b: number | null) {
-    if (a === null || b === null || !(b > a)) return;
-    if (isSlice(this.config().kind)) this.onFrequencies?.(a, b);
-    else for (const v of this.targets()) v.show(a, b, clock.now());
+    if (a === null || b === null || a === b) return;
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    if (isSlice(this.config().kind)) this.onFrequencies?.(lo, hi);
+    else for (const v of this.targets()) v.show(lo, hi, clock.now());
   }
 
   /** Zooms to the time or frequencies between X1 and X2, when both are placed, as one view step. The cursors stay. */
   zoomToCursors() {
     const { a, b } = this.markers();
-    if (a !== null && b !== null) this.viewHistory.step(() => this.showRange(Math.min(a, b), Math.max(a, b)));
+    this.steps.step(() => this.showRange(a, b));
   }
 
   /**
@@ -2209,49 +1923,6 @@ export class PlotView {
     const d = this.drawnOn, r = (d && this.body.getBoundingClientRect()) as DOMRect;
     if (d && (r.left !== d.x || r.top !== d.y || r.width !== d.w || r.height !== d.h)) this.draw(clock.now());
     return this.pressable.findLast((p) => !p.through && (!parts || parts.includes(p.part)) && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h) ?? null;
-  }
-
-  /**
-   * Whether a pair of tags, `key` naming the pair, part to their outer
-   * sides, given the boxes `a` and `b` they have side by side: once those
-   * come within TAG_NEAR px of each other along x, and from then until they
-   * are TAG_HELD px further apart, so a pair held at the distance where
-   * they part does not change sides back and forth.
-   */
-  parted(key: string, a: Rect, b: Rect) {
-    const gap = Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w);
-    return (this.tagsParted[key] = gap < TAG_NEAR + (this.tagsParted[key] ? TAG_HELD : 0));
-  }
-
-  /**
-   * How many tabs of Y cursors `lane` has room for, one above another from
-   * its foot, CLEAR px about each, below a floating header whose foot is at
-   * client y `head`. As with its numbers (`laneTicks`), what does not fit in
-   * the lane with that room about it is not drawn.
-   */
-  tabRoom(lane: Pick<Rect, 'y' | 'h'>, head: number) {
-    return Math.max(0, Math.floor((lane.y + lane.h - Math.max(lane.y, head) - CLEAR) / (TAB.h + CLEAR)));
-  }
-
-  /**
-   * The left edge of a tag `w` wide and `h` high centred at height `cy`,
-   * laid along `side` of `lane`: against the side, or further in past the
-   * tags already laid there that it would overlap, so tags at one height
-   * stand side by side.
-   */
-  tagSlot(lane: Rect, side: Side, cy: number, w: number, h: number) {
-    let x = side === 'left' ? lane.x + 1 : lane.x + lane.w - 1 - w;
-    const near = this.tagsPlaced.filter((t) => t.lane === lane && (t.side === side || t.side === null) && Math.abs(t.cy - cy) < (t.h + h) / 2);
-    for (let moved = true; moved; ) {
-      moved = false;
-      for (const t of near)
-        if (x < t.x + t.w + 2 && x + w + 2 > t.x) {
-          x = side === 'left' ? t.x + t.w + 2 : t.x - 2 - w;
-          moved = true;
-        }
-    }
-    this.tagsPlaced.push({ lane, side, cy, x, w, h });
-    return x;
   }
 
   /** The y scale of a drawn y axis, value to client y. */
@@ -2324,16 +1995,9 @@ export class PlotView {
     return cfg.kind === 'spectrum' ? 'hz' : { unit: this.sliceAxes(cfg).unit };
   }
 
-  /** The hover position and the X1 and X2 cursors, as a and b, in this plot's x units. */
-  markers(): Pair & { hover: number | null } {
-    const kind = this.config().kind;
-    return { hover: isSlice(kind) ? this.specHover : this.hoverTime.t, ...xOf(this.placed, kind) };
-  }
-
-  /** Sets the hover position: a slice's own, or the time every time plot marks. */
-  setHover(value: number | null) {
-    if (isSlice(this.config().kind)) this.specHover = value;
-    else this.hoverTime.t = value;
+  /** X1 and X2, in this plot's x units. */
+  markers(): Pair {
+    return xOf(this.placed, this.config().kind);
   }
 
   /**
@@ -2364,7 +2028,7 @@ export class PlotView {
    * any other's peaks and troughs by a share of the y range shown.
    */
   snapSignals(plans: readonly Plan[]): SnapSignal[] {
-    if (this.spectrum)
+    if (this.slice?.density)
       return (plans as SlicePlan[]).map(({ t, s }) => ({ key: t.key, n: s.f.length, x: (i) => s.f[i], y: (i) => s.a[i], stand: STAND.spectrumDb / 20, troughs: false, level: Math.log10 }));
     return plans.map(({ t, s, src, a0, a1 }) => {
       const range = this.yAxes.find((a) => a.plans.some((p) => p.t === t))?.range ?? [0, 0], stand = STAND.timeShare * (range[1] - range[0]);
@@ -2373,56 +2037,20 @@ export class PlotView {
     });
   }
 
-  /**
-   * What a cursor dragged with Shift held snaps to, from what the plot last
-   * drew (snap.ts), when without Shift it would be at client px `at` along
-   * its axis with the pointer at client px `across` the other way: X cursor
-   * `name`, or with `key` Y cursor `name` of that y axis. `held` is the id
-   * of what it snapped to on the move before, or null. The target's `v` is
-   * where the cursor goes; null to follow the pointer.
-   *
-   * Each target is placed as the plot draws it: a tick of the x axis at its
-   * mark on the plot's bottom edge, of a y axis at its mark on the edge of
-   * the axis's gutter by the plot, and a signal's point where its lane
-   * draws it.
-   */
-  snapAt(name: CursorName, at: number, across: number, key?: string, held: string | null = null): Candidate | null {
-    const P = this.geo?.plot, xd = this.xd, plans = this.drawn?.plans;
-    if (!P || !xd || !plans) return null;
-    const other = name === 'a' ? 'b' : 'a';
-    const pointer = { along: at, across };
-    if (key === undefined) {
-      const near = [this.dataAt(at - SNAP.jump), this.dataAt(at + SNAP.jump)] as Span;
-      const candidates = snapCandidates({ axis: 'x', view: xd, ticks: this.xTicks, other: this.markers()[other], signals: this.snapSignals(plans), near });
-      const drawnAt = (key: string, y: number) => {
-        const axis = this.yAxes.find((a) => a.plans.some((p) => p.t.key === key));
-        return axis ? this.axisScale(axis)(y) : null;
-      };
-      const placed = candidates.map((c) => ({ ...c, along: this.pxOf(c.v) as number, across: c.from === 'tick' ? P.y + P.h : c.point ? drawnAt(c.key, c.point.y) : null }));
-      return pickSnap(placed, pointer, held);
-    }
-    const axis = this.yAxes.find((a) => a.key === key);
-    if (!axis) return null;
-    const sy = this.axisScale(axis), { a, b } = this.markers(), edge = axis.side === 'left' ? axis.x1 : axis.x0;
-    const candidates = snapCandidates({ axis: 'y', view: [sy.invert(axis.lane.y + axis.lane.h), sy.invert(axis.lane.y)], ticks: axis.ticks, other: this.yPair(key)[other], signals: this.snapSignals(axis.plans), xs: [a, b], xView: xd });
-    const placed = candidates.map((c) => ({ ...c, along: sy(c.v), across: c.from === 'tick' ? edge : c.point ? this.pxOf(c.point.x) : null }));
-    return pickSnap(placed, pointer, held);
+  /** The scale of the x axis last drawn, x to client x, or null before there is one. */
+  xScale(): YScale | null {
+    const P = this.geo?.plot;
+    return P && this.xd ? ((this.logX ? scaleLog() : scaleLinear()) as YScale).domain(this.xd).range([P.x, P.x + P.w]) : null;
   }
 
   /** The data x under clientX, and back. */
   dataAt(clientX: number) {
-    const P = this.geo?.plot, xd = this.xd;
-    if (!P || !xd) return null;
-    const f = (clientX - P.x) / P.w;
-    if (this.logX) return 10 ** (Math.log10(xd[0]) + f * (Math.log10(xd[1]) - Math.log10(xd[0])));
-    return xd[0] + f * (xd[1] - xd[0]);
+    return this.xScale()?.invert(clientX) ?? null;
   }
   pxOf(v: number | null) {
-    const P = this.geo?.plot, xd = this.xd;
-    if (!P || !xd || v === null) return null;
-    const f = this.logX ? (Math.log10(v) - Math.log10(xd[0])) / (Math.log10(xd[1]) - Math.log10(xd[0])) : (v - xd[0]) / (xd[1] - xd[0]);
-    return P.x + f * P.w;
+    return v === null ? null : (this.xScale()?.(v) ?? null);
   }
+
   /**
    * What is under (x, y), for its context menu: a y axis and the range keys
    * it shows, the x axis, or the plot area and the range keys there.
@@ -2491,34 +2119,23 @@ export class PlotView {
 
   /** Sets the y range of `keys` to [lo, hi], in the units the axis shows, to hold until a fit, as one view step. */
   setYBounds(keys: readonly string[], lo: number, hi: number) {
-    this.viewHistory.step(() => {
-      for (const k of keys) {
-        let st = this.y.get(k);
-        if (!st) this.y.set(k, (st = { range: null, auto: false }));
-        st.auto = false;
-        st.range = this.logY ? [Math.log10(lo), Math.log10(hi)] : [lo, hi];
-      }
-    });
-  }
-
-  /** Fits the y range of `keys` to what they show, as one view step. */
-  fit(keys: readonly string[]) {
-    this.viewHistory.step(() => {
-      for (const k of keys) {
-        const st = this.y.get(k);
-        if (st) this.refit(k, st);
-      }
+    this.steps.step(() => {
+      for (const k of keys) this.y.set(k, { range: this.logY ? [Math.log10(lo), Math.log10(hi)] : [lo, hi], auto: false });
     });
   }
 
   /**
-   * Fits `st`, the y range of key `k`, at once to what the plot showed
-   * of it at the last frame, or on the next before it has shown any. The
-   * range fits itself from then on (`followY`).
+   * Fits the y range of `keys`, as one view step, at once to what the plot
+   * showed of each at the last frame, or on the next before it has shown any.
+   * They fit themselves from then on (`followY`).
    */
-  refit(k: string, st: YRange) {
-    const e = this.extents?.get(k);
-    Object.assign(st, { range: (e && fitted(...e)) ?? null, auto: true, goal: null, loose: null });
+  fit(keys: readonly string[]) {
+    this.steps.step(() => {
+      for (const k of keys) {
+        const e = this.extents?.get(k);
+        if (this.y.has(k)) this.y.set(k, { range: (e && fitted(...e)) ?? null, auto: true });
+      }
+    });
   }
 
   /** The y axis band (x, y) is over, or null. */
@@ -2577,19 +2194,11 @@ export class PlotView {
       const band = this.yAxisAt(e.clientX, e.clientY);
       if (band || e.shiftKey) {
         const keys = band ? this.axisTargets(band, e.clientY) : this.yTargets(e.clientY);
-        const lane = this.geo?.lanes.find((l) => e.clientY >= l.y && e.clientY <= l.y + l.h) ?? this.geo?.lanes[0];
-        if (!lane) return;
-        const at = (lane.y + lane.h - e.clientY) / lane.h;
         // This plot's y alone, a burst of its own kind.
-        this.viewHistory.burst('zoomY', [this.view], () => {
-          for (const k of keys) {
-            const st = this.y.get(k);
-            if (!st?.range) continue;
-            const [a, b] = st.range, v = a + at * (b - a);
-            st.auto = false;
-            st.range = [v - (v - a) * factor, v + (b - v) * factor];
-          }
-        });
+        this.steps.burst('zoomY', [this.view], () => holdY(keys, e.clientY, ([a, b], lane) => {
+          const v = a + ((lane.y + lane.h - e.clientY) / lane.h) * (b - a);
+          return [v - (v - a) * factor, v + (b - v) * factor];
+        }));
       } else if (isTime()) this.turnTime(e.deltaMode === 1 ? e.deltaY * LINE_PX : e.deltaY, onAxis(e), fracX(e.clientX));
       else this.zoomFrequencies(factor, Math.min(1, Math.max(0, fracX(e.clientX))));
     }, { passive: false });
@@ -2613,7 +2222,7 @@ export class PlotView {
       this.onFocus?.();
       if (e.button !== 0) return;
       el.setPointerCapture(e.pointerId);
-      this.viewHistory.begin();
+      this.steps.begin();
       const on = this.pressAt(e.clientX, e.clientY);
       const cursor = (on?.kind ? on : null) as CursorPart | null;
       const band = on?.part === 'yaxis' ? on.band : null;
@@ -2657,7 +2266,7 @@ export class PlotView {
       return true;
     };
     // A dragged cursor's place: where the pointer holds it, or, while Shift
-    // is held, what it snaps to near there (`snapAt`), noted as `snapped`
+    // is held, what it snaps to near there (`snapTarget`), noted as `snapped`
     // for the mark drawn on it and as the target the next move holds to. Shift is read from the pointer as it moves,
     // and as it goes down or up mid-drag, which places the cursor at once.
     // A cursor held where it was pressed moves by the pointer's travel from
@@ -2665,7 +2274,7 @@ export class PlotView {
     // drawn on the pixel grid.
     const placeCursor = () => {
       const x = drag.mode === 'xcursor', at = (x ? drag.x : drag.y) - drag.grab;
-      const snap = drag.shift ? this.snapAt(drag.cursor, at, x ? drag.y : drag.x, x ? undefined : drag.key, this.snapped?.id ?? null) : null;
+      const snap = drag.shift && this.cursorFrame && this.drawn ? snapTarget(this.cursorFrame, this.snapSignals(this.drawn.plans), drag.cursor, at, x ? drag.y : drag.x, x ? undefined : drag.key, this.snapped?.id) : null;
       this.snapped = snap && { ...snap, kind: x ? 'x' : 'y', name: drag.cursor, axisKey: drag.key };
       if (x) this.draftX(drag.cursor, snap ? snap.v : this.dataAt(at));
       else this.draftY(drag.key, drag.cursor, snap ? snap.v : this.yValueAt(drag.key, at));
@@ -2681,22 +2290,18 @@ export class PlotView {
       drag.shift = held;
       placeCursor();
     };
-    // Offsets the y ranges of `keys` by dy pixels of the lane at clientY.
-    const offsetY = (keys: string[], dy: number, clientY: number) => {
-      const lane = this.geo!.lanes.find((l) => clientY >= l.y && clientY <= l.y + l.h) ?? this.geo!.lanes[0];
+    // Holds the y range of each of `keys` that has one where `to` moves it, given the lane at clientY, or the first when that is beside them all.
+    const holdY = (keys: string[], clientY: number, to: (range: Span, lane: Rect) => Span) => {
+      const lanes = this.geo?.lanes ?? [], lane = lanes.find((l) => clientY >= l.y && clientY <= l.y + l.h) ?? lanes[0];
       for (const k of keys) {
-        const st = this.y.get(k);
-        if (!st?.range) continue;
-        const [a, b] = st.range, shift = (dy / lane.h) * (b - a);
-        st.auto = false;
-        st.range = [a + shift, b + shift];
+        const range = this.y.get(k)?.range;
+        if (range && lane) this.y.set(k, { range: to(range, lane), auto: false });
       }
     };
     el.addEventListener('pointermove', (e) => {
       const P = this.geo?.plot;
       if (!P) return;
       this.hover = { x: e.clientX, y: e.clientY };
-      this.setHover(this.dataAt(e.clientX));
       this.axisHover = onAxis(e) ? e.clientX : null;
       const yAxis = this.yAxisAt(e.clientX, e.clientY);
       // Each region names its drag: an X cursor or the time axis moves
@@ -2740,7 +2345,10 @@ export class PlotView {
           v.right = Math.min(hi, Math.max(lo + v.span, v.right));
         }
       } else if (drag.mode === 'y') {
-        offsetY(drag.targets, dy, drag.y0);
+        holdY(drag.targets, drag.y0, ([a, b], lane) => {
+          const by = (dy / lane.h) * (b - a);
+          return [a + by, b + by];
+        });
       } else if (!isTime()) {
         this.panFrequencies(-dx / P.w);
       } else {
@@ -2782,11 +2390,10 @@ export class PlotView {
       if (!drag) return;
       drag = null!;
       this.cursors.cancel();
-      this.viewHistory.end();
+      this.steps.end();
     };
     el.addEventListener('pointercancel', () => this.letGo());
     el.addEventListener('pointerleave', () => {
-      this.setHover(null);
       this.axisHover = null;
       this.hover = null;
     });
@@ -2806,9 +2413,7 @@ export class PlotView {
 
   /** Fits every y range to what it shows, as one view step. */
   autoscale() {
-    this.viewHistory.step(() => {
-      for (const [k, st] of this.y) this.refit(k, st);
-    });
+    this.fit([...this.y.keys()]);
   }
 
   /**
@@ -2890,26 +2495,10 @@ const AXIS_LABEL = 11 + 2 * CLEAR;
  * least width only keeps it in sight.
  */
 const SEEK_BAR = 4, SEEK_MIN = 2;
-/**
- * How far a cursor's line runs past the plot's edge into its axis, in px:
- * as a tick mark would, short of the tick labels, which begin GUTTER.gap px
- * from the plot beside it and further below it.
- */
-const CURSOR_STUB = 4;
-/** The radius, in px, of the ring on what a cursor dragged with Shift snapped to. */
-const SNAP_RING = 5;
-/** How near, in px, the tags of two cursors come before they part to their outer sides, and how much further apart they are before they come back. */
-const TAG_NEAR = 4, TAG_HELD = 6;
 /** The space between the cursors' readout and the plot body's edge, in px, as plot.css keeps it; and the least it leaves beside a cursor's part it moved off. */
 const READOUT_INSET = 4, READOUT_GAP = 2;
-/** Whether boxes `a` and `b` overlap. */
-const overlaps = (a: Rect, b: Rect) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-/** How far to either side of a cursor's line, in px, a press still lands on it. */
-const CURSOR_GRAB = 6;
-/** A cursor's tab, in px: its name, on the axis it reads, or resting where it is dragged out of. */
-const TAB = { w: 22, h: 14 };
-/** How far a tick label's digits reach above and below the line they are written on, in px, in the axes' 11 px type. */
-const LABEL = { up: 9, down: 2 };
+/** A tick label, in px, in the axes' 11 px type: how far below its tick's line it is written, `line`, and how far its digits reach above and below that. */
+const LABEL = { line: 4, up: 9, down: 2 };
 /** The least room, in px, between two x axis labels. */
 const X_LABEL_GAP = 8;
 /** How far into the plot, in px, a signal dropped beside an axis still joins that side's axes. */
@@ -3003,12 +2592,8 @@ const viewMark = (v: View) => (v.live ? `live ${v.span}` : `${v.span} ${v.right}
  * spectra a paused spectrum holds. The plot's cursors are not here: they
  * are edits, kept in its tab (cursors.ts). It reads the time from
  * the hub, so it outlives any one hub's session, and it outlives the plot's
- * component, so a remount keeps all of them.
- *
- * A view that follows live has no time X cursors on its plot: they mark
- * moments, which scroll away (viewhistory.svelte.ts holds the rule). Going
- * live, it keeps the paused view it leaves as `left`, which an undo that
- * brings those cursors back shows again.
+ * component, so a remount keeps all of them. Going live takes the plot's
+ * time X cursors (history.svelte.ts).
  */
 export class View {
   declare hub: ViewHub;
@@ -3026,8 +2611,6 @@ export class View {
   held: () => ReturnType<Session['held']> = () => ({ oldest: null, dropped: false, history: null });
   yByKind = new Map<string, Map<string, YRange>>(); // plot kind, a spectrum's by y scale -> range key: PlotView's `y`
   spectra = new Map<PlotSignal, Slice | null>(); // held while paused: PlotView's `sliceOf`
-  /** The paused view, as `state` gives it, that the view left when it last went live, or null while it never has. */
-  left: ViewState | null = null;
   listeners = new Set<() => void>();
 
   constructor(hub: ViewHub) {
@@ -3232,7 +2815,6 @@ export class View {
    * goes back to its window.
    */
   follow(restore = false) {
-    if (!this.live) this.left = this.state();
     this.live = true;
     this.span = restore ? this.window : Math.min(this.liveSeconds(), this.span);
     this.pausedAt = this.pausedHistory = null;
@@ -3264,7 +2846,6 @@ export class View {
    */
   restore(s: ViewState, perf: number) {
     const newest = this.hub.now(perf) - this.delay, end = (t: number) => (newest > -Infinity ? Math.min(t, newest) : t);
-    if (s.live && !this.live) this.left = this.state();
     Object.assign(this, { live: s.live, window: s.window, span: s.span });
     if (s.live) this.pausedAt = this.pausedHistory = null;
     else [this.right, this.pausedAt, this.pausedHistory] = [end(s.right), end(s.pausedAt ?? s.right), s.pausedHistory ?? null];

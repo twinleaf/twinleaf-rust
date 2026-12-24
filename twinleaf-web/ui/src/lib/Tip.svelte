@@ -10,6 +10,8 @@
   // trigger takes them, and merges them with its own.
   import type { Snippet } from 'svelte';
   import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
+  import { tooltipHidden } from './overlay.svelte.ts';
+  import { tips } from './Tips.svelte';
 
   interface Props {
     text: string | undefined;
@@ -18,13 +20,9 @@
   }
 
   let { text, keys = [], children }: Props = $props();
+  const tether = tips(), hidden = tooltipHidden();
 </script>
 
-<Tooltip.Root>
-  <Tooltip.Trigger>
-    {#snippet child({ props })}{@render children(props)}{/snippet}
-  </Tooltip.Trigger>
-  <Tooltip.Content>
-    {text}{#each keys as key}<kbd data-slot="kbd" data-hint>{key}</kbd>{/each}
-  </Tooltip.Content>
-</Tooltip.Root>
+<Tooltip.Trigger {tether} payload={{ text, keys, hidden }}>
+  {#snippet child({ props })}{@render children(props)}{/snippet}
+</Tooltip.Trigger>

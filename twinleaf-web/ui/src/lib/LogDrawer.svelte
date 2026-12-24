@@ -39,7 +39,7 @@
   import * as clock from './clock.ts';
   import { claim } from './keyrouter.ts';
   import { escapeTyped } from './keys.ts';
-  import { LEVELS, PART, matches } from './log.svelte.ts';
+  import { LEVELS, PART, shows } from './log.svelte.ts';
   import { pickBy } from './pick.ts';
   import { timeAxis } from './plot.ts';
   import { byRoute } from './properties.ts';
@@ -89,24 +89,14 @@
   /** What a row says, which the filter's words are looked for in. */
   const said = (row: Row) => `${words.LEVEL_NAMES[row.level]} ${sourceOf(row)} ${messageOf(row)}`;
 
-  // The sources the filter lists, each [value, name]: the hub's devices and
-  // those the rows are of, by route, and the parts of the proxy the rows
-  // were said by, by name; with the one chosen, while no row is of it.
-  const chosenPart = $derived(log.source.startsWith(PART) ? [log.source.slice(PART.length)] : []);
-  const chosenRoute = $derived(log.source && !chosenPart.length ? [log.source] : []);
-  const devices = $derived(
-    [...new Set([...session.devices.keys(), ...log.rows.flatMap((row) => (row.route === null ? [] : [row.route])), ...chosenRoute])].sort((a, b) => byRoute({ route: a }, { route: b })).map((route): [string, string] => [route, named(route)]),
-  );
-  const parts = $derived([...new Set([...log.rows.flatMap((row) => (row.part === null ? [] : [row.part])), ...chosenPart])].sort().map((part): [string, string] => [PART + part, part]));
+  // The sources the filter lists, each [value, name]: the devices by route, and the parts of the proxy by name.
+  const sources = $derived(log.sources(session.devices.keys()));
+  const devices = $derived(sources.filter((s) => !s.startsWith(PART)).sort((a, b) => byRoute({ route: a }, { route: b })).map((route): [string, string] => [route, named(route)]));
+  const parts = $derived(sources.filter((s) => s.startsWith(PART)).sort().map((part): [string, string] => [part, part.slice(PART.length)]));
   const sourceName = $derived([...devices, ...parts].find(([value]) => value === log.source)?.[1] ?? words.LOG_ALL);
 
-  /** Whether row `row`, the drop of a link, has its outage's divider under the source chosen: its device, or the part that said it. */
-  const cutShows = (row: Row) => row.loss?.cause === 'link' && row.loss.seconds == null && (!log.source || row.route === log.source || PART + row.part === log.source);
   /** What the list draws, in order, each {row, line, cut}: whether the row itself shows, and whether its outage's divider does. */
-  const items = $derived.by(() => {
-    const filter = { levels: log.levels, lossOnly: log.lossOnly, source: log.source, query: log.query };
-    return log.rows.map((row) => ({ row, line: matches(row, filter, said), cut: cutShows(row) })).filter((i) => i.line || i.cut);
-  });
+  const items = $derived(log.rows.map((row) => shows(row, log, said)).filter((i) => i.line || i.cut));
   const lines = $derived(items.filter((i) => i.line).map((i) => i.row));
 
   // Following: the list stays scrolled to its end as rows come.

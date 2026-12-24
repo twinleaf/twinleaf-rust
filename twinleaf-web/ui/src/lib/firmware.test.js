@@ -1,10 +1,10 @@
-// What the page says of a device's firmware: its row's state for each
-// state of the catalog and of an upgrade, the steps the dialog lists, and
-// the Device a session keeps from the hub's `firmware` and `upgrade`
-// messages.
+// What a device's row and the dialog make of an upgrade, what the dialog's
+// choices install, and the Device a session keeps from the hub's `firmware`
+// and `upgrade` messages. What each state of the catalog reads as is
+// FirmwareDialog.test.ts's.
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { RUNNING, catalogNote, defaultSource, failureText, hasUpdate, percent, rowState, running, stepsOf, versionText } from './firmware.ts';
+import { RUNNING, choiceOf, failureText, percent, rowState, stepsOf } from './firmware.ts';
 import { Session } from './session.svelte.ts';
 import { message } from '../../tests/fixtures/hub.js';
 
@@ -15,17 +15,6 @@ const device = (catalog, upgrade = null) => ({ route: '/', name: 'VMR', serial: 
 const upgrade = (state, more = {}) => ({ state, source: 'latest', target: '2026-07-01 5d1494', ...more });
 
 describe('a device’s row', () => {
-  it('says nothing of a catalog not checked or not reached, and each status of one checked', () => {
-    expect(rowState(device({ state: 'unchecked' }))).toBe(null);
-    expect(rowState(device({ state: 'unreachable', error: 'no network' }))).toBe(null);
-    expect(rowState(device({ state: 'checking' }))).toEqual({ kind: 'note', text: 'Checking…' });
-    expect(rowState(device(checked('update')))).toEqual({ kind: 'update', text: '2026-07-01 available' });
-    expect(rowState(device(checked('unknown')))).toEqual({ kind: 'update', text: '2026-07-01 published' });
-    expect(rowState(device(checked('current')))).toEqual({ kind: 'note', text: 'Up to date' });
-    expect(rowState(device(checked('none', [])))).toEqual({ kind: 'note', text: 'None published' });
-    expect(rowState(device(checked('development', [])))).toEqual({ kind: 'note', text: 'Development build' });
-  });
-
   it('says where an upgrade is in place of the catalog, a percent only while it uploads, and a failure until it is cleared', () => {
     for (const state of RUNNING) {
       const said = rowState(device(checked('update'), upgrade(state, { sent: 50, size: 200 })));
@@ -46,14 +35,6 @@ describe('a device’s row', () => {
 });
 
 describe('an upgrade', () => {
-  it('runs in the states the hub says so of', () => {
-    expect(RUNNING.filter((s) => running(upgrade(s)))).toEqual(RUNNING);
-    expect(['done', 'failed'].some((s) => running(upgrade(s))) || running(null)).toBe(false);
-    expect(hasUpdate(device(checked('update')))).toBe(true);
-    expect(hasUpdate(device(checked('update'), upgrade('queued')))).toBe(false);
-    expect(hasUpdate(device(checked('current')))).toBe(false);
-  });
-
   it('lists the tool’s steps, a file’s without the download: those before the one under way done, those after waiting', () => {
     const at = (u) => stepsOf(u).map((s) => `${s.name} ${s.at}`);
     expect(at(upgrade('queued'))).toEqual(['Download wait', 'Upload wait', 'Finalize wait', 'Restart wait']);
@@ -74,24 +55,18 @@ describe('an upgrade', () => {
 });
 
 describe('the dialog', () => {
-  it('starts on the newest release when it is newer, another when the device is up to date, and a file when the catalog has none', () => {
-    expect(defaultSource(device(checked('update')))).toBe('latest');
-    expect(defaultSource(device(checked('unknown')))).toBe('latest');
-    expect(defaultSource(device(checked('current')))).toBe('release');
-    for (const catalog of [checked('none', []), checked('development', []), { state: 'unreachable', error: 'x' }, { state: 'unchecked' }]) expect(defaultSource(device(catalog))).toBe('file');
-  });
-
-  it('says why the catalog offers nothing: not reached, a development build, or none published for the hardware', () => {
-    expect(catalogNote(device({ state: 'unreachable', error: 'x' }))).toMatch(/could not be reached/);
-    expect(catalogNote(device(checked('development', [])))).toMatch(/development build/);
-    expect(catalogNote(device(checked('none', [])))).toBe('No firmware is published for VMR R4.');
-    expect(catalogNote(device(checked('update')))).toBe(null);
-    expect(catalogNote(device({ state: 'checking' }))).toBe(null);
-  });
-
-  it('writes a version as its build date and build', () => {
-    expect(versionText(INSTALLED)).toBe('2026-01-10 aaaaaa');
-    expect(versionText({ date: null, build: null })).toBe('unknown');
+  it('installs the newest release, another, the newest after it that the device does not run until one is picked, or a file of a byte to the bound', () => {
+    const d = device(checked('update', ['2026-07-01', '2026-01-10', '2025-12-02'].map((date, i) => ({ date, build: `b${i}`, file: `${i}.bin`, installed: i === 1 }))));
+    d.fw.imageLimit = 5e6;
+    for (const [picked, target, refused = null] of [
+      [{ source: 'latest', release: '2.bin' }, '2026-07-01 b0'],
+      [{ source: 'release' }, '2025-12-02 b2'],
+      [{ source: 'release', release: '1.bin' }, '2026-01-10 b1'],
+      [{ source: 'file' }, null],
+      [{ source: 'file', file: { name: 'a.bin', size: 0 } }, null, 'a.bin is empty.'],
+      [{ source: 'file', file: { name: 'a.bin', size: 5e6 } }, 'a.bin'],
+      [{ source: 'file', file: { name: 'a.bin', size: 6e6 } }, null, 'a.bin is 6.0 MB, more than the 5.0 MB an upgrade takes.'],
+    ]) expect(choiceOf(d, picked)).toMatchObject({ source: picked.source, target, refused });
   });
 });
 

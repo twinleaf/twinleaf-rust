@@ -165,11 +165,11 @@ export function overlayRoot(close: () => void) {
 
 /**
  * Marks the calling content component as its root's layer, for what opens
- * inside it. A menu's, a popover's or a list's content calls `outside()`
- * as a press outside closes it; and every content calls `closing(e)` from
- * its close autofocus, which keeps focus where that press or another layer
- * put it, or hands it to where a layer that opened in another's place
- * gives it back.
+ * inside it. A menu's or a popover's content calls `outside()` as a press
+ * outside closes it; and every content but a list's, which never takes
+ * focus, calls `closing(e)` from its close autofocus, which keeps focus
+ * where that press or another layer put it, or hands it to where a layer
+ * that opened in another's place gives it back.
  */
 export function overlayContent() {
   const layer = getContext<Layer | undefined>(ROOT) ?? null;

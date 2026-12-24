@@ -18,7 +18,7 @@
   // far, with Cancel, and writes each there once it is whole.
   import { getContext, untrack } from 'svelte';
   import * as Dialog from '$lib/components/ui/dialog/index.ts';
-  import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
+  import Tips from './Tips.svelte';
   import PlotStage from './PlotStage.svelte';
   import ExportPlotPane from './ExportPlotPane.svelte';
   import { FORMATS, exportName, exportStamp, fetchExport, filesText, askWhere, giveUp, putFiles } from './exportfile.ts';
@@ -534,7 +534,7 @@
 </script>
 
 <!-- The figure's plot has the tooltips a plot has, as on the page. -->
-<Tooltip.Provider delayDuration={300} ignoreNonKeyboardFocus>
+<Tips>
 <Dialog.Root {open} onOpenChange={(o) => !o && close()}>
   <Dialog.Content class="export-dialog" showCloseButton={false}>
     <div class="dhead">
@@ -706,7 +706,7 @@
     </div>
   </Dialog.Content>
 </Dialog.Root>
-</Tooltip.Provider>
+</Tips>
 
 <style>
   :global(.export-dialog[data-slot='dialog-content']) {

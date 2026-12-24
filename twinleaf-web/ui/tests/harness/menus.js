@@ -17,8 +17,7 @@ export const row = (label) => [...document.querySelectorAll('[role^=menuitem], [
  * The page: three plots in rows, the first two showing both signals and the
  * third one of them; the first independent, with the legend, its X and Y
  * cursors placed; another tab; and two properties of a device. `rows` is
- * what /api/rows counts, as mountPage's `rowsPerSecond` and `rowsLatency`
- * take it.
+ * what /api/rows counts, as mountPage's `rowsPerSecond` takes it.
  */
 export async function menuPage(rows = {}) {
   const page = await mountPage([SIGNALS, SIGNALS, [SIGNALS[0]]], 'rows', 1, SIGNALS, [
@@ -65,7 +64,7 @@ export function plotArea(page, id, under = false) {
  * monitor's header then shows over the top of its plot, taking the presses
  * there, and its legend moves down out from under it.
  */
-export async function plotSpot(page, id, under = false) {
+async function plotSpot(page, id, under = false) {
   await commands.mouse([['move', ...centre(leafOf(id).querySelector('.plot-body'))]]);
   await settle();
   return plotArea(page, id, under);

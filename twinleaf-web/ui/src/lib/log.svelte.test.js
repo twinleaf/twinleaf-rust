@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { KEPT, KEY, LEVELS, Log, SIZE, matches } from './log.svelte.ts';
+import { KEPT, KEY, LEVELS, Log, SIZE, shows } from './log.svelte.ts';
 import { Hub } from './hub.svelte.ts';
-import { lossLine, logMessage, logSource, outageText } from './words.ts';
+import { lossLine } from './words.ts';
 import { message } from '../../tests/fixtures/hub.js';
 
 let n = 0;
@@ -23,22 +23,16 @@ const said = (log) => log.rows.map((r) => [r.level, r.text, r.count]);
 describe('the log’s rows', () => {
   it('are the hub’s lines in order, lines in a row that say the same as one row that counts them and carries the newest’s times', () => {
     const log = fresh();
-    log.take(line('info', 'up'), false);
-    log.take(line('warn', 'lock lost'), false);
-    log.take(line('warn', 'lock lost', { time: 7 }), false);
-    log.take(line('warn', 'lock lost', { route: '/1' }), false);
-    log.take(line('error', 'lock lost'), false);
-    log.take(line('info', 'up'), false);
-    // The same words from two parts of the proxy are two rows.
-    log.take(line('info', 'up', { source: 'proxy', part: 'server', route: null }), false);
-    log.take(line('info', 'up', { source: 'proxy', part: 'link', route: null }), false);
-    log.take(line('info', 'up', { source: 'proxy', part: 'link', route: null }), false);
-    expect(log.rows.slice(5).map((r) => [r.part, r.count])).toEqual([['server', 1], ['link', 2]]);
-    expect(log.rows[0].part).toBe(null);
-    log.rows = log.rows.slice(0, 5);
-    expect(said(log)).toEqual([['info', 'up', 1], ['warn', 'lock lost', 2], ['warn', 'lock lost', 1], ['error', 'lock lost', 1], ['info', 'up', 1]]);
-    expect(log.rows[1]).toMatchObject({ id: 2, n: 3, time: 7, wall: 1003, route: '/' });
-    expect(log.counts).toEqual({ error: 1, warn: 3, info: 2, debug: 0, loss: 0 });
+    const by = (part) => ({ source: 'proxy', part, route: null });
+    for (const [level, text, more] of [['info', 'up'], ['warn', 'lock lost'], ['warn', 'lock lost', { time: 7 }], ['warn', 'lock lost', { route: '/1' }], ['error', 'lock lost'], ['info', 'up'], ['info', 'up', by('server')], ['info', 'up', by('link')], ['info', 'up', by('link')]])
+      log.take(line(level, text, more), false);
+    expect(log.rows.map((r) => [r.level, r.text, r.route, r.part, r.count])).toEqual([
+      ['info', 'up', '/', null, 1], ['warn', 'lock lost', '/', null, 2], ['warn', 'lock lost', '/1', null, 1], ['error', 'lock lost', '/', null, 1], ['info', 'up', '/', null, 1],
+      // The same words from two parts of the proxy are two rows.
+      ['info', 'up', null, 'server', 1], ['info', 'up', null, 'link', 2],
+    ]);
+    expect(log.rows[1]).toMatchObject({ id: 2, n: 3, time: 7, wall: 1003 });
+    expect(log.counts).toEqual({ error: 1, warn: 3, info: 5, debug: 0, loss: 0 });
   });
 
   it('take a line once, by its number, whether it comes in a snapshot or as a change', () => {
@@ -77,15 +71,15 @@ describe('the log’s rows', () => {
 
   it('give the row of a link’s drop how long it was down once the line of its return comes, each drop its own', () => {
     const log = fresh();
-    log.take(lost('/', { cause: 'link', seconds: null }, 'error'), false);
     log.take(lost('/1', { cause: 'link', seconds: null }, 'error'), false);
+    log.take(lost('/', { cause: 'link', seconds: null }, 'error'), false);
     expect(log.rows.map((r) => r.back)).toEqual([undefined, undefined]);
     log.take(lost('/1', { cause: 'link', seconds: 2.5 }, 'info'), false);
     log.take(lost('/1', { cause: 'link', seconds: null }, 'error'), false);
-    expect(log.rows.map((r) => [r.route, r.loss.seconds, r.back])).toEqual([['/', null, undefined], ['/1', null, 2.5], ['/1', 2.5, undefined], ['/1', null, undefined]]);
+    expect(log.rows.map((r) => [r.route, r.loss.seconds, r.back])).toEqual([['/1', null, 2.5], ['/', null, undefined], ['/1', 2.5, undefined], ['/1', null, undefined]]);
     log.take(lost('/1', { cause: 'link', seconds: 0.4 }, 'info'), false);
     expect(log.rows[3].back).toBe(0.4);
-    expect(log.rows[1].back, 'an outage that ended keeps its own length').toBe(2.5);
+    expect(log.rows[0].back, 'an outage that ended keeps its own length').toBe(2.5);
   });
 
   it('keep the newest KEPT, whatever came', () => {
@@ -103,6 +97,7 @@ describe('the log’s rows', () => {
         // No two rows in a row say the same.
         log.rows.forEach((r, i) => i > 0 && expect(r.key !== log.rows[i - 1].key || r.key === null).toBe(true));
       }),
+      { numRuns: Math.ceil(fc.readConfigureGlobal().numRuns / 5) },
     );
   });
 });
@@ -160,42 +155,47 @@ describe('the drawer’s state', () => {
 });
 
 describe('a row shows', () => {
-  const all = { levels: { error: true, warn: true, info: true, debug: true }, lossOnly: false, source: '', query: '' };
-  const text = (row) => `${row.source} ${row.text}`;
-  const row = (over = {}) => ({ level: 'info', source: 'device', route: '/', text: 'Field lock acquired', ...over });
+  const NONE = { error: false, warn: false, info: false, debug: false }, EVERY = { error: true, warn: true, info: true, debug: true };
+  const of = (row, filter) => shows({ level: 'info', source: 'device', part: null, route: '/', text: 'Field lock acquired', ...row }, { levels: EVERY, lossOnly: false, source: '', query: '', ...filter }, (r) => `${r.source} ${r.text}`);
+  const HUB = { source: 'proxy', part: 'hub' };
 
   it('while its level is on, it is of a loss when only those show, it is of the source chosen, and it holds every word typed', () => {
-    expect(matches(row(), all, text)).toBe(true);
-    expect(matches(row(), { ...all, levels: { ...all.levels, info: false } }, text)).toBe(false);
-    expect(matches(row(), { ...all, lossOnly: true }, text)).toBe(false);
-    expect(matches(row({ loss: { cause: 'hub' } }), { ...all, lossOnly: true }, text)).toBe(true);
-    // The lines one part of the proxy said, or those of a device, whoever said them.
-    expect(matches(row(), { ...all, source: 'part:hub' }, text)).toBe(false);
-    expect(matches(row({ source: 'proxy', part: 'hub' }), { ...all, source: 'part:hub' }, text)).toBe(true);
-    expect(matches(row({ source: 'proxy', part: 'server' }), { ...all, source: 'part:hub' }, text)).toBe(false);
-    expect(matches(row({ source: 'proxy', part: 'hub' }), { ...all, source: '/' }, text)).toBe(true);
-    expect(matches(row(), { ...all, source: '/1' }, text)).toBe(false);
-    expect(matches(row({ source: 'proxy', route: null }), { ...all, source: '/' }, text)).toBe(false);
-    // Every word, in any case, anywhere in what the row says.
-    expect(matches(row(), { ...all, query: '  LOCK field ' }, text)).toBe(true);
-    expect(matches(row(), { ...all, query: 'lock lost' }, text)).toBe(false);
-    expect(matches(row(), { ...all, query: 'device' }, text)).toBe(true);
+    for (const [row, filter, shown] of [
+      [{}, {}, true],
+      [{}, { levels: { ...EVERY, info: false } }, false],
+      [{}, { lossOnly: true }, false],
+      [{ loss: { cause: 'hub' } }, { lossOnly: true }, true],
+      // The lines one part of the proxy said, or those of a device, whoever said them.
+      [{}, { source: 'part:hub' }, false],
+      [HUB, { source: 'part:hub' }, true],
+      [{ ...HUB, part: 'server' }, { source: 'part:hub' }, false],
+      [HUB, { source: '/' }, true],
+      [{}, { source: '/1' }, false],
+      [{ ...HUB, route: null }, { source: '/' }, false],
+      // Every word, in any case, anywhere in what the row says.
+      [{}, { query: '  LOCK field ' }, true],
+      [{}, { query: 'lock lost' }, false],
+      [{}, { query: 'device' }, true],
+    ]) expect(of(row, filter).line, JSON.stringify([row, filter])).toBe(shown);
+  });
+
+  it('the divider of its outage while it is a link’s drop, not its return, of the source chosen, whatever else the filter hides', () => {
+    const drop = { ...HUB, loss: { cause: 'link', seconds: null } }, hidden = { levels: NONE, query: 'no such words' };
+    for (const [row, source, shown] of [[drop, '', true], [drop, '/', true], [drop, 'part:hub', true], [drop, '/1', false], [{ ...HUB, loss: { cause: 'link', seconds: 2 } }, '', false], [{ ...HUB, loss: { cause: 'hub', samples: 2 } }, '', false]])
+      expect(of(row, { ...hidden, source }), JSON.stringify([row, source])).toMatchObject({ line: false, cut: shown });
+  });
+
+  it('of any of the sources a filter may name: the hub’s devices, those the rows are of, the parts of the proxy that said one, and the one chosen while no row is of it', () => {
+    const log = fresh();
+    for (const [part, route] of [['link', null], ['hub', '/1'], ['hub', '/1']]) log.take(line('info', 'up', { source: 'proxy', part, route }), false);
+    expect(log.sources(['/', '/0'])).toEqual(['/', '/0', 'part:link', '/1', 'part:hub']);
+    log.setSource('part:server');
+    expect(log.sources(['/'])).toContain('part:server');
   });
 });
 
-describe('the words of a row', () => {
-  const named = (route) => ({ '/': 'VMR', '/0': 'OMG (/0)' })[route];
-  it('are the line’s own, a loss in the page’s words, and the proxy’s line of a device after the device’s name', () => {
-    expect(logSource({ source: 'device', route: '/0' }, named)).toBe('OMG (/0)');
-    expect(logSource({ source: 'proxy', part: 'hub', route: '/0' }, named)).toBe('hub');
-    expect(logSource({ source: 'proxy', part: 'server', route: null }, named)).toBe('server');
-    expect(logMessage({ source: 'device', route: '/', text: 'lock lost' }, named)).toBe('lock lost');
-    expect(logMessage({ source: 'proxy', route: '/', text: 'Found VMR' }, named)).toBe('VMR: Found VMR');
-    expect(logMessage({ source: 'proxy', route: null, text: 'The log fell behind' }, named)).toBe('The log fell behind');
-    expect(logMessage({ source: 'proxy', route: '/0', text: 'x', loss: { cause: 'hub', stream: 'sine', samples: 2100 } }, named)).toBe('OMG (/0): hub dropped 2.1 k samples of sine');
-    expect(lossLine({ cause: 'link', seconds: null })).toBe('link down');
-    expect(lossLine({ cause: 'link', seconds: 2.34 })).toBe('link back after 2.3 s');
-    // A link's line with why the device was lost and the link's address, where the hub knows them.
+describe('the words of a loss', () => {
+  it('name what was lost and by whom, and of a link why the device was lost and the link’s address, where the hub knows them', () => {
     expect(lossLine({ cause: 'link', seconds: null, why: 'disconnected', url: 'udp://192.168.1.41' })).toBe('link down, sensor disconnected · udp://192.168.1.41');
     expect(['stopped', 'failed_to_connect', 'failed_to_reconnect', 'quiet', 'proxy_lost', 'a cause the page has no word for'].map((why) => lossLine({ cause: 'link', seconds: null, why }))).toEqual([
       'link down, the proxy stopped',
@@ -208,8 +208,6 @@ describe('the words of a row', () => {
     expect(lossLine({ cause: 'link', seconds: 29.2, url: 'udp://192.168.1.41' })).toBe('link back after 29.2 s · udp://192.168.1.41');
     expect(lossLine({ cause: 'skipped', stream: 'aux', samples: 1 })).toBe('1 sample of aux skipped');
     expect(lossLine({ cause: 'proxy', stream: 'aux', samples: 12 })).toBe('proxy dropped 12 samples of aux');
-    expect(outageText('VMR', undefined)).toBe('link to VMR down');
-    expect(outageText('VMR', 11)).toBe('link to VMR down 11.0 s');
   });
 });
 

@@ -15,39 +15,24 @@
 
 import { controlOf, sameShown, switchOf, writersOf } from './properties.ts';
 import * as words from './words.ts';
-import type { Control, Row, TableDevice, ValueOf } from './properties.ts';
+import type { Row, TableDevice, ValueOf } from './properties.ts';
 import type { RpcInfo } from './protocol.ts';
 
-export type SwitchState = 'On' | 'Off' | 'Mixed';
-
-interface Switching {
-  state: SwitchState;
-  /** The value Enter writes. */
-  enter: 'true' | 'false';
-}
-
-/** What the edit bar offers for its rows. */
+/** What the edit bar offers for its rows, one or several. */
 export type EditBar<D> = {
   label: string;
   rows: readonly Row[];
   /** The devices a write of any of the rows reaches. */
   reach: D[];
 } & (
-  | ({ kind: 'one'; control: Control } & Partial<Switching>)
   /** Rows of several kinds, which edits nothing: `hint` says so, and `detail` names the kinds. */
   | { kind: 'kinds'; detail: string; hint: string }
-  | ({ kind: 'switches' } & Switching)
+  /** `enter` is the value Enter writes: false when every switch is on, else true. */
+  | { kind: 'switches'; enter: 'true' | 'false' }
   /** `shared` is the value every device of every row shows, or undefined when they differ. */
   | { kind: 'values'; shared: unknown }
   | { kind: 'actions' }
 );
-
-/** Switches showing `values`: Mixed as when any is unknown, and Enter writes off when every one is on, else on. */
-function switching(values: readonly unknown[]): Switching {
-  const states = new Set(values.map(switchOf));
-  const state = states.size === 1 && states.has('on') ? 'On' : states.size === 1 && states.has('off') ? 'Off' : 'Mixed';
-  return { state, enter: state === 'On' ? 'false' : 'true' };
-}
 
 /** The kind a row is edited as: action, toggle, display (nothing to edit), or `value:${type}`. */
 export function kindOf(row: Row) {
@@ -58,29 +43,28 @@ export function kindOf(row: Row) {
 
 /**
  * The edit bar for `rows`, merged rows each once, of `devices`, whose
- * values `valueOf(d, name)` gives, or null for none. A switch alone has a
- * `state` and an `enter`, as several do. Actions run in the order of `rows`.
+ * values `valueOf(d, name)` gives, or null for none. One row is labelled
+ * by its name, several by what they are: switches read On or Off when every
+ * one is, else Mixed, as when any is unknown. Actions run in the order of
+ * `rows`.
  */
 export function editBar<D extends TableDevice>(rows: readonly Row[], devices: readonly D[], valueOf: ValueOf<D>): EditBar<D> | null {
-  if (!rows.length) return null;
-  const kinds = rows.map(kindOf);
-  const reach = devices.filter((d) => rows.some((r) => writersOf(r, [d]).length));
+  const kinds = rows.map(kindOf), distinct = [...new Set(kinds)];
   if (kinds.every((k) => k === 'display')) return null;
-  const values = rows.flatMap((r) => devices.filter((d) => r.entries.has(d.route)).map((d) => valueOf(d, r.name)));
-  if (rows.length === 1) return { kind: 'one', label: rows[0].name, rows, reach, control: controlOf(rows[0].rpc), ...(kinds[0] === 'toggle' ? switching(values) : {}) };
-  const distinct = [...new Set(kinds)];
+  const bar = { rows, reach: devices.filter((d) => rows.some((r) => writersOf(r, [d]).length)) };
   if (distinct.length > 1) {
     const counts = distinct.map((kind) => ({ kind, n: kinds.filter((k) => k === kind).length, type: rows[kinds.indexOf(kind)].rpc.type }));
-    return { kind: 'kinds', label: words.severalKinds(rows.length, distinct.length), detail: words.kinds(counts), hint: words.ONE_KIND, rows, reach };
+    return { ...bar, kind: 'kinds', label: words.severalKinds(rows.length, distinct.length), detail: words.kinds(counts), hint: words.ONE_KIND };
   }
-  const kind = distinct[0];
-  if (kind === 'toggle') {
-    const s = switching(values);
-    return { kind: 'switches', label: words.switches(rows.length, s.state), rows, reach, ...s };
+  const name = rows.length === 1 ? rows[0].name : null;
+  if (distinct[0] === 'action') return { ...bar, kind: 'actions', label: name ?? words.actions(rows.length) };
+  const values = rows.flatMap((r) => devices.filter((d) => r.entries.has(d.route)).map((d) => valueOf(d, r.name)));
+  if (distinct[0] === 'toggle') {
+    const every = (state: 'on' | 'off') => values.every((v) => switchOf(v) === state);
+    const state = every('on') ? 'On' : every('off') ? 'Off' : 'Mixed';
+    return { ...bar, kind: 'switches', label: name ?? words.switches(rows.length, state), enter: state === 'On' ? 'false' : 'true' };
   }
-  if (kind === 'action') return { kind: 'actions', label: words.actions(rows.length), rows, reach };
-  const shared = values.length && values.every((v) => sameShown(v, values[0])) ? values[0] : undefined;
-  return { kind: 'values', label: words.values(rows.length, rows[0].rpc.type), rows, reach, shared };
+  return { ...bar, kind: 'values', label: name ?? words.values(rows.length, rows[0].rpc.type), shared: values.every((v) => sameShown(v, values[0])) ? values[0] : undefined };
 }
 
 const FLOAT_TEXT = /^[+-]?(inf|infinity|nan|(\d+\.?\d*|\.\d+)(e[+-]?\d+)?)$/i;

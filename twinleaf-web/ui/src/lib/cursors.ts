@@ -6,18 +6,16 @@
 //
 // A plot whose view follows live has no `x`, whatever its kind: time X
 // cursors mark moments, which a live plot scrolls away. Placing one pauses
-// the plot; going live, by any route, takes them away, by an edit made with
-// it where a person went live; Back, or an undo, into the paused view brings
-// back the pause and the cursors it had (viewhistory.svelte.ts keeps this);
-// and a tab read from storage or a file has none, but on a time plot kept
-// paused, which loads paused (tabs.ts), and loses them once loaded if the
-// hub no longer holds what it shows (`unloaded`). Y cursors, a spectrum's
-// `f` and a capture plot's `c` stay as they are.
+// the plot; going live, by any route, takes them away, and going back to the
+// paused view brings them back with it (history.svelte.ts); and a tab read
+// from storage or a file has none, but on a time plot kept paused, which
+// loads paused (tabs.ts). Y cursors, a spectrum's `f` and a capture plot's
+// `c` stay as they are.
 //
 // The values are never changed in place: each change here gives a new one.
-// CursorEdits is the one writer of a plot's `cursors`: every change is an
-// edit, one undo step, however many plots it changes. A drag shows what it
-// moves as a draft over the plots it acts on, and writes once, when it
+// CursorEdits writes the cursors a person places, moves and clears: each
+// change is one undo step, however many plots it changes. A drag shows what
+// it moves as a draft over the plots it acts on, and writes once, when it
 // ends.
 
 import { counted } from './menus.ts';
@@ -75,10 +73,13 @@ export const withY = (cursors: Cursors | undefined, kind: Kind, key: string, nam
   tidy({ ...cursors, y: { ...cursors?.y, [kind]: { ...cursors?.y?.[kind], [key]: { ...yOf(cursors, kind, key), [name]: value } } } });
 /** `cursors` without X1 and X2 of a plot of `kind`. */
 export const withoutX = (cursors: Cursors | undefined, kind: Kind) => tidy({ ...cursors, [xField(kind)]: undefined });
-/** `cursors` with X1 and X2 of a plot of `kind` as `pair`. */
-export const withXPair = (cursors: Cursors | undefined, kind: Kind, pair: Pair) => tidy({ ...cursors, [xField(kind)]: pair });
 /** Whether `cursors` hold a time X cursor: one of a time plot's, or kept by a spectrum for when it is one again. */
 export const hasTimeX = (cursors: Cursors | undefined) => some(xOf(cursors, 'time'));
+/** `plot` with the time X cursors plot `of` has, or none: `plot` itself where it has just those. */
+export function withTimeX(plot: Plot, of?: Plot): Plot {
+  const was = xOf(plot.cursors, 'time'), x = xOf(of?.cursors, 'time');
+  return x.a === was.a && x.b === was.b ? plot : { ...plot, cursors: tidy({ ...plot.cursors, x }) };
+}
 /** `cursors` without the Y cursors of y axis `key` of a plot of `kind`, or with no key, of its every y axis. */
 export function withoutY(cursors: Cursors | undefined, kind: Kind, key?: string) {
   const { [key!]: _, ...rest } = cursors?.y?.[kind] ?? {};
@@ -171,21 +172,5 @@ export class CursorEdits {
   /** Removes every cursor of plots `ids`, as one step, and says whether any were placed. */
   clear(ids: readonly string[]) {
     return this.set('Clear cursors', new Map(ids.map((id) => [id, undefined])));
-  }
-
-  /** Plots `ids` follow live: their time X cursors, which would scroll away, are removed, as one step. */
-  followed(ids: readonly string[]) {
-    return this.set('Follow live', new Map(ids.map((id) => [id, withoutX(this.ws.plots[id]?.cursors, 'time')])));
-  }
-
-  /**
-   * Plots `ids`, of any tab, loaded paused at a view the hub no longer
-   * holds, follow live: their time X cursors go as the tabs end loading,
-   * which is no edit, from the tabs and from every step undo and redo keep
-   * (History `amend`), so neither brings them back.
-   */
-  unloaded(ids: Iterable<string>) {
-    const gone = new Set(ids), off = (p: Plot) => (gone.has(p.id) && p.cursors ? { ...p, cursors: withoutX(p.cursors, 'time') } : p);
-    this.history.amend((tabs) => tabs.map((t) => (Object.keys(t.plots).some((id) => gone.has(id)) ? { ...t, plots: Object.fromEntries(Object.entries(t.plots).map(([id, p]) => [id, off(p)])) } : t)));
   }
 }

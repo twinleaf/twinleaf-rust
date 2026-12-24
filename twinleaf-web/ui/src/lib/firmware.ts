@@ -100,14 +100,26 @@ export function failureText(u: Upgrade) {
 /** What device `d` reads as in a sentence: its name and serial, or its route. */
 export const deviceText = (d: Pick<Device, 'name' | 'serial' | 'route'>) => (d.name ? [d.name, d.serial].filter(Boolean).join(' ') : d.route);
 
+/** What a person picked in the dialog: the kind of source, the release Another installs, by its file, and a file of this computer. */
+export interface Picked {
+  source?: ImageSource['kind'];
+  release?: string;
+  file?: File;
+}
+
 /**
- * The source the dialog starts on for device `d`: the newest release when
- * it is newer or cannot be compared, another when the device is up to
- * date, and a file when the catalog has nothing for it.
+ * What the dialog has device `d` install, by what is picked. It starts on the
+ * newest release when that is newer or cannot be compared, on another, the
+ * newest after it that the device does not run, when the device is up to date,
+ * and on a file when the catalog has nothing for it. `refused` is why the file
+ * cannot be sent, and `target` what the button names, each null for none.
  */
-export function defaultSource(d: Device): ImageSource['kind'] {
-  const status = statusOf(d);
-  return status === 'update' || status === 'unknown' ? 'latest' : status === 'current' ? 'release' : 'file';
+export function choiceOf(d: Device | null, { source, release: picked, file }: Picked) {
+  const releases = releasesOf(d), status = statusOf(d), limit = d?.fw?.imageLimit;
+  source ??= status === 'update' || status === 'unknown' ? 'latest' : status === 'current' ? 'release' : 'file';
+  const release = (source === 'latest' ? null : (releases.find((r) => r.file === picked) ?? releases.find((r, i) => i > 0 && !r.installed))) ?? releases[0];
+  const refused = !file ? null : file.size === 0 ? `${file.name} is empty.` : file.size > limit! ? `${file.name} is ${bytesText(file.size)}, more than the ${bytesText(limit!)} an upgrade takes.` : null;
+  return { source, release, refused, target: source !== 'file' ? release && releaseText(release) : file && !refused ? file.name : null };
 }
 
 /** Why the catalog offers device `d` nothing, as the dialog says it, or null while it offers something or is being asked. */

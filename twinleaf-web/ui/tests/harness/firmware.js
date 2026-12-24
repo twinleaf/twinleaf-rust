@@ -13,7 +13,7 @@ export const installed = (name, revision, date, build, serial = null) => ({ name
 export const release = (name, revision, date, build) => ({ date, build, file: `${name}-${revision}-firmware-${date}-${build}.bin` });
 
 /**
- * Has stub hub `hub` (page.js `stubHub`) list `devices`, each {route, name,
+ * Has stub hub `hub` (hub.js `stubHub`) list `devices`, each {route, name,
  * serial, installed, releases}: alive, running `installed`, with `releases`
  * what the catalog lists for it, newest first, none unless given. The hub
  * then takes the page's firmware asks, as `hub.firmware`:

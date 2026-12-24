@@ -81,19 +81,19 @@ export interface Unseen {
 }
 
 /**
- * Whether `row` shows under the filter: its level is on, it is of a loss
- * when only those show, it is of the source chosen ('' for every source, a
- * device's route for the lines of that device, whoever said them, or PART
- * and a part of the proxy for the lines that part said), and `text(row)`,
- * what the drawer writes of it, holds every word typed.
+ * What of `row` shows under the filter: nothing unless it is of the source
+ * chosen ('' for every source, a device's route for the lines of that
+ * device, whoever said them, or PART and a part of the proxy for the lines
+ * that part said). Then `line`, the row itself, while its level is on, it is
+ * of a loss when only those show, and `text(row)`, what the drawer writes of
+ * it, holds every word typed; and `cut`, the divider of the outage after the
+ * row of a link's drop, whatever else the filter hides.
  */
-export function matches(row: Row, { levels, lossOnly, source, query }: Filter, text: (row: Row) => string) {
-  if (!levels[row.level] || (lossOnly && !row.loss)) return false;
-  if (source && (source.startsWith(PART) ? row.part !== source.slice(PART.length) : row.route !== source)) return false;
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return true;
-  const said = text(row).toLowerCase();
-  return words.every((w) => said.includes(w));
+export function shows(row: Row, { levels, lossOnly, source, query }: Filter, text: (row: Row) => string) {
+  const of = !source || row.route === source || PART + row.part === source;
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean), said = words.length ? text(row).toLowerCase() : '';
+  const line = of && levels[row.level] && (!lossOnly || !!row.loss) && words.every((w) => said.includes(w));
+  return { row, line, cut: of && row.loss?.cause === 'link' && row.loss.seconds == null };
 }
 
 export class Log {
@@ -148,6 +148,12 @@ export class Log {
     }
     return out;
   });
+
+  /** The sources the filter may name: the devices at `routes`, and the devices and the parts of the proxy the rows are of, with the one chosen while no row is of it. */
+  sources(routes: Iterable<string>) {
+    const of = this.rows.flatMap((row) => [row.route, row.part === null ? null : PART + row.part]);
+    return [...new Set([...routes, ...of, this.source || null])].filter((source) => source !== null);
+  }
 
   /** Notes a snapshot of hub `id`: the lines of another hub go, the unseen among them too. */
   snapshot(id: string) {

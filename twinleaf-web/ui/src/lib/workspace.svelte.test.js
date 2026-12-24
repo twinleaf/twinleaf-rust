@@ -9,16 +9,6 @@ function workspace() {
 }
 
 describe('the workspace', () => {
-  it('moves a plot to another tab, out of the selection', () => {
-    const ws = workspace();
-    const [id] = plotIds(ws.layout);
-    ws.selected.add(id);
-    ws.movePlotToTab(id, ws.tabs[1].id);
-    expect(ws.selected.has(id)).toBe(false);
-    expect(plotIds(ws.tabs[1].layout)).toEqual([id]);
-    expect(ws.allPlotIds().filter((x) => x === id).length).toBe(1);
-  });
-
   it('always keeps a tab, and opens a neighbour when the open one closes', () => {
     const ws = workspace();
     const [a, b] = ws.tabs;

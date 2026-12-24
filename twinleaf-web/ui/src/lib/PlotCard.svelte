@@ -6,7 +6,7 @@
   import { onDestroy, onMount, setContext, tick, untrack } from 'svelte';
   import { dndzone, TRIGGERS, SHADOW_ITEM_MARKER_PROPERTY_NAME as SHADOW } from 'svelte-dnd-action';
   import * as ContextMenu from '$lib/components/ui/context-menu/index.ts';
-  import * as Popover from '$lib/components/ui/popover/index.ts';
+  import AxisMenu from './AxisMenu.svelte';
   import ColorPicker from './ColorPicker.svelte';
   import { counted } from './menus.ts';
   import RiShowOnly from '@lucide/svelte/icons/eye';
@@ -17,9 +17,7 @@
   import { ScrollArea } from '$lib/components/ui/scroll-area/index.ts';
   import IconButton from './IconButton.svelte';
   import CommandItem from './CommandItem.svelte';
-  import { AXIS_SETTINGS, commandOf, cursorPeers } from './commands.ts';
-  import { DIGITS, axisFormat, fromUnit, inUnit, unitChoices } from './units.ts';
-  import * as Select from '$lib/components/ui/select/index.ts';
+  import { PEAKS, commandOf, cursorPeers } from './commands.ts';
   import KindPicker from './KindPicker.svelte';
   import { claim } from './keyrouter.ts';
   import Tip from './Tip.svelte';
@@ -32,20 +30,16 @@
   import RiPeak from '@lucide/svelte/icons/mountain';
   import { PlotView, axisSlots, colorOf, monitorOf, shownUnit } from './plot.ts';
   import Swatch from './Swatch.svelte';
-  import { DRAG_START, drawnKind, isSlice, kindLabel } from './constants.ts';
+  import { DRAG_START, drawnKind, kindLabel } from './constants.ts';
   import { kindWith, yLogOf } from './tabs.ts';
-  import { CAPTURE_VIEWS, captureView } from './shots.ts';
   import { stepIn } from './keymap.ts';
-  import WindowField from './WindowField.svelte';
   import * as clock from './clock.ts';
   import type { DndEvent } from 'svelte-dnd-action';
-  import type { CommandId, CommandRow, CopyCheck, How } from './commands.ts';
-  import type { Legend, PlotSignal, Region, Side, Span } from './plot.ts';
+  import type { ButtonRow, CommandId, CopyCheck, How } from './commands.ts';
+  import type { Legend, PlotSignal, Region } from './plot.ts';
   import type { PlotHost } from './plothost.ts';
   import type { Capture } from './session.svelte.ts';
-  import type { CaptureView } from './shots.ts';
   import type { At, Item, Plot } from './tabs.ts';
-  import type { AxisLabel, AxisNotation } from './units.ts';
 
   interface Props {
     plot: Plot;
@@ -61,7 +55,7 @@
    * which this plot's rows, buttons and keys run, made on this plot.
    */
   // svelte-ignore state_referenced_locally
-  const { hub, hover, renderer, registry, viewHistory, cursors, colors, commands } = host;
+  const { hub, hover, renderer, registry, history, cursors, colors, commands } = host;
   // The rows and the colour pickers within the plot are this host's too.
   setContext('commands', commands);
   setContext('colors', colors);
@@ -83,24 +77,12 @@
   const onMoveSignal = (key: string, to: string | null) => place?.moveSignal(plot.id, key, to);
   /** Runs plot command `id` made on this plot from its button, `how` as the command takes it. */
   const runHere = <Id extends CommandId>(id: Id, how?: How<Id>) => commands.run(id, { on: plot.id, from: 'button', how });
-  /** The peak commands, as the readout's menu, the plot's menu and the x axis's popover offer them. */
-  const PEAKS = ['x1ToPeak', 'x2ToPeak', 'peakLeft', 'peakRight'] as const;
-  /** The row of a command that has its button: it has a label and an icon. */
-  type ButtonRow = CommandRow & { label: string; icon: NonNullable<CommandRow['icon']> };
   /** How the header's commands read on this plot, for their buttons. */
   const legendRow = $derived(commands.row('legend', { on: plot.id }) as ButtonRow);
   const maximizeRow = $derived(commands.row('maximize', { on: plot.id }) as ButtonRow);
   /** How Copy image reads on this plot, for its button in the plot's corner. */
   const copyImageRow = $derived(commands.row('copyImage', { on: plot.id }) as ButtonRow);
   const closeRow = $derived(commands.row('close', { on: plot.id }) as ButtonRow);
-
-  /** Each axis setting's buttons, as [value, what the button reads]; its tip names the value in full (commands.ts AXIS_SETTINGS). */
-  const CHOICES: { label: [AxisLabel, string][]; notation: [AxisNotation, string][] } = {
-    label: [['off', 'Off'], ['units', 'Units'], ['name', 'Name']],
-    notation: [['auto', 'Auto'], ['plain', 'Plain'], ['exp', 'Exp']],
-  };
-  /** The digits a sample line's − and + step through, fewest first. */
-  const STEPS = [null, ...DIGITS];
 
   const session = $derived(hub.session);
   /** The signal `key`'s colour, units and rate, once the hub has its trace. */
@@ -148,21 +130,12 @@
   /** Whether signal `key` has no axis of its own on an independent plot. */
   const axisless = (key: string) => !!slots && !slots.left.includes(key) && !slots.right.includes(key);
 
-  // A right-click shows what it was on: the time axis's window, or the
-  // plot's own items, in a menu; a y axis's settings, which take typing, in
-  // a popover at the pointer, as menus hold no fields.
+  // A right-click shows the plot's own items in a menu, and an axis's settings,
+  // which take typing, in a popover (AxisMenu.svelte), as menus hold no fields.
   let menuOpen = $state(false);
   let region = $state<Region | { kind: 'plot'; keys?: undefined }>({ kind: 'plot' });
-  let axisOpen = $state(false);
-  let xAxisOpen = $state(false);
   let readoutOpen = $state(false);
-  let axisAt = $state({ x: 0, y: 0 });
-  let axisAnchor = $state<HTMLDivElement | null>(null);
-  let bounds = $state({ lo: '', hi: '' });
-  let boundsError = $state('');
-  const shown = (v: number) => String(+v.toPrecision(6));
-  /** The one signal the axis right-clicked scales, whose colour its popover sets, or null for a shared axis. */
-  const axisKey = $derived(region.kind === 'y' && region.keys.length === 1 && region.keys[0] !== 'shared' ? region.keys[0] : null);
+  let axisMenus = $state<{ x?: AxisMenu; y?: AxisMenu }>({});
   // What a copy of the plot would hold, asked of the hub at each right-click
   // that opens or moves the menu, since the window may have changed while it
   // was shut or open. The right-click sets the placeholder itself, so the
@@ -210,103 +183,12 @@
     // The cursors' readout has a menu of its own.
     if ((e.target as Element).closest?.('.cursor-readout')) return;
     region = pv?.regionAt(e.clientX, e.clientY) ?? { kind: 'plot' };
-    if (region.kind !== 'y' && region.kind !== 'x') return;
+    if (region.kind === 'plot') return;
     // The axis's popover, in place of the plot's menu.
     e.preventDefault();
     e.stopPropagation();
     const r = body!.getBoundingClientRect();
-    axisAt = { x: e.clientX - r.left, y: e.clientY - r.top };
-    if (region.kind === 'x') {
-      readFBounds();
-      return void (xAxisOpen = true);
-    }
-    boundsError = '';
-    readBounds();
-    axisOpen = true;
-  }
-  /**
-   * The value of range `r` a sample line writes as a value of
-   * the axis: its middle, or, of a range across zero, whose middle is no
-   * size of its values, its end further from zero.
-   */
-  const middle = (r: readonly number[]) => (r[0] < 0 && r[1] > 0 ? (-r[0] > r[1] ? r[0] : r[1]) : (r[0] + r[1]) / 2);
-  /** The value the open axis popover's sample line writes, read as it opens and as its range is set. */
-  let sampleAt = $state<number | null>(null);
-  /** The unit the y axis right-clicked writes its numbers in, where it fixes one (PlotView `yFixed`), which its range fields read and take. */
-  const fixedHere = () => (region.kind === 'y' && region.keys.length ? pv?.yFixed(region.keys[0]) : undefined);
-  /** Shows the range of the y axis right-clicked in its fields, in the unit it writes, and samples its middle. */
-  function readBounds() {
-    const b = (region as { keys: string[] }).keys.length ? pv.yBounds((region as { keys: string[] }).keys[0]) : null, fixed = fixedHere();
-    bounds = b ? { lo: shown(inUnit(b[0], fixed)), hi: shown(inUnit(b[1], fixed)) } : { lo: '', hi: '' };
-    boundsShown = { ...bounds };
-    sampleAt = b ? middle(b) : null;
-  }
-  // The fields follow the axis's unit as it changes with the popover open.
-  const fixedText = $derived(axisOpen ? (plot.yFormat, fixedHere()?.text) : null);
-  $effect(() => {
-    fixedText;
-    if (axisOpen && region.kind === 'y') untrack(readBounds);
-  });
-  /**
-   * What the popovers' fields showed as they opened, or last set: bounds
-   * left as shown set nothing, so a field that loses focus as its popover
-   * closes leaves every plot as it was.
-   */
-  let boundsShown = { lo: '', hi: '' }, fBoundsShown = { lo: '', hi: '' };
-  const edited = (b: typeof bounds, was: typeof bounds) => b.lo !== was.lo || b.hi !== was.hi;
-  /** Sets the bounds typed in, and says why it cannot when they do not make a range. Returns whether they hold. */
-  function applyBounds() {
-    if (!edited(bounds, boundsShown)) return true;
-    const fixed = fixedHere(), lo = fromUnit(Number(bounds.lo), fixed), hi = fromUnit(Number(bounds.hi), fixed);
-    if (!isFinite(lo) || !isFinite(hi) || bounds.lo.trim() === '' || bounds.hi.trim() === '') boundsError = 'Enter a number in each';
-    else if (lo >= hi) boundsError = 'Max must be above min';
-    else if (yLogOf(plot) && lo <= 0) boundsError = 'A log axis starts above zero';
-    else {
-      boundsError = '';
-      runHere('yRange', { key: (region as { keys: string[] }).keys[0], lo, hi });
-      boundsShown = { ...bounds };
-      sampleAt = middle([lo, hi]);
-      return true;
-    }
-    return false;
-  }
-  // A slice's x range, a spectrum's frequencies or a capture plot's x, typed in its x axis's popover.
-  let fBounds = $state({ lo: '', hi: '' });
-  let fBoundsError = $state('');
-  /** What a capture plot's x axis counts, {name, units}, as its first capture's metadata names it. */
-  const captureX = $derived({ name: captures[0]?.meta.xName || 'X', units: captures[0]?.meta.xUnits ?? '' });
-  /** Shows the x range a slice shows in the x axis popover's fields, and samples its middle. */
-  function readFBounds() {
-    fBoundsError = '';
-    const xd = isSlice(plot.kind) ? pv?.xd : null;
-    fBounds = xd ? { lo: shown(xd[0]), hi: shown(xd[1]) } : { lo: '', hi: '' };
-    fBoundsShown = { ...fBounds };
-    sampleAt = xd ? middle(xd) : null;
-  }
-  /** Shows a capture plot along its x or as its spectra (`captureView`) from the open x axis popover, whose fields read the x it then shows once the plot has drawn it. */
-  function setView(to: CaptureView) {
-    runHere('captureView', { to });
-    clock.frame(() => clock.frame(readFBounds));
-  }
-  /** Sets the range of x typed in, and says why it cannot when it does not make a range. Returns whether it holds. */
-  function applyFBounds() {
-    if (!edited(fBounds, fBoundsShown)) return true;
-    const lo = Number(fBounds.lo), hi = Number(fBounds.hi);
-    if (!isFinite(lo) || !isFinite(hi) || fBounds.lo.trim() === '' || fBounds.hi.trim() === '') fBoundsError = 'Enter a number in each';
-    else if (lo >= hi) fBoundsError = 'Max must be above min';
-    else if (drawn === 'spectrum' && plot.xScale !== 'linear' && lo <= 0) fBoundsError = 'A log axis starts above zero';
-    else {
-      fBoundsError = '';
-      runHere('fRange', { range: [lo, hi] });
-      fBoundsShown = { ...fBounds };
-      sampleAt = middle([lo, hi]);
-      return true;
-    }
-    return false;
-  }
-  /** Enter sets the bounds and closes; leaving a field sets them and stays. */
-  function boundsKey(e: KeyboardEvent) {
-    if (e.key === 'Enter' && applyBounds()) axisOpen = false;
+    axisMenus[region.kind]!.show(region, { x: e.clientX - r.left, y: e.clientY - r.top });
   }
 
   // The signals menu: every signal the plot does not show and can (tabs.ts
@@ -482,17 +364,11 @@
     else if (r.right > box.right - clear) zone.scrollLeft += r.right - (box.right - clear);
   }
 
-  // Whether the plot's view streams, for its play and pause button, and its window, for the time axis's window field.
+  // Whether the plot's view streams, for its play and pause button.
   let streaming = $state(true);
-  let windowSpan = $state(10);
-  /** The widest window the plot's view can show now. */
-  const widestWindow = () => view.spans(clock.now())[1];
 
   onMount(() => {
-    // The window read is what the view can show of it, which grows as a hub fills.
-    const readWindow = () => (windowSpan = view.windowShown(clock.now()));
     const poll = clock.every(LEGEND_MS, () => {
-      readWindow();
       if (pv?.legend) legend = pv.legend;
       if (captures.some((c) => c.status.state === 'capturing')) readAt = clock.now();
     });
@@ -514,7 +390,7 @@
       onFocus,
       onFrequencies: (lo, hi) => host.setView(plot.id, { fRange: [lo, hi] }),
       onFitY: (key) => runHere('fitYAxis', key),
-      viewHistory,
+      steps: history,
       config: () => ({ kind: drawnKind(plot), captures: plot.kind === 'capture', mode: plot.mode, sides: plot.axisSides, keys: drawnItems().map((i) => i.key), floorsHidden: drawnItems().filter((i) => i.floorHidden).map((i) => i.key), xLog: plot.xScale !== 'linear', yLog: yLogOf(plot), fRange: plot.fRange ?? null, shots: plot.shots, shotCount: plot.shotCount, yFormat: plot.yFormat ?? null, xFormat: plot.xFormat ?? null, grid: plot.grid ?? true, xTime: plot.xTime ?? null, readoutAt: overlayDrag?.place === 'readoutAt' ? null : atOf('readoutAt', READOUT_AT) }),
     });
     registry.add(pv);
@@ -525,8 +401,7 @@
     });
     sizing.observe(card!);
     streaming = view.live;
-    readWindow();
-    const unwatch = view.onChange(() => ((streaming = view.live), readWindow()));
+    const unwatch = view.onChange(() => (streaming = view.live));
     return () => {
       pv.letGo();
       clock.cancel(poll);
@@ -784,50 +659,6 @@
 
 <!-- A row's value in its trailing column, when it has one. -->
 {#snippet value(text: string | null | undefined)}{#if text}<span class="menu-value">{text}</span>{/if}{/snippet}
-<!-- An axis setting's row of an axis popover, as command `id` reads, made
-     with `how`: a button for each value, pressed at `current`, this plot's. -->
-{#snippet axisSetting(id: 'xNotation' | 'yNotation' | 'yLabel', field: keyof typeof CHOICES, how: { key?: string }, current: string)}
-  {@const row = commands.row(id, { on: plot.id, how })}
-  <div class="axis-row fill" role="group" aria-label={row.label}>
-    <span>{row.label}</span>
-    <div class="seg">
-      {#each CHOICES[field] as [to, text]}
-        <button class:on={current === to} aria-pressed={current === to} aria-label={(AXIS_SETTINGS[field].names as Map<string, string>).get(to)} data-command={id} onclick={() => runHere(id, { ...how, to } as How<typeof id>)}>{text}</button>
-      {/each}
-    </div>
-  </div>
-{/snippet}
-<!-- An axis's sample line: `text`, a value of the axis as it writes its
-     values, and − and + that step digits command `id`, made with `how`,
-     from this plot's `current` through STEPS, stopping at either end. -->
-{#snippet sampleLine(id: 'xDigits' | 'yDigits', how: { key?: string }, current: number | null, text: string | undefined)}
-  {@const at = STEPS.indexOf(current)}
-  <div class="axis-sample" role="group" aria-label="Digits">
-    <output aria-label="Sample value">{text}</output>
-    <span class="axis-step">
-      <button aria-label="Fewer digits" data-command={id} disabled={at <= 0} onclick={() => runHere(id, { ...how, to: STEPS[at - 1] })}>−</button>
-      <span>{current === null ? 'auto' : `${current} fig`}</span>
-      <button aria-label="More digits" data-command={id} disabled={at >= STEPS.length - 1} onclick={() => runHere(id, { ...how, to: STEPS[at + 1] })}>+</button>
-    </span>
-  </div>
-{/snippet}
-<!-- A scale's two buttons in an axis popover, which run command `id` with
-     `how`; the one of a log scale is pressed while `log`. -->
-{#snippet scale(id: 'xScale' | 'yScale', how: { key?: string }, log: boolean)}
-  <div class="seg">
-    <button class:on={log} aria-pressed={log} data-command={id} onclick={() => runHere(id, { ...how, to: 'log' } as How<typeof id>)}>Log</button>
-    <button class:on={!log} aria-pressed={!log} data-command={id} onclick={() => runHere(id, { ...how, to: 'linear' } as How<typeof id>)}>Linear</button>
-  </div>
-{/snippet}
-<!-- A button of an axis popover that runs command `id` with `how` and
-     closes the popover: its picture, its name and its tip, with the pointer
-     gesture or the keys that run it too, as the command reads. -->
-{#snippet tool(id: CommandId, how?: How)}
-  {@const row = commands.row(id, { on: plot.id, how }) as ButtonRow}
-  <Tip text={row.label} keys={row.gesture ?? row.show ?? undefined}>
-    {#snippet children(tip)}<button {...tip} class="icon-btn" aria-label={row.label} data-command={id} disabled={row.disabled} onclick={() => (runHere(id, how), (axisOpen = xAxisOpen = false))}><row.icon /></button>{/snippet}
-  </Tip>
-{/snippet}
 <!-- The peak commands' rows, on a plot that shows a signal: each says where its X cursor would go. -->
 {#snippet peakItems()}{#if plot.items.length}{#each PEAKS as id}<CommandItem {id} on={plot.id} />{/each}{/if}{/snippet}
 <!-- A signal's own menu, on its chip and on its row of the legend: what
@@ -1040,158 +871,21 @@
         onclick={() => runHere('pause')}
       />
       {/if}
-      <!-- Back and Forward through the views of the tab's plots (viewhistory.svelte.ts). -->
-      <IconButton icon={RiBack} label="Back to the view before" class="view-step" disabled={!viewHistory.canBack} tabindex={-1} onclick={() => viewHistory.back()} />
-      <IconButton icon={RiForward} label="Forward to the view after" class="view-step" disabled={!viewHistory.canForward} tabindex={-1} onclick={() => viewHistory.forward()} />
+      <!-- Back and Forward through the views of the tab's plots (history.svelte.ts). -->
+      <IconButton icon={RiBack} label="Back to the view before" class="view-step" disabled={!history.canBack} tabindex={-1} onclick={() => history.back()} />
+      <IconButton icon={RiForward} label="Forward to the view after" class="view-step" disabled={!history.canForward} tabindex={-1} onclick={() => history.forward()} />
       <IconButton icon={maximizeRow.icon} label={maximizeRow.label} keys={maximizeRow.show!} class="maximize" tabindex={-1} data-command="maximize" onclick={() => runHere('maximize')} />
       <IconButton icon={closeRow.icon} label={closeRow.label} keys={closeRow.show!} tabindex={-1} data-command="close" onclick={() => runHere('close')} />
     </div>
   </div>
 
-  <!-- The x axis's settings, as a y axis's: a time axis's window and
-       stream, a frequency axis's scale, and its cursors. -->
-  <Popover.Root bind:open={xAxisOpen}>
-    <Popover.Content customAnchor={axisAnchor} side="top" align="start" class="axis-pop w-auto gap-0 p-1.5">
-      <div class="axis-head">
-        {drawn === 'time' ? 'Time' : drawn === 'capture' ? captureX.name : 'Frequency'}<span class="units">{drawn === 'time' ? 's' : drawn === 'capture' ? captureX.units : 'Hz'}</span>
-        {#if plot.kind === 'time' && host.live}
-          <span class="axis-tools">
-            <Tip text={view.live ? 'Pause' : 'Follow live'} keys={commandOf('pause').show!}>
-              {#snippet children(tip)}<button {...tip} class="icon-btn" aria-label={view.live ? 'Pause' : 'Follow live'} data-command="pause" onclick={() => runHere('pause')}>{#if view.live}<RiPause />{:else}<RiPlay />{/if}</button>{/snippet}
-            </Tip>
-          </span>
-        {/if}
-      </div>
-      {#if plot.kind === 'capture'}
-        <!-- A capture plot's view first, so the rows that change with it lie below it. -->
-        {@const viewRow = commands.row('captureView', { on: plot.id })}
-        <div class="axis-row" role="group" aria-label={viewRow.label}>
-          <span>{viewRow.label}</span>
-          <div class="seg">
-            {#each CAPTURE_VIEWS as [to, text]}
-              {@const on = captureView(plot.captureView) === to}
-              <button class:on aria-pressed={on} data-command="captureView" disabled={viewRow.disabled && !on} title={viewRow.disabled && !on ? (viewRow.value as string) : undefined} onclick={() => setView(to)}>{text}</button>
-            {/each}
-          </div>
-        </div>
-      {/if}
-      {#if plot.kind === 'time'}
-        <div class="axis-row">
-          <span>Window</span>
-          <WindowField data-command="window" value={windowSpan} onchange={(s, typed) => runHere('window', { s, typed })} widest={widestWindow} />
-        </div>
-      {:else}
-        <!-- The range as a phrase, low to high, in Hz or a capture's x units, with the fit to all of it beside it. -->
-        {@const what = drawn === 'capture' ? 'x' : 'frequency'}
-        <div class="axis-range" role="group" aria-label={drawn === 'capture' ? 'X range' : 'Frequency range'} data-command="fRange">
-          <input aria-label="Lowest {what} shown" type="text" inputmode="decimal" bind:value={fBounds.lo} onkeydown={(e) => e.key === 'Enter' && applyFBounds() && (xAxisOpen = false)} onblur={applyFBounds} />
-          <span>to</span>
-          <input aria-label="Highest {what} shown" type="text" inputmode="decimal" bind:value={fBounds.hi} onkeydown={(e) => e.key === 'Enter' && applyFBounds() && (xAxisOpen = false)} onblur={applyFBounds} />
-          {@render tool('fRange', { range: null })}
-        </div>
-        {#if fBoundsError}<div class="axis-error">{fBoundsError}</div>{/if}
-        {#if drawn === 'spectrum'}
-        <div class="axis-row" role="group" aria-label="Frequency scale">
-          <span>Scale</span>
-          {@render scale('xScale', {}, plot.xScale !== 'linear')}
-        </div>
-        {/if}
-      {/if}
-      <div class="axis-row" role="group" aria-label="X cursors">
-        <span>Cursors</span>
-        {@render tool('addXCursors')}
-        {@render tool('zoomToCursors')}
-        {@render tool('clearXCursors')}
-      </div>
-      {#if plot.items.length}
-        <!-- Each peak command's button, its tip saying where its X cursor would go, or why it goes nowhere. -->
-        <div class="axis-row" role="group" aria-label="Peaks">
-          <span>Peaks</span>
-          {#each PEAKS as id}
-            {@const row = commands.row(id, { on: plot.id }) as ButtonRow}
-            <Tip text="{row.label}: {row.value}" keys={row.show!}>
-              {#snippet children(tip)}<button {...tip} class="icon-btn" aria-label={row.label} data-command={id} disabled={row.disabled} onclick={() => (runHere(id), (xAxisOpen = false))}><row.icon /></button>{/snippet}
-            </Tip>
-          {/each}
-        </div>
-      {/if}
-      {#if isSlice(plot.kind)}
-        <!-- How a slice's x is written: a sample of it, and its notation. -->
-        {@const set = axisFormat(plot.xFormat)}
-        <div class="axis-sep"></div>
-        {@render sampleLine('xDigits', {}, set.digits, (plot.xFormat, sampleAt === null ? '—' : pv?.fText()(sampleAt)))}
-        {@render axisSetting('xNotation', 'notation', {}, set.notation)}
-      {/if}
-    </Popover.Content>
-  </Popover.Root>
-
-  <!-- A y axis's settings: the signal it scales, its bounds, a fit, and the
-       signal's colour when the axis is one signal's. -->
-  <Popover.Root bind:open={axisOpen}>
-    <Popover.Content customAnchor={axisAnchor} side="right" align="start" class="axis-pop w-auto gap-0 p-1.5">
-      <div class="axis-head">
-        {#if axisKey}<i style="--c: {colorFor(axisKey)}"></i>{axisKey}{#if unitsShown(axisKey)}<span class="units" data-unit-of={axisKey}>{unitsShown(axisKey)}</span>{/if}{:else}Y axis{/if}
-        {#if axisKey && plot.mode === 'independent'}
-          {@const other = (region as { side: Side }).side === 'left' ? 'right' : 'left'}
-          <span class="axis-tools">
-            {@render tool('axisSide', { key: axisKey, to: other })}
-            {@render tool('axisSide', { key: axisKey, to: 'none' })}
-          </span>
-        {/if}
-      </div>
-      <!-- The range as a phrase, low to high, with the fit beside it. -->
-      <div class="axis-range" role="group" aria-label="Y axis range" data-command="yRange">
-        <input aria-label="Lowest value shown" type="text" inputmode="decimal" bind:value={bounds.lo} onkeydown={boundsKey} onblur={applyBounds} />
-        <span>to</span>
-        <input aria-label="Highest value shown" type="text" inputmode="decimal" bind:value={bounds.hi} onkeydown={boundsKey} onblur={applyBounds} />
-        {@render tool('fitYAxis', (region as { keys: string[] }).keys[0])}
-      </div>
-      {#if isSlice(plot.kind)}
-        <div class="axis-row" role="group" aria-label={drawn === 'spectrum' ? 'Density scale' : 'Y scale'}>
-          <span>Scale</span>
-          {@render scale('yScale', { key: (region as { keys: string[] }).keys[0] }, yLogOf(plot))}
-        </div>
-      {/if}
-      <!-- This axis's Y cursors, which a pull up off the x axis also draws out. -->
-      <div class="axis-row" role="group" aria-label="Y cursors">
-        <span>Cursors</span>
-        {@render tool('addYCursors', (region as { keys: string[] }).keys[0])}
-        {@render tool('clearYCursors', { key: (region as { keys: string[] }).keys[0] })}
-      </div>
-      {#if boundsError}<div class="axis-error">{boundsError}</div>{/if}
-      <!-- How the axis writes its numbers, its ticks, tags and readout alike, and is labelled. -->
-      {@const key = (region as { keys?: string[] }).keys?.[0]}
-      {@const set = axisFormat(plot.yFormat?.[key!])}
-      {@const units = axisOpen && key !== undefined ? (pv?.axisUnits(key) ?? '') : ''}
-      <div class="axis-sep"></div>
-      {@render sampleLine('yDigits', { key }, set.digits, (plot.yFormat, sampleAt === null || key === undefined ? '—' : pv?.yValueText(key)(sampleAt)))}
-      {@render axisSetting('yNotation', 'notation', { key }, set.notation)}
-      {#if unitChoices(units).length}
-        {@const row = commands.row('yUnit', { on: plot.id, how: { key } })}
-        <div class="axis-row fill" role="group" aria-label={row.label}>
-          <span>{row.label}</span>
-          <Select.Root type="single" value={pv?.yFixed(key!) ? String(set.unit) : 'auto'} onValueChange={(v) => runHere('yUnit', { key, to: v === 'auto' ? null : Number(v) })}>
-            <Select.Trigger size="sm" class="axis-unit" data-command="yUnit" aria-label="Unit: {row.value}">{row.value}</Select.Trigger>
-            <Select.Content>
-              <Select.Item value="auto" label="Auto" />
-              {#each unitChoices(units) as c}<Select.Item value={String(c.e)} label={c.text} />{/each}
-            </Select.Content>
-          </Select.Root>
-        </div>
-      {/if}
-      {@render axisSetting('yLabel', 'label', { key }, set.label)}
-      {#if axisKey}
-        <div class="axis-sep"></div>
-        <ColorPicker key={axisKey} ondone={() => (axisOpen = false)} />
-      {/if}
-    </Popover.Content>
-  </Popover.Root>
   <ContextMenu.Root bind:open={menuOpen}>
     <ContextMenu.Trigger>
       {#snippet child({ props })}
         <div {...props} class="plot-body" bind:this={body} oncontextmenucapture={(e) => (recountCopy(), contextAt(e))}>
           <canvas bind:this={overlay}></canvas>
-          <div class="axis-anchor" bind:this={axisAnchor} style="left: {axisAt.x}px; top: {axisAt.y}px"></div>
+          <!-- A popover for x and one for y, so that one opens as the other closes. -->
+          {#each ['x', 'y'] as const as kind}<AxisMenu bind:this={axisMenus[kind]} {plot} {host} {captures} {colorFor} {unitsShown} />{/each}
           <!-- Where each capture stands and how many shots the plot shows of it, in the plot's lower left corner; a press goes through it. -->
           {#if captureLines.length}
             <div class="capture-state" role="status">

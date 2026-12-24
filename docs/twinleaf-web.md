@@ -629,6 +629,7 @@ canvas and its WebGL layer.
 | `lib/keymap.ts` | every key, which drives the handlers and the keys dialog |
 | `lib/properties.ts`, `Properties.svelte` | the Properties data table (TanStack table-core) |
 | `StatusBar.svelte`, `LossCounts.svelte` | the page's foot: connection, devices and lost ones, data rate, what was lost in the last minute with a popover of the counts since the page opened, the hub's raw history (`memory`), frame rate, the keys |
+| `AxisMenu.svelte` | the settings of a plot's axis, x or y, which a right-click on it opens: its range, scale, cursors and how it writes its numbers |
 | `PlotCard`, `Devices`, `DevicePicker`, `SignalList`, `TabStrip`, `CommandPalette`, `KeysDialog`, `DragOverlay`, `Tile` | the components |
 
 ### A sample, to a pixel

@@ -31,7 +31,6 @@ export default {
     'src/lib/moves.ts',
     'src/lib/selection.svelte.ts',
     'src/lib/history.svelte.ts',
-    'src/lib/viewhistory.svelte.ts',
     'src/lib/cursors.ts',
     'src/lib/writes.svelte.ts',
     'src/lib/editbar.ts',

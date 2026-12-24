@@ -13,7 +13,7 @@ import { flushSync } from 'svelte';
 import { clickOn, frames, holdHistory, leafOf, mountPage, pressKey, typeInto, until, wait } from './harness/page.js';
 import * as clock from '../src/lib/clock.ts';
 import { plotIds } from '../src/lib/layout.ts';
-import { IDLE_MS } from '../src/lib/viewhistory.svelte.ts';
+import { IDLE_MS } from '../src/lib/history.svelte.ts';
 import { lastKey } from '../src/lib/keyrouter.ts';
 import { windowText } from '../src/lib/window.ts';
 

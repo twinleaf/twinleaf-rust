@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
+import { gone } from './alone.ts';
+import * as clock from './clock.ts';
+import { drawnPlots, pictured } from './drawn.ts';
 import { CAUSES, Losses, RECENT_MS } from './loss.svelte.ts';
 import { Hub } from './hub.svelte.ts';
 import { lossTip, lossWords, shareText } from './words.ts';
@@ -222,5 +225,33 @@ describe('the hub’s messages', () => {
     expect(hub.loss.behind).toBe(1);
     expect(hub.loss.recent.map((cause) => cause.kind)).toEqual(['behind', 'skipped']);
     expect(counts(hub.loss), 'the counts outlive the session').toEqual({ drops: 0, seconds: 0, skipped: 200, dropped: 0 });
+  });
+});
+
+describe('a plot', () => {
+  afterEach(() => (gone(), vi.unstubAllGlobals(), vi.restoreAllMocks()));
+
+  it('marks a gap a sample wide with a line, and one wide enough to see with a band from the point before to that after', async () => {
+    const w = await drawnPlots([['sine.sine']]), [id] = w.ids, pv = w.pv(id), { session } = w.hub;
+    // After the 60 s it holds, three seconds lost, as while a link is down, and one sample at 65 s.
+    for (const [from, to] of [[63, 65], [65.01, 68]]) {
+      const xs = Float64Array.from({ length: Math.round((to - from) * 100) }, (_, i) => from + i / 100);
+      const chunk = { id: 0, level: 0, brk: true, xs, ys: Float32Array.from(xs, Math.sin) };
+      session.apply({ kind: 'points', seq: 0, chunks: [chunk] }, clock.now());
+    }
+    session.tick(clock.now());
+    w.page.views.of(id).follow();
+    await w.draw();
+    const [lo, hi] = pv.xd, { x, y, w: wide, h } = pv.geo.plot, px = (t) => x + ((t - lo) / (hi - lo)) * wide;
+    expect(lo, 'both gaps are in view').toBeLessThan(59.9);
+    expect(pv.gaps.map((gap) => gap.band)).toEqual([true, false]);
+    const [outage, skip] = pv.gaps, drawn = pictured(pv.overlay), near = (at, t) => expect(Math.abs(at - px(t))).toBeLessThanOrEqual(1);
+    near(outage.x0, 59.99);
+    near(outage.x1, 63);
+    near(skip.x1, 65.01);
+    // A band between two dashed lines, and one such line alone.
+    expect(drawn).toContain(JSON.stringify(['fillRect', outage.x0, y, outage.x1 - outage.x0, h]).slice(1, -1));
+    for (const at of [outage.x0, outage.x1, skip.x1]) expect(drawn).toContain(`["moveTo",${at},${y}],["lineTo",${at},${y + h}]`);
+    expect(drawn.split('"setLineDash",[3,3]').length).toBe(2);
   });
 });

@@ -13,12 +13,12 @@
 // - the settings document: `plot(id)`, the settings of plot `id`, of a
 //   Workspace of its own (`ws`), edited through the commands, `edit` and
 //   `setView`, each edit a step of `history`;
-// - the view: `view(id)`, plot `id`'s View, and `viewHistory`, the steps
-//   Back and Forward go through;
+// - the view: `view(id)`, plot `id`'s View, whose moves are steps of
+//   `history` too, which Back and Forward go through;
 // - where commands land: `commands`, the command table (commands.ts) over
 //   this host's plots, and `targets(id)`, the plots a command or a gesture
-//   made on plot `id` acts on; `cursors`, the one writer of the plots'
-//   cursors; `pickers`, what the keys open on each plot;
+//   made on plot `id` acts on; `cursors`, what a person places on the plots;
+//   `pickers`, what the keys open on each plot;
 // - how it looks: `colors`, each signal's colour; `hover`, the time under
 //   the pointer; and the surface it is drawn on, `renderer`, a canvas with
 //   its place, size and pixel ratio (gl.ts), which whoever shows the plots
@@ -32,7 +32,6 @@
 
 import { byRoute } from './properties.ts';
 import { CursorEdits } from './cursors.ts';
-import { ViewHistory } from './viewhistory.svelte.ts';
 import { Views } from './views.ts';
 import { Workspace } from './workspace.svelte.ts';
 import { History } from './history.svelte.ts';
@@ -116,7 +115,6 @@ export class PlotHost {
   declare live: boolean;
   declare selection: Workspace['selection'];
   declare cursors: CursorEdits;
-  declare viewHistory: ViewHistory;
   declare commands: ReturnType<typeof plotCommands>;
   /** A copy's one plot. */
   declare id?: string;
@@ -130,7 +128,7 @@ export class PlotHost {
    */
   constructor({ hub, ws, history, views, registry = new Set(), colors, frame = windowFrame, live = true }: { hub: Hub; ws: Workspace; history: History; views: Views; registry?: Set<PlotView>; colors: Colors; frame?: () => Frame; live?: boolean }) {
     Object.assign(this, { hub, ws, history, views, registry, colors, frame, live, selection: ws.selection, cursors: new CursorEdits(ws, history) });
-    this.viewHistory = new ViewHistory(ws, views, { notice: (text) => toast.warning(text), edit: (label, fn) => history.group(label, fn), cursors: this.cursors });
+    history.views = views;
     views.onChange = (id) => this.#viewChanged(id);
     // Each view reads the oldest time its plot can show from what the hub holds of these.
     views.tracesOf = (id: string) => this.#tracesOf(this.#anywhere(id) ?? { items: [] });
@@ -143,7 +141,7 @@ export class PlotHost {
       last: () => ws.focusedId,
       ws,
       selection: this.selection,
-      viewHistory: this.viewHistory,
+      history,
       cursors: this.cursors,
       toast,
       edit: (ids, what, fn) => this.editEach(ids, what, fn),
@@ -225,12 +223,9 @@ export class PlotHost {
       const plot = this.ws.plots[i], patch = plot && fn(plot);
       return patch && Object.entries(patch).some(([k, v]) => JSON.stringify(v ?? null) !== JSON.stringify(plot[k as keyof Plot] ?? null)) ? [[i, patch]] : [];
     });
-    // A plot's kind is what one is looking at too: switching it is a view step, which Back crosses.
-    this.viewHistory.step(() =>
-      this.history.group(changed.length > 1 ? `${what} (${counted(changed.length, 'plot')})` : what, () => {
-        for (const [i, patch] of changed) this.ws.setPlot(i, patch);
-      }),
-    );
+    this.history.group(changed.length > 1 ? `${what} (${counted(changed.length, 'plot')})` : what, () => {
+      for (const [i, patch] of changed) this.ws.setPlot(i, patch);
+    });
   }
 
   /** Gives plot `id` the fields of `patch`, as one step undo names `what`. */
@@ -241,7 +236,7 @@ export class PlotHost {
   /** Gives the fields of `patch`, what a view shows (tabs.ts VIEW_FIELDS), to each plot of plot `id`'s kind that a command made on it acts on, as one view step. */
   setView(id: string, patch: Partial<Plot>) {
     const kind = this.ws.plots[id]?.kind;
-    this.viewHistory.step(() => this.targets(id).forEach((i) => this.ws.plots[i]?.kind === kind && this.ws.setView(i, patch)));
+    this.history.step(() => this.targets(id).forEach((i) => this.ws.plots[i]?.kind === kind && this.ws.setView(i, patch)));
   }
 
   /**

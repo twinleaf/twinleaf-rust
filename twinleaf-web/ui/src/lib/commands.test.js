@@ -6,18 +6,18 @@
 // plot command), less the plots of kinds it does not take, and runs only
 // when it has plots to act on, or takes none. Each command, run, reaches
 // the plots through its context alone: the workspace it is given has no
-// plots to read. A command that needs signals acts on those its origin
-// says (a signal's row: the signals picked when it is one of them, or it
-// alone; the palette: the one it names; the page: the signals picked),
-// never runs with none, and its row counts what it acts on. The peak
-// commands, on plots drawn from signals with known peaks, put an X cursor on
-// the peak the rule says, step through every peak in order and past the
-// view's edge, each as one edit and one view step, each plot of the lead's
-// kind to a peak of its own; with none to go to, they do nothing and their
-// rows say why. A command reads the same, by one label and one icon, from
-// every origin; the palette lists what the rule says of the table, and no
-// other; Window sets the views of the plots of the kind it is made on; and
-// Zoom to X1–X2 cannot be chosen until its plot has both X cursors.
+// plots to read; what it does to them is page.sim.test.ts's. A command that
+// needs signals acts on those its origin says (a signal's row: the signals
+// picked when it is one of them, or it alone; the palette: the one it names;
+// the page: the signals picked), never runs with none, and its row counts
+// what it acts on. The peak commands, on plots drawn from signals with known
+// peaks, put an X cursor on the peak the rule says, step through every peak
+// in order and past the view's edge, each as one edit and one view step,
+// each plot of the lead's kind to a peak of its own; with none to go to,
+// they do nothing and their rows say why. A command reads the same, by one
+// label and one icon, from every origin; the palette lists what the rule
+// says of the table, and no other; and Zoom to X1–X2 cannot be chosen until
+// its plot has both X cursors.
 import { afterEach, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { COMMANDS, HOSTED, ORIGIN, PALETTE, PLOTLESS, commandOf, commands, listed } from './commands.ts';
@@ -136,7 +136,7 @@ function page(kinds, picked, last, log, maximized = null, signals = ['s'], items
     last: () => selection.last,
     ws,
     selection,
-    viewHistory: { step: (fn) => fn(), burst: (kind, views, fn) => fn(), follow: record('follow') },
+    history: { step: (fn) => fn(), burst: (kind, views, fn) => fn(), follow: record('follow') },
     cursors: { set: (what, byId) => log.push(`cursors ${what} ${[...byId.keys()]}`), clear: record('clear'), lastX: () => 'a' },
     toast: { error: record('toast'), success: record('toast') },
     edit: record('edit'),
@@ -233,22 +233,6 @@ describe('a command', () => {
     );
   });
 
-  it('Maximize shows the plots it acts on alone, or leaves a maximized view whatever it acts on, from every origin, through the workspace’s two methods', () => {
-    fc.assert(
-      fc.property(setup, fc.boolean(), fc.constantFrom('menu', 'button', 'key', 'palette'), ({ kinds, picks, on }, maximized, from) => {
-        const log = [], shown = IDS.slice(0, kinds.length);
-        const picked = picks.map((i) => IDS[i]).filter((p) => shown.includes(p));
-        // A menu row and a button are made on a plot; a key and the palette from the page.
-        const made = from === 'menu' || from === 'button' ? IDS[(on ?? 0) % shown.length] : null;
-        const p = page(kinds, picked, null, log, maximized ? [shown[0]] : null);
-        const ids = made ? (picked.includes(made) ? picked : [made]) : picked;
-        const taken = p.cmds.run('maximize', { on: made, from });
-        expect(log, from).toEqual(maximized ? ['restoreLayout'] : ids.length ? [`maximize ${ids}`] : []);
-        expect(taken, from).toBe(maximized || ids.length > 0);
-      }),
-    );
-  });
-
   it('reads its row from the same context: a value over the plots it acts on, made on a plot or from the page', () => {
     const log = [];
     const p = page(['time', 'time', 'spectrum'], ['a', 'b'], 'a', log);
@@ -298,28 +282,6 @@ describe('a command', () => {
     expect(p.cmds.row('showLog').icon, 'open, it shows the picture of closing').not.toBe(closed);
   });
 
-  it('X1 at a moment puts X1 there on every time plot of the tab, selected or not, as one view step and one edit: a plot that shows the moment paused, one that does not moved to centre it; with no time plot or no moment it does nothing', () => {
-    const log = [];
-    const p = page(['time', 'spectrum', 'time'], ['b'], 'b', log);
-    const shows = { a: [0, 10], b: [1, 50], c: [100, 110] };
-    const plain = p.svc.plotOf;
-    p.svc.plotOf = (id) => {
-      const t = plain(id);
-      return { ...t, view: { pause: () => log.push(`pause ${id}`), show: (t0, t1) => log.push(`show ${id} ${t0} ${t1}`) }, pv: { plotId: id, xd: shows[id], placed: id === 'c' ? { x: { a: 101, b: 102 } } : undefined } };
-    };
-    p.svc.viewHistory.step = (fn) => (log.push('step'), fn());
-    p.svc.cursors.set = (what, byId) => log.push(what, Object.fromEntries(byId));
-    expect(p.cmds.run('x1At', { from: 'button', how: { t: 4 } })).toBe(true);
-    expect(log).toEqual(['step', 'pause a', 'show c -1 9', 'X1 at a log line', { a: { x: { a: 4, b: null } }, c: { x: { a: 4, b: 102 } } }]);
-    log.length = 0;
-    expect(p.cmds.run('x1At', { from: 'button', how: { t: null } })).toBe(false);
-    expect(page(['spectrum'], [], null, log).cmds.run('x1At', { from: 'button', how: { t: 4 } })).toBe(false);
-    expect(log).toEqual([]);
-    // It is made on a line, so the palette has none of it; its button reads as the table says.
-    expect(page(['time'], [], null, log).cmds.offered().some((c) => c.id === 'x1At')).toBe(false);
-    expect(p.cmds.row('x1At')).toMatchObject({ label: 'Show on plots', offered: true });
-  });
-
   it('reads the same, one label and one icon, from every origin', () => {
     const ORIGINS = ['menu', 'button', 'key', 'palette', 'toolbar', 'row'];
     fc.assert(
@@ -355,21 +317,6 @@ describe('a command', () => {
           return (c.choices?.(ctx) ?? [[undefined]]).map(([to]) => `${c.id} ${to}`);
         });
         expect(p.cmds.offered().map((o) => `${o.id} ${o.how?.to}`)).toEqual(want);
-      }),
-    );
-  });
-
-  it('Window sets the views of the plots it acts on of the kind of the plot it is made on, from the page of the time plots', () => {
-    fc.assert(
-      fc.property(setup, ({ kinds, picks, on, last }) => {
-        const log = [], shown = IDS.slice(0, kinds.length);
-        const picked = picks.map((i) => IDS[i]).filter((p) => shown.includes(p));
-        const made = on !== null && shown.includes(IDS[on]) ? IDS[on] : null;
-        const p = page(kinds, picked, last === null ? null : IDS[last], log);
-        p.cmds.run('window', { on: made, from: made ? 'button' : 'toolbar', how: { s: 5, typed: true } });
-        const ids = made ? (picked.includes(made) ? picked : [made]) : picked.length ? picked : shown;
-        const kind = made ? kinds[IDS.indexOf(made)] : 'time';
-        expect(log.filter((l) => l.endsWith('.setSpan')).map((l) => l[0]), `made on ${made} with ${picked}`).toEqual(ids.filter((i) => kinds[IDS.indexOf(i)] === kind));
       }),
     );
   });
@@ -492,8 +439,8 @@ function peakPage(specs, selected) {
   for (const { id, kind, g, view } of specs) {
     const t = { key: `${id}.s` }, src = { absStart: 0, absEnd: g.xs.length, xAt: (k) => g.xs[k], yAt: (k) => g.ys[k] };
     const pv = Object.assign(Object.create(PlotView.prototype), {
-      plotId: id, config: () => ({ kind }), spectrum: kind === 'spectrum', slice: kind === 'time' ? null : {}, logX: false, xd: view, cursors,
-      fExtent: [g.xs[0], g.xs.at(-1)], hoverTime: { t: null }, specHover: null, yAxes: [{ plans: [{ t }], range: [0, 3] }],
+      plotId: id, config: () => ({ kind }), slice: kind === 'time' ? null : { density: kind === 'spectrum', log: { x: false } }, xd: view, cursors,
+      fExtent: [g.xs[0], g.xs.at(-1)], yAxes: [{ plans: [{ t }], range: [0, 3] }],
       xKind: () => (kind === 'spectrum' ? 'hz' : kind === 'capture' ? { unit: 's' } : 'zero'),
     });
     Object.defineProperty(pv, 'drawn', {
@@ -519,7 +466,7 @@ function peakPage(specs, selected) {
     plotOf: (id) => ({ id, plot: plots[id], view: views[id], pv: pvs[id] }),
     last: () => selection.last,
     ws, selection, cursors,
-    viewHistory: { step: (fn) => (log.steps++, fn()) },
+    history: { step: (fn) => (log.steps++, fn()) },
   });
   /** X cursor `name` of plot `id`. */
   const x = (id, name) => xOf(plots[id].cursors, plots[id].kind)[name];

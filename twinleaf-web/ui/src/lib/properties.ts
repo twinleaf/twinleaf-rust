@@ -10,7 +10,7 @@
 // what else a row shows of what the device states looks up values the page
 // holds: the owner's that locks it, the floors' and caps' that stop a slider.
 
-import type { GroupInfo, RpcInfo } from './protocol.ts';
+import type { End, GroupInfo, RpcInfo } from './protocol.ts';
 import type { DeviceTable } from './session.svelte.ts';
 
 /** A channel a panel shows, `favorite` the starred of every channel. */
@@ -115,8 +115,8 @@ export const valueText = (rpc: RpcInfo, v: unknown) => (v === undefined ? '' : v
 
 /** Whether `row` is locked on device `d`, whose values `valueOf(d, name)` gives: its owner's value there is true. */
 export const lockedOn = <D extends TableDevice>(row: Row, d: D, valueOf: ValueOf<D>) => {
-  const owner = (row.entries.get(d.route)?.owned_by as { entry?: string } | undefined)?.entry;
-  return !!owner && switchOf(valueOf(d, owner)) === 'on';
+  const owner = row.entries.get(d.route)?.owned_by;
+  return typeof owner === 'object' && 'entry' in owner && switchOf(valueOf(d, owner.entry)) === 'on';
 };
 
 /** The most positions a slider offers: a finer stated step is taken a whole number of times per position. */
@@ -135,7 +135,7 @@ export function sliderOf<D extends TableDevice>(row: Row, devices: readonly D[],
   const rpc = row.rpc;
   if (row.differs || rpc.role !== 'request' || !rpc.ranged || (rpc.class !== 'int' && rpc.class !== 'float')) return null;
   const on = devices.filter((d) => row.entries.has(d.route));
-  const at = (ends: ('hidden' | { entry?: string; output?: string })[] = []) => ends.flatMap((end) => ((end as { entry?: string }).entry ? on.map((d) => valueOf(d, (end as { entry: string }).entry)) : [])).filter((v) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')).map(Number).filter(Number.isFinite);
+  const at = (ends: End[] = []) => ends.flatMap((end) => (typeof end === 'object' && 'entry' in end ? on.map((d) => valueOf(d, end.entry)) : [])).filter((v) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')).map(Number).filter(Number.isFinite);
   const hi = Math.min(Number(rpc.max), ...at(rpc.capped_by));
   const lo = Math.max(Number(rpc.min), ...at(rpc.floored_by));
   const step = rpc.step !== undefined ? Number(rpc.step) : rpc.class === 'int' ? 1 : (hi - lo) / 100;

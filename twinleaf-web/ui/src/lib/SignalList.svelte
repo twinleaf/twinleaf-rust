@@ -63,6 +63,7 @@
   import { claim } from './keyrouter.ts';
   import { SIGNAL } from './selection.svelte.ts';
   import { uid } from './tabs.ts';
+  import { toast } from './toast.svelte.ts';
   import type { DndEvent } from 'svelte-dnd-action';
   /** The library's own view of an item, any record. */
   type Dragged = DndEvent['items'][number];
@@ -139,6 +140,14 @@
   const picked = $derived(selection.signals);
   /** The signals the menu's Colour and Copy name act on: those picked, when the menu's signal is one of them, or it alone. */
   const menuKeys = $derived(menuKey ? selection.signalTargets(menuKey) : []);
+  /** Copies the names of `menuKeys`, one a line, in the order picked. */
+  function copyNames() {
+    const n = menuKeys.length;
+    navigator.clipboard.writeText(menuKeys.join('\n')).then(
+      () => toast.success(`Copied ${n === 1 ? 'the name' : `${n} names`}`),
+      (error: Error) => toast.error(`Could not copy: ${error.message}`),
+    );
+  }
   /** The list's cursor, the row the arrows are on: the signal picked or moved to last, or the first while that is none the list shows. */
   const active = $derived(Math.max(0, palette.findIndex((i) => SIGNAL + i.key === selection.rowAt)));
   let focused = $state(false);
@@ -273,8 +282,7 @@
       <ContextMenu.SubContent class="p-1.5"><ColorPicker key={menuKey} keys={menuKeys} ondone={() => (menuOpen = false)} /></ContextMenu.SubContent>
     </ContextMenu.Sub>
     <ContextMenu.Separator />
-    <!-- The names, one a line, in the order picked. -->
-    <ContextMenu.Item onSelect={() => navigator.clipboard.writeText(menuKeys.join('\n'))}><RiCopy class="menu-icon" />Copy name{#if menuKeys.length > 1}<span class="menu-value">{counted(menuKeys.length, 'signal')}</span>{/if}</ContextMenu.Item>
+    <ContextMenu.Item onSelect={copyNames}><RiCopy class="menu-icon" />Copy name{#if menuKeys.length > 1}<span class="menu-value">{counted(menuKeys.length, 'signal')}</span>{/if}</ContextMenu.Item>
   {/if}
 </ContextMenu.Content>
 </ContextMenu.Root>

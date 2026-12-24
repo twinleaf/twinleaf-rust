@@ -47,7 +47,7 @@
   import * as Select from '$lib/components/ui/select/index.ts';
   import { Slider } from '$lib/components/ui/slider/index.ts';
   import { Checkbox } from '$lib/components/ui/checkbox/index.ts';
-  import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
+  import Tips from './lib/Tips.svelte';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu/index.ts';
   import * as ContextMenu from '$lib/components/ui/context-menu/index.ts';
   import * as AlertDialog from '$lib/components/ui/alert-dialog/index.ts';
@@ -221,7 +221,7 @@
 
 <!-- A tooltip opens on hover and on keyboard focus, not on the focus a
      closing popover or menu hands back to its trigger. -->
-<Tooltip.Provider delayDuration={300} ignoreNonKeyboardFocus>
+<Tips>
   <div class="app" class:moving={drags.moving || drags.carrying}>
     <!-- One row: what acts on the plots, then the page's own settings. -->
     <header class="top-bar" data-focus="toolbar" tabindex="-1">
@@ -387,7 +387,7 @@
 
     <StatusBar {hub} {hud} onKeys={() => (page.keysOpen = true)} />
   </div>
-</Tooltip.Provider>
+</Tips>
 
 <DragOverlay {drags} {ws} session={hub.session} />
 <FocusRing />

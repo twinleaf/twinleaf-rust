@@ -1,5 +1,5 @@
-// The browser command the tests call through `commands` from
-// 'vitest/browser'. It runs in node, on the Playwright page, so the page
+// The browser commands the tests call through `commands` from
+// 'vitest/browser'. They run in node, on the Playwright page, so the page
 // gets trusted input as a person's would make it.
 
 /**
@@ -7,11 +7,12 @@
  * frame's CSS px; ['down'] and ['up'], or ['down', 'right'] and
  * ['up', 'right'] for the right button; ['dblclick', x, y]; ['hold', key]
  * and ['let go', key] for a keyboard key held meanwhile, as Playwright
- * names it; or ['wait', ms], of real time, for what a library times: the
- * page's own clock does not move in it (page.js). The wheel is not here:
+ * names it; or ['wait', ms], of the page's time, which it lives through
+ * (page.js `wait`). The wheel is not here:
  * a turn is dispatched (page.js turnWheel). ['release'] lets go of every
  * button and key still held, as a test that failed midway leaves them. A
- * step the browser has not taken within STEP_MS fails, naming it.
+ * step the browser has not taken within STEP_MS fails, naming it. The page
+ * has a frame once the last is taken (page.js `pressed`).
  */
 export async function mouse(ctx, steps) {
   const frame = await ctx.frame();
@@ -30,7 +31,7 @@ export async function mouse(ctx, steps) {
     else if (type === 'dblclick') take = () => ctx.page.mouse.dblclick(...at(x, y));
     else if (type === 'hold') take = () => (keys.add(x), ctx.page.keyboard.down(x));
     else if (type === 'let go') take = () => (keys.delete(x), ctx.page.keyboard.up(x));
-    else if (type === 'wait') take = () => new Promise((done) => setTimeout(done, x));
+    else if (type === 'wait') take = () => frame.evaluate((ms) => window.pageWaits(ms), x);
     else if (type === 'release') take = async () => {
       for (const b of [...buttons]) {
         buttons.delete(b);
@@ -41,9 +42,21 @@ export async function mouse(ctx, steps) {
         await ctx.page.keyboard.up(k);
       }
     };
-    await within(take(), STEP_MS + (type === 'wait' ? x : 0), `the mouse step ${JSON.stringify(step)}`);
+    await within(take(), STEP_MS, `the mouse step ${JSON.stringify(step)}`);
   }
+  await frame.evaluate(() => window.pagePressed?.());
 }
+
+/** How fast the page's CSS transitions and animations run by themselves, of their own speed: 0, and a test moves them (page.js `animate`). */
+export async function fades(ctx, playbackRate) {
+  if (!animations.has(ctx.page)) {
+    const browser = await ctx.page.context().newCDPSession(ctx.page);
+    await browser.send('Animation.enable');
+    animations.set(ctx.page, browser);
+  }
+  await animations.get(ctx.page).send('Animation.setPlaybackRate', { playbackRate });
+}
+const animations = new WeakMap();
 
 /** The mouse buttons and keyboard keys `mouse` holds down on each Playwright page. */
 const held = new WeakMap();

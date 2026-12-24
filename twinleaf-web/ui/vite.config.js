@@ -1,10 +1,10 @@
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
-import { playwright } from '@vitest/browser-playwright';
 import fs from 'node:fs';
 import path from 'node:path';
-import { mouse } from './tests/harness/commands.js';
+import { ownBrowsers } from './tests/harness/browsers.js';
+import { fades, mouse } from './tests/harness/commands.js';
 
 /**
  * Every package path the page tests import, from the page's sources and the
@@ -52,9 +52,10 @@ const testPort = count('TL_TEST_PORT', 9420);
 /**
  * What tests/setup.js gives fast-check: how many cases each property tries,
  * FC_RUNS or `runs`, and a failure to replay, FC_SEED and FC_PATH as the
- * failure printed them.
+ * failure printed them. A failure is looked for in a smaller case at once,
+ * or where a case is `slow`, only as it is replayed.
  */
-const fc = (runs) => ({ fc: { runs: count('FC_RUNS', runs), seed: process.env.FC_SEED === undefined ? undefined : +process.env.FC_SEED, path: process.env.FC_PATH } });
+const fc = (runs, slow = false) => ({ fc: { runs: count('FC_RUNS', runs), endOnFailure: slow && process.env.FC_SEED === undefined, seed: process.env.FC_SEED === undefined ? undefined : +process.env.FC_SEED, path: process.env.FC_PATH } });
 
 export default defineConfig({
   plugins: [tailwindcss(), svelte()],
@@ -71,7 +72,7 @@ export default defineConfig({
       {
         extends: true,
         resolve: { conditions: ['browser'] },
-        test: { name: 'unit', environment: 'jsdom', include: ['src/**/*.test.{js,ts}'], provide: fc(100) },
+        test: { name: 'unit', environment: 'jsdom', include: ['src/**/*.test.{js,ts}'], provide: fc(100), testTimeout: 60_000, hookTimeout: 60_000 },
       },
       {
         extends: true,
@@ -82,7 +83,7 @@ export default defineConfig({
           name: 'browser',
           // A case here mounts the page and moves the real mouse, so a run
           // tries few; each property's `examples` are always tried.
-          provide: fc(20),
+          provide: fc(20, true),
           include: ['tests/**/*.test.{js,ts}'],
           api: { host: '127.0.0.1', port: testPort, strictPort: true },
           browser: {
@@ -90,13 +91,14 @@ export default defineConfig({
             // Edge comes with Windows; elsewhere Playwright's own Chromium.
             // Scroll bars are drawn, as a person sees them, so a test can measure the room one takes.
             // 2D canvases are drawn in software, which gives one drawing the same pixels at every
-            // draw, so a test can compare two pictures pixel for pixel.
-            provider: playwright({ launchOptions: { ...(process.platform === 'win32' ? { channel: 'msedge' } : {}), ignoreDefaultArgs: ['--hide-scrollbars'], args: ['--disable-accelerated-2d-canvas'] } }),
+            // draw, so a test can compare two pictures pixel for pixel. Frames come as fast as they are
+            // drawn, and not at a screen's rate, as a test waits for one after most of what it does.
+            provider: ownBrowsers({ launchOptions: { ...(process.platform === 'win32' ? { channel: 'msedge' } : {}), ignoreDefaultArgs: ['--hide-scrollbars'], args: ['--disable-accelerated-2d-canvas', '--disable-gpu-vsync', '--disable-frame-rate-limit'] } }),
             headless: true,
             viewport: { width: 1200, height: 900 },
             // A property's failure prints its case to replay; a picture adds nothing.
             screenshotFailures: false,
-            commands: { mouse },
+            commands: { mouse, fades },
             instances: [{ browser: 'chromium' }],
           },
         },

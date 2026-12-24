@@ -105,14 +105,4 @@ describe('cursor edits', () => {
     history.undo();
     expect(ids.map((id) => ws.plots[id].cursors)).toEqual([X(1, 2), X(1, 2), X(1, 2)]);
   });
-
-  it('take away the time X cursors of plots that follow live, and leave their others', () => {
-    const { ws, history, cursors, ids } = page();
-    const all = { x: { a: 1, b: 2 }, f: { a: 3, b: 4 }, y: { time: { shared: { a: 1, b: 2 } } } };
-    cursors.set('Add', new Map([[ids[0], all], [ids[1], all]]));
-    cursors.followed([ids[0], ids[2]]);
-    expect(ids.map((id) => ws.plots[id].cursors)).toEqual([{ f: all.f, y: all.y }, all, undefined]);
-    history.undo();
-    expect(ws.plots[ids[0]].cursors).toEqual(all);
-  });
 });

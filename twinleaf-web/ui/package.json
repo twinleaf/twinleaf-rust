@@ -23,7 +23,6 @@
     "@stryker-mutator/vitest-runner": "^10.1.1",
     "@sveltejs/vite-plugin-svelte": "^5.1.1",
     "@tailwindcss/vite": "^4.3.5",
-    "@tanstack/table-core": "^8.21.3",
     "@types/d3-scale": "^4.0.9",
     "@vitest/browser-playwright": "^5.1.0",
     "bits-ui": "^2.20.6",

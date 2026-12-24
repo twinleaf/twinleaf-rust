@@ -1,4 +1,4 @@
-<script lang="ts" generics="Unchecked extends object">
+<script lang="ts">
 	import { Select as SelectPrimitive } from "bits-ui";
 	import { cn } from "$lib/utils.ts";
 	import { overlayContent } from "$lib/overlay.svelte.ts";
@@ -19,18 +19,12 @@
 		// menu, so a press on another menu's button only closed this one. Without
 		// it, the press reaches its target, and the page's one-menu rule closes this.
 		preventScroll = false,
-		onInteractOutside,
-		onCloseAutoFocus,
 		...restProps
 	}: WithoutChild<SelectPrimitive.ContentProps> & {
 		portalProps?: WithoutChildrenOrChild<ComponentProps<typeof SelectPortal>>;
-		onCloseAutoFocus?: (e: Event) => void;
 	} = $props();
-	// `Unchecked` is for the compiler only: a spread of a type parameter lets the
-	// content take `onCloseAutoFocus`, which bits-ui does not declare for a list
-	// and replaces with its own.
-	// A press outside, or another layer opening, leaves focus where it put it (overlay.svelte.ts).
-	const layer = overlayContent();
+	// A list never takes focus from its trigger, so it hands none back (overlay.svelte.ts).
+	overlayContent();
 </script>
 
 <SelectPortal {...portalProps}>
@@ -44,9 +38,7 @@
 			"bg-popover text-popover-foreground data-closed:animate-out data-closed:fade-out-0 ring-foreground/10 min-w-36 rounded-lg shadow-md ring-1 duration-100 relative z-50 max-h-(--bits-select-content-available-height) origin-(--bits-select-content-transform-origin) overflow-x-hidden overflow-y-auto",
 			className
 		)}
-		{...restProps as typeof restProps & Unchecked}
-		onInteractOutside={(e) => (layer.outside(), onInteractOutside?.(e))}
-		onCloseAutoFocus={(e: Event) => (layer.closing(e), onCloseAutoFocus?.(e))}
+		{...restProps}
 	>
 		<SelectScrollUpButton />
 		<SelectPrimitive.Viewport

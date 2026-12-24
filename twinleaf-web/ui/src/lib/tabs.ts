@@ -5,7 +5,7 @@
 // Outside tools read that key and shape, so `tabFromJson` is the one place
 // that reads it, and a change to it changes the key. A paused time plot is
 // kept with its `view` there too, as View `state` gives it without spectra,
-// so the page loads it paused where it was (ViewHistory `settle`); the
+// so the page loads it paused where it was (History `settle`); the
 // tabs the page edits hold no view.
 
 import { cursorsFromJson, withoutX } from './cursors.ts';
@@ -293,8 +293,10 @@ export function exportText(tabs: readonly Tab[]) {
 export function importText(text: string) {
   const data: { format?: unknown; tabs?: SavedTab[] } | null = JSON.parse(text);
   if (data?.format !== FILE_FORMAT) throw new Error('not a Twinleaf layout file');
-  const tabs = (data.tabs ?? []).map(tabFromJson as (t: SavedTab) => Tab).filter(Boolean).map(remapIds);
-
+  const tabs = (data.tabs ?? [])
+    .map((t) => tabFromJson(t))
+    .filter((t) => t !== null)
+    .map(remapIds);
   if (!tabs.length) throw new Error('no layouts in the file');
   return tabs;
 }

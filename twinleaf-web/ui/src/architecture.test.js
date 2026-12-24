@@ -250,13 +250,16 @@ describe.each(OWNED)('$what', ({ owner, writes, once }) => {
 });
 
 /** The plot's own modules: what draws a plot and its controls, wherever it lives. */
-const PLOT = ['lib/PlotCard.svelte', 'lib/PlotStage.svelte', 'lib/plot.ts', 'lib/gl.ts', 'lib/commands.ts', 'lib/CommandItem.svelte', 'lib/KindPicker.svelte', 'lib/Swatch.svelte', 'lib/ColorPicker.svelte'];
+const PLOT = ['lib/PlotCard.svelte', 'lib/AxisMenu.svelte', 'lib/PlotStage.svelte', 'lib/plot.ts', 'lib/gl.ts', 'lib/commands.ts', 'lib/CommandItem.svelte', 'lib/KindPicker.svelte', 'lib/Swatch.svelte', 'lib/ColorPicker.svelte'];
 /** The page's modules, by file name, which a plot reaches through its host alone. */
-const PAGE = ['App.svelte', 'main.ts', 'page.svelte.ts', 'plothost.ts', 'workspace.svelte.ts', 'selection.svelte.ts', 'history.svelte.ts', 'viewhistory.svelte.ts', 'views.ts', 'drag.svelte.ts', 'docks.svelte.ts', 'hub.svelte.ts', 'session.svelte.ts'];
+const PAGE = [
+  ...['App.svelte', 'main.ts', 'page.svelte.ts', 'plothost.ts', 'workspace.svelte.ts', 'selection.svelte.ts'],
+  ...['history.svelte.ts', 'views.ts', 'drag.svelte.ts', 'docks.svelte.ts', 'hub.svelte.ts', 'session.svelte.ts'],
+];
 /** The one maker of what a host's plots share. */
 const HOST = 'lib/plothost.ts';
 /** What a host makes for its plots: each of these is made there, once. */
-const MADE = ['new CursorEdits(', 'new ViewHistory(', 'new Renderer(', 'plotCommands('];
+const MADE = ['new CursorEdits(', 'new Renderer(', 'plotCommands('];
 /** A read of the window's size or its pixel ratio. */
 const WINDOW_READ = /\bdevicePixelRatio\b|\binner(Width|Height)\b/;
 
@@ -330,7 +333,7 @@ describe('a command’s words', () => {
     expect(COMMANDS.flatMap((c) => byPlace(c).map((f) => `${c.id}.${f}`))).toEqual([]);
     expect(COMMANDS.flatMap((c) => Object.keys(c).filter((k) => !FIELDS.includes(k)).map((k) => `${c.id}.${k}`))).toEqual([]);
     // An axis popover's buttons take their name, tip and picture from the table: the snippet that draws one takes the command and what it adds alone.
-    expect(fs.readFileSync(path.join(SRC, 'lib/PlotCard.svelte'), 'utf8')).toMatch(/\{#snippet tool\(id(: \w+)?, how(\?: \w+)?\)\}/);
+    expect(fs.readFileSync(path.join(SRC, 'lib/AxisMenu.svelte'), 'utf8')).toMatch(/\{#snippet tool\(id(: \w+)?, how(\?: \w+)?\)\}/);
   });
 });
 

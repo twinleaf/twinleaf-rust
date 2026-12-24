@@ -47,6 +47,11 @@ describe('the order', () => {
     const places = KEYMAP.filter((p) => p.entries.some((e) => e.keys)).map((p) => p.place);
     expect(places.filter((p) => !ORDER.some((o) => o.place === p))).toEqual([]);
   });
+  it('gives Escape to a drag, an open menu, the element, the maximized view, the selection and the level above, in that order, and to no other before the element', () => {
+    const escapes = ['drag', 'menu', 'element', 'restore', 'deselect', 'navigation'];
+    expect(ORDER.map((o) => o.id).filter((id) => escapes.includes(id))).toEqual(escapes);
+    expect(ORDER.slice(0, AT).filter((o) => !o.place || actionFor(o.place, { key: 'Escape' })).map((o) => o.id)).toEqual(['drag', 'menu']);
+  });
   it('takes no claimant it does not name', () => {
     expect(() => claim('nobody', { on: () => {} })).toThrow();
     expect(() => claim('element', { on: () => {} })).toThrow();

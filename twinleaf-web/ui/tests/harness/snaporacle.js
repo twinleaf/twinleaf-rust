@@ -38,6 +38,8 @@ export function cost(t, pointer, held = null) {
  * least of each target's distance from a threshold and the gap from the
  * pick's cost or jump to that of the next target of another id and, where
  * targets carry the value `v` they put the cursor at, another value.
+ *
+ * @param {string | null} held
  */
 export function oracleSnap(targets, pointer, held = null) {
   const points = targets.filter((t) => qualifies(t, pointer)).map((t) => ({ t, by: cost(t, pointer, held) }));

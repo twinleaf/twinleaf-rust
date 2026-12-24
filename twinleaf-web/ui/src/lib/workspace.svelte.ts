@@ -135,9 +135,9 @@ export class Workspace {
 
   /**
    * Puts back `tabs`, as undo and redo do and as the page ends loading
-   * them (History `amend`): not an edit. One that brings a
-   * plot into the open tab shows every plot, as the edit it takes back or
-   * makes again does, so the plot shows.
+   * them (History `settle`): not an edit. One that brings a plot into the
+   * open tab shows every plot, as the edit it takes back or makes again
+   * does, so the plot shows.
    */
   restore(tabs: readonly Tab[]) {
     const had = this.plots ?? {};

@@ -89,8 +89,8 @@ describe('a plot’s view kept with the tabs', () => {
       expect(back.tabs[0].plots[time].cursors).toEqual({ y: X.y });
     }
     const { s } = kept(() => PAUSED);
-    const [t] = importText(exportText(JSON.parse(s.map.get(SAVE_KEY)).tabs));
-    expect(Object.values(t.plots).map((p) => p.cursors), 'imported').toEqual([{ y: X.y }, { y: X.y }]);
+    const { tabs } = JSON.parse(s.map.get(SAVE_KEY));
+    for (const t of importText(exportText([...tabs, ...tabs]))) expect(Object.values(t.plots).map((p) => p.cursors), 'imported').toEqual([{ y: X.y }, { y: X.y }]);
   });
 });
 

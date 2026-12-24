@@ -97,7 +97,7 @@ import type { CaptureView, ShotMode } from './shots.ts';
 import type { AxisSettings, AxisSide, Plot, Scale, Tab } from './tabs.ts';
 import type { toast } from './toast.svelte.ts';
 import type { AxisFormat } from './units.ts';
-import type { ViewHistory } from './viewhistory.svelte.ts';
+import type { History } from './history.svelte.ts';
 import type { Workspace } from './workspace.svelte.ts';
 
 /**
@@ -184,7 +184,7 @@ export interface Services {
   last(): string | null;
   ws: Workspace;
   selection: Selection;
-  viewHistory: ViewHistory;
+  history: History;
   cursors: CursorEdits;
   toast: typeof toast;
   edit(ids: string[], what: string, fn: (plot: Plot) => Partial<Plot> | null): void;
@@ -547,7 +547,7 @@ function peakValue(ctx: Context, name: CursorName, dir: -1 | 0 | 1) {
 function toPeak(ctx: Context, name: CursorName, dir: -1 | 0 | 1, what: string) {
   const moves = peakMoves(ctx, name, dir);
   if (!moves.length) return false;
-  ctx.svc.viewHistory.step(() => {
+  ctx.svc.history.step(() => {
     const perf = clock.now();
     for (const [t, p, m] of moves) {
       if (p.config().kind === 'time') m.show ? t.view.show(...m.show, perf) : t.view.pause(perf);
@@ -557,8 +557,8 @@ function toPeak(ctx: Context, name: CursorName, dir: -1 | 0 | 1, what: string) {
   });
 }
 
-/** Has the plots of `ctx` follow the newest samples again, back at their windows with `restore` (ViewHistory `follow`). */
-const follow = (ctx: Context, restore: boolean) => ctx.svc.viewHistory.follow(ids(ctx), restore);
+/** Has the plots of `ctx` follow the newest samples again, back at their windows with `restore` (History `follow`). */
+const follow = (ctx: Context, restore: boolean) => ctx.svc.history.follow(ids(ctx), restore);
 
 /** Opens the picker of keymap.ts plot action `id` on the lead plot, and says whether it has one. */
 const picker = (id: string) => (ctx: Led) => ctx.svc.picker(ctx.lead.id, id);
@@ -569,7 +569,7 @@ const rowsText = (n: number | null) => (n === null ? 'Counting…' : `${n.toLoca
 /** Moves the time views of `ctx` as one burst of view steps of `kind`, `fn(view, perf)` each. */
 function burst(ctx: Context, kind: string, fn: (view: View, perf: number) => void) {
   const perf = clock.now(), views = ctx.plots.map((t) => t.view);
-  ctx.svc.viewHistory.burst(kind, views, () => views.forEach((v) => fn(v, perf)));
+  ctx.svc.history.burst(kind, views, () => views.forEach((v) => fn(v, perf)));
 }
 
 const shows = (plot: Plot, key: string) => plot.items.some((i) => i.key === key);
@@ -639,7 +639,7 @@ export const COMMANDS = [
   {
     id: 'fitY', scope: 'view', palette: 'Plots', show: ['Y'], keys: ['y', 'Y'], what: 'Fit y',
     icon: RiFit, label: 'Fit y',
-    run: (ctx) => ctx.svc.viewHistory.step(() => pvs(ctx).forEach((p) => p.autoscale())),
+    run: (ctx) => ctx.svc.history.step(() => pvs(ctx).forEach((p) => p.autoscale())),
   },
   {
     // Shown or hidden on every plot it acts on, as the lead plot's turns.
@@ -663,7 +663,7 @@ export const COMMANDS = [
       const live = ctx.on ? ctx.on.view.live : ctx.plots.some((t) => t.view.live);
       if (!live) return void follow(ctx, false);
       const perf = clock.now();
-      ctx.svc.viewHistory.step(() => ctx.plots.forEach((t) => t.view.pause(perf)));
+      ctx.svc.history.step(() => ctx.plots.forEach((t) => t.view.pause(perf)));
     },
   },
   {
@@ -712,7 +712,7 @@ export const COMMANDS = [
     icon: RiXCursors, label: 'Add X cursors',
     value: spanValue,
     run: (ctx) =>
-      ctx.svc.viewHistory.step(() => {
+      ctx.svc.history.step(() => {
         pvs(ctx).forEach((p) => p.config().kind === 'time' && p.view.pause(clock.now()));
         editCursors(ctx, 'Add X cursors', pvs(ctx).map((p) => [p]), (p) => p.xCursorsAdded());
       }),
@@ -857,14 +857,14 @@ export const COMMANDS = [
   {
     id: 'fitYAxis', scope: 'plot', needs: ['axis'], gesture: ['double-click'],
     icon: RiFit, label: 'Fit to the data',
-    run: (ctx: Context, key: string) => ctx.svc.viewHistory.step(() => axesLike(ctx.on?.pv, pvs(ctx), key).forEach(([p, axis]) => p.fit([axis]))),
+    run: (ctx: Context, key: string) => ctx.svc.history.step(() => axesLike(ctx.on?.pv, pvs(ctx), key).forEach(([p, axis]) => p.fit([axis]))),
   },
   {
     // From `how.lo` to `how.hi`. A log axis takes no bound at or below zero, and is left as it is.
     id: 'yRange', scope: 'plot', needs: ['axis'],
     run: (ctx: Context, how: { key: string; lo: number; hi: number }) => {
       const { key, lo, hi } = how ?? {};
-      ctx.svc.viewHistory.step(() => axesLike(ctx.on?.pv, pvs(ctx), key).forEach(([p, axis]) => !(p.logY && lo <= 0) && p.setYBounds([axis], lo, hi)));
+      ctx.svc.history.step(() => axesLike(ctx.on?.pv, pvs(ctx), key).forEach(([p, axis]) => !(p.logY && lo <= 0) && p.setYBounds([axis], lo, hi)));
     },
   },
   {
@@ -886,7 +886,7 @@ export const COMMANDS = [
     // The stretch of x the slices drawn as the lead plot is (constants.ts `drawnKind`) show, a spectrum's frequencies or a capture plot's x, `how.range` as [low, high], or null for all of it, as one view step. Its button shows all of it.
     id: 'fRange', scope: 'plot', kinds: ['spectrum', 'capture'], needs: ['axis'],
     icon: RiFitX, label: (ctx) => (ctx.lead && drawnKind(ctx.lead.plot) === 'capture' ? 'Show the whole capture' : 'Show every frequency'),
-    run: (ctx: Led, how?: { range: [number, number] | null }) => ctx.svc.viewHistory.step(() => ctx.plots.forEach((t) => drawnKind(t.plot) === drawnKind(ctx.lead.plot) && ctx.svc.ws.setView(t.id, { fRange: how?.range ?? null }))),
+    run: (ctx: Led, how?: { range: [number, number] | null }) => ctx.svc.history.step(() => ctx.plots.forEach((t) => drawnKind(t.plot) === drawnKind(ctx.lead.plot) && ctx.svc.ws.setView(t.id, { fRange: how?.range ?? null }))),
   },
   {
     // Signal `how.key`'s axis on side `how.to` of SIDES, hidden with 'none', on each independent plot that shows the signal. A menu has its row on an independent plot. A row or a button made with a side moves the axis there.
@@ -910,8 +910,8 @@ export const COMMANDS = [
     run: (ctx: Context, how: { s: number; typed?: boolean }) => {
       const kind = ctx.on?.plot.kind ?? 'time', views = ctx.plots.filter((t) => t.plot.kind === kind).map((t) => t.view);
       const set = () => views.forEach((v) => v.setSpan(how?.s));
-      if (how?.typed) ctx.svc.viewHistory.step(set);
-      else ctx.svc.viewHistory.burst('window', views, set);
+      if (how?.typed) ctx.svc.history.step(set);
+      else ctx.svc.history.burst('window', views, set);
     },
   },
   {
@@ -955,7 +955,7 @@ export const COMMANDS = [
       if (!CAPTURE_VIEWS.some(([view]) => view === how?.to)) return false;
       if (how.to === 'spectrum' && noSpectrum(ctx)) return void ctx.svc.toast.warning(noSpectrum(ctx)!);
       ctx.svc.edit(ids(ctx), `View ${nameIn(CAPTURE_VIEWS, how.to)}`, () => ({ captureView: how.to }));
-      ctx.svc.viewHistory.step(() => ids(ctx).forEach((id) => ctx.svc.ws.setView(id, { fRange: null })));
+      ctx.svc.history.step(() => ids(ctx).forEach((id) => ctx.svc.ws.setView(id, { fRange: null })));
     },
   },
   {
@@ -1075,7 +1075,7 @@ export const COMMANDS = [
     run: (ctx: Context, how: { t: number }) => {
       const plots = ctx.svc.ws.timeIds().map(ctx.svc.plotOf).filter((t) => t.pv?.xd);
       if (!plots.length || !Number.isFinite(how?.t)) return false;
-      ctx.svc.viewHistory.step(() => {
+      ctx.svc.history.step(() => {
         const perf = clock.now();
         for (const { view, pv } of plots) {
           const [lo, hi] = pv!.xd!;
@@ -1190,6 +1190,11 @@ export interface CommandRow {
   offered: boolean;
 }
 
+/** The row of a command that has its button: it has a label and an icon. */
+export type ButtonRow = CommandRow & { label: string; icon: NonNullable<CommandRow['icon']> };
+
+/** The peak commands, as the readout's menu, the plot's menu and the x axis's settings offer them. */
+export const PEAKS: readonly CommandId[] = ['x1ToPeak', 'x2ToPeak', 'peakLeft', 'peakRight'];
 /** The command `id`. */
 export const commandOf = (id: CommandId): Command => COMMANDS.find((c) => c.id === id)!;
 /** What `label` field `f` of a command reads in `ctx`. */

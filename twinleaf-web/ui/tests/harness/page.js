@@ -18,7 +18,6 @@ import { expect, vi } from 'vitest';
 import { commands, userEvent } from 'vitest/browser';
 import { toast as notices } from 'svelte-sonner';
 import App from '../../src/App.svelte';
-import { Hub } from '../../src/lib/hub.svelte.ts';
 import { Workspace } from '../../src/lib/workspace.svelte.ts';
 import { History } from '../../src/lib/history.svelte.ts';
 import { Favorites } from '../../src/lib/favorites.svelte.ts';
@@ -29,14 +28,72 @@ import { colors } from '../../src/lib/colors.svelte.ts';
 import { presets } from '../../src/lib/layout.ts';
 import { emptyTab, joined, loadTabs, makeTab, newPlot } from '../../src/lib/tabs.ts';
 import { serveCaptures } from './captures.js';
-import { change, entry, message, outcome, reply as recorded, trace } from '../fixtures/hub.js';
+import { stubHub } from './hub.js';
+import { message, reply as recorded } from '../fixtures/hub.js';
 import { api } from '../../src/lib/protocol.ts';
 import * as clock from '../../src/lib/clock.ts';
 import '../../src/app.css';
 import '../../src/plot.css';
 
+export { feed, stubHub } from './hub.js';
+
+/**
+ * Whether the plots' lines are drawn. Without a graphics card that is most
+ * of a test's time, and a test reads where a line runs from the plot's own
+ * numbers, so they are drawn only on a page mounted after a test that reads
+ * their pixels asks for it (`drawLines`), until it is disposed of, and for
+ * the pictures VITE_TL_SHOTS asks for.
+ */
+let lines = !!import.meta.env.VITE_TL_SHOTS;
+export const drawLines = () => (lines = true);
+/** A WebGL context of `canvas` that draws nothing: it takes every call, has every constant, and allows any size up to 16384. */
+const drawsNothing = (canvas) =>
+  new Proxy(
+    {
+      getParameter: (name) => (name === WebGL2RenderingContext.MAX_VIEWPORT_DIMS ? [16384, 16384] : 16384),
+      getShaderParameter: () => true,
+      getProgramParameter: () => true,
+      getExtension: () => null,
+      get drawingBufferWidth() { return canvas.width; },
+      get drawingBufferHeight() { return canvas.height; },
+    },
+    { get: (its, name) => its[name] ?? WebGL2RenderingContext[name] ?? (() => ({})) },
+  );
+const contextOf = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (type, options) {
+  return type === 'webgl2' && !lines ? drawsNothing(this) : contextOf.call(this, type, options);
+};
+
+// The page is laid out, painted into its layers and pressed as ever, but no
+// screen is drawn from it, which nothing reads: a screen is drawn in
+// software, for as long as all of the page's own work takes.
+if (!import.meta.env.VITE_TL_SHOTS) document.documentElement.style.opacity = '0';
+
 /** The virtual clock of the page mounted; null while none is, or while it is on the real clock. */
 let virtual = null;
+
+/** The browser's own timers and frames, which the harness goes by whatever clock the page is on. */
+const own = Object.fromEntries(['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame'].map((name) => [name, window[name].bind(window)]));
+/**
+ * Puts what the page's libraries time, which ask the browser and not
+ * clock.ts, on the page's clock, until `Object.assign(window, own)`. The page
+ * shows what one of their timers changed before the next one runs, as it does
+ * in a browser.
+ */
+function timeLibraries() {
+  const held = new Map();
+  let ids = 1e9;
+  const hold = (cancel) => (held.set(++ids, cancel), ids);
+  const release = (name) => (id) => (held.has(id) ? (clock.cancel(held.get(id)), void held.delete(id)) : own[name](id));
+  Object.assign(window, {
+    setTimeout: (fn, ms, ...args) => hold(clock.after(ms, () => (fn(...args), flushSync()))),
+    setInterval: (fn, ms, ...args) => hold(clock.every(ms, () => (fn(...args), flushSync()))),
+    requestAnimationFrame: (fn) => hold(clock.frame((now) => (fn(now), flushSync()))),
+    clearTimeout: release('clearTimeout'),
+    clearInterval: release('clearInterval'),
+    cancelAnimationFrame: release('cancelAnimationFrame'),
+  });
+}
 
 /** A task of the browser's own: every promise settled before it has run what waited on it, however long the chain. */
 const task = () =>
@@ -58,9 +115,9 @@ const FRAME_WAIT_MS = 10_000;
  */
 const turn = (step) =>
   new Promise((done, fail) => {
-    const late = setTimeout(() => fail(new Error(`no frame of the browser's in ${FRAME_WAIT_MS} ms: the page ${document.visibilityState}, ${document.hasFocus() ? 'focused' : 'unfocused'}`)), FRAME_WAIT_MS);
-    requestAnimationFrame(() => {
-      clearTimeout(late);
+    const late = own.setTimeout(() => fail(new Error(`no frame of the browser's in ${FRAME_WAIT_MS} ms: the page ${document.visibilityState}, ${document.hasFocus() ? 'focused' : 'unfocused'}`)), FRAME_WAIT_MS);
+    own.requestAnimationFrame(() => {
+      own.clearTimeout(late);
       try {
         step?.();
       } catch (error) {
@@ -70,14 +127,30 @@ const turn = (step) =>
     });
   });
 
+/** Moves every fade and slide on by `ms` of the page's time, and ends those whose time is up; the browser moves none itself (commands.js `fades`). */
+function animate(ms) {
+  for (const a of document.getAnimations()) {
+    if (a.timeline !== document.timeline) continue;
+    const at = a.currentTime + ms;
+    if (at < a.effect.getComputedTiming().endTime) a.currentTime = at;
+    else a.finish();
+  }
+}
+
 /**
  * Lets `n` frames pass. On the virtual clock each is one frame of the
  * browser's with one of the page's run inside it: the page's time moves on
- * by clock.ts FRAME_MS, its timers due by then run, then its frame
- * callbacks. On the real clock, the browser's frames alone.
+ * by clock.ts FRAME_MS, its timers and its libraries' due by then run, then
+ * their frame callbacks, and its fades and slides move as far. On the real clock, the
+ * browser's frames alone.
  */
 export async function frames(n = 2) {
-  for (let i = 0; i < n; i++) await turn(() => virtual?.nextFrame());
+  for (let i = 0; i < n; i++) {
+    await turn(() => {
+      virtual?.nextFrame();
+      if (virtual) animate(clock.FRAME_MS);
+    });
+  }
 }
 
 /**
@@ -92,17 +165,21 @@ export function watchFrames(read) {
     if (!on) return;
     const seen = read();
     if (noted.at(-1) !== seen) noted.push(seen);
-    requestAnimationFrame(note);
+    own.requestAnimationFrame(note);
   };
   note();
   return () => ((on = false), noted);
 }
 
-/** Waits until `read()` has been the same for `n` frames of the browser's running, as once a slide or a fade is over; false when it never is within `tries` frames. */
+/**
+ * Waits until `read()` has been the same for `n` frames of the browser's
+ * running and for as long as they take a person's screen, as once a slide or
+ * a fade is over; false when it never is within the time of `tries` frames.
+ */
 export async function rested(read, n = 6, tries = 600) {
   let last = read(), same = 0;
   for (let i = 0; i < tries && same < n; i++) {
-    await turn();
+    await frames(1);
     const seen = read();
     same = seen === last ? same + 1 : 0;
     last = seen;
@@ -112,151 +189,30 @@ export async function rested(read, n = 6, tries = 600) {
 
 /**
  * Lets `ms` of the page's time pass. On the virtual clock the page lives
- * through them at once, frame by frame, its timers in their order; then the
- * browser has one frame of its own, with none of the page's, to lay out
- * and deliver what that set off. No real time is waited out, so this waits
- * for nothing a library or a CSS transition times: `until` does. On the
- * real clock it waits `ms`.
+ * through them at once, frame by frame, its timers and its libraries' in
+ * their order and its fades with them; then the browser has one frame of its
+ * own, with none of the page's, to lay out and deliver what that set off. On
+ * the real clock it waits `ms`.
  */
 export async function wait(ms) {
   if (!virtual) return new Promise((done) => setTimeout(done, ms));
   const whole = Math.floor(ms / clock.FRAME_MS);
   virtual.frames(whole);
   virtual.advance(ms - whole * clock.FRAME_MS);
+  animate(ms);
   flushSync();
   await turn();
 }
-
-/** How long after a notice closes it stays among the notices the next page shows, in ms of real time: the notices' own timer. */
-const NOTICE_REMOVAL_MS = 200;
-/** When the last page disposed of closed its notices, by performance.now(); null when it showed none. */
-let noticesClosed = null;
-/** Waits in real time until the notices a disposed page closed have gone, so the page mounted next shows none of them. */
-async function noticesGone() {
-  if (noticesClosed === null) return;
-  const left = noticesClosed + NOTICE_REMOVAL_MS - performance.now();
-  noticesClosed = null;
-  if (left > 0) await new Promise((done) => setTimeout(done, left + 1));
+/** The frame of the page a press, a click or a key takes: no person makes two within one. */
+function pressed() {
+  if (!virtual) return;
+  virtual.nextFrame();
+  animate(clock.FRAME_MS);
+  flushSync();
+  return task();
 }
-
-/** A value typed into a write as the stub's devices take it: a bool, a number, or the text. */
-const typed = (text) => (text === 'true' ? true : text === 'false' ? false : text !== '' && !isNaN(+text) ? +text : text);
-
-/**
- * A hub with no socket that has announced `signals`, keys as 'stream.column',
- * each a trace of route '/' in volts unless `units`, by key, names others,
- * and, with `rpcs`, a device at each of `routes` whose RPC table they
- * are, each {name, channel, value, type, access, announced}: type f32 and
- * access read and write unless given, `value` one for every device or an
- * array of one per route, and `announced` false for an entry no
- * announcement keeps, which a read answers nothing of.
- *
- * Its devices answer calls as the server does (`twinleaf-web/src/devices.rs`
- * `call`): `calls` lists each {name, value, routes}, and `answer(name,
- * value, route)` gives each device's outcome, by default ok with the value
- * as the device takes it, or {state, error} for error, unknown or refused.
- * A device that refuses refuses the whole call: nothing is sent, and every
- * other device is skipped. A device that took a value of an entry it
- * announces announces it. While `slow`, each reply waits for `release()`,
- * which answers the oldest call waiting. `announce(route, values)` has a
- * device announce new values, as another client's write would, and
- * `presence(route, state)` changes a device's presence, the device named
- * as `names` has it by route, or 'test'. Each change it sends is numbered
- * the next after the last the hub applied.
- *
- * It keeps a log and counts what was lost as the server does
- * (`twinleaf-web/src/logbook.rs`, `loss.rs`): `line(level, text, {route,
- * source, part, time, loss})` sends a line, numbered the next, of the
- * device at `route`, or of none with null, said by the device unless
- * `source` is 'proxy', then by the proxy's `part`, the hub unless given,
- * its time the newest sample's unless given, and its time of day
- * the page's clock's. `linkDown(route, link)` drops a device's link and
- * `linkBack(route, seconds, link)` brings it back after that long, each
- * line with what `link` says of the link, {why, url}, nothing unless
- * given, and
- * `lose(route, stream, {skipped, proxy, hub})` loses samples of a stream,
- * each as the server says it: the device's presence, the lines of the
- * loss, and the device's `loss` counts.
- */
-export function stubHub(signals = [], rpcs = [], routes = ['/'], units = {}) {
-  const hub = new Hub();
-  hub.close();
-  hub.text(message('hub', { id: 'test', seq: 0 }));
-  signals.forEach((key, id) => {
-    const [stream, column] = key.split('.');
-    hub.text(change('trace', hub.seq + 1, trace({ id, name: `${stream}.${column}`, route: '/', stream, column, units: units[key] ?? 'V', rate: 100, epoch: 'zero' })));
-  });
-  const table = rpcs.map(({ name, channel, type = 'f32', access = ['read', 'write'] }) => entry(type, { name, channel, access, persistent: false, readable: access.includes('read') }));
-  const announced = new Set(rpcs.filter((p) => (p.access ?? ['read', 'write']).includes('read') && p.announced !== false).map((p) => p.name));
-  const values = new Map(routes.map((route, i) => [route, Object.fromEntries(rpcs.filter((p) => announced.has(p.name)).map((p) => [p.name, (Array.isArray(p.value) ? p.value[i] : p.value) ?? 0]))]));
-  hub.announce = (route, patch) => {
-    Object.assign(values.get(route), patch);
-    hub.text(change('settings', hub.seq + 1, { route, values: { ...values.get(route) } }));
-  };
-  hub.names = new Map();
-  hub.presence = (route, presence) => hub.text(change('device', hub.seq + 1, { route, name: hub.names.get(route) ?? 'test', serial: route, firmware: '1', presence }));
-  let lines = 0;
-  hub.line = (level, text, { route = '/', source = 'device', part = 'hub', time, loss } = {}) => {
-    const newest = route !== null && isFinite(hub.session.latest) ? hub.session.latest : null;
-    hub.text(change(`log-${source}`, hub.seq + 1, { n: ++lines, wall: clock.wall() / 1000, time: time === undefined ? newest : time, level, ...(source === 'proxy' && { part }), route, text, ...(loss && { loss }) }));
-  };
-  const lost = new Map();
-  const lostOf = (route) => lost.get(route) ?? lost.set(route, { times: 0, seconds: 0, streams: {} }).get(route);
-  const tellLost = (route) => hub.text(change('loss', hub.seq + 1, { route, link: { times: lostOf(route).times, seconds: lostOf(route).seconds }, streams: structuredClone(lostOf(route).streams) }));
-  hub.linkDown = (route, link = {}) => {
-    lostOf(route).times++;
-    hub.presence(route, 'lost');
-    hub.line('error', 'The link is down', { route, source: 'proxy', loss: { cause: 'link', seconds: null, ...link } });
-    tellLost(route);
-  };
-  hub.linkBack = (route, seconds, link = {}) => {
-    lostOf(route).seconds += seconds;
-    hub.presence(route, 'alive');
-    hub.line('info', `The link is back after ${seconds.toFixed(1)} s`, { route, source: 'proxy', loss: { cause: 'link', seconds, ...link } });
-    tellLost(route);
-  };
-  hub.lose = (route, stream, samples) => {
-    const counts = (lostOf(route).streams[stream] ??= { rate: 100, skipped: 0, link: 0, proxy: 0, hub: 0 });
-    for (const cause of ['skipped', 'proxy', 'hub']) {
-      if (!samples[cause]) continue;
-      counts[cause] += samples[cause];
-      hub.line('warn', `${samples[cause]} samples of ${stream} lost`, { route, source: 'proxy', loss: { cause, stream, samples: samples[cause] } });
-    }
-    tellLost(route);
-  };
-  if (rpcs.length) {
-    hub.text(change('routes', hub.seq + 1, { mounts: null, routes }));
-    for (const route of routes) {
-      hub.presence(route, 'alive');
-      hub.text(change('table', hub.seq + 1, { route, rpcs: table }));
-      hub.announce(route, {});
-    }
-  }
-  hub.calls = [];
-  hub.answer = (name, value) => ({ state: 'ok', value: value === '' ? null : typed(value) });
-  hub.slow = false;
-  const waiting = [];
-  hub.release = () => waiting.shift()?.();
-  /** The reply to a call: refused and skipped when any device refuses, else each device's answer. */
-  const reply = (name, value, to) => {
-    const answers = to.map((route) => {
-      const answer = hub.answer(name, value, route);
-      return outcome(answer.state, { route, ...answer });
-    });
-    if (answers.some((r) => r.state === 'refused')) {
-      return recorded('call-refused', { results: answers.map((r) => (r.state === 'refused' ? outcome('refused', { route: r.route, error: r.error }) : outcome('skipped', { route: r.route }))) });
-    }
-    for (const r of answers) if (r.state === 'ok' && announced.has(name)) hub.announce(r.route, { [name]: typed(value) });
-    return recorded('call-ok', { results: answers });
-  };
-  hub.call = (name, value, to) => {
-    hub.calls.push({ name, value, routes: to });
-    if (!hub.slow) return Promise.resolve(reply(name, value, to));
-    return new Promise((done) => waiting.push(() => done(reply(name, value, to))));
-  };
-  hub.read = async (route, names) => recorded('read', { values: Object.fromEntries(names.filter((n) => announced.has(n)).map((n) => [n, outcome('ok', { route, value: values.get(route)?.[n] })])) });
-  return hub;
-}
+/** For the mouse (commands.js): its pauses, which the page lives through, and what follows its presses. */
+Object.assign(window, { pageWaits: wait, pagePressed: pressed });
 
 /**
  * The page with a tab of plots showing `keys`, a list of signal keys per
@@ -268,20 +224,22 @@ export function stubHub(signals = [], rpcs = [], routes = ['/'], units = {}) {
  * a page loaded again reads them. What the page asks of /api is refused, as a hub that
  * has gone away refuses it, until the page is disposed of; but with
  * `rowsPerSecond`, /api/rows counts that many rows a second of each
- * signal's window, each count answered `rowsLatency` ms of the page's
- * time after it is asked, as a hub's reply takes. Its clock is virtual, stepped by `frames`, `settle`,
+ * signal's window. Its clock is virtual, stepped by `frames`, `settle`,
  * `wait` and `until`, until it is disposed of; with `realClock`, the
  * browser's own, as the smoke tests of real time mount it. It mounts with
  * no button or key held and no drag under way, whatever a test that failed
  * midway left. It returns the page's state, each plot's view and PlotView
  * among it.
  */
-export async function mountPage(keys = [[], [], [], []], preset = 'grid', more = 0, signals = [], rpcs = [], { routes = ['/'], saved = {}, units = {}, rowsPerSecond = null, rowsLatency = 0, fromSaved = false, realClock = false, captures = null } = {}) {
-  await commands.mouse([['release']]);
+export async function mountPage(keys = [[], [], [], []], preset = 'grid', more = 0, signals = [], rpcs = [], { routes = ['/'], saved = {}, units = {}, rowsPerSecond = null, fromSaved = false, realClock = false, captures = null } = {}) {
+  // The pointer leaves the page, as one that a test before left over it hovers what it lies on.
+  await commands.mouse([['release'], ['move', -1, -1]]);
   expect(await dropped(), 'the drag a page before left, landed').toBe(true);
   virtual?.end();
   virtual = realClock ? null : clock.virtual();
   const mine = virtual;
+  if (mine) timeLibraries();
+  await commands.fades(realClock ? 1 : 0);
   localStorage.clear();
   for (const [k, v] of Object.entries(saved)) localStorage.setItem(k, JSON.stringify(v));
   // A plot of captures' keys is a capture plot, any other a time plot (tabs.ts `joined`).
@@ -301,12 +259,10 @@ export async function mountPage(keys = [[], [], [], []], preset = 'grid', more =
     if (!at.pathname.startsWith('/api/')) return fetched(url, init);
     if (at.pathname === '/api/rows' && rowsPerSecond !== null) {
       const span = Number(at.searchParams.get('t1')) - Number(at.searchParams.get('t0'));
-      const counted = () => reply(recorded('rows-past-limit', { count: Math.round(span * rowsPerSecond), oldest: 0 }));
-      return rowsLatency ? new Promise((done) => clock.after(rowsLatency, done)).then(counted) : counted();
+      return reply(recorded('rows-past-limit', { count: Math.round(span * rowsPerSecond), oldest: 0 }));
     }
     return reply({ ...recorded('window-retired').body, error: 'no hub in a test' }, 503);
   };
-  await noticesGone();
   const plots = new PlotHost({ hub, ws, history, views, registry, colors });
   const page = new Page({ hub, ws, history, views, plots });
   const app = mount(App, { target, context: new Map([['page', page]]) });
@@ -321,13 +277,14 @@ export async function mountPage(keys = [[], [], [], []], preset = 'grid', more =
     /** The PlotView of plot `id` while it is on the page. */
     pv: (id) => [...registry].find((p) => p.plotId === id),
     dispose: () => {
+      lines = !!import.meta.env.VITE_TL_SHOTS;
       // Its notices close with it, while it still hears of their closing.
-      if (document.querySelector('[data-sonner-toast]')) {
-        notices.dismiss();
-        flushSync();
-        noticesClosed = performance.now();
-      }
+      notices.dismiss();
+      flushSync();
       unmount(app);
+      // What its libraries still time runs out: a closed notice leaves them, a menu gives the page's scrolling back.
+      mine?.advance(1000);
+      Object.assign(window, own);
       target.remove();
       window.fetch = fetched;
       mine?.end();
@@ -336,26 +293,8 @@ export async function mountPage(keys = [[], [], [], []], preset = 'grid', more =
   };
 }
 
-/**
- * Gives each of `hub`'s traces `seconds` of samples at 100 Hz up to now, a
- * sine of `amplitude`, and a spectrum of 50 bins from 1 Hz to 50 Hz, as
- * large, so each plot draws its axes, its legend's values and its cursors'
- * readout.
- */
-export function feed(hub, seconds = 20, amplitude = 1) {
-  const session = hub.session, perf = clock.now(), traces = [...session.traces.values()];
-  for (const t of traces) {
-    const xs = Float64Array.from({ length: seconds * 100 }, (_, i) => i / 100);
-    const ys = Float32Array.from(xs, (x) => amplitude * Math.sin(x + t.meta.id));
-    session.apply({ kind: 'points', chunks: [{ id: t.meta.id, level: 0, brk: false, xs, ys }] }, perf);
-  }
-  const f = Float32Array.from({ length: 50 }, (_, i) => i + 1);
-  session.apply({ kind: 'spectra', spectra: traces.map((t) => ({ id: t.meta.id, f, a: f.map((v) => amplitude / v), floor: 0.02 * amplitude })) }, perf);
-  session.tick(perf);
-}
-
 /** How often the server sends each trace's spectrum, and what it holds, in ms (twinleaf-web/src/hub.rs SPECTRUM_EVERY, MEMORY_EVERY). */
-export const SPECTRUM_EVERY_MS = 100;
+const SPECTRUM_EVERY_MS = 100;
 export const MEMORY_EVERY_MS = 1000;
 
 /**
@@ -414,12 +353,13 @@ export async function click(at) {
  * 'Escape' or 'Control+z', any modifiers before the last `+` held through
  * it.
  */
-export function pressKey(name) {
+export async function pressKey(name) {
   const parts = name.length > 1 ? name.split('+') : [name];
   const mods = parts.slice(0, -1), last = parts.at(-1);
   // A character stands for itself, `[` and `{` written twice; a name is in braces.
   const key = last.length === 1 ? last.replace(/[[{]/, '$&$&') : `{${last}}`;
-  return userEvent.keyboard(mods.map((m) => `{${m}>}`).join('') + key + mods.reverse().map((m) => `{/${m}}`).join(''));
+  await userEvent.keyboard(mods.map((m) => `{${m}>}`).join('') + key + mods.reverse().map((m) => `{/${m}}`).join(''));
+  await pressed();
 }
 
 /** What an open menu, dropdown, popover or list is. */
@@ -444,14 +384,12 @@ export async function closeAll() {
  */
 export async function clickOn(el, { ctrl = false, shift = false, right = false } = {}) {
   el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  let at = centre(el);
+  let at;
   for (let i = 0; ; i++) {
-    await frames(1);
-    const now = centre(el);
-    const hit = document.elementFromPoint(...now);
-    if (now[0] === at[0] && now[1] === at[1] && el.contains(hit)) break;
+    const still = await rested(() => String((at = centre(el))), 1);
+    const hit = document.elementFromPoint(...at);
+    if (still && el.contains(hit)) break;
     if (i > 120) throw new Error(`${el.outerHTML.slice(0, 80)} is not what the pointer hits: ${hit?.outerHTML.slice(0, 80)}`);
-    at = now;
   }
   const held = [...(ctrl ? ['Control'] : []), ...(shift ? ['Shift'] : [])];
   const button = right ? ['right'] : [];
@@ -498,16 +436,19 @@ export const glide = (from, to, n = 4) => Array.from({ length: n }, (_, k) => ['
 export const withExamples = (examples) => ({ examples, numRuns: examples.length + fc.readConfigureGlobal().numRuns });
 
 /**
- * Steps a frame at a time until `ready()` holds, or the frames of `ms` have
- * passed; says whether it holds. It counts frames and reads no clock, so a
- * slow machine has as many steps as a fast one.
+ * Steps a frame at a time until `ready()` holds, or both `ms` of the
+ * page's time and `ms` of real time have passed; says whether it holds. What
+ * the browser itself works at, as a picture it encodes or a file it reads,
+ * has the real time however fast the frames come.
  */
 export async function until(ready, ms = 5000) {
+  const end = performance.now() + ms;
   for (let left = Math.ceil(ms / clock.FRAME_MS); ; left--) {
     flushSync();
     if (ready()) return true;
-    if (left <= 0) return false;
-    await frames(1);
+    if (left > 0) await frames(1);
+    else if (performance.now() < end) await turn();
+    else return false;
   }
 }
 

@@ -8,8 +8,8 @@
 // follow, fit y) on every plot shown, and a plot command on none
 // (selection.svelte.ts `pageTargets`). Space pauses spectra too; the
 // toolbar, pan and zoom set time plots only. Each gesture and command
-// that moves views is a step of the tab's view history
-// (viewhistory.svelte.ts), which each plot's Back and Forward go through.
+// that moves views is a step of the tab's (history.svelte.ts), which each
+// plot's Back and Forward go through.
 import { tick, untrack } from 'svelte';
 import { SvelteSet } from 'svelte/reactivity';
 import { Drags } from './drag.svelte.ts';
@@ -104,7 +104,6 @@ export class Page {
     drags.closePlot = (id) => this.closePlot(id);
     drags.axisDropAt = (plotId, x, y) => plots.pv(plotId)?.axisDropAt(x, y) ?? null;
     drags.refused = () => toast.warning(APART);
-    drags.step = (fn) => plots.viewHistory.step(fn);
     const docks = (this.docks = new Docks(storage));
     // What the page serves its plots: what the commands that need a workspace
     // run through, and what a plot laid out in a tab can do there (PlotHost
@@ -141,7 +140,7 @@ export class Page {
     });
     // A time plot kept paused loads paused where it was, with its cursors,
     // and stays so once the hub first says what it holds if it holds what
-    // the plot shows; else it follows live then (ViewHistory `settle`).
+    // the plot shows; else it follows live then (History `settle`).
     views.load(ws.loaded, clock.now());
     // The rows the page shows, in page order, which a Shift pick runs along:
     // each open panel of rows or action buttons, and the Signals list, of the
@@ -183,10 +182,10 @@ export class Page {
       $effect(() => {
         const held = history.held(), ids = new Set(ws.allPlotIds());
         views.prune(held.plots);
-        plots.viewHistory.prune(held.tabs);
+        history.prune(held.tabs);
         untrack(() => {
           const back = [...ids].filter((id) => !placed.has(id));
-          plots.viewHistory.returned(back);
+          history.returned(back);
           for (const id of back) if (views.get(id)?.live === false) plots.readWindows(id);
           placed = ids;
           this.refreshToolbar();
@@ -204,7 +203,7 @@ export class Page {
       });
       // Ends loading the plots kept paused.
       $effect(() => {
-        if (hub.session.memory) untrack(() => plots.viewHistory.settle(clock.now()));
+        if (hub.session.memory) untrack(() => history.settle(clock.now()));
       });
     });
     return () => {
@@ -300,12 +299,12 @@ export class Page {
   /**
    * The toolbar's Live button: pauses every time plot of the tab while all
    * follow live, as one view step, or has them all follow live back at
-   * their windows, as End does (ViewHistory `follow`).
+   * their windows, as End does (History `follow`).
    */
   toggleLive() {
-    const ids = this.ws.timeIds(), perf = clock.now(), { viewHistory } = this.plots;
-    if (this.live) viewHistory.step(() => ids.forEach((id) => this.views.of(id).pause(perf)));
-    else viewHistory.follow(ids, true);
+    const ids = this.ws.timeIds(), perf = clock.now();
+    if (this.live) this.history.step(() => ids.forEach((id) => this.views.of(id).pause(perf)));
+    else this.history.follow(ids, true);
     this.refreshToolbar();
   }
   setDelay(ms: number) {
@@ -441,15 +440,13 @@ export class Page {
   }
 
   /**
-   * Takes the last edit back, or with `redo` does it again. A plot's kind it
-   * changes is a view step, as the command's is. Right after a device write
-   * or action it may take nothing back, and a notice says why
+   * Takes the last edit back, or with `redo` does it again. Right after a
+   * device write or action it may take nothing back, and a notice says why
    * (writes.svelte.ts `undo`).
    */
   undo(redo: boolean) {
     const { history } = this;
-    const edited = () => this.plots.viewHistory.edited(() => (redo ? history.redo() : history.undo()));
-    const { label } = redo ? { label: edited() } : this.writes.undo(history.undos.at(-1), edited);
+    const { label } = redo ? { label: history.redo() } : this.writes.undo(history.undos.at(-1), () => history.undo());
     if (label) toast(`${redo ? 'Redo' : 'Undo'}: ${label}`);
     this.refreshToolbar();
   }

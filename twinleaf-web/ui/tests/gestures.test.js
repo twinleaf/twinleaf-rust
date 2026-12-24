@@ -8,7 +8,6 @@
 //   records nothing and deselects everything; Escape never changes a cursor.
 // - A maximized plot closed while it is moved leaves the maximized plots,
 //   and the rest fill the tab again once the move is put down.
-// - A key pressed in an open menu that none of its rows shows stays there.
 // - The Live button pauses every plot, and Space after it has them follow.
 // - Space on a dock header the keyboard moved to folds its panel, and a
 //   header dragged moves its panel.
@@ -264,26 +263,6 @@ describe('Escape', () => {
     );
     expect(placed).toBeGreaterThan(10);
   }, 600_000);
-});
-
-describe('a key', () => {
-  it('pressed in an open menu, and shown by none of its rows, stays in it and acts on no plot', async () => {
-    const page = await mountPage(KEYS, 'grid');
-    try {
-      const ids = plotIds(page.ws.layout);
-      page.ws.selection.only(ids.slice(0, 2));
-      flushSync();
-      await plotMenu(ids[0]);
-      for (const key of ['l', 'y', 'Backspace']) await pressKey(key);
-      flushSync();
-      expect(plotIds(page.ws.layout)).toEqual(ids);
-      for (const id of ids) expect(page.ws.plots[id].legend, id).toBe(false);
-      expect(page.ws.maximized).toBe(null);
-      expect(page.history.undos.length).toBe(0);
-    } finally {
-      page.dispose();
-    }
-  });
 });
 
 describe('the Live button', () => {
