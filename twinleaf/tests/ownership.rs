@@ -275,7 +275,8 @@ fn the_scanner_reports_a_pattern_outside_its_home_only() {
 }
 
 /// The crates the data layer may not depend on. It reads packets through the
-/// protocol crate and knows nothing of devices, transports or tasks.
+/// protocol crate and knows nothing of devices, transports or tasks. Its tests
+/// may, as they read what the simulated device sends.
 const DATA_FORBIDDEN_DEPENDENCIES: [&str; 4] = ["twinleaf", "twinleaf-device", "tokio", "flume"];
 
 #[test]
@@ -295,14 +296,17 @@ fn the_data_crate_depends_on_the_protocol_crate_alone() {
 }
 
 /// Returns the package names that the dependency tables of a manifest name,
-/// in every section whose name ends in `dependencies`, and every package a
-/// dependency renames with `package`. Underscores read as hyphens.
+/// in every section whose name ends in `dependencies` but those for tests, and
+/// every package a dependency renames with `package`. Underscores read as
+/// hyphens.
 fn dependency_names(manifest: &str) -> Vec<String> {
     let unquote = |text: &str| {
         text.trim()
             .trim_matches(|c| c == '"' || c == '\'')
             .replace('_', "-")
     };
+    let ships =
+        |table: &str| table.ends_with("dependencies") && !table.ends_with("dev-dependencies");
     // A dependency table reads each key as a dependency. The table of one
     // dependency, `[dependencies.name]`, holds its fields as keys.
     let mut in_table = false;
@@ -312,10 +316,10 @@ fn dependency_names(manifest: &str) -> Vec<String> {
         let line = line.split('#').next().unwrap_or("").trim();
         if let Some(header) = line.strip_prefix('[') {
             let header = header.trim_start_matches('[').trim_end_matches(']').trim();
-            in_table = header.ends_with("dependencies");
+            in_table = ships(header);
             in_single = false;
             if let Some((table, name)) = header.rsplit_once('.') {
-                if table.ends_with("dependencies") {
+                if ships(table) {
                     in_single = true;
                     names.push(unquote(name));
                 }
@@ -361,8 +365,11 @@ path = "../twinleaf-device"
 version = "1"
 package = "tokio"
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 twinleaf.workspace = true
+
+[dev-dependencies]
+proptest = "1"
 
 [features]
 host = ["dep:memmap2"]

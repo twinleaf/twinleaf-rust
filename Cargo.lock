@@ -4543,6 +4543,7 @@ dependencies = [
  "rustfft",
  "tempfile",
  "thiserror 2.0.20",
+ "twinleaf-device",
  "twinleaf-proto",
 ]
 

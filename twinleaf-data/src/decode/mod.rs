@@ -4,3 +4,6 @@
 pub(super) mod body;
 pub(super) mod parser;
 pub(super) mod state;
+
+#[cfg(test)]
+mod tests;
