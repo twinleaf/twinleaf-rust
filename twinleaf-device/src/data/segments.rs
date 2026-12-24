@@ -20,7 +20,8 @@ use super::filter;
 const MAX_INPUT_SAMPLES: u32 = 4_000_000_000;
 
 /// Output samples one segment issues before a rollover is forced, short of
-/// the 24-bit sample number a packet carries.
+/// the 24-bit sample number a packet carries. A segment rolls over sooner, at
+/// the last whole second that number reaches, if the next would pass it.
 const MAX_OUTPUT_SAMPLES: u32 = 16_000_000;
 
 /// A start refused because the ring is still acquiring.
@@ -339,10 +340,11 @@ impl<const N: usize> Segments<N> {
     fn advance(&mut self, publishing: bool) -> Option<Issued> {
         let current = self.switched()?;
         let entry = &mut self.entries[usize::from(current)];
+        let (rate, decimation) = (entry.params.rate.get(), entry.params.decimation.get());
         let number = entry.next_issue;
-        let second = number > 0 && number.is_multiple_of(entry.params.rate.get());
+        let second = number > 0 && number.is_multiple_of(rate);
         entry.next_issue += 1;
-        let kept = (number + 1).is_multiple_of(entry.params.decimation.get());
+        let kept = (number + 1).is_multiple_of(decimation);
         let output = kept.then(|| {
             let output = entry.next_output;
             entry.next_output += 1;
@@ -357,7 +359,10 @@ impl<const N: usize> Segments<N> {
         }
         match self.phase {
             Phase::Issuing { .. }
-                if issued >= MAX_INPUT_SAMPLES || generated >= MAX_OUTPUT_SAMPLES =>
+                if issued >= MAX_INPUT_SAMPLES
+                    || generated >= MAX_OUTPUT_SAMPLES
+                    || issued.is_multiple_of(rate)
+                        && (issued + rate) / decimation > SampleNumber::MAX + 1 =>
             {
                 self.rollover()
             }
@@ -490,33 +495,29 @@ mod tests {
             });
     }
 
-    /// A segment rolls over at a whole second once it nears the sample numbers a packet carries,
-    /// which no other test reaches as it takes that many samples.
+    /// A segment rolls over at a whole second before the sample numbers a packet carries run out,
+    /// at any rate, which no other test reaches as it takes that many samples.
     #[test]
     fn a_rollover_is_forced_before_the_wire_limit() {
-        const { assert!(MAX_OUTPUT_SAMPLES < SampleNumber::MAX) };
-        let params = Params {
-            rate: NonZeroU32::new(1000).unwrap(),
-            decimation: NonZeroU32::MIN,
-            enabled: true,
-        };
-        let mut segments: Segments<4> = Segments::new(params);
-        segments
-            .start(Timeref::new(Epoch::UNIX, 1000, SessionId::new(3), "S1").unwrap())
-            .unwrap();
-        segments.skip(MAX_OUTPUT_SAMPLES);
-        let issued = segments.issue().unwrap();
-        assert_eq!(
-            (
-                issued.segment,
-                issued.output,
-                segments.current().timeref().start_time
-            ),
-            (
-                SegmentId::new(1),
-                Some(SampleNumber::new(0)),
-                1000 + MAX_OUTPUT_SAMPLES / 1000
-            )
-        );
+        for (rate, decimation, seconds) in [
+            (1000, 1, 16_000),
+            (1 << 20, 1, 16),
+            (3_000_000, 1, 5),
+            (5_000_000, 2, 6),
+        ] {
+            let params = Params {
+                rate: NonZeroU32::new(rate).unwrap(),
+                decimation: NonZeroU32::new(decimation).unwrap(),
+                enabled: true,
+            };
+            let mut segments: Segments<4> = Segments::new(params);
+            segments
+                .start(Timeref::new(Epoch::UNIX, 1000, SessionId::new(3), "S1").unwrap())
+                .unwrap();
+            segments.skip(rate * seconds - 1);
+            assert!(segments.issue().unwrap().last, "{rate} / {decimation}");
+            assert_eq!(segments.issue().unwrap().segment, SegmentId::new(1));
+            assert_eq!(segments.current().timeref().start_time, 1000 + seconds);
+        }
     }
 }
