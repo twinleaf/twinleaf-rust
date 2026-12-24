@@ -348,7 +348,7 @@ impl Packet {
 
     /// Returns the framing of the packet's bytes, which were checked whole
     /// when the packet was made.
-    fn framing(&self) -> PacketView<'_> {
+    pub(crate) fn framing(&self) -> PacketView<'_> {
         PacketView::parse_exact(&self.raw).expect("the bytes were checked when the packet was made")
     }
 
@@ -553,136 +553,42 @@ pub(crate) mod tests {
         value.parse().unwrap()
     }
 
-    /// The check refuses a sample packet with no sample bytes, so the host
-    /// constructor never builds one.
+    /// The bytes a receiver takes of the packet a constructor makes of its
+    /// arguments. A route is reversed on the wire.
     #[test]
-    fn a_sample_packet_needs_samples() {
-        assert_eq!(
-            Packet::samples(1, 0, 0, &[], DeviceRoute::root()).unwrap_err(),
-            EncodeError::NoSamples
-        );
-        assert!(Packet::samples(1, 0, 0, &[0], DeviceRoute::root())
-            .unwrap()
-            .is_data());
-    }
-
-    #[test]
-    fn encode_reports_payload_size_limit() {
-        let arg = vec![0; WirePacket::MAX_PAYLOAD];
-        let error = Packet::rpc_request("x", &arg, 0, DeviceRoute::root()).unwrap_err();
-
-        assert_eq!(
-            error,
-            EncodeError::PayloadTooLarge {
-                actual: 5 + WirePacket::MAX_PAYLOAD,
-                maximum: WirePacket::MAX_PAYLOAD,
-            }
-        );
-    }
-
-    #[test]
-    fn rpc_request_encoding_preserves_wire_layout() {
-        let packet = Packet::rpc_request("x", &[1, 2], 0x1234, route("/1/2")).unwrap();
-
-        assert_eq!(
-            packet.as_bytes(),
-            [
-                2, 2, 7, 0, // RPC request header, two routing hops
-                0x34, 0x12, // request ID
-                1, 0x80, b'x', // by-name method
-                1, 2, // arguments
-                2, 1, // routing is reversed on the wire
-            ]
-        );
-    }
-
-    #[test]
-    fn a_metadata_record_this_build_does_not_know_is_forwarded_whole() {
-        let payload = [5, wire::MetadataFlags::UPDATE.bits(), 3, 0xaa, 0xbb, 0xcc];
-        let mut raw = vec![PacketType::METADATA.value(), 0, payload.len() as u8, 0];
-        raw.extend_from_slice(&payload);
-        let packet = Packet::from_wire(Bytes::from(raw.clone())).unwrap();
-
-        assert!(matches!(
-            packet.payload(),
-            Payload::Unknown(PacketType::METADATA, body) if body == payload
-        ));
-        assert_eq!(packet.as_bytes(), raw);
-    }
-
-    #[test]
-    fn a_broken_metadata_record_is_rejected() {
-        // A device record whose name length runs past the record.
-        let payload = [1, 0, 9, 9, 0, 0, 0, 0, 0, 0, 0];
-        let mut raw = vec![PacketType::METADATA.value(), 0, payload.len() as u8, 0];
-        raw.extend_from_slice(&payload);
-
-        assert!(matches!(
-            Packet::from_wire(Bytes::from(raw)),
-            Err(DecodeError::InvalidPayload)
-        ));
-    }
-
-    /// A metadata packet at `/1/2` with a TTL of 5, carrying `record` of
-    /// type `kind` with the update flag.
-    fn metadata_raw(kind: u8, record: &[u8]) -> Vec<u8> {
-        let payload_len = wire::METADATA_HEADER_SIZE + record.len();
-        let mut raw = vec![
-            PacketType::METADATA.value(),
-            (5 << 4) | 2,
-            payload_len as u8,
-            0,
-            kind,
-            wire::MetadataFlags::UPDATE.bits(),
+    fn each_constructor_matches_the_wire_layout() {
+        let not_found = wire_rpc::RpcError::NotFound;
+        let (at, below) = (route("/1/2"), route("/1"));
+        #[rustfmt::skip]
+        let rows: [(Packet, &[u8]); 7] = [
+            (Packet::rpc_request("x", &[1, 2], 0x1234, at).unwrap(), &[2, 2, 7, 0, 0x34, 0x12, 1, 0x80, b'x', 1, 2, 2, 1]),
+            (Packet::proxy_request("x", b"up", 1).unwrap(), &[66, 0, 7, 0, 1, 0, 1, 0x80, b'x', b'u', b'p']),
+            (Packet::proxy_reply(1, b"ok").unwrap(), &[67, 0, 5, 0, 0, 1, 0, b'o', b'k']),
+            (Packet::proxy_error(1, not_found, "no").unwrap(), &[67, 0, 7, 0, 1, 1, 0, 2, 0, b'n', b'o']),
+            (Packet::link(LinkStatus::Stopped).with_route(at), &[67, 2, 2, 0, 2, 4, 2, 1]),
+            (Packet::alive(), &[67, 0, 1, 0, 3]),
+            (Packet::dropped(3, 0x0403_0201).with_route(below), &[67, 1, 6, 0, 4, 3, 1, 2, 3, 4, 1]),
         ];
-        raw.extend_from_slice(record);
-        raw.extend_from_slice(&[2, 1]);
-        raw
-    }
-
-    /// A column record of stream 3, index 4 and type f32 whose units hold
-    /// `units`.
-    fn column_with_units(units: &[u8]) -> Vec<u8> {
-        let head = [7, 3, 4, 0x42, 4, units.len() as u8, 5];
-        [&head[..], b"temp", units, b"probe"].concat()
-    }
-
-    #[test]
-    fn a_metadata_packet_that_parses_keeps_its_bytes() {
-        let raw = Bytes::from(metadata_raw(4, &column_with_units(b"degC")));
-        let packet = Packet::from_wire(raw.clone()).unwrap();
-
-        assert_eq!(packet.as_bytes(), &raw[..]);
-        assert_eq!(packet.as_bytes().as_ptr(), raw.as_ptr(), "not copied");
-    }
-
-    #[test]
-    fn a_metadata_record_with_a_string_past_its_end_is_still_rejected() {
-        let mut record = column_with_units(&[0xB0, b'C']);
-        record[6] = 9; // the description runs past the record
-        let raw = metadata_raw(4, &record);
-
-        assert_eq!(
-            Packet::from_wire(Bytes::from(raw)).unwrap_err(),
-            DecodeError::InvalidPayload
-        );
+        for (packet, bytes) in rows {
+            assert_eq!(received(&packet).as_bytes(), bytes);
+        }
     }
 
     #[test]
     fn a_prefix_shares_storage_and_reports_what_it_consumed() {
         let first = Packet::heartbeat_session(1, DeviceRoute::root());
         let second = Packet::rpc_error(7, wire_rpc::RpcError::Timeout, DeviceRoute::root());
-        let mut stream = first.as_bytes().to_vec();
-        stream.extend_from_slice(second.as_bytes());
-        let stream = Bytes::from(stream);
+        let stream = Bytes::from([first.as_bytes(), second.as_bytes()].concat());
 
         let (packet, used) = Packet::from_wire_prefix(&stream).unwrap();
         assert_eq!(used, first.as_bytes().len());
         assert_eq!(packet.as_bytes(), first.as_bytes());
+        assert_eq!(packet.as_bytes().as_ptr(), stream.as_ptr(), "not copied");
 
-        let (packet, used) = Packet::from_wire_prefix(&stream.slice(used..)).unwrap();
-        assert_eq!(used, second.as_bytes().len());
+        let rest = stream.slice(used..);
+        let packet = Packet::from_wire(rest.clone()).unwrap();
         assert_eq!(packet.as_bytes(), second.as_bytes());
+        assert_eq!(packet.as_bytes().as_ptr(), rest.as_ptr(), "not copied");
     }
 
     #[test]
@@ -701,177 +607,6 @@ pub(crate) mod tests {
         Packet::from_wire(packet.clone().into_bytes()).expect("a valid packet")
     }
 
-    /// The `PROXY_RX` payload `packet` carries.
-    fn proxy_rx_of(packet: &Packet) -> ProxyRx<'_> {
-        let Payload::ProxyRx(rx) = packet.payload() else {
-            panic!("expected a PROXY_RX payload, got {:?}", packet.payload());
-        };
-        rx
-    }
-
-    /// A `PROXY_TX` payload is exactly an RPC request payload, method by name.
-    #[test]
-    fn a_proxy_request_matches_the_wire_layout() {
-        let packet = Packet::proxy_request("proxy.open", b"auto", 1).unwrap();
-
-        #[rustfmt::skip]
-        assert_eq!(packet.as_bytes(), [
-            66, 0, 18, 0,               // PROXY_TX, no routing, payload 18
-            1, 0,                       // request id
-            10, 0x80,                   // by name, 10 bytes
-            b'p', b'r', b'o', b'x', b'y', b'.', b'o', b'p', b'e', b'n',
-            b'a', b'u', b't', b'o',     // argument
-        ]);
-    }
-
-    #[test]
-    fn a_proxy_reply_matches_the_wire_layout() {
-        let packet = Packet::proxy_reply(1, b"ok").unwrap();
-
-        #[rustfmt::skip]
-        assert_eq!(packet.as_bytes(), [
-            67, 0, 5, 0,                // PROXY_RX, no routing, payload 5
-            0,                          // kind: reply
-            1, 0,                       // request id
-            b'o', b'k',                 // value
-        ]);
-    }
-
-    #[test]
-    fn a_proxy_error_matches_the_wire_layout() {
-        let packet = Packet::proxy_error(1, wire_rpc::RpcError::NotFound, "no link").unwrap();
-
-        #[rustfmt::skip]
-        assert_eq!(packet.as_bytes(), [
-            67, 0, 12, 0,               // PROXY_RX, no routing, payload 12
-            1,                          // kind: error
-            1, 0,                       // request id
-            2, 0,                       // code: not found
-            b'n', b'o', b' ', b'l', b'i', b'n', b'k',
-        ]);
-    }
-
-    /// A link packet's route names the subtree it concerns, as type 64's does.
-    #[test]
-    fn a_link_packet_matches_the_wire_layout() {
-        let packet = Packet::link(LinkStatus::Stopped).with_route(route("/1/2"));
-
-        #[rustfmt::skip]
-        assert_eq!(packet.as_bytes(), [
-            67, 2, 2, 0,                // PROXY_RX, two routing hops, payload 2
-            2,                          // kind: link
-            4,                          // status: stopped
-            2, 1,                       // routing is reversed on the wire
-        ]);
-    }
-
-    #[test]
-    fn a_proxy_request_decodes_as_it_was_sent() {
-        let packet = received(&Packet::proxy_request("proxy.open", b"auto", 1).unwrap());
-
-        let Payload::ProxyTx(request) = packet.payload() else {
-            panic!("expected a PROXY_TX payload, got {:?}", packet.payload());
-        };
-        assert_eq!(request.id, RpcRequestId::new(1));
-        assert_eq!(request.method, wire_rpc::Method::ByName(b"proxy.open"));
-        assert_eq!(request.args, b"auto");
-    }
-
-    #[test]
-    fn every_proxy_rx_kind_decodes_as_it_was_sent() {
-        let reply = received(&Packet::proxy_reply(1, b"ok").unwrap());
-        assert_eq!(
-            proxy_rx_of(&reply),
-            ProxyRx::Reply(wire_rpc::Reply {
-                req_id: RpcRequestId::new(1),
-                value: b"ok",
-            })
-        );
-
-        let error =
-            received(&Packet::proxy_error(1, wire_rpc::RpcError::NotFound, "no link").unwrap());
-        assert_eq!(
-            proxy_rx_of(&error),
-            ProxyRx::Error(wire_rpc::ErrorReply {
-                req_id: RpcRequestId::new(1),
-                code: wire_rpc::RpcError::NotFound.value(),
-                message: b"no link",
-            })
-        );
-
-        let link = received(&Packet::link(LinkStatus::Stopped).with_route(route("/1/2")));
-        assert_eq!(proxy_rx_of(&link), ProxyRx::Link(LinkStatus::Stopped));
-        assert_eq!(link.route(), route("/1/2"));
-
-        assert_eq!(proxy_rx_of(&received(&Packet::alive())), ProxyRx::Alive);
-
-        let dropped = received(&Packet::dropped(3, 70_000).with_route(route("/1")));
-        assert_eq!(
-            proxy_rx_of(&dropped),
-            ProxyRx::Dropped {
-                stream_id: 3,
-                packets: 70_000,
-            }
-        );
-        assert_eq!(dropped.route(), route("/1"));
-
-        // Kind 9, which this build does not know, with a two byte body.
-        let unknown = Packet::from_wire(Bytes::from_static(&[67, 0, 3, 0, 9, 0xaa, 0xbb])).unwrap();
-        assert_eq!(proxy_rx_of(&unknown), ProxyRx::Unknown(9, &[0xaa, 0xbb]));
-    }
-
-    /// A `PROXY_RX` payload must name its kind, and a link must carry its
-    /// status. Replies and errors too short to name a request fail the same
-    /// way, as `RPC_REP` and `RPC_ERROR` do.
-    #[test]
-    fn a_proxy_rx_too_short_for_its_kind_is_rejected() {
-        for raw in [
-            &[67, 0, 0, 0][..],          // no kind
-            &[67, 0, 1, 0, 2][..],       // a link with no status
-            &[67, 0, 2, 0, 0, 1][..],    // a reply with half a request id
-            &[67, 0, 3, 0, 1, 1, 0][..], // an error with no code
-            &[66, 0, 3, 0, 1, 0, 0][..], // a request with half a method word
-        ] {
-            assert_eq!(
-                Packet::from_wire(Bytes::copy_from_slice(raw)).unwrap_err(),
-                DecodeError::PayloadTooShort,
-                "{raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_a_status_announces_a_link_status() {
-        assert_eq!(Packet::heartbeat(DeviceRoute::root()).link_status(), None);
-        assert_eq!(Packet::proxy_reply(1, b"").unwrap().link_status(), None);
-        assert_eq!(
-            Packet::proxy_request("proxy.open", b"", 1)
-                .unwrap()
-                .link_status(),
-            None
-        );
-    }
-
-    #[test]
-    fn a_proxy_packet_reports_the_payload_size_limit() {
-        let value = vec![0; WirePacket::MAX_PAYLOAD];
-
-        assert_eq!(
-            Packet::proxy_reply(1, &value).unwrap_err(),
-            EncodeError::PayloadTooLarge {
-                actual: 3 + WirePacket::MAX_PAYLOAD,
-                maximum: WirePacket::MAX_PAYLOAD,
-            }
-        );
-        assert_eq!(
-            Packet::proxy_request("x", &value, 1).unwrap_err(),
-            EncodeError::PayloadTooLarge {
-                actual: 5 + WirePacket::MAX_PAYLOAD,
-                maximum: WirePacket::MAX_PAYLOAD,
-            }
-        );
-    }
-
     /// Each reason a writer refuses for becomes the encode error that names
     /// it, with the numbers of what was asked. A payload too large for the
     /// buffer is a payload too large.
@@ -882,29 +617,8 @@ pub(crate) mod tests {
             actual,
             maximum: WirePacket::MAX_PAYLOAD,
         };
-        let over = vec![0; WirePacket::MAX_PAYLOAD + 1];
-        let past_the_buffer = vec![0; WirePacket::MAX_SIZE];
-
-        assert_eq!(
-            Packet::rpc_request("x", &over, 0, root).unwrap_err(),
-            too_large(5 + over.len())
-        );
-        assert_eq!(
-            Packet::rpc_request("x", &past_the_buffer, 0, root).unwrap_err(),
-            too_large(5 + past_the_buffer.len())
-        );
-        assert_eq!(
-            Packet::rpc_reply(0, &over, root).unwrap_err(),
-            too_large(2 + over.len())
-        );
-        assert_eq!(
-            Packet::rpc_reply(0, &past_the_buffer, root).unwrap_err(),
-            too_large(2 + past_the_buffer.len())
-        );
-        assert_eq!(
-            Packet::proxy_error(0, wire_rpc::RpcError::Range, &"e".repeat(500)).unwrap_err(),
-            too_large(505)
-        );
+        let over = [0; WirePacket::MAX_PAYLOAD + 1];
+        let past_the_buffer = [0; WirePacket::MAX_SIZE];
         let long = "n".repeat(255);
         let record = wire::Metadata::Device(wire::Device {
             session: WireSessionId::new(1),
@@ -914,38 +628,32 @@ pub(crate) mod tests {
             firmware: &long,
             protocol: 0,
         });
-        assert_eq!(
-            Packet::metadata(record, wire::MetadataFlags::UPDATE, root).unwrap_err(),
-            too_large(wire::METADATA_HEADER_SIZE + record.record_len())
-        );
-        assert_eq!(
-            Packet::samples(1, 0, 0, &over, root).unwrap_err(),
-            too_large(4 + over.len())
-        );
-        assert_eq!(
-            Packet::samples(1, 0, 0, &past_the_buffer, root).unwrap_err(),
-            too_large(4 + past_the_buffer.len())
-        );
-        assert_eq!(
-            Packet::samples(1, 0, 0, &[], root).unwrap_err(),
-            EncodeError::NoSamples
-        );
-        assert_eq!(
-            Packet::samples(1, 0, 1 << 24, &[0], root).unwrap_err(),
-            EncodeError::SampleNumberTooLarge(1 << 24)
-        );
-        let name = "n".repeat(usize::from(wire_rpc::NAMELEN_MASK) + 1);
+        let update = wire::MetadataFlags::UPDATE;
+        let name = "n".repeat(0x8000);
         let named_too_long = EncodeError::ValueTooLarge {
-            value: name.len(),
-            maximum: usize::from(wire_rpc::NAMELEN_MASK),
+            value: 0x8000,
+            maximum: 0x7FFF,
         };
-        assert_eq!(
-            Packet::rpc_request(&name, &[], 0, root).unwrap_err(),
-            named_too_long
-        );
-        assert_eq!(
-            Packet::proxy_request(&name, &[], 0).unwrap_err(),
-            named_too_long
-        );
+        let failed = wire_rpc::RpcError::Range;
+        #[rustfmt::skip]
+        let refused = [
+            (Packet::rpc_request("x", &over, 0, root), too_large(5 + 501)),
+            (Packet::rpc_request("x", &past_the_buffer, 0, root), too_large(5 + 512)),
+            (Packet::rpc_request(&name, &[], 0, root), named_too_long),
+            (Packet::rpc_reply(0, &over, root), too_large(2 + 501)),
+            (Packet::rpc_reply(0, &past_the_buffer, root), too_large(2 + 512)),
+            (Packet::proxy_request("x", &over, 0), too_large(5 + 501)),
+            (Packet::proxy_request(&name, &[], 0), named_too_long),
+            (Packet::proxy_reply(0, &over), too_large(3 + 501)),
+            (Packet::proxy_error(0, failed, &"e".repeat(500)), too_large(505)),
+            (Packet::metadata(record, update, root), too_large(2 + 10 + 3 * 255)),
+            (Packet::samples(1, 0, 0, &over, root), too_large(4 + 501)),
+            (Packet::samples(1, 0, 0, &past_the_buffer, root), too_large(4 + 512)),
+            (Packet::samples(1, 0, 0, &[], root), EncodeError::NoSamples),
+            (Packet::samples(1, 0, 1 << 24, &[0], root), EncodeError::SampleNumberTooLarge(1 << 24)),
+        ];
+        for (packet, error) in refused {
+            assert_eq!(packet.unwrap_err(), error);
+        }
     }
 }

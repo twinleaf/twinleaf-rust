@@ -385,23 +385,14 @@ mod tests {
         let (hop, len) = pop_hop(&mut buf[..len]).unwrap();
         assert_eq!(hop, 10);
         let (hop, len) = pop_hop(&mut buf[..len]).unwrap();
-        assert_eq!(hop, 3);
+        assert_eq!((hop, len), (3, Header::SIZE + 3));
 
         let header = Header::parse_prefix(&buf[..len]).unwrap();
         assert_eq!(header.routing_size, 0);
         assert_eq!(header.ttl, 3);
         assert_eq!(&buf[header.payload_range()], b"cmd");
         assert_eq!(pop_hop(&mut buf[..len]), Err(ForwardError::NotRouted));
-    }
-
-    #[test]
-    fn pop_then_push_restores_the_packet() {
-        let (mut buf, len) = packet_to("/5", b"x");
-        let original = buf[..len].to_vec();
-        let (hop, popped_len) = pop_hop(&mut buf[..len]).unwrap();
-        let restored_len = push_hop(&mut buf[..popped_len + 1], hop).unwrap();
-        assert_eq!(restored_len, len);
-        assert_eq!(&buf[..restored_len], original);
+        assert_eq!(push_hop(&mut buf[..len + 1], 3), Ok(len + 1));
     }
 
     #[test]

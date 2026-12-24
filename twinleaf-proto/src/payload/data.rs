@@ -1676,1585 +1676,392 @@ impl<'a> RecordReader<'a> {
 
 #[cfg(test)]
 mod tests {
-    //! Properties of metadata records and sample packets.
+    //! Laws of metadata records and of the capture metadata reply, which is
+    //! framed as they are.
     //!
-    //! # Observations
+    //! A record is drawn as its bytes, from the heads the firmware structs
+    //! `tl_metadata_device`, `tl_metadata_stream`, `tl_metadata_segment`,
+    //! `tl_metadata_column` and `capture_metadata_fixed` lay out, which
+    //! [`layout`] measures and one test pins byte by byte. The laws read those
+    //! bytes and write them back, so a reader and a writer cannot agree on a
+    //! wrong offset, and a float is compared by its bits.
     //!
-    //! The bytes each record writer leaves in its buffer and the length it
-    //! returns. What [`Metadata::parse`], the parse of each record kind and
-    //! every accessor of each record view read from bytes.
+    //! Two oracles read a record from its bytes alone. [`framed`] finds its
+    //! strings, and [`cut_in_turn`] says what a buffer keeps of them.
     //!
-    //! # Sources
-    //!
-    //! The module doc. A record is a head whose first byte is its own length,
-    //! then the strings whose lengths the head records, and readers take the
-    //! strings from the declared head length, which a device may make longer.
-    //! The docs of each record's `write` and `parse`, and of
-    //! [`Metadata::write`], [`Metadata::write_reply_frame`],
-    //! [`Metadata::record_len`] and [`MetadataType`]. The firmware structs
-    //! the records mirror, `tl_metadata_device`, `tl_metadata_stream`,
-    //! `tl_metadata_segment` and `tl_metadata_column`, field for field and
-    //! little endian, and the `METADATA` packet type 11.
-    //!
-    //! # Model
-    //!
-    //! [`Fields`] holds one record of any kind with owned strings.
-    //! [`Fields::head`] lays its head out byte by byte from the struct, with
-    //! no writer and no head type of the code. The heads are these.
-    //!
-    //! ```text
-    //! device  [10, name_len, session u32, serial_len, firmware_len, n_streams,
-    //!          protocol]
-    //! stream  [9, stream_id, n_columns, n_segments, sample_size u16,
-    //!          buf_samples u16, name_len]
-    //! segment [27, stream_id, segment_id, flags, epoch, timeref_serial_len,
-    //!          timeref_session u32, start_time u32, sampling_rate u32,
-    //!          decimation u32, filter_cutoff f32, filter_type]
-    //! column  [7, stream_id, index, data_type, name_len, units_len,
-    //!          description_len]
-    //! ```
-    //!
-    //! [`Fields::wire`] is the head and then the strings in that order.
-    //! [`Fields::older`] is the record an older device sends with a head cut
-    //! at a field boundary, every field past the cut zero and every string
-    //! the cut head does not measure empty. [`cut_in_turn`] gives the
-    //! prefixes of the strings a buffer with a given room keeps.
-    //! [`record_strings`] reads the strings of a bare record from its bytes
-    //! alone, at the offsets of the length bytes in these heads, or names why
-    //! the record is refused. Records are compared with the bits of a segment's
-    //! cutoff, so a NaN equals itself.
-    //!
-    //! # Laws
-    //!
-    //! - M1, model based layout. A record whose strings are at most 255 bytes
-    //!   writes [`Fields::wire`] into a buffer of that length, with its type
-    //!   byte, whatever the buffer held before, and [`Metadata::record_len`]
-    //!   is that length. Source, the structs. It rules out a stream record
-    //!   with `n_columns` and `n_segments` swapped, or `sample_size` and
-    //!   `buf_samples`, a big endian word, or a head length byte that is not
-    //!   the head's size.
-    //! - M2, round trip. The parse of [`Fields::wire`] gives the record back,
-    //!   and the view of it reads every field the same, through its own
-    //!   accessor, [`fields`](DeviceView::fields) and `Debug`. Source, the
-    //!   docs of `parse` and of the views. With M1 it rules out a reader and a
-    //!   writer that agree on a wrong offset, and a view that reads a field
-    //!   from another's offset.
-    //! - M3, model based packet. [`Metadata::write`] gives the header
-    //!   `[11, 0, payload u16]`, then `[type, flags]`, then the record, when
-    //!   the payload is at most 500 bytes, and refuses otherwise. The payload
-    //!   parses back to the record and the flags, and
-    //!   [`write_metadata_record`] gives the same packet from the record's
-    //!   bytes. [`Metadata::write_reply_frame`] gives `[type, length]` and
-    //!   the record when the record is at most 255 bytes, and refuses
-    //!   otherwise, and [`MetadataReply`] yields the frame back. A reply of up
-    //!   to [`MAX_METADATA_REPLY_SIZE`] frame bytes fits one RPC reply packet.
-    //!   Source, the docs of those functions and the `METADATA` header. It
-    //!   rules out an off by one at either limit.
-    //! - M4, postcondition. Into a buffer that holds the head and some room
-    //!   more, each string in turn keeps the longest prefix that ends on a
-    //!   character boundary and fits both the room left and 255 bytes. The
-    //!   record is the head and those prefixes, it parses with them, and a
-    //!   packet carries it the same. A buffer short of the head is refused.
-    //!   [`Metadata::record_len`] is at least the length written into a buffer
-    //!   with room for every string. Source, the docs of `write` and
-    //!   `record_len`. It rules out a cut inside a character, a length byte
-    //!   that wraps past 255, a writer that refuses a record it can shorten,
-    //!   and a `record_len` that sizes a buffer too small.
-    //! - M5, metamorphic. Raising the head length by `k` and putting `k` bytes
-    //!   of any value after the head leaves what `parse`, the view and
-    //!   [`Metadata::parse`] read unchanged. Source, the module doc. It rules
-    //!   out a reader that takes the strings from this build's head size.
-    //! - M6, metamorphic. A head cut at a field boundary, at least two bytes
-    //!   long, reads as [`Fields::older`], through `parse` and the view. Source,
-    //!   the docs of `parse`, fields past a shorter head read as zero. It
-    //!   rules out a reader that refuses an older device's head, or reads its
-    //!   strings from this build's head size.
-    //! - M7, completeness and implicit oracle. [`Metadata::parse`] returns
-    //!   for any bytes. A payload under two bytes, or of a record type other
-    //!   than 1 to 4, gives none, and [`Metadata::defines`] holds for 1 to 4
-    //!   only. Any other gives what the parse of its kind gives for the bare
-    //!   record, with the flags byte. The parse of a kind accepts a record
-    //!   exactly when [`record_strings`] does from its bytes.
-    //!   Its head length byte is at least 2 and within the record, a stream,
-    //!   segment or column record has a stream id from 1 to 127, each string
-    //!   length the head holds fits the bytes left in turn, and every string
-    //!   is UTF-8. The strings it reads are those bytes. A record that parses
-    //!   with a whole head reads the same through its view. Source, the docs
-    //!   of `parse` and [`split_record`]. It rules out a parse that reads text
-    //!   that is not UTF-8 as empty, or a string that runs past the record as
-    //!   a shorter one.
-    //! - M8, postcondition. Metadata and segment flags are sets of bits.
-    //!   `contains`, `union`, `|` and `is_empty` give what the bits give.
-    //!   Source, the docs of those methods.
-    //! - M9, identity. [`repair_record_text`] gives a record that parses
-    //!   back byte for byte when the buffer holds it. Source, its doc. It
-    //!   rules out a repair that rewrites a head byte or drops the bytes
-    //!   after the last string.
-    //! - M10, postcondition. Whenever [`repair_record_text`] returns a
-    //!   length, the bytes it wrote parse as the record type. Source, its
-    //!   doc. It rules out a length byte that does not match the string
-    //!   written.
-    //! - M11, completeness. Given room for the declared head,
-    //!   [`repair_record_text`] refuses a record exactly when the record
-    //!   with every string's bytes replaced by ASCII of the same length does
-    //!   not parse. A buffer short of the head is refused. Source, its doc,
-    //!   a record refused for a reason other than its text. It rules out a
-    //!   repair that keeps a record with a bad stream id or a string past the
-    //!   end, or refuses one whose only fault is its text.
-    //! - M12, model based. The output is the declared head with each string
-    //!   length rewritten, then each string as `from_utf8_lossy` reads it,
-    //!   cut in turn as [`cut_in_turn`] cuts, then the bytes after the last
-    //!   string as far as the buffer has room. [`record_ranges`] finds the
-    //!   strings from the bytes alone. Source, its doc. It rules out a
-    //!   replacement per byte rather than per invalid sequence, a cut inside
-    //!   a character, and a head byte other than a length that changes.
-    //! - M13, idempotence. Repairing a repaired record changes nothing.
-    //!   Source, M9 and M10 together. It rules out a repair that is not
-    //!   stable under a second pass.
-    //! - M14, completeness and model based. The check of a packet accepts a
-    //!   metadata payload of a record type from 1 to 4 exactly when
-    //!   [`Metadata::parse`] accepts it with every string replaced by ASCII
-    //!   of the same length, and refuses it as an invalid payload otherwise.
-    //!   The record it keeps is the payload's bare record with its type and
-    //!   flags, and [`MetadataRecord::read`] gives what [`Metadata::parse`]
-    //!   gives for the payload. Source, the doc of [`MetadataRecord`]. It
-    //!   rules out a check that reads the text, and one that keeps a record
-    //!   broken beyond its text.
-    //!
-    //! # Generator obligations
-    //!
-    //! - Each record kind a quarter of the time.
-    //! - Strings from [`text`], empty, one byte, 255 bytes, and runs of a
-    //!   multibyte character that end within three bytes of a limit.
-    //! - Numbers at zero and all ones, stream ids of 1 and 127, cutoffs that
-    //!   are zeros, infinities and NaNs with payloads.
-    //! - M3 at a record of 255 and 256 bytes and a payload of 500 and 501.
-    //! - M4 with strings of up to 300 bytes and a room at any byte, so cuts
-    //!   fall inside characters and at the 255 byte cap.
-    //! - M5 with 1 to `255 - head` extra bytes, and M6 at every boundary.
-    //! - M7 on any bytes, and on written records with one byte changed to 0,
-    //!   1, 2, 127, 128, 255 or any value and cut anywhere, with record
-    //!   types 0 to 5 and 255. About a quarter of the payloads parse, and
-    //!   each reason [`record_strings`] gives for a refusal is reached. In M4
-    //!   about a third of the cases cut a string inside a character.
-    //! - M9 to M13 on written records and on the M7 payloads, and on written
-    //!   records with bytes of their strings set to 0x80, 0xB0, 0xC2, 0xE2,
-    //!   0xF0, 0xFF or any value, so strings grow past 255 bytes, a quarter
-    //!   of them with a stream id of 0, 128, 255 or any value. The buffer is
-    //!   any length up to three times the record and two bytes more. In M10
-    //!   to M12, when the repair writes a replacement character, half the
-    //!   buffers end where one ends.
-    //! - M14 on the M7 payloads.
-    //!
-    //! # Exclusions
-    //!
-    //! - A head cut inside a field. `parse` reads the bytes of the field
-    //!   that are there and the view reads zero, and the docs do not say
-    //!   which is meant. No device sends one.
-    //! - How much [`Metadata::record_len`] overcounts when a string over 255
-    //!   bytes would be cut inside a character. It counts 255 and the writer
-    //!   keeps fewer, so it is checked only as an upper bound.
-    //! - The selector and request encodings, covered by the examples.
-    //!
-    //! # Examples that stay
-    //!
-    //! The pinned device and stream records, each field a value no other
-    //! field of the record holds so that swapped fields fail, the view
-    //! accessors, a segment's rate and period, the metadata requests, a
-    //! truncated reply frame, the room for a repair, and the data and filter
-    //! type names. The sample packet properties have their own docs.
+    //! A head cut inside a field is not drawn. `parse` reads the bytes of the
+    //! field that are there and the view reads zero, and no device sends one.
 
     use super::*;
-    use crate::payload::strategy::{
-        buffer, bytes, bytes_to, cut_in_turn, float, half, len_to, octet, slack, strings_of, text,
-        word, write_over_any,
-    };
+    use crate::capture::CaptureMetadata;
+    use crate::packet::{Checked, PacketError, Payload};
+    use crate::payload::strategy::{bytes, bytes_to, cut_in_turn, octet, text, write_over_any};
+    use core::ops::RangeInclusive;
     use proptest::prelude::*;
-    use proptest::sample::Index;
+    use proptest::sample::{select, Index};
     use proptest::test_runner::TestCaseError;
 
-    const SESSION: SessionId = SessionId::new(0x0A0B_0C0D);
-
-    fn device() -> Device<'static> {
-        Device {
-            session: SESSION,
-            n_streams: 2,
-            name: "COMM-USB",
-            serial: "twinleaf-37383731",
-            firmware: "2026-07-24/a1b2c3-DEV",
-            protocol: crate::PROTOCOL,
-        }
-    }
-
-    fn segment() -> Segment<'static> {
-        Segment {
-            stream_id: StreamId::new(1),
-            segment_id: SegmentId::new(3),
-            flags: SegmentFlags::VALID | SegmentFlags::ACTIVE,
-            epoch: Epoch::UNIX,
-            timeref_serial: "twinleaf-37383731",
-            timeref_session: SESSION,
-            start_time: 1_774_137_600,
-            sampling_rate: 1000,
-            decimation: 100,
-            filter_cutoff: 0.0,
-            filter_type: FilterType::NONE,
-        }
-    }
-
-    /// Byte-exact packed layout of a device record, wrapped in a METADATA
-    /// packet.
-    #[test]
-    fn device_record_matches_the_packed_wire_layout() {
-        let record = Device {
-            session: SESSION,
-            n_streams: 5,
-            name: "AB",
-            serial: "CDE",
-            firmware: "F",
-            protocol: 1,
-        };
-        let mut buf = [0u8; 64];
-        let flags = MetadataFlags::PERIODIC | MetadataFlags::LAST;
-        let len = record_bytes(Metadata::Device(record), flags, &mut buf);
-        #[rustfmt::skip]
-        assert_eq!(&buf[..len], &[
-            11, 0, 18, 0,               // header: METADATA, no routing, payload 18
-            1, 0b101,                   // record type DEVICE, PERIODIC | LAST
-            10,                         // fixed_len
-            2,                          // name_varlen
-            0x0D, 0x0C, 0x0B, 0x0A,     // session_id, little-endian
-            3, 1,                       // serial_varlen, firmware_varlen
-            5,                          // n_streams
-            1,                          // protocol
-            b'A', b'B', b'C', b'D', b'E', b'F',
-        ]);
-    }
-
-    /// A `tl_metadata_stream` is a 9-byte head with two little-endian u16s,
-    /// then the name.
-    #[test]
-    fn stream_record_matches_the_packed_wire_layout() {
-        let record = Stream {
-            stream_id: StreamId::new(4),
-            n_columns: 6,
-            n_segments: 2,
-            sample_size: 0x1234,
-            buf_samples: 0x5678,
-            name: "imu",
-        };
-        let mut buf = [0u8; 64];
-        let len = record_bytes(Metadata::Stream(record), MetadataFlags::UPDATE, &mut buf);
-        #[rustfmt::skip]
-        assert_eq!(&buf[..len], &[
-            11, 0, 14, 0,
-            2, 0b010,                   // record type STREAM, UPDATE
-            9,                          // fixed_len
-            4,                          // stream_id
-            6, 2,                       // n_columns, n_segments
-            0x34, 0x12,                 // sample_size, little-endian
-            0x78, 0x56,                 // buf_samples, little-endian
-            3,                          // name_varlen
-            b'i', b'm', b'u',
-        ]);
-    }
-
-    fn record_bytes(metadata: Metadata<'_>, flags: MetadataFlags, buf: &mut [u8]) -> usize {
-        let len = metadata.write(flags, buf).unwrap();
-        assert_eq!(
-            Metadata::parse(&buf[Header::SIZE..len]),
-            Some((metadata, flags))
-        );
-        len
-    }
-
-    fn written(metadata: Metadata<'_>) -> Vec<u8> {
-        let mut buf = vec![0; metadata.record_len()];
-        let (_, len) = metadata.write_record(&mut buf).unwrap();
-        buf.truncate(len);
-        buf
-    }
-
-    fn column() -> Column<'static> {
-        Column {
-            stream_id: StreamId::new(1),
-            index: ColumnId::new(2),
-            data_type: DataType::F32,
-            name: "field",
-            units: "nT",
-            description: "Total field",
-        }
-    }
-
-    /// Every view accessor reads what `parse` reads.
-    #[test]
-    fn views_read_what_parse_reads() {
-        let record = written(Metadata::Device(device()));
-        let view = DeviceView::new_checked(&record).unwrap();
-        assert_eq!(view.fields(), device());
-        assert_eq!(
-            (
-                view.session(),
-                view.n_streams(),
-                view.name(),
-                view.serial(),
-                view.firmware(),
-                view.protocol()
-            ),
-            (
-                SESSION,
-                2,
-                "COMM-USB",
-                "twinleaf-37383731",
-                "2026-07-24/a1b2c3-DEV",
-                crate::PROTOCOL
-            )
-        );
-
-        let stream = Stream {
-            stream_id: StreamId::new(1),
-            n_columns: 6,
-            n_segments: 2,
-            sample_size: 24,
-            buf_samples: 128,
-            name: "imu",
-        };
-        let record = written(Metadata::Stream(stream));
-        let view = StreamView::new_checked(&record).unwrap();
-        assert_eq!(view.fields(), stream);
-        assert_eq!(
-            (
-                view.stream_id(),
-                view.n_columns(),
-                view.n_segments(),
-                view.sample_size(),
-                view.buf_samples(),
-                view.name()
-            ),
-            (StreamId::new(1), 6, 2, 24, 128, "imu")
-        );
-
-        let record = written(Metadata::Segment(segment()));
-        let view = SegmentView::new_checked(&record).unwrap();
-        assert_eq!(view.fields(), segment());
-        assert_eq!(view.segment_id(), SegmentId::new(3));
-        assert_eq!(view.flags(), SegmentFlags::VALID | SegmentFlags::ACTIVE);
-        assert_eq!(view.epoch(), Epoch::UNIX);
-        assert_eq!(view.timeref_serial(), "twinleaf-37383731");
-        assert_eq!(view.timeref_session(), SESSION);
-        assert_eq!(
-            (view.start_time(), view.sampling_rate(), view.decimation()),
-            (1_774_137_600, 1000, 100)
-        );
-        assert_eq!(view.filter_cutoff(), 0.0);
-        assert_eq!(view.filter_type(), FilterType::NONE);
-
-        let record = written(Metadata::Column(column()));
-        let view = ColumnView::new_checked(&record).unwrap();
-        assert_eq!(view.fields(), column());
-        assert_eq!(
-            (
-                view.stream_id(),
-                view.index(),
-                view.data_type(),
-                view.name(),
-                view.units(),
-                view.description()
-            ),
-            (
-                StreamId::new(1),
-                ColumnId::new(2),
-                DataType::F32,
-                "field",
-                "nT",
-                "Total field"
-            )
-        );
-    }
-
-    /// A segment's rate is its sampling rate over its decimation and its
-    /// period is the decimation over the sampling rate. A zero in either
-    /// field gives neither.
-    #[test]
-    fn a_segment_rate_and_period_come_from_its_sampling_rate_and_decimation() {
-        let record_of = |sampling_rate, decimation| {
-            written(Metadata::Segment(Segment {
-                sampling_rate,
-                decimation,
-                ..segment()
-            }))
-        };
-        let record = record_of(1000, 3);
-        let view = SegmentView::new_checked(&record).unwrap();
-        assert_eq!(view.rate_hz(), Some(1000.0 / 3.0));
-        assert_eq!(view.period(), Some(3.0 / 1000.0));
-        for (sampling_rate, decimation) in [(1000, 0), (0, 3), (0, 0)] {
-            let record = record_of(sampling_rate, decimation);
-            let view = SegmentView::new_checked(&record).unwrap();
-            assert_eq!((view.rate_hz(), view.period()), (None, None));
-        }
-    }
-
-    #[test]
-    fn a_query_round_trips_its_selectors() {
-        let selectors = [
-            MetadataSelector::device(),
-            MetadataSelector::stream(1),
-            MetadataSelector::segment(1, CURRENT_SEGMENT),
-            MetadataSelector::column(1, 2),
-        ];
-        let arg: Vec<u8> = selectors.iter().flat_map(|s| s.encode()).collect();
-        let request = MetadataRequest::parse(&arg).unwrap();
-        assert!(!request.is_bootstrap());
-        assert_eq!(request.selectors().collect::<Vec<_>>(), selectors);
-    }
-
-    #[test]
-    fn the_empty_request_is_the_bootstrap_and_selects_nothing_explicitly() {
-        let request = MetadataRequest::parse(&[]).unwrap();
-        assert!(request.is_bootstrap());
-        assert_eq!(request.selectors().count(), 0);
-    }
-
-    #[test]
-    fn a_query_rejects_misaligned_or_oversized_arguments() {
-        assert_eq!(
-            MetadataRequest::parse(&[1, 0]).unwrap_err(),
-            MetadataRequestError::Misaligned
-        );
-        let oversized = [0u8; (MAX_METADATA_SELECTORS + 1) * MetadataSelector::SIZE];
-        assert_eq!(
-            MetadataRequest::parse(&oversized).unwrap_err(),
-            MetadataRequestError::TooManySelectors
-        );
-        let full = [0u8; MAX_METADATA_SELECTORS * MetadataSelector::SIZE];
-        assert!(MetadataRequest::parse(&full).is_ok());
-    }
-
-    #[test]
-    fn a_truncated_reply_fails_validation_instead_of_yielding_a_prefix() {
-        let mut reply = Vec::new();
-        let mut buf = [0u8; 256];
-        let len = Metadata::Device(device())
-            .write_reply_frame(&mut buf)
-            .unwrap();
-        reply.extend_from_slice(&buf[..len]);
-        reply.extend_from_slice(&[4, 10, 0]); // frame promising more than remains
-
-        assert!(MetadataReply::parse(&reply).is_none());
-        assert!(MetadataReply::parse(&[3]).is_none());
-        assert!(MetadataReply::parse(&[]).is_some());
-    }
-
-    /// The largest sample payload, after the head.
-    const MAX_SAMPLE_DATA: usize = Packet::MAX_PAYLOAD - SAMPLE_HEADER_SIZE;
-
-    /// A stream id byte of 1, 127, or any between.
-    fn stream_byte() -> impl Strategy<Value = u8> {
-        prop_oneof![Just(1), Just(127), 1..=127u8]
-    }
-
-    /// A stream id of 1, 127, or any between.
-    fn stream_id() -> impl Strategy<Value = StreamId> {
-        stream_byte().prop_map(StreamId::new)
-    }
-
-    /// A segment id of 0, 255, or any.
-    fn segment_id() -> impl Strategy<Value = SegmentId> {
-        prop_oneof![Just(0), Just(u8::MAX), any::<u8>()].prop_map(SegmentId::new)
-    }
-
-    proptest! {
-        /// Samples whose first number fits 24 bits and whose data holds at
-        /// least one byte and fits a packet write a sample packet of exactly
-        /// its length for their stream, whose payload parses back to them.
-        /// Writing the headers in front of data already in place gives the
-        /// same packet. Both are the same whatever the buffer held before.
-        /// Empty data is refused by both.
-        #[test]
-        fn samples_decode_as_they_were_encoded(
-            stream_id in stream_id(),
-            segment_id in segment_id(),
-            first in prop_oneof![Just(0), Just(MAX_SAMPLE_NUMBER), 0..=MAX_SAMPLE_NUMBER],
-            data in bytes_to(MAX_SAMPLE_DATA),
-        ) {
-            let samples = Samples { stream_id, segment_id, first: SampleNumber::new(first), data: &data };
-            let payload_len = SAMPLE_HEADER_SIZE + data.len();
-            let (len, buf) = write_over_any(Header::SIZE + payload_len, |buf| samples.write(buf))?;
-            if data.is_empty() {
-                prop_assert_eq!(len, Err(WriteError::NoSamples));
-                let (len, _) = write_over_any(buf.len(), |in_place| {
-                    Samples::write_header(in_place, stream_id, segment_id, samples.first, 0)
-                })?;
-                prop_assert_eq!(len, Err(WriteError::NoSamples));
-                return Ok(());
-            }
-            prop_assert_eq!(len, Ok(buf.len()));
-            let header = Header::parse(buf[..Header::SIZE].try_into().unwrap()).unwrap();
-            let ptype = PacketType::new(128 + stream_id.value());
-            prop_assert_eq!(header, Header::new(ptype, payload_len as u16));
-            prop_assert_eq!(Samples::parse(header, &buf[Header::SIZE..]), Some(samples));
-
-            let (len, in_place) = write_over_any(buf.len(), |in_place| {
-                in_place[Samples::DATA_OFFSET..].copy_from_slice(&data);
-                Samples::write_header(in_place, stream_id, segment_id, samples.first, data.len())
-            })?;
-            prop_assert_eq!(len, Ok(buf.len()));
-            prop_assert_eq!(in_place, buf);
-        }
-
-        /// Samples are written when the first number fits 24 bits, there is at
-        /// least one sample byte, the payload is at most
-        /// [`Packet::MAX_PAYLOAD`] bytes, and the buffer holds the packet, and
-        /// refused otherwise.
-        #[test]
-        fn samples_are_written_only_when_they_fit(
-            first in prop_oneof![
-                Just(MAX_SAMPLE_NUMBER),
-                Just(MAX_SAMPLE_NUMBER + 1),
-                Just(u32::MAX),
-                any::<u32>()
-            ],
-            data_len in len_to(MAX_SAMPLE_DATA + 1),
-            slack in slack(),
-        ) {
-            let data = vec![0u8; data_len];
-            let samples = Samples {
-                stream_id: StreamId::new(1),
-                segment_id: SegmentId::new(0),
-                first: SampleNumber::new(first),
-                data: &data,
-            };
-            let needed = Samples::DATA_OFFSET + data_len;
-            let mut buf = buffer(needed, slack);
-            let fits = first <= MAX_SAMPLE_NUMBER
-                && data_len > 0
-                && data_len <= MAX_SAMPLE_DATA
-                && buf.len() >= needed;
-            prop_assert_eq!(samples.write(&mut buf).ok(), fits.then_some(needed));
-            prop_assert_eq!(
-                Samples::write_header(&mut buf, samples.stream_id, samples.segment_id, samples.first, data_len).ok(),
-                fits.then_some(needed)
-            );
-        }
-
-        /// A payload parses as samples exactly when its packet type carries a
-        /// stream from 1 to 127 and it holds the four-byte head and at least
-        /// one more byte. Writing what was parsed gives back the same packet,
-        /// whatever the buffer held before.
-        #[test]
-        fn any_payload_parses_as_samples_when_it_holds_the_head(
-            ptype in prop_oneof![
-                Just(128),
-                Just(129),
-                Just(u8::MAX),
-                any::<u8>(),
-            ]
-            .prop_filter_map("a packet type", PacketType::try_new),
-            payload in prop_oneof![
-                (0..=SAMPLE_HEADER_SIZE + 1).prop_flat_map(bytes),
-                bytes_to(Packet::MAX_PAYLOAD),
-            ],
-        ) {
-            let header = Header::new(ptype, payload.len() as u16);
-            let parses = ptype.value() > 128 && payload.len() >= MIN_SAMPLE_PAYLOAD;
-            let Some(samples) = Samples::parse(header, &payload) else {
-                prop_assert!(!parses);
-                return Ok(());
-            };
-            prop_assert!(parses);
-            let (len, buf) = write_over_any(Header::SIZE + payload.len(), |buf| samples.write(buf))?;
-            prop_assert_eq!(len, Ok(buf.len()));
-            let mut head = [0u8; Header::SIZE];
-            header.write(&mut head);
-            prop_assert_eq!(&buf[..Header::SIZE], &head[..]);
-            prop_assert_eq!(&buf[Header::SIZE..], &payload[..]);
-        }
-    }
+    /// The type a capture metadata reply is given here. It names no record on
+    /// the wire.
+    const CAPTURE: u8 = 0;
 
     /// The longest string a length byte measures.
     const MAX_STRING: usize = u8::MAX as usize;
 
-    /// One metadata record of any kind, with owned strings.
-    #[derive(Debug, Clone)]
-    enum Fields {
-        Device {
-            session: u32,
-            n_streams: u8,
-            name: String,
-            serial: String,
-            firmware: String,
-            protocol: u8,
-        },
-        Stream {
-            stream_id: u8,
-            n_columns: u8,
-            n_segments: u8,
-            sample_size: u16,
-            buf_samples: u16,
-            name: String,
-        },
-        Segment {
-            stream_id: u8,
-            segment_id: u8,
-            flags: u8,
-            epoch: u8,
-            timeref_serial: String,
-            timeref_session: u32,
-            start_time: u32,
-            sampling_rate: u32,
-            decimation: u32,
-            filter_cutoff: f32,
-            filter_type: u8,
-        },
-        Column {
-            stream_id: u8,
-            index: u8,
-            data_type: u8,
-            name: String,
-            units: String,
-            description: String,
-        },
-    }
-
-    /// `value` when its field ends within a head of `end` bytes, and zero
-    /// or empty otherwise.
-    fn kept<T: Default>(value: T, field_end: usize, end: usize) -> T {
-        if field_end <= end {
-            value
-        } else {
-            T::default()
+    /// The size of the head of record type `kind`, where it holds the length
+    /// of each string in the order the strings follow it, and where an older
+    /// device's head may end, after each field but the last.
+    fn layout(kind: u8) -> (usize, &'static [usize], &'static [usize]) {
+        match kind {
+            CAPTURE => (30, &[26, 27, 28, 29], &[]),
+            1 => (10, &[1, 6, 7], &[2, 6, 7, 8, 9]),
+            2 => (9, &[8], &[2, 3, 4, 6, 8]),
+            3 => (27, &[5], &[2, 3, 4, 5, 6, 10, 14, 18, 22, 26]),
+            _ => (7, &[4, 5, 6], &[2, 3, 4, 5, 6]),
         }
     }
 
-    impl Fields {
-        /// The record type byte.
-        fn kind(&self) -> u8 {
-            match self {
-                Self::Device { .. } => 1,
-                Self::Stream { .. } => 2,
-                Self::Segment { .. } => 3,
-                Self::Column { .. } => 4,
+    /// A record type in `kinds`, a head of it whose string lengths are not set
+    /// yet, and strings of up to `max` bytes for it.
+    fn record(
+        kinds: RangeInclusive<u8>,
+        max: usize,
+    ) -> impl Strategy<Value = (u8, Vec<u8>, Vec<String>)> {
+        let stream = prop_oneof![Just(1), Just(127), 1..=127u8];
+        (kinds, stream).prop_flat_map(move |(kind, stream)| {
+            let (size, lengths, _) = layout(kind);
+            let head = prop::collection::vec(octet(), size).prop_map(move |mut head| {
+                head[0] = size as u8;
+                match kind {
+                    CAPTURE => head[3] = 0, // reserved
+                    1 => {}
+                    _ => head[1] = stream,
+                }
+                head
+            });
+            let strings = prop::collection::vec(text(max), lengths.len());
+            (Just(kind), head, strings)
+        })
+    }
+
+    /// The bytes of a record, `head` with the length of each string it reaches
+    /// and then the strings.
+    fn laid_out(kind: u8, head: &[u8], strings: &[&str]) -> Vec<u8> {
+        let mut record = head.to_vec();
+        for (&at, text) in layout(kind).1.iter().zip(strings) {
+            if let Some(len) = record.get_mut(at) {
+                *len = text.len() as u8;
             }
         }
+        record.extend(strings.concat().bytes());
+        record
+    }
 
-        /// The record type a reply frame names.
-        fn mtype(&self) -> MetadataType {
-            match self {
-                Self::Device { .. } => MetadataType::Device,
-                Self::Stream { .. } => MetadataType::Stream,
-                Self::Segment { .. } => MetadataType::Segment,
-                Self::Column { .. } => MetadataType::Column,
-            }
+    /// The bytes of each string of `record`, or `None` where its head, its
+    /// stream id or a string is not whole. A length the head does not reach is
+    /// zero.
+    fn framed(kind: u8, record: &[u8]) -> Option<Vec<&[u8]>> {
+        let (size, lengths, _) = layout(kind);
+        let head = usize::from(*record.first()?);
+        let shortest = if kind == CAPTURE { size } else { 2 };
+        let mut rest = record.get(head..).filter(|_| head >= shortest)?;
+        if kind > 4 || (kind > 1 && !(1..=127).contains(&record[1])) {
+            return None;
         }
+        let strings = lengths.iter().map(|&at| {
+            let len = if at < head {
+                usize::from(record[at])
+            } else {
+                0
+            };
+            let (text, after) = rest.split_at_checked(len)?;
+            rest = after;
+            Some(text)
+        });
+        strings.collect()
+    }
 
-        /// The size of the head the firmware struct lays out.
-        fn head_size(&self) -> usize {
-            match self {
-                Self::Device { .. } => 10,
-                Self::Stream { .. } => 9,
-                Self::Segment { .. } => 27,
-                Self::Column { .. } => 7,
-            }
-        }
+    /// A record as the code reads it.
+    #[derive(Clone, Copy, Debug)]
+    enum Read<'a> {
+        Record(Metadata<'a>),
+        Capture(CaptureMetadata<'a>),
+    }
+    use Read::{Capture, Record};
 
-        /// Where each head field after the length byte ends, short of the
-        /// whole head.
-        fn shorter_ends(&self) -> Vec<usize> {
+    impl<'a> Read<'a> {
+        fn write(self, buf: &mut [u8]) -> Result<usize, WriteError> {
             match self {
-                Self::Device { .. } => vec![2, 6, 7, 8, 9],
-                Self::Stream { .. } => vec![2, 3, 4, 6, 8],
-                Self::Segment { .. } => vec![2, 3, 4, 5, 6, 10, 14, 18, 22, 26],
-                Self::Column { .. } => vec![2, 3, 4, 5, 6],
+                Record(record) => record.write_record(buf).map(|(_, len)| len),
+                Capture(reply) => reply.write(buf),
             }
         }
 
         /// The strings in the order the record carries them.
-        fn strings(&self) -> Vec<&str> {
+        fn strings(&mut self) -> Vec<&mut &'a str> {
             match self {
-                Self::Device {
-                    name,
-                    serial,
-                    firmware,
-                    ..
-                } => vec![name, serial, firmware],
-                Self::Stream { name, .. } => vec![name],
-                Self::Segment { timeref_serial, .. } => vec![timeref_serial],
-                Self::Column {
-                    name,
-                    units,
-                    description,
-                    ..
-                } => vec![name, units, description],
-            }
-        }
-
-        /// The same record with its strings replaced, in their order.
-        fn with_strings(&self, strings: &[&str]) -> Self {
-            let mut record = self.clone();
-            let slots: Vec<&mut String> = match &mut record {
-                Self::Device {
-                    name,
-                    serial,
-                    firmware,
-                    ..
-                } => vec![name, serial, firmware],
-                Self::Stream { name, .. } => vec![name],
-                Self::Segment { timeref_serial, .. } => vec![timeref_serial],
-                Self::Column {
-                    name,
-                    units,
-                    description,
-                    ..
-                } => vec![name, units, description],
-            };
-            for (slot, text) in slots.into_iter().zip(strings) {
-                *slot = (*text).to_owned();
-            }
-            record
-        }
-
-        /// The head, byte by byte as the firmware struct lays it out.
-        fn head(&self) -> Vec<u8> {
-            let len = |text: &String| text.len() as u8;
-            match self {
-                Self::Device {
-                    session,
-                    n_streams,
-                    name,
-                    serial,
-                    firmware,
-                    protocol,
-                } => [
-                    &[10, len(name)][..],
-                    &session.to_le_bytes(),
-                    &[len(serial), len(firmware), *n_streams, *protocol],
-                ]
-                .concat(),
-                Self::Stream {
-                    stream_id,
-                    n_columns,
-                    n_segments,
-                    sample_size,
-                    buf_samples,
-                    name,
-                } => [
-                    &[9, *stream_id, *n_columns, *n_segments][..],
-                    &sample_size.to_le_bytes(),
-                    &buf_samples.to_le_bytes(),
-                    &[len(name)],
-                ]
-                .concat(),
-                Self::Segment {
-                    stream_id,
-                    segment_id,
-                    flags,
-                    epoch,
-                    timeref_serial,
-                    timeref_session,
-                    start_time,
-                    sampling_rate,
-                    decimation,
-                    filter_cutoff,
-                    filter_type,
-                } => [
-                    &[
-                        27,
-                        *stream_id,
-                        *segment_id,
-                        *flags,
-                        *epoch,
-                        len(timeref_serial),
-                    ][..],
-                    &timeref_session.to_le_bytes(),
-                    &start_time.to_le_bytes(),
-                    &sampling_rate.to_le_bytes(),
-                    &decimation.to_le_bytes(),
-                    &filter_cutoff.to_bits().to_le_bytes(),
-                    &[*filter_type],
-                ]
-                .concat(),
-                Self::Column {
-                    stream_id,
-                    index,
-                    data_type,
-                    name,
-                    units,
-                    description,
-                } => vec![
-                    7,
-                    *stream_id,
-                    *index,
-                    *data_type,
-                    len(name),
-                    len(units),
-                    len(description),
-                ],
-            }
-        }
-
-        /// The record, its head then its strings.
-        fn wire(&self) -> Vec<u8> {
-            let mut record = self.head();
-            for text in self.strings() {
-                record.extend_from_slice(text.as_bytes());
-            }
-            record
-        }
-
-        /// The record an older device sends with a head of `end` bytes, every
-        /// field past `end` zero and every string it does not measure empty.
-        fn older(&self, end: usize) -> Self {
-            match self.clone() {
-                Self::Device {
-                    session,
-                    n_streams,
-                    name,
-                    serial,
-                    firmware,
-                    protocol,
-                } => Self::Device {
-                    name: kept(name, 2, end),
-                    session: kept(session, 6, end),
-                    serial: kept(serial, 7, end),
-                    firmware: kept(firmware, 8, end),
-                    n_streams: kept(n_streams, 9, end),
-                    protocol: kept(protocol, 10, end),
-                },
-                Self::Stream {
-                    stream_id,
-                    n_columns,
-                    n_segments,
-                    sample_size,
-                    buf_samples,
-                    name,
-                } => Self::Stream {
-                    stream_id,
-                    n_columns: kept(n_columns, 3, end),
-                    n_segments: kept(n_segments, 4, end),
-                    sample_size: kept(sample_size, 6, end),
-                    buf_samples: kept(buf_samples, 8, end),
-                    name: kept(name, 9, end),
-                },
-                Self::Segment {
-                    stream_id,
-                    segment_id,
-                    flags,
-                    epoch,
-                    timeref_serial,
-                    timeref_session,
-                    start_time,
-                    sampling_rate,
-                    decimation,
-                    filter_cutoff,
-                    filter_type,
-                } => Self::Segment {
-                    stream_id,
-                    segment_id: kept(segment_id, 3, end),
-                    flags: kept(flags, 4, end),
-                    epoch: kept(epoch, 5, end),
-                    timeref_serial: kept(timeref_serial, 6, end),
-                    timeref_session: kept(timeref_session, 10, end),
-                    start_time: kept(start_time, 14, end),
-                    sampling_rate: kept(sampling_rate, 18, end),
-                    decimation: kept(decimation, 22, end),
-                    filter_cutoff: kept(filter_cutoff, 26, end),
-                    filter_type: kept(filter_type, 27, end),
-                },
-                Self::Column {
-                    stream_id,
-                    index,
-                    data_type,
-                    name,
-                    units,
-                    description,
-                } => Self::Column {
-                    stream_id,
-                    index: kept(index, 3, end),
-                    data_type: kept(data_type, 4, end),
-                    name: kept(name, 5, end),
-                    units: kept(units, 6, end),
-                    description: kept(description, 7, end),
-                },
-            }
-        }
-
-        /// The fields of a parsed record.
-        fn of(metadata: Metadata<'_>) -> Self {
-            match metadata {
-                Metadata::Device(record) => Self::Device {
-                    session: record.session.value(),
-                    n_streams: record.n_streams,
-                    name: record.name.to_owned(),
-                    serial: record.serial.to_owned(),
-                    firmware: record.firmware.to_owned(),
-                    protocol: record.protocol,
-                },
-                Metadata::Stream(record) => Self::Stream {
-                    stream_id: record.stream_id.value(),
-                    n_columns: record.n_columns,
-                    n_segments: record.n_segments,
-                    sample_size: record.sample_size,
-                    buf_samples: record.buf_samples,
-                    name: record.name.to_owned(),
-                },
-                Metadata::Segment(record) => Self::Segment {
-                    stream_id: record.stream_id.value(),
-                    segment_id: record.segment_id.value(),
-                    flags: record.flags.bits(),
-                    epoch: record.epoch.value(),
-                    timeref_serial: record.timeref_serial.to_owned(),
-                    timeref_session: record.timeref_session.value(),
-                    start_time: record.start_time,
-                    sampling_rate: record.sampling_rate,
-                    decimation: record.decimation,
-                    filter_cutoff: record.filter_cutoff,
-                    filter_type: record.filter_type.value(),
-                },
-                Metadata::Column(record) => Self::Column {
-                    stream_id: record.stream_id.value(),
-                    index: record.index.value(),
-                    data_type: record.data_type.value(),
-                    name: record.name.to_owned(),
-                    units: record.units.to_owned(),
-                    description: record.description.to_owned(),
-                },
-            }
-        }
-
-        /// The record the code writes.
-        fn metadata(&self) -> Metadata<'_> {
-            match self {
-                Self::Device {
-                    session,
-                    n_streams,
-                    name,
-                    serial,
-                    firmware,
-                    protocol,
-                } => Metadata::Device(Device {
-                    session: SessionId::new(*session),
-                    n_streams: *n_streams,
-                    name,
-                    serial,
-                    firmware,
-                    protocol: *protocol,
-                }),
-                Self::Stream {
-                    stream_id,
-                    n_columns,
-                    n_segments,
-                    sample_size,
-                    buf_samples,
-                    name,
-                } => Metadata::Stream(Stream {
-                    stream_id: StreamId::new(*stream_id),
-                    n_columns: *n_columns,
-                    n_segments: *n_segments,
-                    sample_size: *sample_size,
-                    buf_samples: *buf_samples,
-                    name,
-                }),
-                Self::Segment {
-                    stream_id,
-                    segment_id,
-                    flags,
-                    epoch,
-                    timeref_serial,
-                    timeref_session,
-                    start_time,
-                    sampling_rate,
-                    decimation,
-                    filter_cutoff,
-                    filter_type,
-                } => Metadata::Segment(Segment {
-                    stream_id: StreamId::new(*stream_id),
-                    segment_id: SegmentId::new(*segment_id),
-                    flags: SegmentFlags::from_bits(*flags),
-                    epoch: Epoch::new(*epoch),
-                    timeref_serial,
-                    timeref_session: SessionId::new(*timeref_session),
-                    start_time: *start_time,
-                    sampling_rate: *sampling_rate,
-                    decimation: *decimation,
-                    filter_cutoff: *filter_cutoff,
-                    filter_type: FilterType::new(*filter_type),
-                }),
-                Self::Column {
-                    stream_id,
-                    index,
-                    data_type,
-                    name,
-                    units,
-                    description,
-                } => Metadata::Column(Column {
-                    stream_id: StreamId::new(*stream_id),
-                    index: ColumnId::new(*index),
-                    data_type: DataType::new(*data_type),
-                    name,
-                    units,
-                    description,
-                }),
+                Record(Metadata::Device(r)) => vec![&mut r.name, &mut r.serial, &mut r.firmware],
+                Record(Metadata::Stream(r)) => vec![&mut r.name],
+                Record(Metadata::Segment(r)) => vec![&mut r.timeref_serial],
+                Record(Metadata::Column(r)) => vec![&mut r.name, &mut r.units, &mut r.description],
+                Capture(r) => vec![&mut r.name, &mut r.units, &mut r.x_name, &mut r.x_units],
             }
         }
     }
 
-    /// A record with a segment's cutoff set aside as its bits, so that a NaN
-    /// cutoff equals itself.
-    fn by_bits(metadata: Metadata<'_>) -> (Metadata<'_>, u32) {
-        match metadata {
-            Metadata::Segment(segment) => (
-                Metadata::Segment(Segment {
-                    filter_cutoff: 0.0,
-                    ..segment
-                }),
-                segment.filter_cutoff.to_bits(),
-            ),
-            other => (other, 0),
-        }
-    }
-
-    /// Where the head of record type `kind` holds the length of each string,
-    /// in the order the strings follow the head.
-    fn length_offsets(kind: u8) -> &'static [usize] {
+    fn read(kind: u8, record: &[u8]) -> Option<Read<'_>> {
         match kind {
-            1 => &[1, 6, 7],
-            2 => &[8],
-            3 => &[5],
-            4 => &[4, 5, 6],
-            _ => &[],
+            CAPTURE => CaptureMetadata::parse(record).map(Capture),
+            _ => parse_record(kind, record).map(Record),
         }
     }
 
-    /// The strings of the bare record `record` of type `kind`, read from its
-    /// bytes alone, or why it is refused. A stream, segment or column record
-    /// whose head holds a stream id outside 1 to 127 is refused.
-    fn record_strings(kind: u8, record: &[u8]) -> Result<Vec<&str>, &'static str> {
-        let head = record.first().map_or(0, |&head| usize::from(head));
-        if (2..=record.len()).contains(&head) && kind != 1 && !(1..=127).contains(&record[1]) {
-            return Err("refused, stream id");
+    /// Reads a record with the accessors of its view, if its type has one.
+    #[rustfmt::skip]
+    fn view(kind: u8, record: &[u8]) -> Option<Read<'_>> {
+        Some(Record(match kind {
+            1 => {
+                let v = DeviceView::new_checked(record)?;
+                let (name, serial, firmware) = (v.name(), v.serial(), v.firmware());
+                let (session, n_streams, protocol) = (v.session(), v.n_streams(), v.protocol());
+                Metadata::Device(Device { session, n_streams, name, serial, firmware, protocol })
+            }
+            2 => {
+                let v = StreamView::new_checked(record)?;
+                let (stream_id, n_columns, n_segments) = (v.stream_id(), v.n_columns(), v.n_segments());
+                let (sample_size, buf_samples, name) = (v.sample_size(), v.buf_samples(), v.name());
+                Metadata::Stream(Stream { stream_id, n_columns, n_segments, sample_size, buf_samples, name })
+            }
+            3 => {
+                let v = SegmentView::new_checked(record)?;
+                let (stream_id, segment_id, flags) = (v.stream_id(), v.segment_id(), v.flags());
+                let (epoch, timeref_session, timeref_serial) = (v.epoch(), v.timeref_session(), v.timeref_serial());
+                let (start_time, sampling_rate, decimation) = (v.start_time(), v.sampling_rate(), v.decimation());
+                let (filter_cutoff, filter_type) = (v.filter_cutoff(), v.filter_type());
+                Metadata::Segment(Segment {
+                    stream_id, segment_id, flags, epoch, timeref_serial, timeref_session,
+                    start_time, sampling_rate, decimation, filter_cutoff, filter_type,
+                })
+            }
+            4 => {
+                let v = ColumnView::new_checked(record)?;
+                let (stream_id, index, data_type) = (v.stream_id(), v.index(), v.data_type());
+                let (name, units, description) = (v.name(), v.units(), v.description());
+                Metadata::Column(Column { stream_id, index, data_type, name, units, description })
+            }
+            _ => return read(kind, record),
+        }))
+    }
+
+    /// Fails the case unless `record`, read by its parse and through its view,
+    /// writes `expected`, whatever the buffer held before.
+    fn writes(kind: u8, record: &[u8], expected: &[u8]) -> Result<(), TestCaseError> {
+        for read in [read(kind, record), view(kind, record)] {
+            let read = read.ok_or_else(|| TestCaseError::fail("the record does not read"))?;
+            let (len, written) = write_over_any(expected.len(), |buf| read.write(buf))?;
+            prop_assert_eq!((len, &written[..]), (Ok(expected.len()), expected));
         }
-        strings_of(record, 2, length_offsets(kind))
-    }
-
-    /// Writes the bare record of `fields` over a buffer of `len` bytes, as
-    /// [`write_over_any`] does, and fails the case unless the type byte is
-    /// the record's. Returns the length and the zeroed buffer.
-    fn write_record_over_any(
-        fields: &Fields,
-        len: usize,
-    ) -> Result<(Result<usize, WriteError>, Vec<u8>), TestCaseError> {
-        let metadata = fields.metadata();
-        write_over_any(len, |buf| {
-            let (kind, len) = metadata.write_record(buf)?;
-            assert_eq!(kind, fields.kind(), "the type byte is not the record's");
-            Ok(len)
-        })
-    }
-
-    /// Fails the case unless the parse of `record` as its kind, and every
-    /// accessor of its view, read `fields`.
-    fn reads_as(record: &[u8], fields: &Fields) -> Result<(), TestCaseError> {
-        let expected = fields.metadata();
-        let (parsed, viewed) = match expected {
-            Metadata::Device(device) => {
-                let view = DeviceView::new_checked(record);
-                prop_assert!(view.is_some(), "the view refused the record");
-                let view = view.unwrap();
-                prop_assert_eq!(
-                    (
-                        view.session(),
-                        view.n_streams(),
-                        view.name(),
-                        view.serial(),
-                        view.firmware()
-                    ),
-                    (
-                        device.session,
-                        device.n_streams,
-                        device.name,
-                        device.serial,
-                        device.firmware
-                    )
-                );
-                prop_assert_eq!(format!("{view:?}"), format!("{device:?}"));
-                prop_assert_eq!(view.bytes(), record);
-                (
-                    Device::parse(record).map(Metadata::Device),
-                    Metadata::Device(view.fields()),
-                )
-            }
-            Metadata::Stream(stream) => {
-                let view = StreamView::new_checked(record);
-                prop_assert!(view.is_some(), "the view refused the record");
-                let view = view.unwrap();
-                prop_assert_eq!(
-                    (
-                        view.stream_id(),
-                        view.n_columns(),
-                        view.n_segments(),
-                        view.sample_size(),
-                        view.buf_samples(),
-                        view.name()
-                    ),
-                    (
-                        stream.stream_id,
-                        stream.n_columns,
-                        stream.n_segments,
-                        stream.sample_size,
-                        stream.buf_samples,
-                        stream.name
-                    )
-                );
-                prop_assert_eq!(format!("{view:?}"), format!("{stream:?}"));
-                prop_assert_eq!(view.bytes(), record);
-                (
-                    Stream::parse(record).map(Metadata::Stream),
-                    Metadata::Stream(view.fields()),
-                )
-            }
-            Metadata::Segment(segment) => {
-                let view = SegmentView::new_checked(record);
-                prop_assert!(view.is_some(), "the view refused the record");
-                let view = view.unwrap();
-                prop_assert_eq!(
-                    (
-                        view.stream_id(),
-                        view.segment_id(),
-                        view.flags(),
-                        view.epoch(),
-                        view.timeref_serial(),
-                        view.timeref_session()
-                    ),
-                    (
-                        segment.stream_id,
-                        segment.segment_id,
-                        segment.flags,
-                        segment.epoch,
-                        segment.timeref_serial,
-                        segment.timeref_session
-                    )
-                );
-                prop_assert_eq!(
-                    (
-                        view.start_time(),
-                        view.sampling_rate(),
-                        view.decimation(),
-                        view.filter_cutoff().to_bits(),
-                        view.filter_type()
-                    ),
-                    (
-                        segment.start_time,
-                        segment.sampling_rate,
-                        segment.decimation,
-                        segment.filter_cutoff.to_bits(),
-                        segment.filter_type
-                    )
-                );
-                prop_assert_eq!(format!("{view:?}"), format!("{segment:?}"));
-                prop_assert_eq!(view.bytes(), record);
-                (
-                    Segment::parse(record).map(Metadata::Segment),
-                    Metadata::Segment(view.fields()),
-                )
-            }
-            Metadata::Column(column) => {
-                let view = ColumnView::new_checked(record);
-                prop_assert!(view.is_some(), "the view refused the record");
-                let view = view.unwrap();
-                prop_assert_eq!(
-                    (
-                        view.stream_id(),
-                        view.index(),
-                        view.data_type(),
-                        view.name(),
-                        view.units(),
-                        view.description()
-                    ),
-                    (
-                        column.stream_id,
-                        column.index,
-                        column.data_type,
-                        column.name,
-                        column.units,
-                        column.description
-                    )
-                );
-                prop_assert_eq!(format!("{view:?}"), format!("{column:?}"));
-                prop_assert_eq!(view.bytes(), record);
-                (
-                    Column::parse(record).map(Metadata::Column),
-                    Metadata::Column(view.fields()),
-                )
-            }
-        };
-        prop_assert_eq!(parsed.map(by_bits), Some(by_bits(expected)));
-        prop_assert_eq!(by_bits(viewed), by_bits(expected));
         Ok(())
     }
 
-    /// A record of each kind, a quarter each, with numbers from [`octet`],
-    /// [`half`], [`word`] and [`float`], stream ids from [`stream_byte`], and
-    /// strings from [`text`] of up to `max` bytes.
-    fn fields(max: usize) -> BoxedStrategy<Fields> {
-        prop_oneof![
-            (word(), octet(), text(max), text(max), text(max), octet())
-                .prop_map(
-                    |(session, n_streams, name, serial, firmware, protocol)| Fields::Device {
-                        session,
-                        n_streams,
-                        name,
-                        serial,
-                        firmware,
-                        protocol,
-                    }
-                )
-                .boxed(),
-            (stream_byte(), octet(), octet(), half(), half(), text(max))
-                .prop_map(
-                    |(stream_id, n_columns, n_segments, sample_size, buf_samples, name)| {
-                        Fields::Stream {
-                            stream_id,
-                            n_columns,
-                            n_segments,
-                            sample_size,
-                            buf_samples,
-                            name,
-                        }
-                    }
-                )
-                .boxed(),
-            (
-                (stream_byte(), octet(), octet(), octet(), text(max)),
-                (word(), word(), word(), word(), float(), octet()),
-            )
-                .prop_map(
-                    |(
-                        (stream_id, segment_id, flags, epoch, timeref_serial),
-                        (
-                            timeref_session,
-                            start_time,
-                            sampling_rate,
-                            decimation,
-                            filter_cutoff,
-                            filter_type,
-                        ),
-                    )| Fields::Segment {
-                        stream_id,
-                        segment_id,
-                        flags,
-                        epoch,
-                        timeref_serial,
-                        timeref_session,
-                        start_time,
-                        sampling_rate,
-                        decimation,
-                        filter_cutoff,
-                        filter_type,
-                    }
-                )
-                .boxed(),
-            (
-                stream_byte(),
-                octet(),
-                octet(),
-                text(max),
-                text(max),
-                text(max)
-            )
-                .prop_map(|(stream_id, index, data_type, name, units, description)| {
-                    Fields::Column {
-                        stream_id,
-                        index,
-                        data_type,
-                        name,
-                        units,
-                        description,
-                    }
-                })
-                .boxed(),
-        ]
-        .boxed()
-    }
+    /// The bytes of a record of each type and what they hold, no two fields of
+    /// a record alike, and the bit of each flag.
+    #[test]
+    fn each_record_matches_the_packed_wire_layout() {
+        #[rustfmt::skip]
+        let rows: [(&[u8], Read<'_>); 5] = [
+            (&[10, 2, 1, 2, 3, 4, 3, 1, 5, 6, b'A', b'B', b'C', b'D', b'E', b'F'],
+             Record(Metadata::Device(Device {
+                 session: SessionId::new(0x0403_0201), n_streams: 5, name: "AB", serial: "CDE", firmware: "F",
+                 protocol: 6,
+             }))),
+            (&[9, 4, 6, 2, 0x34, 0x12, 0x78, 0x56, 3, b'i', b'm', b'u'],
+             Record(Metadata::Stream(Stream {
+                 stream_id: StreamId::new(4), n_columns: 6, n_segments: 2, sample_size: 0x1234, buf_samples: 0x5678,
+                 name: "imu",
+             }))),
+            (&[27, 4, 5, 6, 3, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0x20, 0x41, 2, b'S'],
+             Record(Metadata::Segment(Segment {
+                 stream_id: StreamId::new(4), segment_id: SegmentId::new(5), flags: SegmentFlags::from_bits(6),
+                 epoch: Epoch::UNIX, timeref_serial: "S", timeref_session: SessionId::new(0x0403_0201),
+                 start_time: 0x0807_0605, sampling_rate: 0x0C0B_0A09, decimation: 0x100F_0E0D,
+                 filter_cutoff: 10.0, filter_type: FilterType::IIR_SP_LPF2,
+             }))),
+            (&[7, 4, 5, 0x42, 1, 2, 3, b'x', b'n', b'T', b'e', b'n', b'd'],
+             Record(Metadata::Column(Column {
+                 stream_id: StreamId::new(4), index: ColumnId::new(5), data_type: DataType::F32,
+                 name: "x", units: "nT", description: "end",
+             }))),
+            (&[30, 9, 0x42, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0x20, 0x41, 0, 0, 0xA0, 0x40, 0, 0, 0x80, 0x3F,
+               1, 2, 0, 3, b'a', b'n', b'T', b's', b'e', b'c'],
+             Capture(CaptureMetadata {
+                 version: 9, data_type: DataType::F32, data_size: 0x0403_0201, block_size: 0x0605, length: 0x0A09_0807,
+                 y_calibration: 10.0, x_offset: 5.0, x_stride: 1.0, name: "a", units: "nT", x_name: "", x_units: "sec",
+             })),
+        ];
+        for (kind, (bytes, record)) in [1, 2, 3, 4, CAPTURE].into_iter().zip(rows) {
+            let read = read(kind, bytes).unwrap();
+            assert_eq!(format!("{read:?}"), format!("{record:?}"));
+        }
+        let view = StreamView::new_checked(rows[1].0).unwrap();
+        assert_eq!(format!("{view:?}"), format!("{:?}", view.fields()));
+        assert_eq!(view.bytes(), rows[1].0);
 
-    /// A device record whose strings together are any length up to 600
-    /// bytes, aimed at a record of 255 or 256 bytes and a payload of 500 or
-    /// 501.
-    fn device_at_the_limits() -> impl Strategy<Value = Fields> {
-        let head = 9;
-        let record = prop_oneof![
-            Just(255),
-            Just(256),
-            Just(Packet::MAX_PAYLOAD - METADATA_HEADER_SIZE),
-            Just(Packet::MAX_PAYLOAD - METADATA_HEADER_SIZE + 1),
-            head..=head + 600,
-        ];
-        (record, word(), octet(), octet()).prop_map(
-            move |(record, session, n_streams, protocol)| {
-                let strings = record - head;
-                let name = strings.min(MAX_STRING);
-                let serial = (strings - name).min(MAX_STRING);
-                Fields::Device {
-                    session,
-                    n_streams,
-                    name: "n".repeat(name),
-                    serial: "s".repeat(serial),
-                    firmware: "f".repeat(strings - name - serial),
-                    protocol,
-                }
-            },
-        )
-    }
-
-    /// A `METADATA` payload. A fifth are under two bytes or any bytes. The
-    /// rest are a written record of any kind with one byte set to 0, 1, 2,
-    /// 127, 128, 255 or any value, a quarter of them cut anywhere, behind its
-    /// own record type three times in five and otherwise 0 to 5 or 255. About
-    /// a quarter of all payloads parse.
-    fn any_metadata() -> impl Strategy<Value = Vec<u8>> {
-        let kind = prop_oneof![
-            3 => Just(None),
-            1 => (0..=5u8).prop_map(Some),
-            1 => Just(Some(u8::MAX)),
-        ];
-        let byte = prop_oneof![
-            Just(0),
-            Just(1),
-            Just(2),
-            Just(127),
-            Just(128),
-            Just(u8::MAX),
-            any::<u8>(),
-        ];
-        let cut = prop_oneof![3 => Just(None), 1 => any::<Index>().prop_map(Some)];
-        prop_oneof![
-            1 => (0..=2usize).prop_flat_map(bytes),
-            1 => bytes_to(80),
-            8 => (fields(16), kind, any::<u8>(), any::<Index>(), byte, cut).prop_map(
-                |(fields, kind, flags, at, byte, cut)| {
-                    let mut record = fields.wire();
-                    let at = at.index(record.len());
-                    record[at] = byte;
-                    if let Some(cut) = cut {
-                        record.truncate(cut.index(record.len() + 1));
-                    }
-                    [vec![kind.unwrap_or(fields.kind()), flags], record].concat()
-                }
-            ),
-        ]
+        use {MetadataFlags as Meta, SegmentFlags as Of};
+        let meta = [Meta::PERIODIC, Meta::UPDATE, Meta::LAST];
+        assert_eq!(meta.map(Meta::bits), [1, 2, 4]);
+        let segment = [Of::VALID, Of::ACTIVE, Of::HOLDOVER, Of::START];
+        assert_eq!(segment.map(Of::bits), [1, 2, 4, 8]);
     }
 
     proptest! {
-        /// M1. A record whose strings are at most 255 bytes is laid out as
-        /// its firmware struct, whatever the buffer held before.
+        /// A record writes back as it was read. A head longer than this
+        /// build's is read as far as this build knows, and the strings start
+        /// after it.
         #[test]
-        fn a_record_is_laid_out_as_its_struct(fields in fields(MAX_STRING)) {
-            let wire = fields.wire();
-            let (len, record) = write_record_over_any(&fields, wire.len())?;
-            prop_assert_eq!(len, Ok(wire.len()));
-            prop_assert_eq!(&record, &wire);
-            prop_assert_eq!(fields.metadata().record_len(), wire.len());
-        }
-
-        /// M2. A record parses back from its bytes, and its view reads every
-        /// field the same.
-        #[test]
-        fn a_record_reads_back_as_it_was_written(fields in fields(MAX_STRING)) {
-            reads_as(&fields.wire(), &fields)?;
-        }
-
-        /// M3. A record travels in a `METADATA` packet when the payload is at
-        /// most 500 bytes, and in a reply frame when it is at most 255 bytes,
-        /// whatever the buffer held before.
-        #[test]
-        fn a_record_travels_in_a_packet_and_a_reply_frame(
-            fields in prop_oneof![fields(MAX_STRING), device_at_the_limits()],
-            flags in octet(),
+        fn a_record_is_written_as_it_was_read(
+            (kind, head, strings) in record(0..=4, MAX_STRING),
+            extra in prop_oneof![Just(1), Just(225), 1..=225usize].prop_flat_map(bytes),
         ) {
-            let wire = fields.wire();
-            let metadata = fields.metadata();
-            let flags = MetadataFlags::from_bits(flags);
-            let payload_len = METADATA_HEADER_SIZE + wire.len();
-            let packet_len = Header::SIZE + payload_len;
-            let (written, packet) = write_over_any(packet_len, |buf| metadata.write(flags, buf))?;
-            let (relayed, relay) = write_over_any(packet_len, |buf| {
-                write_metadata_record(buf, fields.kind(), flags, &wire)
-            })?;
-            if payload_len <= Packet::MAX_PAYLOAD {
-                let expected = [
-                    &[11, 0][..],
-                    &(payload_len as u16).to_le_bytes(),
-                    &[fields.kind(), flags.bits()],
-                    &wire,
-                ]
-                .concat();
-                prop_assert_eq!(written, Ok(packet_len));
-                prop_assert_eq!(&packet, &expected);
-                prop_assert_eq!(relayed, Ok(packet_len));
-                prop_assert_eq!(&relay, &expected);
-                let parsed = Metadata::parse(&packet[Header::SIZE..]);
-                prop_assert_eq!(
-                    parsed.map(|(record, flags)| (by_bits(record), flags)),
-                    Some((by_bits(metadata), flags))
-                );
-            } else {
-                prop_assert_eq!(written, Err(WriteError::PayloadTooLarge));
-                prop_assert_eq!(relayed, Err(WriteError::PayloadTooLarge));
-            }
+            let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+            let record = laid_out(kind, &head, &strings);
+            writes(kind, &record, &record)?;
 
-            let frame_len = METADATA_REPLY_FRAME_HEADER + wire.len();
-            let (framed, frame) = write_over_any(frame_len, |buf| metadata.write_reply_frame(buf))?;
-            if wire.len() <= MAX_STRING {
-                prop_assert_eq!(framed, Ok(frame_len));
-                prop_assert_eq!(&frame, &[&[fields.kind(), wire.len() as u8][..], &wire].concat());
-                let frames: Option<Vec<_>> = MetadataReply::parse(&frame).map(Iterator::collect);
-                prop_assert_eq!(frames, Some(vec![(fields.mtype(), &wire[..])]));
-            } else {
-                prop_assert_eq!(framed, Err(WriteError::RecordTooLong));
-            }
+            let mut longer = record.clone();
+            longer[0] += extra.len() as u8;
+            longer.splice(head.len()..head.len(), extra);
+            writes(kind, &longer, &record)?;
         }
 
-        /// M3. A reply of up to [`MAX_METADATA_REPLY_SIZE`] frame bytes fits
-        /// one RPC reply packet, and one byte more does not.
+        /// A head cut after one of its fields reads as a whole one with zeros
+        /// past the cut, and so with no string it does not measure.
         #[test]
-        fn a_full_reply_fits_one_rpc_reply(
-            len in prop_oneof![
-                Just(MAX_METADATA_REPLY_SIZE),
-                Just(MAX_METADATA_REPLY_SIZE + 1),
-                len_to(Packet::MAX_PAYLOAD),
-            ],
+        fn a_shorter_head_reads_zero_past_its_end(
+            (kind, mut head, strings) in record(1..=4, MAX_STRING),
+            end in any::<Index>(),
         ) {
-            let mut buf = [0u8; Packet::MAX_SIZE];
-            let frames = vec![0u8; len];
-            let fits = crate::rpc::write_reply(&mut buf, crate::RpcRequestId::new(1), &frames);
-            prop_assert_eq!(fits.is_ok(), len <= MAX_METADATA_REPLY_SIZE);
+            let (_, lengths, ends) = layout(kind);
+            let end = *end.get(ends);
+            head[end..].fill(0);
+            let measured = strings.iter().zip(lengths).filter(|(_, &at)| at < end);
+            let strings: Vec<&str> = measured.map(|(text, _)| text.as_str()).collect();
+            let whole = laid_out(kind, &head, &strings);
+            let mut older = whole.clone();
+            older[0] = end as u8;
+            older.drain(end..head.len());
+            writes(kind, &older, &whole)?;
         }
 
-        /// M4. Into a buffer that holds the head and some room more, each
-        /// string in turn keeps what fits the room left and 255 bytes, cut on
-        /// a character boundary, whatever the buffer held before. A buffer
-        /// short of the head is refused. [`Metadata::record_len`] is enough
-        /// for every string to fit.
+        /// Into a buffer that holds the head and some room more, each string
+        /// in turn keeps what fits the room left and 255 bytes, cut on a
+        /// character boundary. A buffer short of the head is refused. A
+        /// metadata record travels so in a `METADATA` packet of up to 500
+        /// bytes of payload, and in a reply frame of up to 255 of record.
         #[test]
         fn strings_are_cut_to_the_room_left(
-            fields in fields(300),
+            (kind, head, strings) in record(0..=4, 300),
+            at_limit in prop::option::of(select(vec![255, 256, 498, 499])),
             room in any::<Index>(),
             flags in octet(),
         ) {
-            let strings = fields.strings();
-            let total: usize = strings.iter().map(|text| text.len()).sum();
-            let room = room.index(total + 2);
-            let expected = fields.with_strings(&cut_in_turn(&strings, room));
-            let wire = expected.wire();
-            let head = fields.head_size();
-
-            let (len, record) = write_record_over_any(&fields, head + room)?;
-            prop_assert_eq!(len, Ok(wire.len()));
-            prop_assert_eq!(&record[..wire.len()], &wire[..]);
-            reads_as(&wire, &expected)?;
-            prop_assert_eq!(
-                write_record_over_any(&fields, head - 1)?.0,
-                Err(WriteError::BufferTooSmall)
-            );
-            let whole: usize = cut_in_turn(&strings, usize::MAX).iter().map(|text| text.len()).sum();
-            prop_assert!(fields.metadata().record_len() >= head + whole);
-
-            let metadata = fields.metadata();
-            let flags = MetadataFlags::from_bits(flags);
-            let start = Header::SIZE + METADATA_HEADER_SIZE;
-            let (len, packet) = write_over_any(start + head + room, |buf| metadata.write(flags, buf))?;
-            if METADATA_HEADER_SIZE + wire.len() <= Packet::MAX_PAYLOAD {
-                prop_assert_eq!(len, Ok(start + wire.len()));
-                prop_assert_eq!(&packet[start..start + wire.len()], &wire[..]);
-            } else {
-                prop_assert_eq!(len, Err(WriteError::PayloadTooLarge));
+            let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+            let room = match at_limit {
+                Some(limit) => limit - head.len(),
+                None => room.index(strings.concat().len() + 2),
+            };
+            let bare = laid_out(kind, &head, &vec![""; strings.len()]);
+            let mut record = read(kind, &bare).unwrap();
+            for (slot, text) in record.strings().into_iter().zip(&strings) {
+                *slot = text;
             }
-            let (len, _) = write_over_any(start + head - 1, |buf| metadata.write(flags, buf))?;
-            prop_assert_eq!(len, Err(WriteError::BufferTooSmall));
+            let cut = laid_out(kind, &head, &cut_in_turn(&strings, room));
+
+            let (len, written) = write_over_any(head.len() + room, |buf| record.write(buf))?;
+            prop_assert_eq!(len, Ok(cut.len()));
+            prop_assert_eq!(&written[..cut.len()], &cut[..]);
+            let (short, _) = write_over_any(head.len() - 1, |buf| record.write(buf))?;
+            prop_assert_eq!(short, Err(WriteError::BufferTooSmall));
+
+            let Record(metadata) = record else {
+                return Ok(());
+            };
+            let whole: usize = strings.iter().map(|text| text.len().min(MAX_STRING)).sum();
+            prop_assert_eq!(metadata.record_len(), head.len() + whole);
+
+            let [low, high] = (2 + cut.len() as u16).to_le_bytes();
+            let packet = [&[11, 0, low, high, kind, flags][..], &cut].concat();
+            let carried = match cut.len() {
+                0..=498 => Ok(packet.len()),
+                _ => Err(WriteError::PayloadTooLarge),
+            };
+            let flags = MetadataFlags::from_bits(flags);
+            let room = head.len() + room;
+            let (len, written) = write_over_any(6 + room, |buf| metadata.write(flags, buf))?;
+            let (relayed, relay) =
+                write_over_any(packet.len(), |buf| write_metadata_record(buf, kind, flags, &cut))?;
+            prop_assert_eq!((len, relayed), (carried, carried));
+            if carried.is_ok() {
+                prop_assert_eq!(&written[..packet.len()], &packet[..]);
+                prop_assert_eq!(&relay, &packet);
+            }
+            let (short, _) = write_over_any(5 + head.len(), |buf| metadata.write(flags, buf))?;
+            prop_assert_eq!(short, Err(WriteError::BufferTooSmall));
+
+            let (len, written) = write_over_any(2 + room, |buf| metadata.write_reply_frame(buf))?;
+            if cut.len() > MAX_STRING {
+                prop_assert_eq!(len, Err(WriteError::RecordTooLong));
+            } else {
+                prop_assert_eq!(len, Ok(2 + cut.len()));
+                let frame = &written[..2 + cut.len()];
+                prop_assert_eq!(frame, &[&[kind, cut.len() as u8][..], &cut].concat()[..]);
+                let frames: Vec<_> = MetadataReply::parse(frame).unwrap().collect();
+                prop_assert_eq!(frames, vec![(MetadataType::from(kind), &cut[..])]);
+            }
         }
 
-        /// M5. A longer head than this build's is read as far as this build
-        /// knows, and the strings start after it.
+        /// Any bytes read as their record type says or not at all. A record
+        /// reads exactly when [`framed`] finds its strings and each is UTF-8,
+        /// and the check of the packet that carries it leaves the text unread.
         #[test]
-        fn a_longer_head_is_read_as_far_as_this_build_knows(
-            (fields, extra) in fields(MAX_STRING).prop_flat_map(|fields| {
-                let room = MAX_STRING - fields.head_size();
-                let extra = prop_oneof![Just(1), Just(room), 1..=room].prop_flat_map(bytes);
-                (Just(fields), extra)
-            }),
+        fn a_record_reads_when_its_strings_lie_in_it_and_are_text(
+            (kind, record) in any_record(),
             flags in octet(),
         ) {
-            let mut record = fields.head();
-            record[0] += extra.len() as u8;
-            record.extend_from_slice(&extra);
-            for text in fields.strings() {
-                record.extend_from_slice(text.as_bytes());
-            }
-            reads_as(&record, &fields)?;
-            let payload = [&[fields.kind(), flags][..], &record].concat();
-            prop_assert_eq!(
-                Metadata::parse(&payload).map(|(record, flags)| (by_bits(record), flags)),
-                Some((by_bits(fields.metadata()), MetadataFlags::from_bits(flags)))
-            );
-        }
-
-        /// M6. A head cut at a field boundary reads every field past the cut
-        /// as zero and every string it does not measure as empty.
-        #[test]
-        fn a_shorter_head_reads_zero_past_its_end(
-            (fields, end) in fields(MAX_STRING).prop_flat_map(|fields| {
-                let ends = prop::sample::select(fields.shorter_ends());
-                (Just(fields), ends)
-            }),
-        ) {
-            let older = fields.older(end);
-            let mut record = fields.head()[..end].to_vec();
-            record[0] = end as u8;
-            for text in older.strings() {
-                record.extend_from_slice(text.as_bytes());
-            }
-            reads_as(&record, &older)?;
-        }
-
-        /// M7. Any payload parses as the record its type byte names, or not
-        /// at all, without a panic. A record parses exactly when its head
-        /// length, stream id and strings are valid, and its strings are the
-        /// bytes its head measures.
-        #[test]
-        fn any_payload_parses_as_its_record_type_says(payload in any_metadata()) {
-            let parsed = Metadata::parse(&payload);
-            let [kind, flags, ref record @ ..] = payload[..] else {
-                prop_assert!(parsed.is_none());
-                return Ok(());
-            };
+            let framed = framed(kind, &record);
+            let strings: Option<Vec<&str>> = framed.as_ref().and_then(|strings| {
+                strings.iter().map(|text| core::str::from_utf8(text).ok()).collect()
+            });
+            let read = read(kind, &record);
+            let kept = read.map(|mut read| read.strings().into_iter().map(|text| *text).collect());
+            prop_assert_eq!(kept, strings);
             prop_assert_eq!(Metadata::defines(kind), (1..=4).contains(&kind));
-            let bare = match kind {
-                1 => Device::parse(record).map(Metadata::Device),
-                2 => Stream::parse(record).map(Metadata::Stream),
-                3 => Segment::parse(record).map(Metadata::Segment),
-                4 => Column::parse(record).map(Metadata::Column),
-                _ => None,
-            };
-            prop_assert_eq!(
-                parsed.map(|(record, flags)| (by_bits(record), flags)),
-                bare.map(|record| (by_bits(record), MetadataFlags::from_bits(flags)))
-            );
-            if !(1..=4).contains(&kind) {
-                prop_assert!(bare.is_none());
+            if kind == CAPTURE {
                 return Ok(());
             }
-            let expected = record_strings(kind, record);
-            prop_assert_eq!(bare.is_some(), expected.is_ok(), "{:?}", expected);
-            if let (Some(bare), Ok(strings)) = (bare, expected) {
-                let fields = Fields::of(bare);
-                prop_assert_eq!(fields.strings(), strings);
-                if usize::from(record[0]) >= fields.head_size() {
-                    reads_as(record, &fields)?;
+
+            let [low, high] = (2 + record.len() as u16).to_le_bytes();
+            let raw = [&[11, 0, low, high, kind, flags][..], &record].concat();
+            let flags = MetadataFlags::from_bits(flags);
+            let read = format!("{read:?}");
+            let parsed = Metadata::parse(&raw[Header::SIZE..]);
+            prop_assert!(parsed.is_none_or(|(_, parsed)| parsed == flags));
+            prop_assert_eq!(format!("{:?}", parsed.map(|(record, _)| Record(record))), &read[..]);
+            match Checked::exact(&raw).map(|checked| checked.payload()) {
+                Ok(Payload::Metadata(kept, kept_flags)) => {
+                    prop_assert!(framed.is_some());
+                    prop_assert_eq!((kept.kind(), kept.bytes()), (kind.into(), &record[..]));
+                    prop_assert_eq!(kept_flags, flags);
+                    prop_assert_eq!(format!("{:?}", kept.read().map(Record)), read);
+                }
+                Ok(payload) => prop_assert!(kind > 4, "{:?}", payload),
+                Err(error) => {
+                    prop_assert_eq!(error, PacketError::InvalidPayload);
+                    prop_assert!(framed.is_none());
                 }
             }
         }
 
-        /// M8. Metadata and segment flags are sets of bits.
+        /// Metadata and segment flags are sets of bits.
         #[test]
         fn flags_are_sets_of_bits(a in octet(), b in octet()) {
             let (meta, other) = (MetadataFlags::from_bits(a), MetadataFlags::from_bits(b));
@@ -3270,145 +2077,113 @@ mod tests {
             prop_assert_eq!(segment.union(other).bits(), a | b);
             prop_assert_eq!((segment | other).bits(), a | b);
         }
-    }
 
-    /// Repairs `record` of type `kind` into a buffer of `len` bytes, as
-    /// [`write_over_any`] does. Returns the length and the zeroed buffer.
-    fn repair_over_any(
-        kind: u8,
-        record: &[u8],
-        len: usize,
-    ) -> Result<(Option<usize>, Vec<u8>), TestCaseError> {
-        let repair = |out: &mut [u8]| {
-            repair_record_text(kind, record, out).ok_or(WriteError::BufferTooSmall)
-        };
-        let (written, zeroes) = write_over_any(len, repair)?;
-        Ok((written.ok(), zeroes))
-    }
-
-    /// The declared head length and the byte range of each string of the
-    /// bare `record` of type `kind`, read from its bytes alone at the
-    /// offsets in [`length_offsets`], or `None` if the head length is under
-    /// two or past the record, or a string runs past the record. A length
-    /// the head does not reach is zero.
-    fn record_ranges(kind: u8, record: &[u8]) -> Option<(usize, Vec<core::ops::Range<usize>>)> {
-        let head = usize::from(*record.first()?);
-        if head < 2 || head > record.len() {
-            return None;
-        }
-        let mut at = head;
-        let mut ranges = Vec::new();
-        for &offset in length_offsets(kind) {
-            let len = if offset < head {
-                usize::from(record[offset])
-            } else {
-                0
+        /// A repair gives the record [`repaired`] does and refuses the same
+        /// ones, whatever the buffer held before. A lenient read of a record
+        /// and its `Debug` text give the fields of its repair.
+        #[test]
+        fn a_repair_reads_each_string_lossily_and_cuts_it_in_turn(
+            (kind, record) in damaged(),
+            (room, filled) in (any::<Index>(), any::<bool>()),
+        ) {
+            // Half the rooms end where a replacement character ends, so the
+            // room left for it is its length exactly.
+            let full = repaired(kind, &record, 3 * record.len()).unwrap_or_default();
+            let ends: Vec<usize> = (0..=full.len())
+                .filter(|&end| full[..end].ends_with("\u{FFFD}".as_bytes()))
+                .collect();
+            let room = match filled && !ends.is_empty() {
+                true => *room.get(&ends),
+                false => room.index(3 * record.len() + 3),
             };
-            if at + len > record.len() {
-                return None;
-            }
-            ranges.push(at..at + len);
-            at += len;
-        }
-        Some((head, ranges))
-    }
+            let (len, out) = write_over_any(room, |out| {
+                repair_record_text(kind, &record, out).ok_or(WriteError::BufferTooSmall)
+            })?;
+            let expected = repaired(kind, &record, room);
+            prop_assert_eq!(len.ok().map(|len| &out[..len]), expected.as_deref());
 
-    /// `record` with the bytes of each string, as far as the record holds
-    /// them, set to `a`.
-    fn with_ascii_strings(kind: u8, record: &[u8]) -> Vec<u8> {
-        let mut ascii = record.to_vec();
-        let Some(&head) = record.first() else {
-            return ascii;
-        };
-        let head = usize::from(head);
-        let mut at = head;
-        for &offset in length_offsets(kind) {
-            let len = match record.get(offset) {
-                Some(&len) if offset < head => usize::from(len),
-                _ => 0,
-            };
-            for byte in ascii.iter_mut().take(at + len).skip(at) {
-                *byte = b'a';
-            }
-            at += len;
-        }
-        ascii
-    }
-
-    /// The record the repair of `record` into `room` bytes gives, built from
-    /// [`record_ranges`], `from_utf8_lossy` and [`cut_in_turn`], or `None`
-    /// when [`record_ranges`] refuses the record or `room` is short of its
-    /// head. The stream id is not checked here.
-    fn repaired_model(kind: u8, record: &[u8], room: usize) -> Option<Vec<u8>> {
-        let (head, ranges) = record_ranges(kind, record)?;
-        if room < head {
-            return None;
-        }
-        let lossy: Vec<String> = ranges
-            .iter()
-            .map(|range| String::from_utf8_lossy(&record[range.clone()]).into_owned())
-            .collect();
-        let lossy: Vec<&str> = lossy.iter().map(String::as_str).collect();
-        let kept = cut_in_turn(&lossy, room - head);
-        let mut out = record[..head].to_vec();
-        for (&offset, text) in length_offsets(kind).iter().zip(&kept) {
-            if offset < head {
-                out[offset] = text.len() as u8;
+            let kept = MetadataRecord::new(kind, &record);
+            prop_assert_eq!(kept.is_some(), framed(kind, &record).is_some());
+            if let Some(kept) = kept.filter(|_| record.len() <= Packet::MAX_PAYLOAD) {
+                let whole = repaired(kind, &record, repaired_record_room(record.len())).unwrap();
+                let fields = format!("{:?}", parse_record(kind, &whole).unwrap());
+                prop_assert_eq!(format!("{kept:?}"), &fields[..]);
+                prop_assert_eq!(kept.read_lossy(|read| format!("{read:?}")), Some(fields));
             }
         }
-        for text in &kept {
-            out.extend_from_slice(text.as_bytes());
-        }
-        let end = ranges.last().map_or(head, |range| range.end);
-        let tail = &record[end..];
-        out.extend_from_slice(&tail[..tail.len().min(room - out.len())]);
-        Some(out)
     }
 
-    /// A bare record and its type byte. Half are written records with up to
-    /// eight bytes of their strings set to 0x80, 0xB0, 0xC2, 0xE2, 0xF0,
-    /// 0xFF or any value, and a quarter of those with the byte after the
-    /// head length set to 0, 128, 255 or any value. The rest are the M7
-    /// payloads without their `[type][flags]` header.
+    /// A record type and bytes for it. A tenth are any bytes. The rest are a
+    /// record with strings of up to 16 bytes and one byte changed, a quarter of
+    /// them cut anywhere, and a fifth of them under another type.
+    fn any_record() -> impl Strategy<Value = (u8, Vec<u8>)> {
+        let other = prop_oneof![
+            4 => Just(None),
+            1 => prop_oneof![0..=5u8, Just(u8::MAX)].prop_map(Some),
+        ];
+        let byte = prop_oneof![
+            3 => select(vec![0, 1, 2, 29, 31, 127, 128, 255]),
+            1 => any::<u8>(),
+        ];
+        let cut = prop_oneof![3 => Just(None), 1 => any::<Index>().prop_map(Some)];
+        prop_oneof![
+            1 => (0..=4u8, bytes_to(80)),
+            9 => (record(0..=4, 16), other, (any::<Index>(), byte), cut).prop_map(
+                |((kind, head, strings), other, (at, byte), cut)| {
+                    let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+                    let mut record = laid_out(kind, &head, &strings);
+                    *at.get_mut(&mut record) = byte;
+                    if let Some(cut) = cut {
+                        record.truncate(cut.index(record.len() + 1));
+                    }
+                    (other.unwrap_or(kind), record)
+                }
+            ),
+        ]
+    }
+
+    /// A metadata record's type and bytes. Half are a record with up to eight
+    /// bytes of its strings set to ones that break UTF-8 or any value, and a
+    /// quarter of those with the byte after the head length changed. The rest
+    /// are what [`any_record`] gives.
     fn damaged() -> impl Strategy<Value = (u8, Vec<u8>)> {
         let byte = prop_oneof![
-            Just(0x80u8),
-            Just(0xB0),
-            Just(0xC2),
-            Just(0xE2),
-            Just(0xF0),
-            Just(0xFF),
-            any::<u8>(),
+            6 => select(vec![0x80, 0xB0, 0xC2, 0xE2, 0xF0, 0xFF]),
+            1 => any::<u8>(),
         ];
-        let stream_id = prop_oneof![
-            3 => Just(None),
-            1 => prop_oneof![Just(0u8), Just(128), Just(u8::MAX), any::<u8>()].prop_map(Some),
-        ];
+        let changes = prop::collection::vec((any::<Index>(), byte), 0..=8);
+        let second = prop_oneof![3 => Just(None), 1 => select(vec![0, 128, 255]).prop_map(Some)];
         prop_oneof![
-            (
-                fields(MAX_STRING),
-                prop::collection::vec((any::<Index>(), byte), 0..=8),
-                stream_id,
-            )
-                .prop_map(|(fields, changes, stream_id)| {
-                    let mut record = fields.wire();
-                    if let Some(stream_id) = stream_id {
-                        record[1] = stream_id;
+            (record(1..=4, MAX_STRING), changes, second).prop_map(
+                |((kind, head, strings), changes, second)| {
+                    let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+                    let mut record = laid_out(kind, &head, &strings);
+                    record[1] = second.unwrap_or(record[1]);
+                    let text = &mut record[head.len()..];
+                    if !text.is_empty() {
+                        (changes.iter()).for_each(|(at, byte)| *at.get_mut(text) = *byte);
                     }
-                    let head = fields.head_size();
-                    let strings = record.len() - head;
-                    if strings > 0 {
-                        for (at, byte) in changes {
-                            record[head + at.index(strings)] = byte;
-                        }
-                    }
-                    (fields.kind(), record)
-                }),
-            any_metadata().prop_filter_map("a type byte", |payload| {
-                let (&kind, rest) = payload.split_first()?;
-                Some((kind, rest.get(1..)?.to_vec()))
-            }),
+                    (kind, record)
+                }
+            ),
+            any_record().prop_filter("a metadata record", |&(kind, _)| kind != CAPTURE),
         ]
+    }
+
+    /// The record a repair of `record` into `room` bytes gives, its head, then
+    /// each string as `from_utf8_lossy` reads it and [`cut_in_turn`] cuts it,
+    /// then the bytes after the last string as far as there is room.
+    fn repaired(kind: u8, record: &[u8], room: usize) -> Option<Vec<u8>> {
+        let strings = framed(kind, record)?;
+        let (head, rest) = record.split_at(usize::from(record[0]));
+        let lossy = strings.iter().map(|text| String::from_utf8_lossy(text));
+        let lossy: Vec<String> = lossy.map(Into::into).collect();
+        let lossy: Vec<&str> = lossy.iter().map(String::as_str).collect();
+        let kept = cut_in_turn(&lossy, room.checked_sub(head.len())?);
+        let mut out = laid_out(kind, head, &kept);
+        let left = room - out.len();
+        out.extend(rest[strings.concat().len()..].iter().take(left));
+        Some(out)
     }
 
     #[test]
@@ -3419,137 +2194,96 @@ mod tests {
         assert_eq!(repaired_record_room(300), 300);
     }
 
-    proptest! {
-        /// M9. A record that parses is repaired byte for byte when the
-        /// buffer holds it, whatever the buffer held before.
-        #[test]
-        fn a_record_that_parses_comes_back_unchanged(
-            (kind, record) in prop_oneof![
-                fields(MAX_STRING).prop_map(|fields| (fields.kind(), fields.wire())),
-                damaged(),
-            ],
-            slack in 0..=8usize,
-        ) {
-            if parse_record(kind, &record).is_none() {
-                return Ok(());
-            }
-            let (len, out) = repair_over_any(kind, &record, record.len() + slack)?;
-            prop_assert_eq!(len, Some(record.len()));
-            prop_assert_eq!(&out[..record.len()], &record[..]);
-        }
-
-        /// M10, M11 and M12. A repair gives the record the model builds,
-        /// which parses, and refuses exactly the records whose fault is not
-        /// their text, whatever the buffer held before. A lenient read of a
-        /// record and its `Debug` text give the fields of its repair.
-        #[test]
-        fn a_repair_reads_each_string_lossily_and_cuts_it_in_turn(
-            (kind, record) in damaged(),
-            (room, filled) in (any::<Index>(), any::<bool>()),
-        ) {
-            // Half the rooms end where a replacement character ends, so the
-            // room left for it is its length exactly.
-            let full = repaired_model(kind, &record, 3 * record.len() + 3).unwrap_or_default();
-            let ends: Vec<usize> = (3..=full.len())
-                .filter(|&end| full[end - 3..end] == *"\u{FFFD}".as_bytes())
-                .collect();
-            let room = match filled && !ends.is_empty() {
-                true => ends[room.index(ends.len())],
-                false => room.index(3 * record.len() + 3),
-            };
-            let (len, out) = repair_over_any(kind, &record, room)?;
-            let head = record.first().map_or(0, |&head| usize::from(head));
-            let ascii_parses = parse_record(kind, &with_ascii_strings(kind, &record)).is_some();
-            prop_assert_eq!(len.is_some(), ascii_parses && room >= head, "{:?}", record);
-            let framed = MetadataRecord::new(kind, &record);
-            if let Some(framed) = framed.filter(|_| record.len() <= Packet::MAX_PAYLOAD) {
-                let mut fixed = vec![0; repaired_record_room(record.len())];
-                let strict = repair_record_text(kind, &record, &mut fixed)
-                    .and_then(|len| read_record(kind, &fixed[..len], Text::Utf8));
-                prop_assert_eq!(
-                    framed.read_lossy(|fields| format!("{:?}", by_bits(fields))),
-                    strict.map(|fields| format!("{:?}", by_bits(fields)))
-                );
-                if let Some(strict) = strict {
-                    prop_assert_eq!(format!("{framed:?}"), format!("{strict:?}"));
-                }
-            }
-            let Some(len) = len else {
-                return Ok(());
-            };
-            prop_assert!(parse_record(kind, &out[..len]).is_some(), "the output does not parse");
-            let expected = repaired_model(kind, &record, room);
-            prop_assert_eq!(Some(&out[..len]), expected.as_deref());
-        }
-
-        /// M13. Repairing a repaired record changes nothing.
-        #[test]
-        fn repairing_twice_changes_nothing(
-            (kind, record) in damaged(),
-            room in any::<Index>(),
-        ) {
-            let room = room.index(3 * record.len() + 3);
-            let (Some(len), once) = repair_over_any(kind, &record, room)? else {
-                return Ok(());
-            };
-            let (again, twice) = repair_over_any(kind, &once[..len], len)?;
-            prop_assert_eq!(again, Some(len));
-            prop_assert_eq!(&twice[..], &once[..len]);
+    /// A segment's rate is its sampling rate over its decimation and its
+    /// period is the decimation over the sampling rate. A zero in either
+    /// field gives neither.
+    #[test]
+    fn a_segment_rate_and_period_come_from_its_sampling_rate_and_decimation() {
+        let rate_and_period = |sampling_rate: u32, decimation: u32| {
+            let mut record = [0; 27];
+            record[..2].copy_from_slice(&[27, 1]);
+            record[14..18].copy_from_slice(&sampling_rate.to_le_bytes());
+            record[18..22].copy_from_slice(&decimation.to_le_bytes());
+            let view = SegmentView::new_checked(&record).unwrap();
+            (view.rate_hz(), view.period())
+        };
+        let (rate, period) = (1000.0 / 3.0, 3.0 / 1000.0);
+        assert_eq!(rate_and_period(1000, 3), (Some(rate), Some(period)));
+        for (sampling_rate, decimation) in [(1000, 0), (0, 3), (0, 0)] {
+            assert_eq!(rate_and_period(sampling_rate, decimation), (None, None));
         }
     }
 
-    proptest! {
-        /// M14. The check frames a metadata record and does not read its
-        /// text, and the record it keeps reads as the payload parses.
-        #[test]
-        fn the_check_frames_a_record_and_leaves_its_text_unread(payload in any_metadata()) {
-            use crate::packet::{Checked, PacketError, Payload};
-            let size = (payload.len() as u16).to_le_bytes();
-            let raw = [&[11, 0, size[0], size[1]][..], &payload].concat();
-            let [kind @ 1..=4, flags, ref record @ ..] = payload[..] else {
-                return Ok(());
-            };
-            let ascii = [&[kind, flags][..], &with_ascii_strings(kind, record)].concat();
-            let refused = Metadata::parse(&ascii).is_none();
-            let checked = Checked::exact(&raw);
-            prop_assert_eq!(checked.err(), refused.then_some(PacketError::InvalidPayload));
-            let Ok(checked) = checked else {
-                return Ok(());
-            };
-            let Payload::Metadata(kept, kept_flags) = checked.payload() else {
-                return Err(TestCaseError::fail("not a metadata payload"));
-            };
-            prop_assert_eq!((kept.kind(), kept.bytes()), (MetadataType::from(kind), record));
-            prop_assert_eq!(kept_flags, MetadataFlags::from_bits(flags));
-            prop_assert_eq!(
-                kept.read().map(by_bits),
-                Metadata::parse(&payload).map(|(record, _)| by_bits(record))
-            );
-        }
+    /// A request holds up to sixteen whole selectors, and one with none is
+    /// the bootstrap.
+    #[test]
+    fn a_metadata_request_reads_as_its_selectors() {
+        let read = |arg: &[u8]| {
+            let request = MetadataRequest::parse(arg)?;
+            Ok((
+                request.is_bootstrap(),
+                request.selectors().collect::<Vec<_>>(),
+            ))
+        };
+        let selectors = [
+            MetadataSelector::device(),
+            MetadataSelector::stream(1),
+            MetadataSelector::segment(1, CURRENT_SEGMENT),
+            MetadataSelector::column(1, 2),
+        ];
+        let arg = selectors.map(MetadataSelector::encode).concat();
+        assert_eq!(arg, [1, 0, 0, 2, 1, 0, 3, 1, 0xff, 4, 1, 2]);
+        assert_eq!(read(&arg), Ok((false, selectors.to_vec())));
+        assert_eq!(read(&[]), Ok((true, vec![])));
+        assert_eq!(read(&[1, 0]), Err(MetadataRequestError::Misaligned));
+        assert!(read(&[0; 16 * 3]).is_ok());
+        let oversized = read(&[0; 17 * 3]);
+        assert_eq!(oversized, Err(MetadataRequestError::TooManySelectors));
     }
 
     #[test]
-    fn data_type_sizes() {
-        assert_eq!(DataType::U8.size(), 1);
-        assert_eq!(DataType::I24.size(), 3);
-        assert_eq!(DataType::F32.size(), 4);
-        assert_eq!(DataType::F64.size(), 8);
-        assert_eq!(DataType::U64.size(), 8);
+    fn a_truncated_reply_fails_validation_instead_of_yielding_a_prefix() {
+        assert!(MetadataReply::parse(&[]).is_some());
+        assert!(MetadataReply::parse(&[1, 2, 7, 7]).is_some());
+        // A second frame that promises more than remains, and half a header.
+        assert!(MetadataReply::parse(&[1, 2, 7, 7, 4, 10, 0]).is_none());
+        assert!(MetadataReply::parse(&[3]).is_none());
     }
 
     #[test]
-    fn data_type_names_the_known_types_and_falls_back_to_raw() {
-        assert_eq!(DataType::U8.to_string(), "u8");
-        assert_eq!(DataType::I24.to_string(), "i24");
-        assert_eq!(DataType::F64.to_string(), "f64");
-        assert_eq!(DataType::new(0x35).to_string(), "raw53");
+    fn a_full_reply_fits_one_rpc_reply() {
+        let fits = |len| {
+            let (mut buf, frames) = ([0; Packet::MAX_SIZE], vec![0; len]);
+            crate::rpc::write_reply(&mut buf, crate::RpcRequestId::new(1), &frames).is_ok()
+        };
+        assert!(fits(MAX_METADATA_REPLY_SIZE));
+        assert!(!fits(MAX_METADATA_REPLY_SIZE + 1));
     }
 
     #[test]
-    fn filter_type_names_the_known_filters_and_falls_back_to_its_byte() {
-        assert_eq!(FilterType::IIR_BW_LPF4.value(), 3);
-        assert_eq!(FilterType::IIR_BW_LPF4.to_string(), "iir-bw-lpf4");
-        assert_eq!(FilterType::NONE.to_string(), "none");
-        assert_eq!(FilterType::new(9).to_string(), "filter9");
+    fn sample_headers_go_in_front_of_samples_already_in_place() {
+        let mut buf = [0, 0, 0, 0, 0, 0, 0, 0, 5, 6];
+        let (stream, segment, first) = (StreamId::new(1), SegmentId::new(4), 0x03_0201);
+        let len = Samples::write_header(&mut buf, stream, segment, SampleNumber::new(first), 2);
+        assert_eq!(len, Ok(10));
+        assert_eq!(buf, [129, 0, 6, 0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A type this build does not know is named by its byte.
+    #[test]
+    fn each_data_and_filter_type_has_its_name() {
+        for (data_type, name, size) in [
+            (DataType::U8, "u8", 1),
+            (DataType::I24, "i24", 3),
+            (DataType::F32, "f32", 4),
+            (DataType::U64, "u64", 8),
+            (DataType::F64, "f64", 8),
+            (DataType::new(0x35), "raw53", 3),
+        ] {
+            assert_eq!((&*data_type.to_string(), data_type.size()), (name, size));
+        }
+        for (value, name) in [(0, "none"), (3, "iir-bw-lpf4"), (9, "filter9")] {
+            assert_eq!(FilterType::new(value).to_string(), name);
+        }
     }
 }

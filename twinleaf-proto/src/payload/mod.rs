@@ -59,28 +59,6 @@ pub(crate) mod strategy {
         prop_oneof![Just(0), Just(u32::MAX), any::<u32>()]
     }
 
-    /// A half word of any value. Two in three are 0 or all ones.
-    pub(crate) fn half() -> impl Strategy<Value = u16> {
-        prop_oneof![Just(0), Just(u16::MAX), any::<u16>()]
-    }
-
-    /// An `f32` of any bit pattern, compared by its bits. Half are positive
-    /// or negative zero, an infinity, a quiet or signalling NaN, or the NaN
-    /// of all ones.
-    pub(crate) fn float() -> impl Strategy<Value = f32> {
-        prop_oneof![
-            1 => Just(0),
-            1 => Just(0x8000_0000),
-            1 => Just(0x7F80_0000),
-            1 => Just(0xFF80_0000),
-            1 => Just(0x7FC0_0000),
-            1 => Just(0x7F80_0001),
-            1 => Just(u32::MAX),
-            7 => any::<u32>(),
-        ]
-        .prop_map(f32::from_bits)
-    }
-
     /// The longest prefix of `text` that is at most `max` bytes and ends on
     /// a character boundary.
     pub(crate) fn cut(text: &str, max: usize) -> &str {
@@ -104,38 +82,6 @@ pub(crate) mod strategy {
                 kept
             })
             .collect()
-    }
-
-    /// The strings of a record, read from its bytes alone, or why the record
-    /// is refused. The first byte is the head length, which must be at least
-    /// `min_head` and within the record. `offsets` are where the head holds
-    /// the length of each string, in the order the strings follow the head,
-    /// and a length the head does not reach is zero. Each string must fit the
-    /// bytes left in turn and be UTF-8.
-    pub(crate) fn strings_of<'a>(
-        record: &'a [u8],
-        min_head: usize,
-        offsets: &[usize],
-    ) -> Result<Vec<&'a str>, &'static str> {
-        let head = record.first().map_or(0, |&head| usize::from(head));
-        if head < min_head || head > record.len() {
-            return Err("refused, head length");
-        }
-        let mut at = head;
-        let mut strings = Vec::new();
-        for &offset in offsets {
-            let len = record.get(offset).filter(|_| offset < head);
-            let len = len.map_or(0, |&len| usize::from(len));
-            let Some(bytes) = record.get(at..at + len) else {
-                return Err("refused, string past the end");
-            };
-            let Ok(text) = core::str::from_utf8(bytes) else {
-                return Err("refused, string not UTF-8");
-            };
-            strings.push(text);
-            at += len;
-        }
-        Ok(strings)
     }
 
     /// Text of up to `max` bytes. Half are ASCII of a length [`len_to`]
@@ -197,11 +143,5 @@ pub(crate) mod strategy {
     /// either way. Three in four are one short, exact, or one over.
     pub(crate) fn slack() -> impl Strategy<Value = isize> {
         prop_oneof![Just(-1), Just(0), Just(1), -8..=8isize]
-    }
-
-    /// A zeroed buffer `slack` bytes longer than `needed`, or empty if that
-    /// is below zero.
-    pub(crate) fn buffer(needed: usize, slack: isize) -> Vec<u8> {
-        vec![0; needed.saturating_add_signed(slack)]
     }
 }

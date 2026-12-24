@@ -696,6 +696,12 @@ impl Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::LogLevel;
+    use crate::names;
+    use crate::payload::strategy::{bytes, slack, write_over_any};
+    use crate::sync::{Epoch, Timeref, MAX_SERIAL_SIZE};
+    use crate::{RpcMethodId, RpcRequestId, SampleNumber, SegmentId, SessionId};
+    use proptest::prelude::*;
 
     #[test]
     fn header_roundtrip() {
@@ -747,122 +753,174 @@ mod tests {
         );
     }
 
-    /// The payload of a view of the whole packet `raw`.
-    fn payload_of(raw: &[u8]) -> Result<Payload<'_>, PacketError> {
-        let (view, used) = PacketView::parse_prefix(raw).unwrap();
-        assert_eq!(used, raw.len());
-        view.payload()
-    }
-
-    /// The packet a writer puts at the start of a fresh buffer.
-    fn written(
-        write: impl FnOnce(&mut [u8]) -> Result<usize, WriteError>,
-    ) -> ([u8; Packet::MAX_SIZE], usize) {
-        let mut buf = [0u8; Packet::MAX_SIZE];
-        let len = write(&mut buf).unwrap();
-        (buf, len)
-    }
-
+    /// The bytes of each packet type and the payload they hold, no two fields
+    /// of a payload alike. The records of `METADATA` packets are in `data`.
     #[test]
     fn each_packet_type_reads_as_its_payload() {
-        fn read(raw: &[u8]) -> Payload<'_> {
-            payload_of(raw).unwrap()
+        let id = RpcRequestId::new(0x0201);
+        let by_name = |args| {
+            let method = rpc::Method::ByName(b"x");
+            rpc::Request { id, method, args }
+        };
+        let by_id = rpc::Request {
+            method: rpc::Method::ById(RpcMethodId::new(0x0403)),
+            ..by_name(&[5])
+        };
+        #[rustfmt::skip]
+        let rows: &[(&[u8], Payload<'_>)] = &[
+            (&[1, 0, 6, 0, 1, 2, 3, 4, 5, b'h'],
+             Payload::Log(LogMessage { data: 0x0403_0201, level: LogLevel::new(5), message: b"h" })),
+            (&[2, 0, 7, 0, 1, 2, 1, 0x80, b'x', 5, 6], Payload::RpcRequest(by_name(&[5, 6]))),
+            (&[2, 0, 5, 0, 1, 2, 3, 4, 5], Payload::RpcRequest(by_id)),
+            (&[3, 0, 3, 0, 1, 2, 9], Payload::RpcReply(rpc::Reply { req_id: id, value: &[9] })),
+            (&[4, 0, 5, 0, 1, 2, 3, 4, b'n'],
+             Payload::RpcError(rpc::ErrorReply { req_id: id, code: 0x0403, message: b"n" })),
+            (&[5, 0, 4, 0, 1, 2, 3, 4],
+             Payload::Heartbeat(Heartbeat::Session { session: SessionId::new(0x0403_0201), settings: None })),
+            (&[5, 0, 1, 0, 1], Payload::Heartbeat(Heartbeat::Any(&[1]))),
+            (&[11, 0, 5, 0, 5, 0, 3, 0xaa, 0xbb],
+             Payload::Unknown(PacketType::METADATA, &[5, 0, 3, 0xaa, 0xbb])),
+            (&[12, 0, 4, 0, 1, 2, b'x', 9],
+             Payload::Setting(Setting { name: b"x", seq: None, reply: &[9], ends: true })),
+            // The flag bits without a meaning are ignored.
+            (&[12, 0, 8, 0, 1, 0xFD, 1, 2, 3, 4, b'x', 9],
+             Payload::Setting(Setting { name: b"x", seq: Some(0x0403_0201), reply: &[9], ends: false })),
+            (&[63, 0, 1, 0, b'a'], Payload::Unknown(PacketType::TEXT, b"a")),
+            (&[64, 0, 1, 0, 2], Payload::LegacyStatus(LinkStatus::FailedToReconnect)),
+            (&[66, 0, 6, 0, 1, 2, 1, 0x80, b'x', 5], Payload::ProxyTx(by_name(&[5]))),
+            (&[67, 0, 4, 0, 0, 1, 2, 9],
+             Payload::ProxyRx(ProxyRx::Reply(rpc::Reply { req_id: id, value: &[9] }))),
+            (&[67, 0, 6, 0, 1, 1, 2, 3, 4, b'n'],
+             Payload::ProxyRx(ProxyRx::Error(rpc::ErrorReply { req_id: id, code: 0x0403, message: b"n" }))),
+            (&[67, 0, 2, 0, 2, 4], Payload::ProxyRx(ProxyRx::Link(LinkStatus::Stopped))),
+            (&[67, 0, 1, 0, 3], Payload::ProxyRx(ProxyRx::Alive)),
+            (&[67, 0, 6, 0, 4, 5, 1, 2, 3, 4],
+             Payload::ProxyRx(ProxyRx::Dropped { stream_id: 5, packets: 0x0403_0201 })),
+            (&[67, 0, 2, 0, 9, 0xaa], Payload::ProxyRx(ProxyRx::Unknown(9, &[0xaa]))),
+            (&[128, 0, 5, 0, 1, 2, 3, 4, 5], Payload::Unknown(PacketType::STREAM0, &[1, 2, 3, 4, 5])),
+            (&[129, 0, 5, 0, 1, 2, 3, 4, 5],
+             Payload::Samples(data::Samples {
+                 stream_id: StreamId::new(1), first: SampleNumber::new(0x03_0201), segment_id: SegmentId::new(4), data: &[5],
+             })),
+        ];
+        for (raw, payload) in rows {
+            let read = Checked::exact(raw).unwrap().payload();
+            assert_eq!(format!("{read:?}"), format!("{payload:?}"), "{raw:?}");
         }
-        assert!(matches!(
-            read(&[1, 0, 6, 0, 1, 0, 0, 0, 3, b'h']),
-            Payload::Log(log) if log.message == b"h"
-        ));
-        assert!(matches!(
-            read(&[2, 2, 7, 0, 0x34, 0x12, 1, 0x80, b'x', 1, 2, 2, 1]),
-            Payload::RpcRequest(request) if request.args == [1, 2]
-        ));
-        assert!(matches!(
-            read(&[3, 0, 3, 0, 1, 0, 9]),
-            Payload::RpcReply(reply) if reply.value == [9]
-        ));
-        assert!(matches!(
-            read(&[4, 0, 4, 0, 1, 0, 2, 0]),
-            Payload::RpcError(error) if error.code == 2
-        ));
-        assert!(matches!(
-            read(&[5, 0, 4, 0, 7, 0, 0, 0]),
-            Payload::Heartbeat(Heartbeat::Session { session, .. }) if session == crate::SessionId::new(7)
-        ));
-        let device = data::Metadata::Device(data::Device {
-            session: crate::SessionId::new(1),
-            n_streams: 1,
-            name: "sensor",
-            serial: "S1",
-            firmware: "1",
-            protocol: 0,
-        });
-        let (buf, len) = written(|buf| device.write(data::MetadataFlags::UPDATE, buf));
-        assert!(matches!(
-            read(&buf[..len]),
-            Payload::Metadata(record, _) if matches!(
-                record.read(),
-                Some(data::Metadata::Device(record)) if record.name == "sensor"
-            )
-        ));
-        let unknown_record = [11, 0, 6, 0, 5, 0, 3, 0xaa, 0xbb, 0xcc];
-        assert!(matches!(
-            read(&unknown_record),
-            Payload::Unknown(PacketType::METADATA, body) if body == &unknown_record[4..]
-        ));
-        let samples = data::Samples {
-            stream_id: crate::StreamId::new(1),
-            segment_id: crate::SegmentId::new(0),
-            first: crate::SampleNumber::new(5),
-            data: &[1, 2, 3, 4],
-        };
-        let (buf, len) = written(|buf| samples.write(buf));
-        assert!(matches!(
-            read(&buf[..len]),
-            Payload::Samples(read) if read.data == [1, 2, 3, 4]
-        ));
-        let setting = Setting {
-            name: b"x",
-            seq: None,
-            reply: &[1],
-            ends: false,
-        };
-        let (buf, len) = written(|buf| setting.write(buf));
-        assert!(matches!(
-            read(&buf[..len]),
-            Payload::Setting(read) if read.name == b"x"
-        ));
-        assert!(matches!(
-            read(&[64, 0, 1, 0, 2]),
-            Payload::LegacyStatus(LinkStatus::FailedToReconnect)
-        ));
-        assert!(matches!(
-            read(&[66, 0, 5, 0, 1, 0, 1, 0x80, b'x']),
-            Payload::ProxyTx(request) if request.method == rpc::Method::ByName(b"x")
-        ));
-        assert!(matches!(
-            read(&[67, 0, 2, 0, 2, 4]),
-            Payload::ProxyRx(ProxyRx::Link(LinkStatus::Stopped))
-        ));
-        assert!(matches!(
-            read(&[63, 0, 1, 0, b'a']),
-            Payload::Unknown(PacketType::TEXT, b"a")
-        ));
+        // A metadata payload with no flags.
+        let short = Checked::exact(&[11, 0, 1, 0, 1]);
+        assert_eq!(short.unwrap_err(), PacketError::PayloadTooShort);
     }
 
-    #[test]
-    fn a_short_payload_is_refused() {
-        for raw in [
-            &[1, 0, 4, 0, 0, 0, 0, 0][..],   // a log with no level
-            &[3, 0, 1, 0, 1][..],            // a reply with half a request id
-            &[11, 0, 1, 0, 1][..],           // a metadata record with no flags
-            &[129, 0, 4, 0, 0, 0, 0, 0][..], // samples with no data
-            &[67, 0, 0, 0][..],              // a proxy packet with no kind
-        ] {
-            assert_eq!(
-                payload_of(raw).unwrap_err(),
-                PacketError::PayloadTooShort,
-                "{raw:?}"
-            );
+    /// The bytes of a packet, laid out by hand.
+    fn packet(ptype: u8, payload: &[u8], routing: &[u8]) -> Vec<u8> {
+        let [low, high] = (payload.len() as u16).to_le_bytes();
+        let head = [ptype, routing.len() as u8, low, high];
+        [&head[..], payload, routing].concat()
+    }
+
+    /// Reads the packet `raw`, and writes what it holds and its route into
+    /// `buf` with the writer of its type.
+    fn write_back(raw: &[u8], buf: &mut [u8]) -> Result<Result<usize, WriteError>, PacketError> {
+        let packet = Checked::exact(raw)?;
+        let written = match packet.payload() {
+            Payload::Log(log) => log.write(buf),
+            Payload::RpcRequest(rpc::Request { id, method, args }) => {
+                rpc::write_request(buf, id, method, args)
+            }
+            Payload::ProxyTx(rpc::Request { id, method, args }) => {
+                rpc::write_proxy_request(buf, id, method, args)
+            }
+            Payload::RpcReply(reply) => rpc::write_reply(buf, reply.req_id, reply.value),
+            Payload::RpcError(error) if error.message.is_empty() => {
+                rpc::write_error(buf, error.req_id, error.error())
+            }
+            Payload::RpcError(error) => {
+                rpc::write_error_with(buf, error.req_id, error.error(), error.message)
+            }
+            Payload::Heartbeat(beat) => beat.write(buf),
+            Payload::Samples(samples) => samples.write(buf),
+            Payload::Setting(setting) => setting.write(buf),
+            Payload::LegacyStatus(status) => status.write(buf),
+            Payload::ProxyRx(rx) => rx.write(buf),
+            Payload::Unknown(PacketType::NAMES, payload) => {
+                let record = names::Record::parse(payload).ok_or(PacketError::PayloadTooShort)?;
+                return Ok(record.write(packet.route(), buf));
+            }
+            other => unreachable!("no writer is known for {other:?}"),
+        };
+        Ok(written.and_then(|len| write_routing(buf, len, packet.route())))
+    }
+
+    /// The least bytes a payload of type `ptype` that starts with `payload`
+    /// holds, by its layout and the lengths in it, and whether the bytes after
+    /// them belong to it.
+    fn claimed(ptype: u8, payload: &[u8]) -> (usize, bool) {
+        let at = |at: usize| usize::from(payload[at]);
+        match (ptype, at(0)) {
+            (1 | 129.., _) => (5, true),
+            (2 | 66, _) if at(3) >= 0x80 => (4 + at(2) + 256 * (at(3) - 0x80), true),
+            (2 | 4 | 66, _) => (4, true),
+            (3, _) => (2, true),
+            (12, name) => (2 + 4 * (at(1) % 2) + name, true),
+            (64, _) => (1, false),
+            (67, 0) => (3, true),
+            (67, 1) => (5, true),
+            (67, 2) => (2, false),
+            (67, 3) => (1, false),
+            (67, 4) => (6, false),
+            (67, _) => (1, true),
+            (68, _) => (10 + at(8) + at(9 + at(8)), true),
+            _ => (0, true),
+        }
+    }
+
+    proptest! {
+        /// A packet of each type that has a writer reads exactly when its
+        /// payload holds what its layout and its own lengths claim. What it
+        /// reads as is written as the bytes it was read from, whatever the
+        /// buffer held before, and is refused by a buffer short of them.
+        #[test]
+        fn a_packet_that_holds_what_it_claims_is_written_as_it_was_read(
+            head in prop::collection::vec(
+                prop_oneof![Just(0), 0..=5u8, prop::sample::select(vec![0x80, 0xFF]), any::<u8>()],
+                10,
+            ),
+            rest in bytes(Packet::MAX_PAYLOAD - 10),
+            over in prop_oneof![-1..=1isize, -8..=8isize, Just(Packet::MAX_PAYLOAD as isize)],
+            routing in prop_oneof![Just(vec![]), (0..=DeviceRoute::MAX_HOPS).prop_flat_map(bytes)],
+            slack in slack(),
+        ) {
+            for ptype in [1, 2, 3, 4, 5, 12, 64, 66, 67, 68, 129, 255] {
+                let mut payload = [&head[..], &rest].concat();
+                match ptype {
+                    // The flag bits without a meaning are written as zero.
+                    12 => payload[1] &= 0x03,
+                    // The name and the serial are text.
+                    68 => payload.iter_mut().for_each(|byte| *byte &= 0x7F),
+                    _ => {}
+                }
+                let (least, runs_on) = claimed(ptype, &payload);
+                payload.truncate(least.saturating_add_signed(over));
+                let raw = packet(ptype, &payload, &routing);
+                if payload.len() < least {
+                    let refused = write_back(&raw, &mut []);
+                    prop_assert_eq!(refused, Err(PacketError::PayloadTooShort), "{:?}", raw);
+                    continue;
+                }
+                if !runs_on {
+                    payload.truncate(least);
+                }
+                let whole = packet(ptype, &payload, &routing);
+                let room = whole.len().saturating_add_signed(slack);
+                let (len, buf) = write_over_any(room, |buf| write_back(&raw, buf).unwrap())?;
+                if slack < 0 {
+                    prop_assert_eq!(len, Err(WriteError::BufferTooSmall), "{:?}", raw);
+                } else {
+                    prop_assert_eq!(len, Ok(whole.len()));
+                    prop_assert_eq!(&buf[..whole.len()], &whole[..]);
+                }
+            }
         }
     }
 
@@ -937,125 +995,6 @@ mod tests {
         assert_eq!(Checked::prefix(&raw).unwrap().1, REPLY.len());
     }
 
-    /// Every whole-packet writer writes bytes the check accepts as one packet.
-    #[test]
-    fn every_whole_packet_writer_passes_the_check() {
-        fn check(write: impl FnOnce(&mut [u8]) -> Result<usize, WriteError>) -> PacketType {
-            let (buf, len) = written(write);
-            match Checked::exact(&buf[..len]) {
-                Ok(checked) => checked.header().ptype,
-                Err(error) => panic!("{error:?} for {:?}", &buf[..len]),
-            }
-        }
-        let id = crate::RpcRequestId::new(1);
-        let log = LogMessage {
-            level: crate::log::LogLevel::INFO,
-            data: 7,
-            message: b"h",
-        };
-        assert_eq!(check(|buf| log.write(buf)), PacketType::LOG);
-        let method = rpc::Method::ByName(b"x");
-        assert_eq!(
-            check(|buf| rpc::write_request(buf, id, method, &[1, 2])),
-            PacketType::RPC_REQ
-        );
-        assert_eq!(
-            check(|buf| rpc::write_reply(buf, id, &[9])),
-            PacketType::RPC_REP
-        );
-        assert_eq!(
-            check(|buf| rpc::write_error(buf, id, rpc::RpcError::NotFound)),
-            PacketType::RPC_ERROR
-        );
-        let beat = Heartbeat::Session {
-            session: crate::SessionId::new(7),
-            settings: None,
-        };
-        assert_eq!(check(|buf| beat.write(buf)), PacketType::HEARTBEAT);
-        let device = data::Metadata::Device(data::Device {
-            session: crate::SessionId::new(1),
-            n_streams: 1,
-            name: "sensor",
-            serial: "S1",
-            firmware: "1",
-            protocol: 0,
-        });
-        assert_eq!(
-            check(|buf| device.write(data::MetadataFlags::UPDATE, buf)),
-            PacketType::METADATA
-        );
-        let samples = data::Samples {
-            stream_id: crate::StreamId::new(1),
-            segment_id: crate::SegmentId::new(0),
-            first: crate::SampleNumber::new(5),
-            data: &[1, 2, 3, 4],
-        };
-        assert_eq!(
-            check(|buf| samples.write(buf)),
-            PacketType::stream(1).unwrap()
-        );
-        let setting = Setting {
-            name: b"x",
-            seq: None,
-            reply: &[1],
-            ends: false,
-        };
-        assert_eq!(check(|buf| setting.write(buf)), PacketType::SETTING);
-        assert_eq!(
-            check(|buf| LinkStatus::Stopped.write(buf)),
-            PacketType::PROXY_STATUS
-        );
-        assert_eq!(
-            check(|buf| rpc::write_proxy_request(buf, id, method, b"auto")),
-            PacketType::PROXY_TX
-        );
-        for rx in [
-            ProxyRx::Reply(rpc::Reply {
-                req_id: id,
-                value: b"ok",
-            }),
-            ProxyRx::Error(rpc::ErrorReply {
-                req_id: id,
-                code: 2,
-                message: b"no",
-            }),
-            ProxyRx::Link(LinkStatus::Stopped),
-            ProxyRx::Alive,
-            ProxyRx::Dropped {
-                stream_id: 3,
-                packets: 9,
-            },
-            ProxyRx::Unknown(9, &[0xaa]),
-        ] {
-            assert_eq!(check(|buf| rx.write(buf)), PacketType::PROXY_RX);
-        }
-    }
-
-    #[test]
-    fn each_whole_proxy_packet_matches_the_wire_layout() {
-        let (buf, len) = written(|buf| LinkStatus::Stopped.write(buf));
-        assert_eq!(buf[..len], [64, 0, 1, 0, 2]);
-        let (buf, len) = written(|buf| ProxyRx::Link(LinkStatus::Stopped).write(buf));
-        assert_eq!(buf[..len], [67, 0, 2, 0, 2, 4]);
-        let id = crate::RpcRequestId::new(1);
-        let (buf, len) =
-            written(|buf| rpc::write_proxy_request(buf, id, rpc::Method::ByName(b"x"), &[5]));
-        assert_eq!(buf[..len], [66, 0, 6, 0, 1, 0, 1, 0x80, b'x', 5]);
-        assert_eq!(
-            LinkStatus::Stopped.write(&mut [0; 4]),
-            Err(WriteError::BufferTooSmall)
-        );
-        assert_eq!(
-            ProxyRx::Alive.write(&mut [0; 4]),
-            Err(WriteError::BufferTooSmall)
-        );
-        let big = [0; Packet::MAX_PAYLOAD];
-        assert_eq!(
-            ProxyRx::Unknown(9, &big).write(&mut [0; 2 * Packet::MAX_SIZE]),
-            Err(WriteError::PayloadTooLarge)
-        );
-    }
-
     #[test]
     fn a_payload_names_its_link_status_in_either_form() {
         let status = |raw: &[u8]| Checked::exact(raw).unwrap().payload().link_status();
@@ -1104,73 +1043,80 @@ mod tests {
         .all(|ptype| lane(ptype, &[]).is_none()));
     }
 
-    /// A buffer longer than any packet, so that only a value is refused.
-    const ROOMY: usize = 2 * Packet::MAX_SIZE;
-
-    /// Each reason a writer refuses for, from a writer that refuses for it.
+    /// Each reason a writer refuses a value for in a buffer longer than any
+    /// packet, a byte or a number past what the value may hold.
     #[test]
     fn each_write_error_names_its_reason() {
-        let id = crate::RpcRequestId::new(1);
-        assert_eq!(
-            rpc::write_reply(&mut [0; 5], id, &[]),
-            Err(WriteError::BufferTooSmall)
-        );
-        assert_eq!(
-            rpc::write_reply(&mut [0; ROOMY], id, &[0; Packet::MAX_PAYLOAD]),
-            Err(WriteError::PayloadTooLarge)
-        );
-        let samples = |first: u32, data: &'static [u8]| data::Samples {
-            stream_id: crate::StreamId::new(1),
-            segment_id: crate::SegmentId::new(0),
-            first: crate::SampleNumber::new(first),
+        let zeroes = [0; Packet::MAX_PAYLOAD + 1];
+        let long = "n".repeat(rpc::NAMELEN_MASK as usize + 1);
+        let (id, by_id) = (RpcRequestId::new(1), rpc::Method::ById(RpcMethodId::new(1)));
+        let samples = |first: u32, data| data::Samples {
+            stream_id: StreamId::new(1),
+            segment_id: SegmentId::new(0),
+            first: SampleNumber::new(first),
             data,
         };
-        assert_eq!(
-            samples(0, &[]).write(&mut [0; ROOMY]),
-            Err(WriteError::NoSamples)
-        );
-        assert_eq!(
-            samples(1 << 24, &[1]).write(&mut [0; ROOMY]),
-            Err(WriteError::SampleNumberTooLarge)
-        );
-        let long_name = [b'n'; rpc::NAMELEN_MASK as usize + 1];
-        assert_eq!(
-            rpc::write_request(&mut [0; ROOMY], id, rpc::Method::ByName(&long_name), &[]),
-            Err(WriteError::NameTooLong)
-        );
-        let timeref = crate::sync::Timeref {
-            epoch: crate::sync::Epoch::UNIX,
+        let log = LogMessage {
+            level: LogLevel::INFO,
+            data: 0,
+            message: &zeroes[..crate::log::MAX_MESSAGE_SIZE + 1],
+        };
+        let setting = |name, reply| Setting {
+            name,
+            seq: None,
+            reply,
+            ends: false,
+        };
+        let timeref = Timeref {
+            epoch: Epoch::UNIX,
             time: 0,
-            session: crate::SessionId::new(1),
-            serial: &[b's'; crate::sync::MAX_SERIAL_SIZE + 1],
+            session: SessionId::new(1),
+            serial: &zeroes[..MAX_SERIAL_SIZE + 1],
             clock: None,
         };
-        assert_eq!(
-            timeref.write(&mut [0; ROOMY]),
-            Err(WriteError::SerialTooLong)
-        );
-        let log = LogMessage {
-            level: crate::log::LogLevel::INFO,
-            data: 0,
-            message: &[0; crate::log::MAX_MESSAGE_SIZE + 1],
+        let names = |name, description| names::Record {
+            session: 1,
+            hash: 1,
+            name,
+            serial: "",
+            description,
         };
-        assert_eq!(log.write(&mut [0; ROOMY]), Err(WriteError::MessageTooLong));
-        let long = "n".repeat(120);
         let device = data::Metadata::Device(data::Device {
-            session: crate::SessionId::new(1),
+            session: SessionId::new(1),
             n_streams: 1,
-            name: &long,
-            serial: &long,
-            firmware: &long,
+            name: &long[..246],
+            serial: "",
+            firmware: "",
             protocol: 0,
         });
-        assert_eq!(
-            device.write_reply_frame(&mut [0; ROOMY]),
-            Err(WriteError::RecordTooLong)
-        );
-        assert_eq!(
-            write_routing(&mut [0; ROOMY], 4, DeviceRoute::root()),
-            Err(WriteError::NotAPacket)
-        );
+        let route = DeviceRoute::root();
+        let buf = &mut [0; 2 * Packet::MAX_SIZE][..];
+        #[rustfmt::skip]
+        let refused = [
+            (samples(0, &[]).write(buf), WriteError::NoSamples),
+            (samples(1 << 24, &[1]).write(buf), WriteError::SampleNumberTooLarge),
+            (samples(0, &zeroes[..497]).write(buf), WriteError::PayloadTooLarge),
+            (rpc::write_reply(buf, id, &zeroes[..499]), WriteError::PayloadTooLarge),
+            (rpc::write_error_with(buf, id, rpc::RpcError::Range, &zeroes[..497]), WriteError::PayloadTooLarge),
+            (rpc::write_request(buf, id, by_id, &zeroes[..497]), WriteError::PayloadTooLarge),
+            (rpc::write_request(buf, id, rpc::Method::ByName(long.as_bytes()), &[]), WriteError::NameTooLong),
+            // The longest name there is, too long for any packet.
+            (rpc::write_request(buf, id, rpc::Method::ByName(&long.as_bytes()[1..]), &[]), WriteError::BufferTooSmall),
+            (rpc::write_request_payload(&mut [0; 4], id, by_id, &[1]), WriteError::BufferTooSmall),
+            (Heartbeat::Any(&zeroes).write(buf), WriteError::PayloadTooLarge),
+            (log.write(buf), WriteError::MessageTooLong),
+            (setting(&zeroes[..256], &[]).write(buf), WriteError::NameTooLong),
+            (setting(b"x", &zeroes[..498]).write(buf), WriteError::PayloadTooLarge),
+            (setting(b"x", &[]).write_payload(&mut [0; 2]), WriteError::BufferTooSmall),
+            (ProxyRx::Unknown(9, &zeroes[..500]).write(buf), WriteError::PayloadTooLarge),
+            (timeref.write(buf), WriteError::SerialTooLong),
+            (names(&long[..256], &[]).write(route, buf), WriteError::NameTooLong),
+            (names("", &zeroes[..491]).write(route, buf), WriteError::PayloadTooLarge),
+            (device.write_reply_frame(buf), WriteError::RecordTooLong),
+            (write_routing(&mut [0; 8], 4, route), WriteError::NotAPacket),
+        ];
+        for (written, reason) in refused {
+            assert_eq!(written, Err(reason));
+        }
     }
 }

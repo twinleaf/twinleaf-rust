@@ -371,7 +371,7 @@ impl<'a> Timeref<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::payload::strategy::{buffer, bytes, len_to, octet, slack, word, write_over_any};
+    use crate::payload::strategy::{bytes, len_to, octet, slack, word, write_over_any};
     use proptest::prelude::*;
     use proptest::sample::Index;
 
@@ -397,87 +397,14 @@ mod tests {
         }
     }
 
-    /// A clock of any field values.
-    fn clock() -> impl Strategy<Value = Clock> {
-        clock_bytes().prop_map(clock_of)
-    }
-
-    /// Where the bytes after a serial are cut short.
-    #[derive(Debug, Clone)]
-    enum Cut {
-        /// Not at all.
-        Whole,
-        /// Exactly at the end of the clock TLV.
-        AtClockEnd,
-        /// One byte before the end of the clock TLV.
-        BeforeClockEnd,
-        /// Anywhere.
-        Anywhere(Index),
-    }
-
-    /// A cut, a quarter of them each whole, at the end of the clock TLV, a
-    /// byte before it, or anywhere.
-    fn cut() -> impl Strategy<Value = Cut> {
-        prop_oneof![
-            Just(Cut::Whole),
-            Just(Cut::AtClockEnd),
-            Just(Cut::BeforeClockEnd),
-            any::<Index>().prop_map(Cut::Anywhere),
-        ]
-    }
-
-    /// The fields of a timeref, owning its serial.
-    #[derive(Debug, Clone)]
-    struct Fields {
-        epoch: u8,
-        time: u32,
-        session: u32,
-        serial: Vec<u8>,
-        clock: Option<Clock>,
-    }
-
-    impl Fields {
-        fn timeref(&self) -> Timeref<'_> {
-            Timeref {
-                epoch: Epoch::new(self.epoch),
-                time: self.time,
-                session: SessionId::new(self.session),
-                serial: &self.serial,
-                clock: self.clock,
-            }
-        }
-
-        /// The length of the packet that carries them.
-        fn packet_len(&self) -> usize {
-            let clock = self.clock.map_or(0, |_| CLOCK_TLV_SIZE);
-            Header::SIZE + TIMEREF_HEADER_SIZE + self.serial.len() + clock
-        }
-    }
-
-    /// Timeref fields with a serial of up to `max_serial` bytes and a clock
-    /// or none.
-    fn fields(max_serial: usize) -> impl Strategy<Value = Fields> {
-        (
-            octet(),
-            word(),
-            word(),
-            len_to(max_serial).prop_flat_map(bytes),
-            prop::option::of(clock()),
-        )
-            .prop_map(|(epoch, time, session, serial, clock)| Fields {
-                epoch,
-                time,
-                session,
-                serial,
-                clock,
-            })
-    }
+    /// The first four value bytes of a clock TLV, its length and where it ends.
+    type ClockTlv = ([u8; 4], usize, usize);
 
     /// The bytes that follow a serial. Up to three TLVs of a type other than
     /// a clock, then a clock TLV or none, its value up to eight bytes and
-    /// most often three to five, then any bytes after a clock. Returned with
-    /// the clock TLV's value and where it ends.
-    fn tlvs() -> impl Strategy<Value = (Vec<u8>, Option<(Clock, usize, usize)>)> {
+    /// most often three to five, then any bytes after a clock, with the
+    /// clock TLV.
+    fn tlvs() -> impl Strategy<Value = (Vec<u8>, Option<ClockTlv>)> {
         let other = (
             prop_oneof![Just(0), Just(u8::MAX), CLOCK_TLV + 1..=u8::MAX],
             len_to(8).prop_flat_map(bytes),
@@ -503,153 +430,75 @@ mod tests {
                     tail.extend([CLOCK_TLV, len as u8]);
                     tail.extend(&value[..len]);
                     tail.extend(&after);
-                    (clock_of(fields), len, tail.len() - after.len())
+                    (fields, len, tail.len() - after.len())
                 });
                 (tail, clock)
             })
     }
 
-    /// A payload too short for the header, or a header of type 0, 1, or any,
-    /// a serial length of 0, 32, 33, 255, or any, and a body that holds the
-    /// serial, a byte short of it, or a few bytes over.
-    fn any_payload() -> impl Strategy<Value = Vec<u8>> {
-        let head = (
-            prop_oneof![Just(0), Just(1), any::<u8>()],
-            prop_oneof![
-                Just(0),
-                Just(MAX_SERIAL_SIZE as u8),
-                Just(MAX_SERIAL_SIZE as u8 + 1),
-                Just(u8::MAX),
-                any::<u8>()
-            ],
-            bytes(TIMEREF_HEADER_SIZE),
-            prop_oneof![Just(-1), Just(0), 1..=8isize],
-        );
-        prop_oneof![
-            1 => (0..TIMEREF_HEADER_SIZE).prop_flat_map(bytes),
-            4 => head.prop_flat_map(|(kind, serial_len, mut header, over)| {
-                header[0] = kind;
-                header[2] = serial_len;
-                let body = (serial_len as usize).checked_add_signed(over).unwrap_or(0);
-                bytes(body).prop_map(move |body| [&header[..], &body].concat())
-            }),
-        ]
-    }
-
     proptest! {
-        /// A timeref with a serial of up to [`MAX_SERIAL_SIZE`] bytes writes
-        /// a `SYNC` packet of exactly its length, with the clock TLV after the
-        /// serial when there is a clock and the pad byte as given. Its payload
-        /// parses back to the timeref and the pad. A plain write is the same
-        /// packet with a zero pad. Without the clock the payload is the same
-        /// up to the end of the serial, which is all a reader of the layout
-        /// without TLVs takes. Each is the same whatever the buffer held
-        /// before.
+        /// A payload is the header, laid out here as the module doc says, the
+        /// serial, and TLVs walked by their lengths. The clock is the first
+        /// clock TLV when the whole of it is there with a value of four bytes
+        /// or more, and none when the TLVs before it or the clock TLV itself
+        /// are cut short. The packet written holds the same header and serial
+        /// and that clock, whatever the buffer held before. A serial over
+        /// [`MAX_SERIAL_SIZE`] bytes and a buffer short of the packet are refused.
         #[test]
-        fn a_timeref_decodes_as_it_was_encoded(
-            fields in fields(MAX_SERIAL_SIZE),
-            pad in octet(),
-        ) {
-            let timeref = fields.timeref();
-            let (len, buf) =
-                write_over_any(fields.packet_len(), |buf| timeref.write_with_pad(buf, pad))?;
-            prop_assert_eq!(len, Ok(buf.len()));
-            let header = Header::parse(buf[..Header::SIZE].try_into().unwrap()).unwrap();
-            let payload = &buf[Header::SIZE..];
-            prop_assert_eq!(header, Header::new(PacketType::SYNC, payload.len() as u16));
-            prop_assert_eq!(Timeref::pad(payload), pad);
-            prop_assert_eq!(Timeref::parse(payload), Some(timeref));
-
-            let (len, mut plain) = write_over_any(buf.len(), |buf| timeref.write(buf))?;
-            prop_assert_eq!(len, Ok(buf.len()));
-            prop_assert_eq!(Timeref::pad(&plain[Header::SIZE..]), 0);
-            plain[Header::SIZE + 3] = pad;
-            prop_assert_eq!(&plain, &buf);
-
-            let old = Timeref { clock: None, ..timeref };
-            let (len, old_buf) = write_over_any(
-                Header::SIZE + TIMEREF_HEADER_SIZE + fields.serial.len(),
-                |buf| old.write_with_pad(buf, pad),
-            )?;
-            prop_assert_eq!(len, Ok(old_buf.len()));
-            prop_assert_eq!(&old_buf[Header::SIZE..], &buf[Header::SIZE..old_buf.len()]);
-        }
-
-        /// The TLVs after the serial are walked by their lengths. The clock is
-        /// the first clock TLV when the whole of it is there with a value of
-        /// four bytes or more, and none when the TLVs before it or the clock
-        /// TLV itself are cut short. Bytes after the clock TLV are ignored.
-        #[test]
-        fn the_clock_is_the_first_whole_clock_tlv(
-            fields in fields(MAX_SERIAL_SIZE),
+        fn a_timeref_travels_with_the_first_whole_clock_tlv(
+            (epoch, pad, time, session) in (octet(), octet(), word(), word()),
+            serial in len_to(MAX_SERIAL_SIZE + 1).prop_flat_map(bytes),
             (mut tail, clock) in tlvs(),
-            cut in cut(),
-        ) {
-            let base = Fields { clock: None, ..fields };
-            let mut buf = vec![0u8; base.packet_len()];
-            base.timeref().write(&mut buf).unwrap();
-            let clock_end = clock.map_or(tail.len(), |(.., end)| end);
-            let kept = match cut {
-                Cut::Whole => tail.len(),
-                Cut::AtClockEnd => clock_end,
-                Cut::BeforeClockEnd => clock_end.saturating_sub(1),
-                Cut::Anywhere(at) => at.index(tail.len() + 1),
-            };
-            tail.truncate(kept);
-            let expected = clock
-                .filter(|&(_, len, end)| len >= 4 && kept >= end)
-                .map(|(clock, ..)| clock);
-            let payload = [&buf[Header::SIZE..], &tail].concat();
-            prop_assert_eq!(
-                Timeref::parse(&payload),
-                Some(Timeref { clock: expected, ..base.timeref() })
-            );
-        }
-
-        /// A payload parses when it holds the 12-byte header with type 0 and
-        /// the serial the header measures. Writing what was parsed, with the
-        /// payload's pad, gives back the payload up to the end of the serial,
-        /// or nothing when the serial is over [`MAX_SERIAL_SIZE`] bytes,
-        /// whatever the buffer held before. The pad of a payload too short to
-        /// hold one is zero.
-        #[test]
-        fn any_payload_parses_when_it_holds_its_header_and_serial(payload in any_payload()) {
-            let Some(timeref) = Timeref::parse(&payload) else {
-                let holds = payload.len() >= TIMEREF_HEADER_SIZE
-                    && payload.len() >= TIMEREF_HEADER_SIZE + payload[2] as usize;
-                prop_assert!(!holds || payload[0] != 0);
-                if payload.len() < 4 {
-                    prop_assert_eq!(Timeref::pad(&payload), 0);
-                }
-                return Ok(());
-            };
-            let serial_end = TIMEREF_HEADER_SIZE + payload[2] as usize;
-            prop_assert_eq!(payload[0], 0);
-            prop_assert!(payload.len() >= serial_end);
-            prop_assert_eq!(timeref.serial, &payload[TIMEREF_HEADER_SIZE..serial_end]);
-            let (written, buf) = write_over_any(Header::SIZE + payload.len() + CLOCK_TLV_SIZE, |buf| {
-                timeref.write_with_pad(buf, Timeref::pad(&payload))
-            })?;
-            if timeref.serial.len() > MAX_SERIAL_SIZE {
-                prop_assert_eq!(written, Err(WriteError::SerialTooLong));
-            } else {
-                prop_assert!(written.is_ok());
-                prop_assert_eq!(&buf[Header::SIZE..][..serial_end], &payload[..serial_end]);
-            }
-        }
-
-        /// A timeref is written when its serial is at most
-        /// [`MAX_SERIAL_SIZE`] bytes and the buffer holds the whole packet,
-        /// and refused otherwise.
-        #[test]
-        fn a_timeref_is_written_only_when_it_fits(
-            fields in fields(MAX_SERIAL_SIZE + 1),
+            (cut, at) in (0..4u8, any::<Index>()),
             slack in slack(),
         ) {
-            let needed = fields.packet_len();
-            let mut buf = buffer(needed, slack);
-            let fits = fields.serial.len() <= MAX_SERIAL_SIZE && buf.len() >= needed;
-            prop_assert_eq!(fields.timeref().write(&mut buf).ok(), fits.then_some(needed));
+            let clock_end = clock.map_or(tail.len(), |(.., end)| end);
+            let kept = match cut {
+                0 => tail.len(),
+                1 => clock_end,
+                2 => clock_end.saturating_sub(1),
+                _ => at.index(tail.len() + 1),
+            };
+            tail.truncate(kept);
+            let clock = clock.filter(|&(_, len, end)| len >= 4 && kept >= end);
+            let timeref = Timeref {
+                epoch: Epoch::new(epoch),
+                time,
+                session: SessionId::new(session),
+                serial: &serial,
+                clock: clock.map(|(fields, ..)| clock_of(fields)),
+            };
+            let head = [
+                &[0, epoch, serial.len() as u8, pad][..],
+                &time.to_le_bytes(),
+                &session.to_le_bytes(),
+                &serial,
+            ]
+            .concat();
+            let payload = [&head[..], &tail].concat();
+            prop_assert_eq!(Timeref::parse(&payload), Some(timeref));
+            prop_assert_eq!(Timeref::pad(&payload), pad);
+            prop_assert_eq!(Timeref::parse(&head[..head.len() - 1]), None);
+            prop_assert_eq!(Timeref::pad(&head[..3]), 0);
+            let other = [&[1], &head[1..]].concat();
+            prop_assert_eq!(Timeref::parse(&other), None);
+
+            let clock = clock.map_or(vec![], |(fields, ..)| [&[1, 4][..], &fields].concat());
+            let size = (head.len() + clock.len()) as u8;
+            let packet = [&[62, 0, size, 0][..], &head, &clock].concat();
+            let room = packet.len().saturating_add_signed(slack);
+            let (len, buf) = write_over_any(room, |buf| match pad {
+                0 => timeref.write(buf),
+                pad => timeref.write_with_pad(buf, pad),
+            })?;
+            if serial.len() > MAX_SERIAL_SIZE {
+                prop_assert_eq!(len, Err(WriteError::SerialTooLong));
+            } else if slack < 0 {
+                prop_assert_eq!(len, Err(WriteError::BufferTooSmall));
+            } else {
+                prop_assert_eq!(len, Ok(packet.len()));
+                prop_assert_eq!(&buf[..packet.len()], &packet[..]);
+            }
         }
 
         /// Each named clock flag is the bit IEEE 1588 gives it in the first

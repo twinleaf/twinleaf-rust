@@ -98,8 +98,11 @@ fn field<const N: usize>(header: &[u8; HEADER_SIZE], at: usize) -> &[u8; N] {
 mod tests {
     use super::*;
 
-    fn header() -> PackageHeader<'static> {
-        PackageHeader {
+    /// A header is laid out field by field with zeros everywhere else, and
+    /// reads back.
+    #[test]
+    fn a_written_header_matches_its_layout_and_reads_back() {
+        let header = PackageHeader {
             magic: b"MAGIC\x01\x02\x03",
             format: 0x0102,
             header_size: 0x0304,
@@ -108,14 +111,13 @@ mod tests {
             flags: 0x0708,
             image_len: 0x090A_0B0C,
             signature: &[0xEE; 64],
-        }
-    }
-
-    /// A header written reads back field for field.
-    #[test]
-    fn a_written_header_reads_back() {
+        };
         let mut out = [0xFF; HEADER_SIZE];
-        header().write(&mut out);
-        assert_eq!(PackageHeader::parse(&out), header());
+        header.write(&mut out);
+        let fields =
+            b"MAGIC\x01\x02\x03\x02\x01\x04\x03BOARD\x04\x05\x06\x06\x05\x08\x07\x0C\x0B\x0A\x09";
+        let wire = [&fields[..], &[0; 4], &[0xEE; 64], &[0; HEADER_SIZE - 96]].concat();
+        assert_eq!(out[..], wire);
+        assert_eq!(PackageHeader::parse(&out), header);
     }
 }

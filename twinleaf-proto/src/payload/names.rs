@@ -86,46 +86,17 @@ fn text(bytes: &[u8]) -> Option<(&str, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{Checked, Payload};
 
-    /// A record reads back as written to its route and one cut short as none, while one a byte
-    /// over a payload, a text over its length byte or a buffer a byte short is refused.
     #[test]
-    fn a_record_reads_back_as_written() {
-        let route = DeviceRoute::from_hops(&[1, 2]).unwrap();
-        let fill = [7; Packet::MAX_PAYLOAD];
-        let record = |name, description| Record {
-            session: 0xDEAD_BEEF,
-            hash: 7,
-            name,
-            serial: "S1",
-            description,
+    fn a_record_is_read_from_its_layout() {
+        let payload = [1, 2, 3, 4, 5, 6, 7, 8, 1, b'n', 2, b's', b'1', 9];
+        let record = Record {
+            session: 0x0403_0201,
+            hash: 0x0807_0605,
+            name: "n",
+            serial: "s1",
+            description: &[9],
         };
-        let full = record("dev", &fill[..Packet::MAX_PAYLOAD - 15]);
-        let mut buf = [0; Packet::MAX_SIZE];
-        let len = full.write(route, &mut buf).unwrap();
-        let packet = Checked::exact(&buf[..len]).unwrap();
-        let Payload::Unknown(PacketType::NAMES, payload) = packet.payload() else {
-            panic!("a names packet reads as {:?}", packet.payload());
-        };
-        assert_eq!(
-            (packet.route(), Record::parse(payload)),
-            (route, Some(full))
-        );
-        let cut = (0..15).map(|len| Record::parse(&payload[..len]));
-        assert!(cut.into_iter().all(|record| record.is_none()));
-
-        let long = "n".repeat(256);
-        let refused = [
-            record("devs", &fill[..Packet::MAX_PAYLOAD - 15]).write(route, &mut buf),
-            record(&long, &[]).write(route, &mut buf),
-            full.write(route, &mut buf[..len - 1]),
-        ];
-        let reasons = [
-            WriteError::PayloadTooLarge,
-            WriteError::NameTooLong,
-            WriteError::BufferTooSmall,
-        ];
-        assert_eq!(refused, reasons.map(Err));
+        assert_eq!(Record::parse(&payload), Some(record));
     }
 }

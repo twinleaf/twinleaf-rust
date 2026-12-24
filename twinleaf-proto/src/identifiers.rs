@@ -489,14 +489,7 @@ mod tests {
 
     #[test]
     fn serial_types_do_not_invent_a_wire_format() {
-        assert_eq!(
-            DeviceSerial::new("COMM-ETH.00123").as_str(),
-            "COMM-ETH.00123"
-        );
         assert_eq!(DeviceSerial::new("37383731").as_str(), "37383731");
-        assert_eq!(
-            FirmwareSerial::new("2026-07-22/abc123-DEV").as_str(),
-            "2026-07-22/abc123-DEV"
-        );
+        assert_eq!(FirmwareSerial::new("2026-07-22").as_str(), "2026-07-22");
     }
 }

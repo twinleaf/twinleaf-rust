@@ -875,442 +875,79 @@ impl From<RpcMeta> for u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::Packet;
-    use crate::payload::strategy::{buffer, bytes, bytes_to, half, len_to, slack, write_over_any};
-    use proptest::prelude::*;
 
-    /// Size of the `{ id, method }` head of a request.
-    const REQUEST_HEAD: usize = 4;
-    /// Size of the `{ req_id, code }` head of an error.
-    const ERROR_HEAD: usize = 4;
-
-    /// How a request names its method, owning the name.
-    #[derive(Debug, Clone)]
-    enum Named {
-        Id(u16),
-        Name(Vec<u8>),
-    }
-
-    impl Named {
-        fn method(&self) -> Method<'_> {
-            match self {
-                Self::Id(id) => Method::ById(RpcMethodId::new(*id)),
-                Self::Name(name) => Method::ByName(name),
-            }
-        }
-
-        fn name_len(&self) -> usize {
-            match self {
-                Self::Id(_) => 0,
-                Self::Name(name) => name.len(),
-            }
-        }
-    }
-
-    /// A method id of 0, the largest, or any.
-    fn method_id() -> impl Strategy<Value = u16> {
-        prop_oneof![Just(0), Just(RpcMethodId::MAX), 0..=RpcMethodId::MAX]
-    }
-
-    /// A method by id, or by a name whose length [`len_to`] draws up to
-    /// `max_name`.
-    fn named(max_name: usize) -> impl Strategy<Value = Named> {
-        prop_oneof![
-            method_id().prop_map(Named::Id),
-            bytes_to(max_name).prop_map(Named::Name),
-        ]
-    }
-
-    /// A request id of 0, the largest, or any.
-    fn req_id() -> impl Strategy<Value = RpcRequestId> {
-        half().prop_map(RpcRequestId::new)
-    }
-
-    /// An error code, a third of them the codes [`RpcError`] names and the
-    /// first it does not.
-    fn code() -> impl Strategy<Value = u16> {
-        prop_oneof![2 => half(), 1 => 0..=18u16]
-    }
-
-    /// The head of a request payload and its body. The head names a method
-    /// by id, or by a name of 0, 1, the longest a packet carries, the longest
-    /// the method word measures, or any length. The body holds the name, a
-    /// byte short of it, or a few bytes over.
-    fn request_payload() -> impl Strategy<Value = Vec<u8>> {
-        let word = prop_oneof![
-            method_id(),
-            prop_oneof![
-                Just(0),
-                Just(1),
-                Just(Packet::MAX_PAYLOAD - REQUEST_HEAD),
-                Just(NAMELEN_MASK as usize),
-                0..=40usize,
-            ]
-            .prop_map(|len| REQUEST_BY_NAME | len as u16),
-        ];
-        let head = (half(), word, prop_oneof![Just(-1), Just(0), 1..=8isize]);
-        prop_oneof![
-            1 => (0..REQUEST_HEAD).prop_flat_map(bytes),
-            4 => head.prop_flat_map(|(id, word, over)| {
-                let name_len = match word & REQUEST_BY_NAME {
-                    0 => 0,
-                    _ => (word & NAMELEN_MASK) as usize,
-                };
-                let body = name_len.checked_add_signed(over).unwrap_or(0);
-                bytes(body).prop_map(move |body| {
-                    [&id.to_le_bytes()[..], &word.to_le_bytes(), &body].concat()
-                })
-            }),
-        ]
-    }
-
-    /// A payload of 0 to 5 bytes, around the heads of a reply and an error,
-    /// or of any length up to the largest.
-    fn answer_payload() -> impl Strategy<Value = Vec<u8>> {
-        prop_oneof![
-            (0..=5usize).prop_flat_map(bytes),
-            bytes_to(Packet::MAX_PAYLOAD)
-        ]
-    }
-
-    proptest! {
-        /// A request that fits a packet writes an `RPC_REQ` packet of exactly
-        /// its length with no routing, whose payload parses back to it. The
-        /// payload alone is written the same. Both are the same whatever the
-        /// buffer held before.
-        #[test]
-        fn a_request_decodes_as_it_was_encoded(
-            id in req_id(),
-            (named, args) in named(Packet::MAX_PAYLOAD - REQUEST_HEAD).prop_flat_map(|named| {
-                let room = Packet::MAX_PAYLOAD - REQUEST_HEAD - named.name_len();
-                (Just(named), bytes_to(room))
-            }),
-        ) {
-            let method = named.method();
-            let payload_len = REQUEST_HEAD + named.name_len() + args.len();
-            prop_assert_eq!(request_payload_len(method, &args), Ok(payload_len));
-            let (len, buf) =
-                write_over_any(Header::SIZE + payload_len, |buf| write_request(buf, id, method, &args))?;
-            prop_assert_eq!(len, Ok(buf.len()));
-            let header = Header::parse(buf[..Header::SIZE].try_into().unwrap()).unwrap();
-            prop_assert_eq!(header, Header::new(PacketType::RPC_REQ, payload_len as u16));
-            let request = Request::parse(&buf[Header::SIZE..]).unwrap();
-            prop_assert_eq!(request.id, id);
-            prop_assert_eq!(request.method, method);
-            prop_assert_eq!(request.args, &args[..]);
-            let (len, payload) =
-                write_over_any(payload_len, |out| write_request_payload(out, id, method, &args))?;
-            prop_assert_eq!(len, Ok(payload_len));
-            prop_assert_eq!(&payload[..], &buf[Header::SIZE..]);
-        }
-
-        /// A request payload parses when it holds the four-byte head and the
-        /// name the method word measures. Writing what was parsed gives back
-        /// the same payload, whatever the buffer held before.
-        #[test]
-        fn any_request_payload_parses_when_it_holds_its_name(payload in request_payload()) {
-            let Some(request) = Request::parse(&payload) else {
-                let holds = payload.len() >= REQUEST_HEAD && {
-                    let word = u16::from_le_bytes([payload[2], payload[3]]);
-                    word & REQUEST_BY_NAME == 0
-                        || payload.len() >= REQUEST_HEAD + (word & NAMELEN_MASK) as usize
-                };
-                prop_assert!(!holds);
-                return Ok(());
-            };
-            prop_assert!(payload.len() >= REQUEST_HEAD);
-            let (len, written) = write_over_any(payload.len(), |out| {
-                write_request_payload(out, request.id, request.method, request.args)
-            })?;
-            prop_assert_eq!(len, Ok(payload.len()));
-            prop_assert_eq!(written, payload);
-        }
-
-        /// A request is written when its name is at most [`NAMELEN_MASK`]
-        /// bytes, its payload at most [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD) bytes, and the
-        /// buffer holds the packet. The payload alone is written when the name
-        /// is at most [`NAMELEN_MASK`] bytes and the buffer holds the payload.
-        #[test]
-        fn a_request_is_written_only_when_it_fits(
-            (name_len, args_len) in prop_oneof![
-                len_to(Packet::MAX_PAYLOAD - REQUEST_HEAD + 1),
-                Just(NAMELEN_MASK as usize),
-                Just(NAMELEN_MASK as usize + 1),
-            ]
-            .prop_flat_map(|name_len| {
-                let room = Packet::MAX_PAYLOAD.saturating_sub(REQUEST_HEAD + name_len);
-                (Just(name_len), prop_oneof![Just(room), Just(room + 1), 0..=room + 1])
-            }),
-            by_id in any::<bool>(),
-            slack in slack(),
-        ) {
-            let name = vec![b'n'; name_len];
-            let args = vec![0u8; args_len];
-            let (method, name_len) = match by_id {
-                true => (Method::ById(RpcMethodId::new(RpcMethodId::MAX)), 0),
-                false => (Method::ByName(&name), name_len),
-            };
-            let id = RpcRequestId::new(1);
-            let payload_len = REQUEST_HEAD + name_len + args_len;
-            let named = name_len <= NAMELEN_MASK as usize;
-            prop_assert_eq!(
-                request_payload_len(method, &args),
-                named.then_some(payload_len).ok_or(WriteError::NameTooLong)
-            );
-
-            let mut buf = buffer(Header::SIZE + payload_len, slack);
-            let fits = named && payload_len <= Packet::MAX_PAYLOAD
-                && buf.len() >= Header::SIZE + payload_len;
-            prop_assert_eq!(
-                write_request(&mut buf, id, method, &args).ok(),
-                fits.then_some(Header::SIZE + payload_len)
-            );
-            let mut out = buffer(payload_len, slack);
-            let fits = named && out.len() >= payload_len;
-            prop_assert_eq!(
-                write_request_payload(&mut out, id, method, &args).ok(),
-                fits.then_some(payload_len)
-            );
-        }
-
-        /// A reply that fits a packet writes an `RPC_REP` packet of exactly
-        /// its length with no routing, whose payload parses back to it as a
-        /// reply and as the answer its packet type names. The payload alone is
-        /// written the same. Both are the same whatever the buffer held
-        /// before.
-        #[test]
-        fn a_reply_decodes_as_it_was_encoded(
-            req_id in req_id(),
-            value in bytes_to(Packet::MAX_PAYLOAD - REPLY_HEADER_SIZE),
-        ) {
-            let payload_len = REPLY_HEADER_SIZE + value.len();
-            let (len, buf) =
-                write_over_any(Header::SIZE + payload_len, |buf| write_reply(buf, req_id, &value))?;
-            prop_assert_eq!(len, Ok(buf.len()));
-            let header = Header::parse(buf[..Header::SIZE].try_into().unwrap()).unwrap();
-            prop_assert_eq!(header, Header::new(PacketType::RPC_REP, payload_len as u16));
-            let reply = Reply { req_id, value: &value };
-            prop_assert_eq!(Reply::parse(&buf[Header::SIZE..]), Some(reply));
-            let answer = Answer::parse(header.ptype, &buf[Header::SIZE..]);
-            prop_assert_eq!(answer, Some(Answer::Reply(reply)));
-            prop_assert_eq!(answer.unwrap().req_id(), req_id);
-            let (len, payload) =
-                write_over_any(payload_len, |out| write_reply_payload(out, req_id, &value))?;
-            prop_assert_eq!(len, Ok(payload_len));
-            prop_assert_eq!(&payload[..], &buf[Header::SIZE..]);
-        }
-
-        /// An error with any code and a message that fits a packet writes an
-        /// `RPC_ERROR` packet of exactly its length with no routing, whose
-        /// payload parses back to it as an error and as the answer its packet
-        /// type names. The payload alone is written the same, and an error
-        /// without a message is written the same with or without one given.
-        /// Each is the same whatever the buffer held before.
-        #[test]
-        fn an_error_decodes_as_it_was_encoded(
-            req_id in req_id(),
-            code in code(),
-            message in bytes_to(Packet::MAX_PAYLOAD - ERROR_HEAD),
-        ) {
-            let error = RpcError::from(code);
-            prop_assert_eq!(error.value(), code);
-            prop_assert_eq!(u16::from(error), code);
-            let payload_len = ERROR_HEAD + message.len();
-            let (len, buf) = write_over_any(Header::SIZE + payload_len, |buf| {
-                write_error_with(buf, req_id, error, &message)
-            })?;
-            prop_assert_eq!(len, Ok(buf.len()));
-            let header = Header::parse(buf[..Header::SIZE].try_into().unwrap()).unwrap();
-            prop_assert_eq!(header, Header::new(PacketType::RPC_ERROR, payload_len as u16));
-            let parsed = ErrorReply { req_id, code, message: &message };
-            prop_assert_eq!(ErrorReply::parse(&buf[Header::SIZE..]), Some(parsed));
-            let answer = Answer::parse(header.ptype, &buf[Header::SIZE..]);
-            prop_assert_eq!(answer, Some(Answer::Error(parsed)));
-            prop_assert_eq!(answer.unwrap().req_id(), req_id);
-            let (len, payload) =
-                write_over_any(payload_len, |out| write_error_payload(out, req_id, code, &message))?;
-            prop_assert_eq!(len, Ok(payload_len));
-            prop_assert_eq!(&payload[..], &buf[Header::SIZE..]);
-
-            let (len, bare) =
-                write_over_any(Header::SIZE + ERROR_HEAD, |buf| write_error(buf, req_id, error))?;
-            prop_assert_eq!(len, Ok(bare.len()));
-            let mut with_none = [0u8; Header::SIZE + ERROR_HEAD];
-            write_error_with(&mut with_none, req_id, error, &[]).unwrap();
-            prop_assert_eq!(&bare[..], &with_none[..]);
-        }
-
-        /// A reply or an error is written when its payload is at most
-        /// [`Packet::MAX_PAYLOAD`](crate::packet::Packet::MAX_PAYLOAD) bytes and the buffer holds the packet. The
-        /// payload alone is written when the buffer holds it.
-        #[test]
-        fn an_answer_is_written_only_when_it_fits(
-            len in prop_oneof![
-                len_to(Packet::MAX_PAYLOAD),
-                (Packet::MAX_PAYLOAD - ERROR_HEAD - 1..=Packet::MAX_PAYLOAD - 1),
-            ],
-            slack in slack(),
-        ) {
-            let id = RpcRequestId::new(1);
-            let bytes = vec![0u8; len];
-            for (head, packet, payload) in [
-                (
-                    REPLY_HEADER_SIZE,
-                    write_reply(&mut buffer(Header::SIZE + REPLY_HEADER_SIZE + len, slack), id, &bytes),
-                    write_reply_payload(&mut buffer(REPLY_HEADER_SIZE + len, slack), id, &bytes),
-                ),
-                (
-                    ERROR_HEAD,
-                    write_error_with(
-                        &mut buffer(Header::SIZE + ERROR_HEAD + len, slack),
-                        id,
-                        RpcError::Range,
-                        &bytes,
-                    ),
-                    write_error_payload(&mut buffer(ERROR_HEAD + len, slack), id, 17, &bytes),
-                ),
-            ] {
-                let payload_len = head + len;
-                let room = slack >= 0;
-                prop_assert_eq!(
-                    packet.ok(),
-                    (room && payload_len <= Packet::MAX_PAYLOAD).then_some(Header::SIZE + payload_len)
-                );
-                prop_assert_eq!(
-                    payload,
-                    room.then_some(payload_len).ok_or(WriteError::BufferTooSmall)
-                );
-            }
-            prop_assert_eq!(
-                write_error(&mut buffer(Header::SIZE + ERROR_HEAD, slack), id, RpcError::Range),
-                (slack >= 0)
-                    .then_some(Header::SIZE + ERROR_HEAD)
-                    .ok_or(WriteError::BufferTooSmall)
-            );
-        }
-
-        /// A reply payload parses when it holds the two-byte request id, as
-        /// that id and the rest, and an error payload when it holds the id and
-        /// the code, as those and the rest. Both are little endian. Writing
-        /// what was parsed gives back the same payload, whatever the buffer
-        /// held before. A packet of type 3 is a reply, one of type 4 an
-        /// error, and one of any other type no answer.
-        #[test]
-        fn any_answer_payload_parses_when_it_holds_its_head(
-            payload in answer_payload(),
-            ptype in prop_oneof![Just(3), Just(4), any::<u8>()]
-                .prop_filter_map("a packet type", PacketType::try_new),
-        ) {
-            let half = |at: usize| u16::from(payload[at]) | u16::from(payload[at + 1]) << 8;
-            let reply = (payload.len() >= 2).then(|| Reply {
-                req_id: RpcRequestId::new(half(0)),
-                value: &payload[2..],
-            });
-            let error = (payload.len() >= 4).then(|| ErrorReply {
-                req_id: RpcRequestId::new(half(0)),
-                code: half(2),
-                message: &payload[4..],
-            });
-            prop_assert_eq!(Reply::parse(&payload), reply);
-            prop_assert_eq!(ErrorReply::parse(&payload), error);
-            if let Some(reply) = reply {
-                let (len, written) = write_over_any(payload.len(), |out| {
-                    write_reply_payload(out, reply.req_id, reply.value)
-                })?;
-                prop_assert_eq!(len, Ok(payload.len()));
-                prop_assert_eq!(&written, &payload);
-            }
-            if let Some(error) = error {
-                let (len, written) = write_over_any(payload.len(), |out| {
-                    write_error_payload(out, error.req_id, error.code, error.message)
-                })?;
-                prop_assert_eq!(len, Ok(payload.len()));
-                prop_assert_eq!(&written, &payload);
-            }
-            let answer = Answer::parse(ptype, &payload);
-            if ptype.value() == 3 {
-                prop_assert_eq!(answer, reply.map(Answer::Reply));
-            } else if ptype.value() == 4 {
-                prop_assert_eq!(answer, error.map(Answer::Error));
-            } else {
-                prop_assert_eq!(answer, None);
-            }
-        }
-
-        /// Replacing the request id of a payload of two bytes or more changes
-        /// its first two bytes to the id and leaves the rest. A shorter
-        /// payload is left as it is and refused.
-        #[test]
-        fn a_request_id_is_replaced_without_moving_anything_else(
-            payload in answer_payload(),
-            id in req_id(),
-        ) {
-            let mut replaced = payload.clone();
-            prop_assert_eq!(set_req_id(&mut replaced, id), payload.len() >= 2);
-            if payload.len() >= 2 {
-                prop_assert_eq!(&replaced[..2], &id.to_le_bytes());
-                prop_assert_eq!(&replaced[2..], &payload[2..]);
-            } else {
-                prop_assert_eq!(replaced, payload);
-            }
+    /// A new request id takes the first two bytes of a payload and leaves the
+    /// rest. A payload too short for one is left as it is and refused.
+    #[test]
+    fn a_request_id_is_replaced_without_moving_anything_else() {
+        let id = RpcRequestId::new(0x0504);
+        for (payload, replaced) in [(&[1, 2, 3][..], &[4, 5, 3][..]), (&[1], &[1])] {
+            let mut payload = payload.to_vec();
+            assert_eq!(set_req_id(&mut payload, id), payload.len() >= 2);
+            assert_eq!(payload, replaced);
         }
     }
 
     #[test]
+    fn an_answer_is_what_its_packet_type_names() {
+        let payload = [1, 2, 3, 4, b'n'];
+        let req_id = RpcRequestId::new(0x0201);
+        let (code, value, message) = (0x0403, &payload[2..], &payload[4..]);
+        let reply = Answer::Reply(Reply { req_id, value });
+        #[rustfmt::skip]
+        let error = Answer::Error(ErrorReply { req_id, code, message });
+        assert_eq!(Answer::parse(PacketType::RPC_REP, &payload), Some(reply));
+        assert_eq!(Answer::parse(PacketType::RPC_ERROR, &payload), Some(error));
+        assert_eq!(Answer::parse(PacketType::RPC_REQ, &payload), None);
+        assert_eq!((reply.req_id(), error.req_id()), (req_id, req_id));
+    }
+
+    #[test]
+    fn every_error_keeps_its_code() {
+        for code in 0..=u16::MAX {
+            assert_eq!(u16::from(RpcError::from(code)), code);
+        }
+    }
+
+    /// The word of each kind of value a host may read, with the size of the
+    /// value.
+    #[test]
     fn metadata_matches_the_wire_encoding() {
-        assert_eq!(
-            RpcMeta::fixed_uint(2, RpcMetaFlags::READABLE).bits(),
-            0x8120
-        );
-        assert_eq!(RpcMeta::string(RpcMetaFlags::READABLE).bits(), 0x8103);
+        let uint = |size| RpcValueType::Int {
+            signed: false,
+            size,
+        };
+        let bytes = |len| RpcValueType::Bytes {
+            len: RpcStringLen::new(len),
+        };
+        let text = |max_len| RpcValueType::String {
+            max_len: RpcStringLen::new(max_len),
+        };
+        let readable = RpcMetaFlags::READABLE;
+        for (bits, kind, size) in [
+            (0x8120, uint(2), Some(2)),
+            (0x8103, text(0), None),
+            (0x81c3, text(12), None),
+            (0x81c5, bytes(12), Some(12)),
+            (0x8105, bytes(0), None),
+            (0x8114, RpcValueType::Bool, Some(1)),
+        ] {
+            let meta = RpcMeta::from_bits(bits);
+            assert_eq!(RpcMeta::typed(kind, readable), meta);
+            assert_eq!((meta.kind(), meta.size_bytes()), (kind, size));
+            assert_eq!(meta.access(), RpcAccess::ReadOnly);
+        }
+        // The retired flag makes a bool of a `u8` and is ignored on anything else.
+        assert_eq!(RpcMeta::from_bits(0x8b10).kind(), RpcValueType::Bool);
+        assert_eq!(RpcMeta::from_bits(0x8b20).kind(), uint(2));
+
+        assert_eq!(RpcMeta::fixed_uint(2, readable).bits(), 0x8120);
+        assert_eq!(RpcMeta::string(readable).bits(), 0x8103);
         assert_eq!(RpcMeta::ACTION.bits(), 0x8000);
         assert_eq!(RpcMeta::ANY.bits(), 0);
         assert_eq!(
-            RpcMeta::from_bits(0x8120).kind(),
-            RpcValueType::Int {
-                signed: false,
-                size: 2
-            }
-        );
-        assert_eq!(RpcMeta::from_bits(0x8120).access(), RpcAccess::ReadOnly);
-        assert_eq!(RpcMeta::from_bits(0x8120).size_bytes(), Some(2));
-    }
-
-    /// A byte array is type 5 with its exact length in the size nibble, or
-    /// zero for a length that varies.
-    #[test]
-    fn bytes_carry_their_length_or_none() {
-        let uid = RpcValueType::Bytes {
-            len: RpcStringLen::new(12),
-        };
-        let meta = RpcMeta::typed(uid, RpcMetaFlags::READABLE);
-        assert_eq!(meta.bits(), 0x81c5);
-        assert_eq!(meta.kind(), uid);
-        assert_eq!(meta.size_bytes(), Some(12));
-        let any = RpcMeta::from_bits(0x8105);
-        assert_eq!(any.kind(), RpcValueType::Bytes { len: None });
-        assert_eq!(any.size_bytes(), None);
-    }
-
-    /// A bool is its own type code. The retired `0x0800` flag on a `u8` still
-    /// reads as one, and on anything else is ignored.
-    #[test]
-    fn a_bool_is_a_type_and_the_retired_flag_still_decodes() {
-        let flag = RpcMeta::typed(RpcValueType::Bool, RpcMetaFlags::READABLE);
-        assert_eq!(flag.bits(), 0x8114);
-        assert_eq!(flag.kind(), RpcValueType::Bool);
-        assert_eq!(flag.size_bytes(), Some(1));
-        assert_eq!(RpcMeta::from_bits(0x8b10).kind(), RpcValueType::Bool);
-        assert_eq!(
-            RpcMeta::from_bits(0x8b20).kind(),
-            RpcValueType::Int {
-                signed: false,
-                size: 2
-            }
-        );
-        assert_eq!(
-            RpcMeta::from_bits(0x8114 | 0x2000 | 0x4000).flags(),
-            RpcMetaFlags::READABLE
+            RpcMeta::from_bits(0xe114).flags(),
+            readable
                 | RpcMetaFlags::ANNOUNCED
                 | RpcMetaFlags::PRIVILEGED
                 | RpcMetaFlags::from_meta(0x8000)

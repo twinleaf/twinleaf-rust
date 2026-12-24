@@ -1030,14 +1030,6 @@ mod tests {
         assert_eq!(latest.short_hash, "aaaaaa");
     }
 
-    /// What the fake device does with a chunk that arrived at its cursor.
-    enum Fault {
-        Deliver,
-        LoseRequest,
-        LoseAck,
-        Reject(wire_rpc::RpcError),
-    }
-
     /// The watches a fake device's session made of its presence.
     #[derive(Default)]
     struct Watches(Vec<u16>);
@@ -1072,258 +1064,31 @@ mod tests {
         }
     }
 
-    /// A chunked image whose every chunk announces its data offset in its
-    /// first four bytes, so the fake device can check it as the real one does.
-    fn image(len: usize) -> Vec<u8> {
-        let mut image = vec![0xa5u8; len];
-        for (index, chunk) in image.chunks_mut(IMAGE_CHUNK_SIZE).enumerate() {
-            let offset = (index * (IMAGE_CHUNK_SIZE - IMAGE_CHUNK_ENVELOPE)) as u32;
-            chunk[..4].copy_from_slice(&offset.to_le_bytes());
-        }
-        image
-    }
+    use crate::proto::update::FLAG_DEVELOPMENT;
+    use twinleaf_device::storage::update::{self as device_update, Take};
 
-    /// Run [`flash`] against a fake device that takes images and keeps an
-    /// upload cursor. An empty request reads it, a chunk whose offset is
-    /// elsewhere is rejected, and `fault` decides what happens to one that
-    /// matches. Control RPCs are always acknowledged. Returns the outcome, the
-    /// events, the chunk indices sent in order, and the device's final cursor.
-    fn flash_against(
-        firmware: Vec<u8>,
-        cursor: u32,
-        fault: impl FnMut(usize) -> Fault + Send + 'static,
-    ) -> (
-        Result<Flashed, FirmwareError>,
-        Vec<FlashEvent>,
-        Vec<usize>,
-        u32,
-    ) {
-        let (device, proxy) = crate::device::Device::test_pair();
-        let responder = std::thread::spawn(move || {
-            let mut cursor = cursor;
-            let mut fault = fault;
-            let mut sent = Vec::new();
-            let (mut watches, mut session) = (Watches::default(), 1);
-            // The session's socket closes once the device is dropped.
-            while let Ok(request) = proxy.sent.recv_timeout(Duration::from_secs(5)) {
-                if watches.take(&proxy, &request, Some(session)) {
-                    continue;
-                }
-                let route = request.route();
-                let crate::tio::packet::Payload::RpcRequest(request) = request.payload() else {
-                    panic!("flash only makes RPC calls");
-                };
-                let id = request.id.value();
-                let wire_rpc::Method::ByName(name) = request.method else {
-                    panic!("expected a call by name");
-                };
-                // A device that takes images does not answer dev.firmware.abort.
-                if name == b"dev.firmware.abort" {
-                    proxy.refuse(id, wire_rpc::RpcError::NotFound, route);
-                    continue;
-                }
-                if name == b"dev.firmware.upgrade" {
-                    proxy.reply(id, &[], route);
-                    session += 1;
-                    watches.tell(&proxy, Ok(Some(session)), None);
-                    continue;
-                }
-                if name != b"dev.firmware.upload" {
-                    proxy.reply(id, &[], route);
-                    continue;
-                }
-                if request.args.is_empty() {
-                    proxy.reply(id, &cursor.to_le_bytes(), route);
-                    continue;
-                }
-                let offset = u32::from_le_bytes(request.args[..4].try_into().unwrap());
-                let data = (request.args.len() - IMAGE_CHUNK_ENVELOPE) as u32;
-                let chunk = offset as usize / (IMAGE_CHUNK_SIZE - IMAGE_CHUNK_ENVELOPE);
-                sent.push(chunk);
-                if offset != cursor {
-                    proxy.refuse(id, wire_rpc::RpcError::Invalid, route);
-                    continue;
-                }
-                // A lost request or ack goes unanswered, and times out.
-                match fault(chunk) {
-                    Fault::Deliver => {
-                        cursor += data;
-                        proxy.reply(id, &[], route);
-                    }
-                    Fault::LoseRequest => {}
-                    Fault::LoseAck => cursor += data,
-                    Fault::Reject(error) => proxy.refuse(id, error, route),
-                }
-            }
-            (sent, cursor)
-        });
-        // A lost chunk costs this much. The device without it is dropped,
-        // so dropping this one closes the session.
-        let device = {
-            let device = device;
-            device.with_timeout(Duration::from_millis(500))
-        };
-
-        let mut events = Vec::new();
-        let result = flash(&device, &firmware, |e| events.push(e));
-        drop(device);
-        let (sent, cursor) = responder.join().unwrap();
-        (result, events, sent, cursor)
-    }
+    /// The image bytes a full chunk of an image carries.
+    const IMAGE_CHUNK_DATA: usize = IMAGE_CHUNK_SIZE - IMAGE_CHUNK_ENVELOPE;
 
     /// Three chunks, two full ones and a short tail.
     const THREE_CHUNKS: usize = 2 * IMAGE_CHUNK_SIZE + 64;
     const THREE_CHUNKS_DATA: u32 = (THREE_CHUNKS - 3 * IMAGE_CHUNK_ENVELOPE) as u32;
 
-    fn acked(events: &[FlashEvent]) -> Vec<usize> {
-        events
-            .iter()
-            .filter_map(|e| match e {
-                FlashEvent::Uploading { chunk, .. } => Some(*chunk),
-                _ => None,
-            })
-            .collect()
+    /// The image in a package, two full chunks and a short tail.
+    const PACKAGE_IMAGE: usize = 2 * PACKAGE_CHUNK_DATA + 88;
+
+    /// A chunked image whose every chunk announces its data offset in its
+    /// first four bytes, so the fake device can check it as the real one does.
+    fn image(len: usize) -> Vec<u8> {
+        let mut image = vec![0xa5u8; len];
+        for (index, chunk) in image.chunks_mut(IMAGE_CHUNK_SIZE).enumerate() {
+            let offset = (index * IMAGE_CHUNK_DATA) as u32;
+            chunk[..4].copy_from_slice(&offset.to_le_bytes());
+        }
+        image
     }
 
-    fn resumed(events: &[FlashEvent]) -> Vec<usize> {
-        events
-            .iter()
-            .filter_map(|e| match e {
-                FlashEvent::Resuming { chunk, .. } => Some(*chunk),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn an_empty_image_is_refused_before_anything_is_sent() {
-        let (device, proxy) = crate::device::Device::test_pair();
-        let refused = matches!(flash(&device, &[], |_| {}), Err(FirmwareError::Refused(_)));
-        assert!(refused && proxy.sent.try_recv().is_err());
-    }
-
-    #[test]
-    fn flash_acknowledges_every_chunk_in_order_and_commits() {
-        let (result, events, sent, cursor) =
-            flash_against(image(THREE_CHUNKS), 0, |_| Fault::Deliver);
-
-        result.unwrap();
-        assert_eq!(sent, [0, 1, 2]);
-        assert_eq!(acked(&events), [1, 2, 3]);
-        assert_eq!(cursor, THREE_CHUNKS_DATA);
-        assert!(events.contains(&FlashEvent::Restarted));
-    }
-
-    /// Losing chunk 1 also gets chunk 2, already in flight, rejected for its
-    /// offset. The upload reads the cursor and resends both.
-    #[test]
-    fn a_lost_chunk_is_resent_from_the_devices_cursor() {
-        let mut lost = false;
-        let (result, events, sent, cursor) = flash_against(image(THREE_CHUNKS), 0, move |chunk| {
-            if chunk == 1 && !std::mem::replace(&mut lost, true) {
-                Fault::LoseRequest
-            } else {
-                Fault::Deliver
-            }
-        });
-
-        result.unwrap();
-        assert_eq!(sent, [0, 1, 2, 1, 2]);
-        assert_eq!(resumed(&events), [2]);
-        assert_eq!(cursor, THREE_CHUNKS_DATA);
-    }
-
-    /// A chunk the device applied but whose ack was lost is not resent, as the
-    /// cursor is already past it.
-    #[test]
-    fn a_lost_ack_is_not_resent() {
-        let (result, events, sent, cursor) = flash_against(image(THREE_CHUNKS), 0, |chunk| {
-            if chunk == 1 {
-                Fault::LoseAck
-            } else {
-                Fault::Deliver
-            }
-        });
-
-        result.unwrap();
-        assert_eq!(sent, [0, 1, 2]);
-        assert!(resumed(&events).is_empty());
-        assert_eq!(cursor, THREE_CHUNKS_DATA);
-    }
-
-    /// A device already holding the first chunk rejects chunk 0. The upload
-    /// resumes from wherever the cursor is by then.
-    #[test]
-    fn a_partial_upload_resumes_where_the_device_left_off() {
-        let first_chunk = (IMAGE_CHUNK_SIZE - IMAGE_CHUNK_ENVELOPE) as u32;
-        let (result, events, sent, cursor) =
-            flash_against(image(THREE_CHUNKS), first_chunk, |_| Fault::Deliver);
-
-        result.unwrap();
-        assert_eq!(sent, [0, 1, 2]);
-        assert_eq!(resumed(&events), [3]);
-        assert_eq!(cursor, THREE_CHUNKS_DATA);
-    }
-
-    #[test]
-    fn an_upload_the_device_keeps_rejecting_fails_without_progress() {
-        let (result, _, sent, _) = flash_against(image(100), 0, |_| {
-            Fault::Reject(wire_rpc::RpcError::Invalid)
-        });
-
-        let err = result.unwrap_err().to_string();
-        assert_eq!(sent.len(), MAX_STALLS as usize);
-        assert!(
-            err.contains("failed 3 times without progress") && err.contains("invalid arguments"),
-            "unexpected error: {err}"
-        );
-    }
-
-    /// A device that refuses uploads for a while after it starts takes one
-    /// that waits it out.
-    #[test]
-    fn an_upload_waits_out_a_device_still_starting_up() {
-        let ready = Instant::now() + 2 * STALL_BACKOFF;
-        let (result, events, sent, cursor) = flash_against(image(THREE_CHUNKS), 0, move |_| {
-            match Instant::now() < ready {
-                true => Fault::Reject(wire_rpc::RpcError::State),
-                false => Fault::Deliver,
-            }
-        });
-
-        result.unwrap();
-        assert!(!resumed(&events).is_empty() && sent.ends_with(&[0, 1, 2]));
-        assert_eq!(cursor, THREE_CHUNKS_DATA);
-    }
-
-    #[test]
-    fn an_upload_that_keeps_timing_out_fails_without_progress() {
-        let (result, _, sent, _) = flash_against(image(100), 0, |_| Fault::LoseRequest);
-
-        let err = result.unwrap_err().to_string();
-        assert_eq!(sent.len(), MAX_STALLS as usize);
-        assert!(
-            err.contains("failed 3 times without progress") && err.contains("timed out"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn the_cursor_maps_to_a_chunk_only_on_a_boundary_of_this_image() {
-        let image = image(THREE_CHUNKS);
-        let data_per_chunk = (IMAGE_CHUNK_SIZE - IMAGE_CHUNK_ENVELOPE) as u32;
-
-        assert_eq!(chunk_at(0, &image), Some(0));
-        assert_eq!(chunk_at(data_per_chunk, &image), Some(1));
-        assert_eq!(chunk_at(THREE_CHUNKS_DATA, &image), Some(3));
-        assert_eq!(chunk_at(data_per_chunk + 1, &image), None);
-        assert_eq!(chunk_at(THREE_CHUNKS_DATA + 256, &image), None);
-    }
-
-    use crate::proto::update::FLAG_DEVELOPMENT;
-    use twinleaf_device::storage::update::{self as device_update, Take};
-
-    /// The board the package fake takes packages for.
+    /// The board the fake device takes packages for.
     fn board() -> device_update::Package {
         device_update::Package {
             magic: crate::proto::FirmwareMagic::new(*b"TESTFW\0\0"),
@@ -1334,27 +1099,34 @@ mod tests {
         }
     }
 
-    /// A signed package for `board`, the signature left blank, around an
-    /// image of `len` bytes.
-    fn package(board: &device_update::Package, len: usize) -> Vec<u8> {
+    /// A signed package for [`board`], the signature left blank, around an
+    /// image of [`PACKAGE_IMAGE`] bytes.
+    fn package() -> Vec<u8> {
         let mut header = [0; HEADER_SIZE];
         PackageHeader {
-            magic: board.magic.as_bytes(),
+            magic: board().magic.as_bytes(),
             format: FORMAT_VERSION,
             header_size: HEADER_SIZE as u16,
-            board_id: board.board_id.as_bytes(),
-            hw_rev: board.hw_rev.value(),
+            board_id: board().board_id.as_bytes(),
+            hw_rev: board().hw_rev.value(),
             flags: FLAG_DEVELOPMENT,
-            image_len: len as u32,
+            image_len: PACKAGE_IMAGE as u32,
             signature: &[0; 64],
         }
         .write(&mut header);
-        let mut data = header.to_vec();
-        data.extend((0..len).map(|byte| byte as u8));
-        data
+        [&header[..], &[0xa5; PACKAGE_IMAGE]].concat()
     }
 
-    /// What the package fake does with the commit.
+    /// What goes wrong with a chunk sent to the fake device.
+    #[derive(Clone, Copy)]
+    enum Fault {
+        LoseRequest,
+        LoseAck,
+        Reject(wire_rpc::RpcError),
+    }
+
+    /// What the fake device does with the commit.
+    #[derive(Clone, Copy)]
     enum Commit {
         /// Answers it, and restarts into a new session.
         Restart,
@@ -1365,30 +1137,80 @@ mod tests {
         Lost { back: bool },
     }
 
-    /// Run [`flash`] against a fake device that keeps the crate's own upload
-    /// cursor for `board`, with `commit` deciding what it does with the
-    /// commit and `fault` what happens to each chunk. Its `dev.desc` names
-    /// its session. Returns the outcome, the events, the chunks sent in order
-    /// (zero for the header, then one more than each image chunk's index),
-    /// and the device's final cursor.
-    fn flash_package_against(
-        board: device_update::Package,
-        firmware: Vec<u8>,
+    /// What the fake device takes, and how far an upload of it is.
+    enum Takes {
+        /// Images, with the image bytes it holds.
+        Images(u32),
+        /// Packages for a board, with the upload cursor of `twinleaf-device`.
+        Packages(device_update::Package, device_update::Upload),
+    }
+
+    impl Takes {
+        fn packages(board: device_update::Package) -> Self {
+            Self::Packages(board, device_update::Upload::new())
+        }
+
+        /// The number of the chunk `arg`, from zero. The header of a package
+        /// is a chunk of its own.
+        fn chunk(&self, arg: &[u8]) -> usize {
+            let offset = u32::from_le_bytes(arg[..4].try_into().unwrap()) as usize;
+            match self {
+                Self::Images(_) => offset / IMAGE_CHUNK_DATA,
+                Self::Packages(board, _) if arg.starts_with(board.magic.as_bytes()) => 0,
+                Self::Packages(..) => 1 + offset / PACKAGE_CHUNK_DATA,
+            }
+        }
+
+        /// Takes the chunk `arg` if it goes on from the cursor.
+        fn take(&mut self, arg: &[u8], now: u64) -> Result<Vec<u8>, wire_rpc::RpcError> {
+            match self {
+                Self::Images(cursor) if arg[..4] == cursor.to_le_bytes() => {
+                    *cursor += (arg.len() - IMAGE_CHUNK_ENVELOPE) as u32;
+                }
+                Self::Images(_) => return Err(wire_rpc::RpcError::Invalid),
+                Self::Packages(board, upload) => {
+                    if let Take::Image(image) = upload.chunk(board, arg, now)? {
+                        image.written();
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
+
+        fn cursor(&mut self, now: u64) -> u32 {
+            match self {
+                Self::Images(cursor) => *cursor,
+                Self::Packages(_, upload) => upload.cursor(now),
+            }
+        }
+    }
+
+    /// What came of a [`flash`] against the fake device, with the chunks sent
+    /// in order and the device's final cursor.
+    struct Run {
+        result: Result<Flashed, FirmwareError>,
+        events: Vec<FlashEvent>,
+        sent: Vec<usize>,
+        cursor: u32,
+    }
+
+    /// Runs [`flash`] against a fake device that takes what `takes` says.
+    /// Each of `faults` in turn befalls the next chunk of its number, and
+    /// `commit` decides what becomes of the commit. Its `dev.desc` names its
+    /// session, and any other call is acknowledged.
+    fn flash_against(
+        mut takes: Takes,
+        firmware: &[u8],
+        faults: &[(usize, Fault)],
         commit: Commit,
-        fault: impl FnMut(usize) -> Fault + Send + 'static,
-    ) -> (
-        Result<Flashed, FirmwareError>,
-        Vec<FlashEvent>,
-        Vec<usize>,
-        u32,
-    ) {
+    ) -> Run {
         let (device, proxy) = crate::device::Device::test_pair();
+        let mut faults = Vec::from(faults).into_iter().peekable();
         let responder = std::thread::spawn(move || {
-            let booted = std::time::Instant::now();
-            let mut upload = device_update::Upload::new();
-            let mut fault = fault;
+            let booted = Instant::now();
             let mut sent = Vec::new();
             let (mut watches, mut session) = (Watches::default(), 1);
+            // The session's socket closes once the device is dropped.
             while let Ok(request) = proxy.sent.recv_timeout(Duration::from_secs(5)) {
                 if watches.take(&proxy, &request, Some(session)) {
                     continue;
@@ -1398,7 +1220,7 @@ mod tests {
                 let crate::tio::packet::Payload::RpcRequest(request) = request.payload() else {
                     panic!("flash only makes RPC calls");
                 };
-                let id = request.id.value();
+                let (id, args) = (request.id.value(), request.args);
                 let wire_rpc::Method::ByName(name) = request.method else {
                     panic!("expected a call by name");
                 };
@@ -1406,291 +1228,267 @@ mod tests {
                     Ok(value) => proxy.reply(id, &value, route),
                     Err(error) => proxy.refuse(id, error, route),
                 };
-                match name {
-                    b"dev.firmware.abort" => answer(upload.abort().map(|()| Vec::new())),
-                    b"dev.firmware.upgrade" => match commit {
-                        Commit::Restart => {
-                            answer(upload.upgrade(now).map(|_| {
-                                upload.armed();
-                                Vec::new()
-                            }));
+                match (name, &mut takes) {
+                    (b"dev.firmware.abort", Takes::Images(_)) => {
+                        answer(Err(wire_rpc::RpcError::NotFound));
+                    }
+                    (b"dev.firmware.abort", Takes::Packages(_, upload)) => {
+                        answer(upload.abort().map(|()| Vec::new()));
+                    }
+                    (b"dev.firmware.upgrade", takes) => {
+                        if let Commit::Refuse(error) = commit {
+                            answer(Err(error));
+                            continue;
+                        }
+                        if let Takes::Packages(_, upload) = takes {
+                            upload.upgrade(now).unwrap();
+                            upload.armed();
+                        }
+                        if let Commit::Lost { .. } = commit {
+                            answer(Err(wire_rpc::RpcError::Timeout));
+                            watches.tell(&proxy, Err(Some(0)), LostCause::Disconnected.code());
+                        } else {
+                            answer(Ok(Vec::new()));
+                        }
+                        if !matches!(commit, Commit::Lost { back: false }) {
                             session += 1;
                             watches.tell(&proxy, Ok(Some(session)), None);
                         }
-                        Commit::Refuse(error) => answer(Err(error)),
-                        Commit::Lost { back, .. } => {
-                            upload.upgrade(now).unwrap();
-                            upload.armed();
-                            answer(Err(wire_rpc::RpcError::Timeout));
-                            watches.tell(&proxy, Err(Some(0)), LostCause::Disconnected.code());
-                            if back {
-                                session += 1;
-                                watches.tell(&proxy, Ok(Some(session)), None);
-                            }
-                        }
-                    },
-                    b"dev.desc" => answer(Ok(format!(
-                        "Twinleaf TEST R1 ((null)) [2026-11-24/{session:06}-DEV]"
-                    )
-                    .into_bytes())),
-                    b"dev.firmware.upload" if request.args.is_empty() => {
-                        answer(Ok(upload.cursor(now).to_le_bytes().to_vec()))
                     }
-                    b"dev.firmware.upload" => {
-                        let chunk = match request.args.len() == HEADER_SIZE
-                            && request.args[..8] == *board.magic.as_bytes()
-                        {
-                            true => 0,
-                            false => {
-                                let offset = u32::from_le_bytes(
-                                    request.args[..PACKAGE_OFFSET_SIZE].try_into().unwrap(),
-                                );
-                                1 + offset as usize / PACKAGE_CHUNK_DATA
-                            }
-                        };
+                    (b"dev.desc", _) => {
+                        let build = format!("2026-11-24/{session:06}-DEV");
+                        answer(Ok(format!("Twinleaf TEST R1 ((null)) [{build}]").into()));
+                    }
+                    (b"dev.firmware.upload", takes) if args.is_empty() => {
+                        answer(Ok(takes.cursor(now).to_le_bytes().to_vec()));
+                    }
+                    (b"dev.firmware.upload", takes) => {
+                        let chunk = takes.chunk(args);
                         sent.push(chunk);
-                        let mut take = || match upload.chunk(&board, request.args, now)? {
-                            Take::Header { .. } => Ok(Vec::new()),
-                            Take::Image(image) => {
-                                image.written();
-                                Ok(Vec::new())
-                            }
-                        };
                         // A lost request or ack goes unanswered, and times out.
-                        match fault(chunk) {
-                            Fault::Deliver => answer(take()),
-                            Fault::LoseRequest => {}
-                            Fault::LoseAck => drop(take()),
-                            Fault::Reject(error) => answer(Err(error)),
+                        match faults.next_if(|&(at, _)| at == chunk) {
+                            None => answer(takes.take(args, now)),
+                            Some((_, Fault::LoseRequest)) => {}
+                            Some((_, Fault::LoseAck)) => drop(takes.take(args, now)),
+                            Some((_, Fault::Reject(error))) => answer(Err(error)),
                         }
                     }
                     _ => answer(Ok(Vec::new())),
                 }
             }
-            let cursor = upload.cursor(0);
-            (sent, cursor)
+            (sent, takes.cursor(0))
         });
+        // A lost chunk costs this much. The device without it is dropped,
+        // so dropping this one closes the session.
         let device = {
             let device = device;
             device.with_timeout(Duration::from_millis(500))
         };
+
         let mut events = Vec::new();
-        let result = flash(&device, &firmware, |e| events.push(e));
+        let result = flash(&device, firmware, |e| events.push(e));
+        // The device answers this after every chunk still in flight.
+        let _ = device.get::<String>("dev.desc");
         drop(device);
         let (sent, cursor) = responder.join().unwrap();
-        (result, events, sent, cursor)
+        Run {
+            result,
+            events,
+            sent,
+            cursor,
+        }
     }
 
-    /// An image of two full chunks and a short tail.
-    const PACKAGE_IMAGE: usize = 2 * PACKAGE_CHUNK_DATA + 88;
+    #[test]
+    fn an_empty_image_is_refused_before_anything_is_sent() {
+        let (device, proxy) = crate::device::Device::test_pair();
+        let refused = matches!(flash(&device, &[], |_| {}), Err(FirmwareError::Refused(_)));
+        assert!(refused && proxy.sent.try_recv().is_err());
+    }
+
+    /// What the device takes, what is sent to it and what befalls the chunks,
+    /// then the chunks sent, the progress told, and the device's last cursor
+    /// or the reason the upload fails.
+    type Case<'a> = (
+        Takes,
+        &'a [u8],
+        &'a [(usize, Fault)],
+        &'a [usize],
+        &'a str,
+        Result<u32, &'a str>,
+    );
+
+    /// What an upload sends and what it says of its progress, whatever befalls
+    /// its chunks. It ends with the device's cursor at the end of the image,
+    /// or gives up on a chunk for the reason its error names.
+    #[test]
+    fn an_upload_goes_on_from_the_devices_cursor() {
+        use Fault::{LoseAck, LoseRequest, Reject};
+        let invalid = Reject(wire_rpc::RpcError::Invalid);
+        let (three, one, package) = (&image(THREE_CHUNKS)[..], &image(100)[..], &package()[..]);
+        let packages = || Takes::packages(board());
+        let held = IMAGE_CHUNK_DATA as u32;
+        let (three_end, package_end) = (Ok(THREE_CHUNKS_DATA), Ok(PACKAGE_IMAGE as u32));
+        #[rustfmt::skip]
+        let rows: [Case<'_>; 9] = [
+            (Takes::Images(0), three, &[], &[0, 1, 2], "1/3 2/3 3/3", three_end),
+            // Chunk 2, in flight behind the lost one, is refused for its offset.
+            (Takes::Images(0), three, &[(1, LoseRequest)], &[0, 1, 2, 1, 2], "1/3 from:2/3 2/3 3/3", three_end),
+            // The cursor is past a chunk whose ack was lost.
+            (Takes::Images(0), three, &[(1, LoseAck)], &[0, 1, 2], "1/3", three_end),
+            // The device holds chunk 0, and takes chunk 1 behind it.
+            (Takes::Images(held), three, &[], &[0, 1, 2], "from:3/3 3/3", three_end),
+            (Takes::Images(0), one, &[(0, invalid); 3], &[0, 0, 0], "from:1/1 from:1/1", Err("invalid arguments")),
+            (Takes::Images(0), one, &[(0, LoseRequest); 3], &[0, 0, 0], "from:1/1 from:1/1", Err("timed out")),
+            // The header of a package goes first, in a chunk of its own.
+            (packages(), package, &[], &[0, 1, 2, 3], "1/4 2/4 3/4 4/4", package_end),
+            // Chunk 3 is never written in the place of the lost one.
+            (packages(), package, &[(2, LoseRequest)], &[0, 1, 2, 3, 2, 3], "1/4 2/4 from:3/4 3/4 4/4", package_end),
+            // A cursor of zero cannot say whether the header was taken.
+            (packages(), package, &[(0, LoseAck), (1, LoseRequest)], &[0, 1, 0, 1, 2, 3], "from:1/4 1/4 2/4 3/4 4/4", package_end),
+        ];
+        for (takes, firmware, faults, sent, progress, end) in rows {
+            let run = flash_against(takes, firmware, faults, Commit::Restart);
+            let said = run.events.iter().filter_map(|event| match event {
+                FlashEvent::Uploading { chunk, total } => Some(format!("{chunk}/{total}")),
+                FlashEvent::Resuming { chunk, total, .. } => Some(format!("from:{chunk}/{total}")),
+                _ => None,
+            });
+            assert_eq!(said.collect::<Vec<_>>().join(" "), progress);
+            assert_eq!(run.sent, sent, "{progress}");
+            match end {
+                Ok(end) => {
+                    run.result.unwrap();
+                    assert_eq!(run.cursor, end, "{progress}");
+                }
+                Err(reason) => {
+                    let error = run.result.unwrap_err().to_string();
+                    assert!(error.contains("failed 3 times without progress"), "{error}");
+                    assert!(error.contains(reason), "{error}");
+                }
+            }
+        }
+    }
+
+    /// A device that refuses uploads for a while after it starts takes one
+    /// that waits longer after each refusal.
+    #[test]
+    fn an_upload_waits_out_a_device_still_starting_up() {
+        let starting = (0, Fault::Reject(wire_rpc::RpcError::State));
+        let begun = Instant::now();
+        let (takes, image) = (Takes::Images(0), image(THREE_CHUNKS));
+        let run = flash_against(takes, &image, &[starting, starting], Commit::Restart);
+
+        run.result.unwrap();
+        assert!(begun.elapsed() >= 3 * STALL_BACKOFF);
+        assert_eq!(run.cursor, THREE_CHUNKS_DATA);
+    }
+
+    #[test]
+    fn the_cursor_maps_to_a_chunk_only_on_a_boundary_of_this_image() {
+        let image = image(THREE_CHUNKS);
+        let data_per_chunk = IMAGE_CHUNK_DATA as u32;
+
+        assert_eq!(chunk_at(0, &image), Some(0));
+        assert_eq!(chunk_at(data_per_chunk, &image), Some(1));
+        assert_eq!(chunk_at(THREE_CHUNKS_DATA, &image), Some(3));
+        assert_eq!(chunk_at(data_per_chunk + 1, &image), None);
+        assert_eq!(chunk_at(3 * data_per_chunk, &image), None);
+        assert_eq!(chunk_at(THREE_CHUNKS_DATA + 256, &image), None);
+    }
 
     #[test]
     fn a_package_is_told_from_an_image() {
-        let board = board();
-        assert!(is_package(&package(&board, PACKAGE_IMAGE)));
+        let package = package();
+        assert!(is_package(&package));
         assert!(!is_package(&image(THREE_CHUNKS)));
-        let mut truncated = package(&board, PACKAGE_IMAGE);
-        truncated.pop();
+        let truncated = &package[..package.len() - 1];
         assert!(
-            !is_package(&truncated),
+            !is_package(truncated),
             "the header names the image behind it"
         );
-    }
-
-    #[test]
-    fn a_package_goes_header_first_then_by_offset_and_commits() {
-        let board = board();
-        let firmware = package(&board, PACKAGE_IMAGE);
-        let (result, events, sent, cursor) =
-            flash_package_against(board, firmware, Commit::Restart, |_| Fault::Deliver);
-
-        result.unwrap();
-        assert_eq!(sent, [0, 1, 2, 3]);
-        assert_eq!(acked(&events), [1, 2, 3, 4]);
-        assert_eq!(cursor, PACKAGE_IMAGE as u32);
-        assert!(events.contains(&FlashEvent::Restarted));
-    }
-
-    /// Losing image chunk 1 gets chunk 2, already in flight, refused for its
-    /// offset rather than written in chunk 1's place. Both are resent.
-    #[test]
-    fn a_lost_package_chunk_never_lets_the_next_take_its_place() {
-        let board = board();
-        let firmware = package(&board, PACKAGE_IMAGE);
-        let mut lost = false;
-        let (result, events, sent, cursor) =
-            flash_package_against(board, firmware, Commit::Restart, move |chunk| {
-                if chunk == 2 && !std::mem::replace(&mut lost, true) {
-                    Fault::LoseRequest
-                } else {
-                    Fault::Deliver
-                }
-            });
-
-        result.unwrap();
-        assert_eq!(sent, [0, 1, 2, 3, 2, 3]);
-        assert_eq!(resumed(&events), [3]);
-        assert_eq!(cursor, PACKAGE_IMAGE as u32);
-    }
-
-    /// The device took the header but its ack was lost, and the first image
-    /// chunk was lost too. A cursor of zero cannot say whether the header was
-    /// taken, so it is sent again, and the device takes it again.
-    #[test]
-    fn a_header_whose_ack_was_lost_is_sent_again() {
-        let board = board();
-        let firmware = package(&board, PACKAGE_IMAGE);
-        let mut faults = vec![Fault::LoseAck, Fault::LoseRequest].into_iter();
-        let (result, _, sent, cursor) =
-            flash_package_against(board, firmware, Commit::Restart, move |_| {
-                faults.next().unwrap_or(Fault::Deliver)
-            });
-
-        result.unwrap();
-        assert_eq!(sent, [0, 1, 0, 1, 2, 3]);
-        assert_eq!(cursor, PACKAGE_IMAGE as u32);
     }
 
     /// A header the device refuses fails at once, without resending.
     #[test]
     fn a_package_for_another_board_is_refused_at_its_header() {
-        let other = device_update::Package {
+        let other = Takes::packages(device_update::Package {
             board_id: crate::proto::BoardId::from_ascii("OTHER"),
             ..board()
-        };
-        let firmware = package(&board(), PACKAGE_IMAGE);
-        let (result, _, sent, _) =
-            flash_package_against(other, firmware, Commit::Restart, |_| Fault::Deliver);
+        });
+        let run = flash_against(other, &package(), &[], Commit::Restart);
 
-        let err = result.unwrap_err().to_string();
+        let error = run.result.unwrap_err().to_string();
         assert!(
-            err.contains("cannot take this image: its header was refused"),
-            "unexpected error: {err}"
+            error.contains("cannot take this image: its header was refused"),
+            "{error}"
         );
-        assert_eq!(sent.first(), Some(&0));
-        assert_eq!(sent.iter().filter(|&&chunk| chunk == 0).count(), 1);
+        assert_eq!(run.sent[0], 0);
+        assert!(!run.sent[1..].contains(&0), "{:?}", run.sent);
     }
 
     /// Each kind of device refuses the other kind of image before anything is
     /// stopped or sent.
     #[test]
     fn a_device_refuses_the_other_kind_of_image() {
-        let (result, events, sent, _) =
-            flash_package_against(board(), image(THREE_CHUNKS), Commit::Restart, |_| {
-                Fault::Deliver
-            });
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("takes signed packages"),
-            "unexpected error: {err}"
-        );
-        assert!(events.is_empty() && sent.is_empty());
-
-        let (result, events, sent, _) =
-            flash_against(package(&board(), PACKAGE_IMAGE), 0, |_| Fault::Deliver);
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("takes images"), "unexpected error: {err}");
-        assert!(events.is_empty() && sent.is_empty());
-    }
-
-    /// The build a package fake runs in `session`.
-    fn build(session: u32) -> Option<String> {
-        Some(format!("{session:06}-DEV"))
+        let packages = Takes::packages(board());
+        for (takes, firmware, refusal) in [
+            (packages, image(THREE_CHUNKS), "takes signed packages"),
+            (Takes::Images(0), package(), "takes images"),
+        ] {
+            let run = flash_against(takes, &firmware, &[], Commit::Restart);
+            let error = run.result.unwrap_err().to_string();
+            assert!(error.contains(refusal), "{error}");
+            assert!(run.events.is_empty() && run.sent.is_empty());
+        }
     }
 
     /// A commit answered, or one the device went silent on and the proxy
     /// answered with a timeout, is followed to the device back in a new
-    /// session, and what it ran before and runs after are read.
+    /// session, and what it ran before and runs after are read. A device that
+    /// never comes back leaves nothing read after. One that refuses the commit
+    /// and stays reports its refusal, a timeout among them.
     #[test]
     fn a_commit_is_followed_to_the_device_back_in_a_new_session() {
-        let commits = [Commit::Restart, Commit::Lost { back: true }];
-        for commit in commits {
-            let board = board();
-            let firmware = package(&board, PACKAGE_IMAGE);
-            let (result, events, _, _) =
-                flash_package_against(board, firmware, commit, |_| Fault::Deliver);
-
-            let flashed = result.unwrap();
-            assert_eq!(flashed.before.hash, build(1));
-            assert_eq!(flashed.after.unwrap().hash, build(2));
-            assert!(events.ends_with(&[FlashEvent::Restarting, FlashEvent::Restarted]));
+        use wire_rpc::RpcError::{Invalid, Timeout};
+        use FlashEvent::{Committing, Restarted, Restarting};
+        let back = Some("000002-DEV");
+        for (commit, after, last) in [
+            (Commit::Restart, Ok(back), Restarted),
+            (Commit::Lost { back: true }, Ok(back), Restarted),
+            (Commit::Lost { back: false }, Ok(None), Restarting),
+            (Commit::Refuse(Invalid), Err(Invalid), Committing),
+            (Commit::Refuse(Timeout), Err(Timeout), Restarting),
+        ] {
+            let run = flash_against(Takes::packages(board()), &package(), &[], commit);
+            assert_eq!(run.events.last(), Some(&last));
+            match (run.result, after) {
+                (Ok(flashed), Ok(after)) => {
+                    assert_eq!(flashed.before.hash.as_deref(), Some("000001-DEV"));
+                    let read = flashed.after.map(|after| after.hash.unwrap());
+                    assert_eq!(read.as_deref(), after);
+                }
+                (Err(FirmwareError::Rpc(CallError::DeviceError(refusal))), Err(error)) => {
+                    assert_eq!(refusal.error, error);
+                }
+                (result, _) => panic!("{result:?}"),
+            }
         }
     }
 
-    /// A device that refuses the commit and stays reports its refusal, a
-    /// timeout among them.
-    #[test]
-    fn a_commit_refused_by_a_device_that_stays_fails_as_itself() {
-        let refusals = [wire_rpc::RpcError::Invalid, wire_rpc::RpcError::Timeout];
-        for refusal in refusals {
-            let board = board();
-            let firmware = package(&board, PACKAGE_IMAGE);
-            let (result, events, _, _) =
-                flash_package_against(board, firmware, Commit::Refuse(refusal), |_| Fault::Deliver);
-
-            let refused = matches!(
-                result,
-                Err(FirmwareError::Rpc(CallError::DeviceError(ref payload))) if payload.error == refusal
-            );
-            assert!(refused, "{result:?}");
-            assert!(!events.contains(&FlashEvent::Restarted));
-        }
-    }
-
-    /// A device lost after its commit that never comes back leaves the
-    /// upgrade committed, with nothing read after it.
-    #[test]
-    fn a_device_that_never_comes_back_leaves_nothing_read_after() {
-        let board = board();
-        let firmware = package(&board, PACKAGE_IMAGE);
-        let lost = Commit::Lost { back: false };
-        let (result, events, _, _) =
-            flash_package_against(board, firmware, lost, |_| Fault::Deliver);
-
-        let flashed = result.unwrap();
-        assert_eq!(flashed.before.hash, build(1));
-        assert!(flashed.after.is_none());
-        assert_eq!(events.last(), Some(&FlashEvent::Restarting));
-    }
-
+    /// An update is a release strictly newer than what is installed. A build
+    /// of the release's hash is up to date whatever its date.
     #[test]
     fn update_available_only_when_strictly_newer() {
-        // Installed older than latest -> update.
-        assert_eq!(
-            compare(
-                &installed(Some("2026-01-10"), None),
-                &release("2026-03-17", "5d1494")
-            ),
-            UpdateStatus::UpdateAvailable
-        );
-        // Installed newer than latest -> up to date.
-        assert_eq!(
-            compare(
-                &installed(Some("2026-06-04"), None),
-                &release("2026-03-17", "5d1494")
-            ),
-            UpdateStatus::UpToDate
-        );
-        // Installed same date -> up to date.
-        assert_eq!(
-            compare(
-                &installed(Some("2026-03-17"), None),
-                &release("2026-03-17", "5d1494")
-            ),
-            UpdateStatus::UpToDate
-        );
-        // Unknown installed date -> unknown.
-        assert_eq!(
-            compare(&installed(None, None), &release("2026-03-17", "5d1494")),
-            UpdateStatus::Unknown
-        );
-        // Matching hash short-circuits to up to date even with an older parsed date.
-        assert_eq!(
-            compare(
-                &installed(Some("2026-01-10"), Some("5d1494")),
-                &release("2026-03-17", "5d1494")
-            ),
-            UpdateStatus::UpToDate
-        );
+        for (date, hash, status) in [
+            (Some("2026-01-10"), None, UpdateStatus::UpdateAvailable),
+            (Some("2026-06-04"), None, UpdateStatus::UpToDate),
+            (Some("2026-03-17"), None, UpdateStatus::UpToDate),
+            (None, None, UpdateStatus::Unknown),
+            (Some("2026-01-10"), Some("5d1494"), UpdateStatus::UpToDate),
+        ] {
+            let latest = release("2026-03-17", "5d1494");
+            assert_eq!(compare(&installed(date, hash), &latest), status, "{date:?}");
+        }
     }
 }

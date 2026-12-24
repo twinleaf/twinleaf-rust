@@ -254,142 +254,31 @@ impl<'a> ProxyRx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::payload::strategy::{
-        buffer, bytes, bytes_to, half, octet, slack, word, write_over_any,
-    };
-    use crate::RpcRequestId;
-    use proptest::prelude::*;
+    use super::LinkStatus::{self, *};
 
-    /// The payload `rx` writes into a buffer of exactly its length.
-    fn written(rx: ProxyRx<'_>) -> Vec<u8> {
-        let len = rx.payload_len();
-        let mut out = vec![0; len];
-        assert_eq!(rx.write_payload(&mut out), Ok(len));
-        out
-    }
-
-    /// A status of any code. Half are the codes this build names.
-    fn status() -> impl Strategy<Value = LinkStatus> {
-        prop_oneof![0..=4u8, octet()].prop_map(LinkStatus::from)
-    }
-
-    /// The parts of a `PROXY_RX` payload of any kind, as owned bytes, and the
-    /// value they make.
-    #[derive(Debug, Clone)]
-    enum Drawn {
-        Reply(u16, Vec<u8>),
-        Error(u16, u16, Vec<u8>),
-        Link(LinkStatus),
-        Alive,
-        Dropped(u8, u32),
-        Unknown(u8, Vec<u8>),
-    }
-
-    impl Drawn {
-        fn rx(&self) -> ProxyRx<'_> {
-            match self {
-                Self::Reply(id, value) => ProxyRx::Reply(Reply {
-                    req_id: RpcRequestId::new(*id),
-                    value,
-                }),
-                Self::Error(id, code, message) => ProxyRx::Error(ErrorReply {
-                    req_id: RpcRequestId::new(*id),
-                    code: *code,
-                    message,
-                }),
-                Self::Link(status) => ProxyRx::Link(*status),
-                Self::Alive => ProxyRx::Alive,
-                Self::Dropped(stream_id, packets) => ProxyRx::Dropped {
-                    stream_id: *stream_id,
-                    packets: *packets,
-                },
-                Self::Unknown(kind, body) => ProxyRx::Unknown(*kind, body),
-            }
-        }
-    }
-
-    /// A `PROXY_RX` value of any kind, the unknown ones from 5 up.
-    fn any_rx() -> impl Strategy<Value = Drawn> {
-        prop_oneof![
-            (half(), bytes_to(16)).prop_map(|(id, value)| Drawn::Reply(id, value)),
-            (half(), half(), bytes_to(16))
-                .prop_map(|(id, code, message)| Drawn::Error(id, code, message)),
-            status().prop_map(Drawn::Link),
-            Just(Drawn::Alive),
-            (octet(), word()).prop_map(|(stream_id, packets)| Drawn::Dropped(stream_id, packets)),
-            (5..=u8::MAX, bytes_to(16)).prop_map(|(kind, body)| Drawn::Unknown(kind, body)),
-        ]
-    }
-
-    proptest! {
-        /// Every value writes a payload of the length it states that parses
-        /// back to it, whatever the buffer held before.
-        #[test]
-        fn a_proxy_rx_decodes_as_it_was_encoded(drawn in any_rx()) {
-            let rx = drawn.rx();
-            let (len, buf) = write_over_any(rx.payload_len(), |out| rx.write_payload(out))?;
-            prop_assert_eq!(len, Ok(rx.payload_len()));
-            prop_assert_eq!(ProxyRx::parse(&buf), Some(rx));
-        }
-
-        /// A value is written when the buffer holds its payload, and refused
-        /// otherwise.
-        #[test]
-        fn a_proxy_rx_is_written_only_when_it_fits(drawn in any_rx(), slack in slack()) {
-            let rx = drawn.rx();
-            let needed = rx.payload_len();
-            let mut buf = buffer(needed, slack);
-            prop_assert_eq!(
-                rx.write_payload(&mut buf),
-                (buf.len() >= needed).then_some(needed).ok_or(WriteError::BufferTooSmall)
-            );
-        }
-
-        /// Every payload either parses or is too short for its kind, and what
-        /// parses writes back as the payload up to the end of its body.
-        #[test]
-        fn any_payload_parses_and_writes_back_its_body(payload in bytes_to(12)) {
-            let Some(rx) = ProxyRx::parse(&payload) else {
-                let short = match payload.first() {
-                    None => true,
-                    Some(&REPLY) => payload.len() < 3,
-                    Some(&ERROR) => payload.len() < 5,
-                    Some(&LINK) => payload.len() < 2,
-                    Some(&DROPPED) => payload.len() < 6,
-                    Some(_) => false,
-                };
-                prop_assert!(short, "a payload long enough for its kind was refused");
-                return Ok(());
-            };
-            let written = written(rx);
-            prop_assert_eq!(&written[..], &payload[..written.len()]);
-        }
-
-        /// A status writes a `PROXY_STATUS` payload that reads back as it was,
-        /// except a stop, which reads back as a failure to reconnect.
-        #[test]
-        fn a_status_decodes_as_it_was_encoded(status in status(), payload in bytes(2)) {
-            let mut out = payload.clone();
-            prop_assert_eq!(status.write_status(&mut out), Ok(1));
-            prop_assert_eq!(out[1], payload[1]);
-            let expected = match status {
-                LinkStatus::Stopped => LinkStatus::FailedToReconnect,
-                status => status,
-            };
-            prop_assert_eq!(LinkStatus::parse_status(&out), Some(expected));
-        }
-
-        /// Every code but 4 reads the same in both forms.
-        #[test]
-        fn both_forms_read_a_code_alike(code in octet()) {
-            let status = LinkStatus::parse_status(&[code]).unwrap();
-            prop_assert_eq!(u8::from(status), code);
-            if code == 4 {
-                prop_assert_eq!(status, LinkStatus::Unknown(4));
+    /// Each code names one status. The old form has no stop, so a stop goes
+    /// out in it as a failure to reconnect, and its code there names nothing.
+    #[test]
+    fn each_code_names_a_status() {
+        let named = [
+            SensorDisconnected,
+            SensorReconnected,
+            FailedToReconnect,
+            FailedToConnect,
+            Stopped,
+            Unknown(5),
+        ];
+        for (code, status) in (0u8..).zip(named) {
+            assert_eq!((LinkStatus::from(code), u8::from(status)), (status, code));
+            let old = if status == Stopped {
+                Unknown(4)
             } else {
-                prop_assert_eq!(status, LinkStatus::from(code));
-            }
+                status
+            };
+            assert_eq!(LinkStatus::parse_status(&[code]), Some(old));
         }
+        let mut buf = [0; 5];
+        assert_eq!(Stopped.write(&mut buf), Ok(5));
+        assert_eq!(buf, [64, 0, 1, 0, 2]);
     }
 }

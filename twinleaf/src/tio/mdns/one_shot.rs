@@ -467,69 +467,48 @@ mod tests {
         assert_eq!(question, asked);
     }
 
-    /// Ethan's one answer gives the instance, its host, its port and its address.
+    /// One answer gives the instance, its host, its port and its address, its
+    /// names whole as Ethan sends them or pointing back into the packet as
+    /// the proxy does.
     #[test]
     fn one_answer_advertises_an_instance_with_its_host_and_address() {
-        let known = records(&ethan());
-
-        assert_eq!(
-            instances(&["_twinleaf._tcp.local.", "_tio._tcp.local."], &known),
-            [Ok(Advertised {
-                service: "_twinleaf._tcp.local.".into(),
-                fullname: "Twinleaf Ethan (0A547EC3)._twinleaf._tcp.local.".into(),
-                host: "twinleaf-0A547EC3.local.".into(),
-                port: 7855,
-                v4: vec![Ipv4Addr::new(10, 0, 11, 164)],
-            })]
+        let services = ["_twinleaf._tcp.local.", "_tio._tcp.local."];
+        let ethan = (
+            "Twinleaf Ethan (0A547EC3)",
+            "twinleaf-0A547EC3.local.",
+            7855,
         );
-    }
-
-    /// The proxy's answer, its names pointing back into the packet, gives its instance alike.
-    #[test]
-    fn a_compressed_answer_advertises_its_instance() {
-        assert_eq!(
-            instances(&["_twinleaf._tcp.local."], &records(&bytes(PROXY))),
-            [Ok(Advertised {
-                service: "_twinleaf._tcp.local.".into(),
-                fullname: "tio-test (x2)._twinleaf._tcp.local.".into(),
-                host: "garden.twinleaf.com.local.".into(),
-                port: 47712,
-                v4: vec![Ipv4Addr::LOCALHOST],
-            })]
-        );
+        let proxy = ("tio-test (x2)", "garden.twinleaf.com.local.", 47712);
+        for (answer, (name, host, port), address) in [
+            (ETHAN, ethan, Ipv4Addr::new(10, 0, 11, 164)),
+            (PROXY, proxy, Ipv4Addr::LOCALHOST),
+        ] {
+            let advertised = Advertised {
+                service: services[0].into(),
+                fullname: format!("{name}.{}", services[0]),
+                host: host.into(),
+                port,
+                v4: vec![address],
+            };
+            let known = records(&bytes(answer));
+            assert_eq!(instances(&services, &known), [Ok(advertised)]);
+        }
     }
 
     /// An answer that leaves out the service or the address of its instance asks for it next.
     #[test]
     fn an_answer_without_a_host_or_address_asks_for_it() {
-        let known = records(&ethan());
-        let without = |kept: fn(&Record) -> bool| -> Vec<Record> {
-            known
-                .iter()
-                .filter(|record| kept(record))
-                .cloned()
-                .collect()
+        let asked = |kept: fn(&Record) -> bool| {
+            let known: Vec<Record> = records(&ethan()).into_iter().filter(kept).collect();
+            instances(&["_twinleaf._tcp.local."], &known)
         };
-        let services = ["_twinleaf._tcp.local."];
-
-        assert_eq!(
-            instances(
-                &services,
-                &without(|record| !matches!(record, Record::Srv { .. }))
-            ),
-            [Err((
-                "Twinleaf Ethan (0A547EC3)._twinleaf._tcp.local.".into(),
-                TYPE_SRV
-            ))]
-        );
-        assert_eq!(
-            instances(
-                &services,
-                &without(|record| !matches!(record, Record::A { .. }))
-            ),
-            [Err(("twinleaf-0A547EC3.local.".into(), TYPE_A))]
-        );
-        assert!(instances(&["_tio._tcp.local."], &known).is_empty());
+        let instance = "Twinleaf Ethan (0A547EC3)._twinleaf._tcp.local.";
+        let no_service = asked(|record| !matches!(record, Record::Srv { .. }));
+        assert_eq!(no_service, [Err((instance.into(), TYPE_SRV))]);
+        let no_address = asked(|record| !matches!(record, Record::A { .. }));
+        let host = "twinleaf-0A547EC3.local.";
+        assert_eq!(no_address, [Err((host.into(), TYPE_A))]);
+        assert!(instances(&["_tio._tcp.local."], &records(&ethan())).is_empty());
     }
 
     /// Ethan's answer cut short anywhere gives a prefix of its records, and never an instance

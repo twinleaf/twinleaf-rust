@@ -130,31 +130,21 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A folder the variable names that lists is the catalog.
+    /// A folder the variable names that lists is the catalog. A name that
+    /// cannot be listed, missing or no folder, falls back to the published
+    /// repository with a warning that names it. The variable unset or empty
+    /// names no folder.
     #[test]
     fn a_listable_folder_is_chosen() {
         let root = scratch("twinleaf-firmware-listable");
-        assert_eq!(listable(Some(root.clone().into())), Ok(Some(root.clone())));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// A name that cannot be listed, missing or no folder, falls back to the
-    /// published repository with a warning that names it.
-    #[test]
-    fn an_unlistable_folder_falls_back_with_a_warning() {
-        let root = scratch("twinleaf-firmware-unlistable");
         let file = root.join("file");
         std::fs::write(&file, b"").unwrap();
+        assert_eq!(listable(Some(root.clone().into())), Ok(Some(root.clone())));
         for dir in [root.join("missing"), file] {
             let warning = listable(Some(dir.clone().into())).unwrap_err();
             assert!(warning.contains(&dir.display().to_string()), "{warning}");
         }
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// The variable unset or empty names no folder.
-    #[test]
-    fn no_name_is_no_folder() {
         assert_eq!(listable(None), Ok(None));
         assert_eq!(listable(Some("".into())), Ok(None));
     }
