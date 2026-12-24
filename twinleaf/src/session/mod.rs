@@ -69,6 +69,7 @@ use crate::tio::transport::{self, ReceiveResult, TransportEvent};
 use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, StreamExt};
 use rpc::{CallError, RpcErrorPayload};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::time::Duration;
@@ -491,19 +492,6 @@ pub(crate) fn call_outcome(packet: &Packet) -> Option<(u16, RawCallResult)> {
     }
 }
 
-/// Returns the next id from the counter `next` that is not `taken`, or `None`
-/// if every id is taken.
-pub(crate) fn free_id(next: &mut u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
-    for _ in 0..=u16::MAX {
-        let id = *next;
-        *next = next.wrapping_add(1);
-        if !taken(id) {
-            return Some(id);
-        }
-    }
-    None
-}
-
 /// The calls in flight on one socket, each by the id it went out with, with
 /// what takes its outcome and its deadline.
 pub(crate) struct Calls<T> {
@@ -520,9 +508,23 @@ impl<T> Calls<T> {
         }
     }
 
-    /// Hands `send` the `request` with an id no call in flight has, and keeps
-    /// `taker` until its answer or `deadline`. Returns `taker` and why if
-    /// the call was not sent.
+    /// Keeps `taker` until the answer to its call or `deadline`. Returns the
+    /// id the call goes out with, which no other call in flight has, or
+    /// `taker` if every id is taken.
+    pub(crate) fn keep(&mut self, taker: T, deadline: Instant) -> Result<u16, T> {
+        for _ in 0..=u16::MAX {
+            let id = self.next_id;
+            self.next_id = id.wrapping_add(1);
+            if let Entry::Vacant(free) = self.pending.entry(id) {
+                free.insert((taker, deadline));
+                return Ok(id);
+            }
+        }
+        Err(taker)
+    }
+
+    /// Hands `send` the `request` with the id [`keep`](Calls::keep) gives
+    /// it. Returns `taker` and why if the call was not sent.
     pub(crate) fn send(
         &mut self,
         request: &Packet,
@@ -530,19 +532,31 @@ impl<T> Calls<T> {
         taker: T,
         send: impl FnOnce(Packet) -> Result<(), CallError>,
     ) -> Result<(), (T, CallError)> {
-        let Some(id) = free_id(&mut self.next_id, |id| self.pending.contains_key(&id)) else {
-            return Err((taker, CallError::RequestNotSubmitted));
-        };
-        if let Err(error) = send(request.with_rpc_id(id)) {
-            return Err((taker, error));
-        }
-        self.pending.insert(id, (taker, deadline));
-        Ok(())
+        let id = self
+            .keep(taker, deadline)
+            .map_err(|taker| (taker, CallError::RequestNotSubmitted))?;
+        send(request.with_rpc_id(id))
+            .map_err(|error| (self.answer(id).expect("the call was just kept"), error))
     }
 
     /// Takes the taker of the call that `id` answers.
     pub(crate) fn answer(&mut self, id: u16) -> Option<T> {
+        self.answer_if(id, |_| true)
+    }
+
+    /// Takes the taker of the call that `id` answers if it `expects` the
+    /// answer. Any other call stays in flight.
+    pub(crate) fn answer_if(&mut self, id: u16, expects: impl FnOnce(&T) -> bool) -> Option<T> {
+        let expected = |(taker, _): &(T, Instant)| expects(taker);
+        if !self.pending.get(&id).is_some_and(expected) {
+            return None;
+        }
         self.pending.remove(&id).map(|(taker, _)| taker)
+    }
+
+    /// Returns `true` if no call is in flight.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
     }
 
     /// Returns when the first call in flight runs out of time.

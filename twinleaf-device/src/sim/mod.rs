@@ -359,8 +359,12 @@ impl<B: Board<N>, const N: usize> Sim<B, N> {
                     self.hours = hours;
                     (self.host).handle(Input::Flashed(Ok(&[])), now_ns, &self.streams[..]);
                 }
-                Output::Flash(op) => self.flashing = Some((op, now_ns)),
+                Output::Flash(op) => {
+                    assert!(self.flashing.is_none(), "the flash already runs a job");
+                    self.flashing = Some((op, now_ns));
+                }
                 Output::Acquire(request) => {
+                    assert!(self.acquiring.is_none(), "an acquisition already runs");
                     self.acquiring = Some((self.acquire(request, now_ns), now_ns));
                 }
                 Output::Withdraw => {

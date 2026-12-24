@@ -22,13 +22,14 @@ mod tasks;
 
 pub(crate) use net::{bytes_read, live_streams_on};
 pub(crate) use random::seeded;
-pub(crate) use tasks::{live_tasks, polls};
+pub(crate) use tasks::{live_tasks, packets_take, polls};
 
 /// Channels, locks, timers and task spawns, each task on its turmoil host.
 pub(crate) mod chan {
     pub(crate) use super::super::real::chan::*;
     pub(crate) use super::stream_map::StreamMap;
 
+    pub(crate) use super::tasks::work;
     use super::tasks::{counted, Polled};
     use std::future::Future;
     use std::hash::Hash;

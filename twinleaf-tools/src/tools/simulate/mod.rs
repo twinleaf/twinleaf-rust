@@ -78,7 +78,10 @@ impl Watch for Terminal {
             sim::Event::Connected(peer) => terminal_println!("client connected: {peer}"),
             sim::Event::Ended(peer) => terminal_println!("client disconnected: {peer}"),
             sim::Event::Note(note) => terminal_println!("{note}"),
-            sim::Event::Booted { .. } | sim::Event::Refused(_) | sim::Event::Received(_) => {}
+            sim::Event::Booted { .. }
+            | sim::Event::Refused(_)
+            | sim::Event::Received(_)
+            | sim::Event::Sent(_) => {}
         }
     }
 

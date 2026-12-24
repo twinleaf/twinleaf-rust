@@ -1,10 +1,9 @@
 //! The schedule of a case, the generator that draws it, and the validity
 //! property of section 4.
 
-use super::{APPS, CHAOS, LONGEST_BLIP};
+use super::{runner, APPS, CHAOS, LONGEST_BLIP};
 use proptest::prelude::*;
 use proptest::strategy::{Union, ValueTree};
-use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
@@ -598,20 +597,6 @@ pub(super) fn drawn() -> impl Strategy<Value = (Swarm, Vec<(u64, Step)>)> {
         let schedule = proptest::collection::vec((gap(), step(&swarm)), 0..=12);
         (Just(swarm), schedule)
     })
-}
-
-/// The generator of the case of `seed`, which draws the same case each
-/// time.
-pub(super) fn runner(seed: u64, shrinks: u32) -> TestRunner {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    let config = Config {
-        cases: 1,
-        failure_persistence: None,
-        max_shrink_iters: shrinks,
-        ..Config::default()
-    };
-    TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &bytes))
 }
 
 /// The case the seed `seed` draws, before any shrinking.

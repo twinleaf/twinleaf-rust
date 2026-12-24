@@ -217,7 +217,7 @@ impl<'a> Judge<'a> {
                 for &(at, seen) in &conn.events {
                     let Seen::Batch(batch) = seen else { continue };
                     if !batch.steps {
-                        broke!(out, "S1", at =>
+                        broke!(out, "S1 step", at =>
                             "app {app} took a batch that does not step by one {batch:?}");
                     }
                     if let Some(&high) = highest.get(&batch.session) {
@@ -350,7 +350,7 @@ impl<'a> Judge<'a> {
                     }
                     Seen::Done(number, Ok((session, from, echoed))) => {
                         if (*from, *echoed) != (u32::from(app), *number) {
-                            broke!(out, "S6", at =>
+                            broke!(out, "S6a", at =>
                                 "app {app} call {number} took the reply to app {from} call {echoed}");
                             continue;
                         }

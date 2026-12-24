@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::runtime::{Handle, Id};
 use tokio::time::Instant;
 
@@ -28,6 +29,8 @@ thread_local! {
     /// The instant of the last poll, on the clock of its host, and how many
     /// polls in a row came at it.
     static STREAK: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
+    /// How long the work of one packet takes in this thread's run.
+    static WORK: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     /// The count of live tasks of each runtime on this thread.
     static LIVE: RefCell<Vec<(Id, LiveCount)>> = RefCell::default();
 }
@@ -35,6 +38,20 @@ thread_local! {
 /// Returns how many times a task spawned on this thread was polled.
 pub(crate) fn polls() -> u64 {
     POLLS.with(Cell::get)
+}
+
+/// Has the work of each packet of a device take `each` from now on, in the
+/// run of this thread.
+pub(crate) fn packets_take(each: Duration) {
+    WORK.set(each);
+}
+
+/// Takes the time [`packets_take`] gives one packet.
+pub(crate) async fn work() {
+    let each = WORK.get();
+    if !each.is_zero() {
+        tokio::time::sleep(each).await;
+    }
 }
 
 /// Returns how many tasks of the runtime it is called on live now, of those

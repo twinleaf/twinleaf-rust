@@ -54,7 +54,7 @@ use crate::proto::rpc::{Method, RpcError};
 use crate::proto::{DeviceRoute, PacketType};
 use crate::rt::{finish, sleep_until_some, BoxFuture, Supervisor};
 use crate::session::{
-    decode, free_id, older_build, Introduction, Layout, Request, AUTO, CLIENT_KEEPALIVE,
+    decode, older_build, Calls, Introduction, Layout, Request, AUTO, CLIENT_KEEPALIVE,
     HELLO_TIMEOUT, MAX_RPC_TIMEOUT,
 };
 use crate::tio::packet::{self, Packet};
@@ -70,8 +70,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use std::collections::HashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -637,40 +636,33 @@ impl Device {
     }
 }
 
-enum RpcTarget {
+/// A request the device was sent, and who waits for its answer.
+struct Call {
+    /// The route the request went to, the only one its answer comes from.
+    route: DeviceRoute,
+    asker: Asker,
+}
+
+/// Who waits for the answer to a request.
+enum Asker {
+    /// A port, by the id it gave the request and the name it called, if it
+    /// called one.
     Port {
         port: u64,
-        original_id: u16,
+        id: u16,
         name: Option<String>,
     },
-    Internal(u16),
+    /// The rate negotiation, by its step.
+    Rate(RateStep),
 }
 
-enum RpcOrigin {
-    Port(u64),
-    Internal,
-}
-
+/// A request of the rate negotiation.
 #[derive(Debug, Clone, Copy)]
-enum RpcFailure {
-    Timeout,
-    DeviceDisconnected,
-    ProxyClosed,
-}
-
-impl RpcFailure {
-    fn wire_error(self) -> RpcError {
-        match self {
-            Self::Timeout => RpcError::Timeout,
-            Self::DeviceDisconnected | Self::ProxyClosed => RpcError::Undefined,
-        }
-    }
-}
-
-struct RpcMapEntry {
-    target: RpcTarget,
-    route: DeviceRoute,
-    timeout: Instant,
+enum RateStep {
+    /// Asks for the device's closest rate to the target.
+    Query,
+    /// Tells the device to change to the target.
+    Set,
 }
 
 /// The state of one device's link. [`new`] creates it, with the future that
@@ -714,9 +706,8 @@ struct Worker {
     /// Packet sources report their port ID and notify when the port closes.
     inputs: StreamMap<u64, StreamNotifyClose<ReceiverStream<Packet>>>,
 
-    next_rpc_id: u16,
-    rpc_map: HashMap<u16, RpcMapEntry>,
-    rpc_timeouts: BTreeMap<Instant, BTreeSet<u16>>,
+    /// The requests the device has not answered yet.
+    calls: Calls<Call>,
 }
 
 /// How long a device on a serial or UDP port that has already sent a packet
@@ -750,8 +741,8 @@ pub(super) const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 /// back to its default rate.
 const RATE_TRIAL: Duration = Duration::from_millis(1000);
 
-static QUERY_RATE_RPC_ID: u16 = 0x101;
-static SET_RATE_RPC_ID: u16 = 0x102;
+/// How long the device may take to answer a request of the rate negotiation.
+const RATE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Worker {
     /// Creates the worker of the device at `url`, which `open` opens. It
@@ -790,9 +781,7 @@ impl Worker {
             to_engine: engine.to_engine,
             mounts: BTreeMap::new(),
             inputs,
-            next_rpc_id: 0,
-            rpc_map: HashMap::new(),
-            rpc_timeouts: BTreeMap::new(),
+            calls: Calls::new(),
             default: None,
         }
     }
@@ -878,28 +867,6 @@ impl Worker {
         let _ = self.to_engine.send(heard);
     }
 
-    fn rpc_restore(&mut self, wire_id: u16, route: &DeviceRoute) -> Option<RpcMapEntry> {
-        let remap = match self.rpc_map.remove(&wire_id) {
-            None => {
-                return None;
-            }
-            Some(r) => r,
-        };
-        if remap.route != *route {
-            self.rpc_map.insert(wire_id, remap);
-            return None;
-        }
-        if let Some(ids) = self.rpc_timeouts.get_mut(&remap.timeout) {
-            ids.remove(&wire_id);
-            if ids.is_empty() {
-                self.rpc_timeouts.remove(&remap.timeout);
-            }
-        } else {
-            log::warn!("Failed to find RPC timeout in map");
-        }
-        Some(remap)
-    }
-
     /// Forwards a packet from port `port` to the device. Drops a control
     /// packet, and answers a request the device cannot be sent with the RPC
     /// error its forwarding failed with.
@@ -911,109 +878,77 @@ impl Worker {
             log::debug!("dropping a control packet from port {port}: {pkt:?}");
             return;
         }
-        let reply_target = match pkt.payload() {
-            packet::Payload::RpcRequest(req) => Some((pkt.route(), req.id.value())),
-            _ => None,
+        let packet::Payload::RpcRequest(request) = pkt.payload() else {
+            if let Some(device) = &self.device {
+                // A fault of the device shows in the main loop.
+                let _ = device.port.send_async(pkt).await;
+            }
+            return;
         };
-        if let Err(error) = self.forward_to_device(pkt, RpcOrigin::Port(port)).await {
-            let (route, id) = reply_target.expect("only RPC requests produce forwarding errors");
-            self.answer(port, Packet::rpc_error(id, error, route), None);
+        let id = request.id.value();
+        let name = match request.method {
+            Method::ByName(name) => String::from_utf8(name.to_vec()).ok(),
+            Method::ById(_) => None,
+        };
+        let route = pkt.route();
+        // The port's own deadline comes first. This one only frees the id of
+        // a request never answered.
+        let sent = self.call(pkt, MAX_RPC_TIMEOUT, Asker::Port { port, id, name });
+        match sent.await {
+            Ok(sent) => log::trace!(
+                target: &self.log_target,
+                "RPC {id} of port {port} went out as {sent}"
+            ),
+            Err(error) => self.answer(port, Packet::rpc_error(id, error, route), None),
         }
     }
 
-    // RPC failures are returned so the caller can notify the requesting port.
-    async fn forward_to_device(
+    /// Sends `request` to the device, and keeps `asker` until its answer or
+    /// `timeout`. Returns the id the request went out with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if every id is taken or there is no device to send to.
+    async fn call(
         &mut self,
-        mut pkt: Packet,
-        origin: RpcOrigin,
-    ) -> Result<(), RpcError> {
-        let mut mapped: Option<(u16, Instant)> = None;
-        let from_port = match &origin {
-            RpcOrigin::Port(port) => Some(*port),
-            RpcOrigin::Internal => None,
-        };
-        // Decide from the borrowed view before rewriting the packet's bytes.
-        let request = match pkt.payload() {
-            packet::Payload::RpcRequest(req) => Some((req.id.value(), req.method)),
-            _ => None,
-        };
-        if let Some((original_id, method)) = request {
-            let name = match method {
-                Method::ByName(name) => String::from_utf8(name.to_vec()).ok(),
-                Method::ById(_) => None,
-            };
-            let Some(wire_id) = free_id(&mut self.next_rpc_id, |id| self.rpc_map.contains_key(&id))
-            else {
-                return Err(RpcError::NoBufs);
-            };
-            let (target, timeout) = match origin {
-                RpcOrigin::Port(port) => (
-                    RpcTarget::Port {
-                        port,
-                        original_id,
-                        name,
-                    },
-                    // The port's own deadline comes first. This one only
-                    // frees the wire id of a request never answered.
-                    Instant::now() + MAX_RPC_TIMEOUT,
-                ),
-                RpcOrigin::Internal => (
-                    RpcTarget::Internal(original_id),
-                    Instant::now() + Duration::from_secs(1),
-                ),
-            };
-            self.rpc_map.insert(
-                wire_id,
-                RpcMapEntry {
-                    target,
-                    route: pkt.route(),
-                    timeout,
-                },
-            );
-            if let Some(port) = from_port {
-                log::trace!(
-                    target: &self.log_target,
-                    "RPC {original_id} of port {port} goes out as {wire_id}"
-                );
-            }
-            pkt = pkt.with_rpc_id(wire_id);
-            mapped = Some((wire_id, timeout));
-        } else if from_port.is_none() {
-            return Err(RpcError::Malformed);
-        }
-        if let Some(dev) = &self.device {
-            if let Ok(()) = dev.port.send_async(pkt).await {
-                if let Some((rpc_id, timeout)) = mapped {
-                    self.rpc_timeouts.entry(timeout).or_default().insert(rpc_id);
-                }
-                return Ok(());
+        request: Packet,
+        timeout: Duration,
+        asker: Asker,
+    ) -> Result<u16, RpcError> {
+        let route = request.route();
+        let id = self
+            .calls
+            .keep(Call { route, asker }, Instant::now() + timeout)
+            .map_err(|_| RpcError::NoBufs)?;
+        if let Some(device) = &self.device {
+            if device
+                .port
+                .send_async(request.with_rpc_id(id))
+                .await
+                .is_ok()
+            {
+                return Ok(id);
             }
         }
-        // The packet was not sent. A fault of the device shows in the main
-        // loop, so the worker carries on here. The request leaves the map,
-        // and `port_packet` answers its port.
-        if let Some((rpc_id, _)) = mapped {
-            self.rpc_map
-                .remove(&rpc_id)
-                .expect("Unexpected missing timeout set");
-            Err(RpcError::Undefined)
-        } else {
-            Ok(())
-        }
+        // A fault of the device shows in the main loop, so the worker
+        // carries on here.
+        self.calls.answer(id);
+        Err(RpcError::Undefined)
     }
 
     fn status_to_engine(&self, status: packet::LinkStatus) {
         self.to_engine(Heard::Packet(Packet::link(status)));
     }
 
-    /// Handles everything the device's port has received so far, without
-    /// waiting.
+    /// Handles what the device's port holds now, without waiting. What
+    /// arrives meanwhile waits for the next turn, so a device that sends
+    /// faster than the worker handles leaves the ports theirs.
     async fn receive_device(&mut self) {
-        while let Some(result) = self
-            .device
-            .as_mut()
-            .and_then(|device| device.results.next().now_or_never().flatten())
-        {
+        let held = (self.device.as_ref()).map_or(0, |device| device.results.len());
+        for _ in 0..held {
+            let device = self.device.as_mut();
+            let next = device.and_then(|device| device.results.next().now_or_never().flatten());
+            let Some(result) = next else { return };
             self.device_received(result).await;
         }
     }
@@ -1050,6 +985,7 @@ impl Worker {
                 }
                 log_device_packet(&pkt, self.dump, || self.shown(pkt.route()));
                 self.dispatch_device_packet(pkt).await;
+                crate::chan::work().await;
             }
             Ok(TransportEvent::Text(text)) => {
                 log::info!(target: &self.log_target, "Text: {text}");
@@ -1076,160 +1012,123 @@ impl Worker {
             return self.to_engine(Heard::Packet(pkt));
         };
 
-        let Some(remap) = self.rpc_restore(wire_id, &route) else {
+        let Some(call) = self.calls.answer_if(wire_id, |call| call.route == route) else {
             log::trace!(target: &self.log_target, "No request waits for reply {wire_id}");
             return;
         };
-        match remap.target {
-            RpcTarget::Internal(original_id) => match pkt.payload() {
-                packet::Payload::RpcReply(reply) => {
-                    self.internal_rpc_reply(original_id, reply.value).await
-                }
-                packet::Payload::RpcError(error) => {
-                    self.internal_rpc_error(RpcError::from(error.code))
-                }
-                _ => unreachable!(),
-            },
-            RpcTarget::Port {
-                port,
-                original_id,
-                name,
-            } => {
+        match (call.asker, pkt.payload()) {
+            (Asker::Port { port, id, name }, _) => {
                 log::trace!(
                     target: &self.log_target,
-                    "Reply {wire_id} goes to port {port} as {original_id}"
+                    "Reply {wire_id} goes to port {port} as {id}"
                 );
-                self.answer(port, pkt.with_rpc_id(original_id), name);
+                self.answer(port, pkt.with_rpc_id(id), name);
             }
+            (Asker::Rate(step), packet::Payload::RpcReply(reply)) => {
+                self.rate_answered(step, reply.value).await
+            }
+            (Asker::Rate(_), packet::Payload::RpcError(error)) => {
+                self.rate_failed(RpcError::from(error.code))
+            }
+            (Asker::Rate(_), _) => unreachable!("only a reply or an error has the id of a call"),
         }
     }
 
-    /// Fails every request whose timeout has come by `until`, or every
-    /// request with `None`. Each port gets the RPC error `Timeout` in place
-    /// of its reply, as the request was sent and may have taken effect. It
-    /// times requests out, and fails those still waiting when the device
-    /// disconnects or restarts or the worker shuts down.
-    fn dispatch_rpc_errors(&mut self, failure: RpcFailure, until: Option<Instant>) {
-        let mut to_remove = Vec::new();
-        let mut failed = Vec::new();
-        for (timeout, rpc_ids) in self.rpc_timeouts.iter() {
-            if let Some(timeout_bound) = until {
-                if *timeout > timeout_bound {
-                    break;
+    /// Fails `calls`, which the device will not answer, for the reason
+    /// `error`. Each port gets the RPC error `Timeout` in place of its reply,
+    /// as the request was sent and may have taken effect.
+    fn fail(&mut self, calls: Vec<Call>, error: RpcError) {
+        for Call { route, asker } in calls {
+            match asker {
+                Asker::Port { port, id, .. } => {
+                    log::trace!(target: &self.log_target, "RPC {id} of port {port} failed: {error}");
+                    self.answer(port, Packet::rpc_error(id, RpcError::Timeout, route), None);
                 }
-            }
-            to_remove.push(*timeout);
-            for rpc_id in rpc_ids {
-                log::trace!(target: &self.log_target, "Request {rpc_id} failed: {failure:?}");
-                let remap = self
-                    .rpc_map
-                    .remove(rpc_id)
-                    .expect("RPC ID from timeout missing in main map");
-                failed.push(remap);
-            }
-        }
-        for timeout in to_remove {
-            self.rpc_timeouts.remove(&timeout);
-        }
-        for remap in failed {
-            match remap.target {
-                RpcTarget::Port {
-                    port, original_id, ..
-                } => {
-                    let error = Packet::rpc_error(original_id, RpcError::Timeout, remap.route);
-                    self.answer(port, error, None);
-                }
-                RpcTarget::Internal(_) => {
-                    self.internal_rpc_error(failure.wire_error());
-                }
+                Asker::Rate(_) => self.rate_failed(error),
             }
         }
     }
 
-    /// Fails every request whose timeout has come.
-    fn process_rpc_timeouts(&mut self) {
-        self.dispatch_rpc_errors(RpcFailure::Timeout, Some(Instant::now()));
+    /// Fails every request whose timeout has come at `now`.
+    fn fail_late(&mut self, now: Instant) {
+        let late = self.calls.expire(now);
+        self.fail(late, RpcError::Timeout);
     }
 
-    async fn send_internal_rpc(
-        &mut self,
-        name: &str,
-        arg: &[u8],
-        id: u16,
-        route: DeviceRoute,
-    ) -> Result<(), RpcError> {
-        let pkt = Packet::rpc_request(name, arg, id, route).map_err(|_| RpcError::ArgsSize)?;
-        self.forward_to_device(pkt, RpcOrigin::Internal).await
+    /// Fails every request in flight, as the device is lost or restarted or
+    /// the worker stops.
+    fn fail_all(&mut self) {
+        let calls = self.calls.drain().collect();
+        self.fail(calls, RpcError::Undefined);
     }
 
-    /// Handles a reply to an RPC the worker issued itself. Panics if `id` is
-    /// not one of the worker's own request ids.
-    async fn internal_rpc_reply(&mut self, id: u16, value: &[u8]) {
-        fn get_rate_vars(worker: &Worker) -> Option<(RateChange, u32)> {
-            if let Some(dev) = worker.device.as_ref() {
-                dev.port
-                    .rate_info()
-                    .map(|rate_info| (dev.rate_change_state.clone(), rate_info.target_bps))
-            } else {
-                None
-            }
-        }
+    /// Sends the device the request of `step` for the `target` rate.
+    async fn ask_rate(&mut self, step: RateStep, target: u32) -> Result<(), RpcError> {
+        let method = match step {
+            RateStep::Query => "dev.port.rate.near",
+            RateStep::Set => "dev.port.rate",
+        };
+        let request = Packet::rpc_request(method, &target.to_le_bytes(), 0, DeviceRoute::root())
+            .map_err(|_| RpcError::ArgsSize)?;
+        self.call(request, RATE_TIMEOUT, Asker::Rate(step)).await?;
+        Ok(())
+    }
 
-        if id == QUERY_RATE_RPC_ID {
-            if let Some((RateChange::WaitingDeviceRate, target)) = get_rate_vars(self) {
-                let next_state = if let Ok(raw) = <[u8; 4]>::try_from(value) {
-                    let value = u32::from_le_bytes(raw);
-                    let error = (((target as f64) - (value as f64)) / (value as f64)).abs();
-                    if value == 0 || error > 0.015 {
-                        log::trace!(
-                            target: &self.log_target,
-                            "The device offers {value} bps for {target}, so the rate stays"
-                        );
-                        RateChange::GaveUp
-                    } else {
-                        log::trace!(target: &self.log_target, "The device supports {value} bps");
+    /// Moves the rate negotiation on by `value`, the device's reply to the
+    /// request of `step`.
+    async fn rate_answered(&mut self, step: RateStep, value: &[u8]) {
+        let Some(device) = self.device.as_mut() else {
+            return;
+        };
+        let Some(target) = device.port.rate_info().map(|rates| rates.target_bps) else {
+            return;
+        };
+        device.rate_change_state = match (step, &device.rate_change_state) {
+            (RateStep::Query, RateChange::WaitingDeviceRate) => {
+                match <[u8; 4]>::try_from(value).map(u32::from_le_bytes) {
+                    Ok(offered) if close_to(offered, target) => {
+                        log::trace!(target: &self.log_target, "The device supports {offered} bps");
                         RateChange::SetDeviceRate
                     }
-                } else {
-                    log::trace!(target: &self.log_target, "The device's rate reply did not decode");
-                    RateChange::GaveUp
-                };
-                self.device.as_mut().expect("").rate_change_state = next_state;
-                return;
+                    Ok(offered) => {
+                        log::trace!(
+                            target: &self.log_target,
+                            "The device offers {offered} bps for {target}, so the rate stays"
+                        );
+                        RateChange::GaveUp
+                    }
+                    Err(_) => {
+                        log::trace!(
+                            target: &self.log_target,
+                            "The device's rate reply did not decode"
+                        );
+                        RateChange::GaveUp
+                    }
+                }
             }
-        } else if id == SET_RATE_RPC_ID {
-            if let Some((RateChange::WaitingNewRate, target)) = get_rate_vars(self) {
+            (RateStep::Set, RateChange::WaitingNewRate) => {
                 log::trace!(target: &self.log_target, "Setting the port to {target} bps");
-                let dev = self.device.as_mut().expect("");
-                let next_state = match dev.port.set_rate(target).await {
+                match device.port.set_rate(target).await {
                     Ok(_) => RateChange::RateChanged,
                     Err(error) => {
                         log::trace!(target: &self.log_target, "The port refused the rate: {error}");
                         RateChange::GaveUp
                     }
-                };
-                dev.rate_change_state = next_state;
+                }
+            }
+            (step, state) => {
+                log::debug!("Unexpected reply to the rate step {step:?} in state {state:?}");
                 return;
             }
-        } else {
-            // Note: internal RPCs still get remapped with all other RPCs,
-            // so this ID does not come from the device itself, but from the
-            // proxy remapping, and it should never be an unexpected value.
-            panic!("Unexpected reply ID to internal RPC: {}", id)
-        }
-
-        log::debug!(
-            "Unexpected internal rpc reply 0x{:x} in state {:?}",
-            id,
-            get_rate_vars(self)
-        );
+        };
     }
 
-    fn internal_rpc_error(&mut self, error: RpcError) {
-        // We could handle this better, but just keep the device to the default speed until the port is reset
+    /// Ends the rate negotiation after a request of it failed. The device
+    /// keeps its default rate until its port opens again.
+    fn rate_failed(&mut self, error: RpcError) {
         log::trace!(target: &self.log_target, "The rate change failed: {error}");
-        if let Some(dev) = self.device.as_mut() {
-            dev.rate_change_state = RateChange::GaveUp;
+        if let Some(device) = self.device.as_mut() {
+            device.rate_change_state = RateChange::GaveUp;
         }
     }
 
@@ -1246,15 +1145,7 @@ impl Worker {
         let next_state = match device(self).rate_change_state.clone() {
             RateChange::QueryDeviceRate => {
                 let target = device(self).rates().target_bps;
-                if let Err(rpc_error) = self
-                    .send_internal_rpc(
-                        "dev.port.rate.near",
-                        &target.to_le_bytes(),
-                        QUERY_RATE_RPC_ID,
-                        DeviceRoute::root(),
-                    )
-                    .await
-                {
+                if let Err(rpc_error) = self.ask_rate(RateStep::Query, target).await {
                     log::trace!(target: &self.log_target, "Could not ask for a rate: {rpc_error}");
                     RateChange::GaveUp
                 } else {
@@ -1263,17 +1154,9 @@ impl Worker {
                 }
             }
             RateChange::SetDeviceRate => {
-                if self.rpc_map.is_empty() {
+                if self.calls.is_empty() {
                     let target = device(self).rates().target_bps;
-                    if let Err(rpc_error) = self
-                        .send_internal_rpc(
-                            "dev.port.rate",
-                            &target.to_le_bytes(),
-                            SET_RATE_RPC_ID,
-                            DeviceRoute::root(),
-                        )
-                        .await
-                    {
+                    if let Err(rpc_error) = self.ask_rate(RateStep::Set, target).await {
                         log::trace!(
                             target: &self.log_target,
                             "Could not set the rate: {rpc_error}"
@@ -1322,17 +1205,13 @@ impl Worker {
         device(self).rate_change_state = next_state;
     }
 
-    fn cancel_active_rpcs(&mut self) {
-        self.dispatch_rpc_errors(RpcFailure::DeviceDisconnected, None);
-    }
-
     /// Returns the earliest deadline the worker keeps. It is the first RPC
     /// timeout, the reconnect deadline, when the device counts as lost, or
     /// when the next attempt to reopen it is due.
     fn next_deadline(&self) -> Option<Instant> {
         let reopen = self.device.is_none() && self.attempt.is_none();
         [
-            self.rpc_timeouts.keys().next().copied(),
+            self.calls.next_deadline(),
             self.reconnect_deadline,
             self.device.as_ref().and_then(Device::liveness_deadline),
             self.device.as_ref().and_then(Device::rate_trial_deadline),
@@ -1388,9 +1267,9 @@ impl Worker {
         // checked.
         self.receive_device().await;
         let now = Instant::now();
-        self.process_rpc_timeouts();
+        self.fail_late(now);
         if self.device.is_none() {
-            self.cancel_active_rpcs();
+            self.fail_all();
             if self.attempt.is_none() && now >= self.next_attempt {
                 self.attempt = Some(self.open_device());
             }
@@ -1420,7 +1299,7 @@ impl Worker {
             .is_some_and(|device| std::mem::take(&mut device.restarted));
         if restarted {
             log::trace!(target: &self.log_target, "The root device restarted");
-            self.cancel_active_rpcs();
+            self.fail_all();
         }
         // A step falls due when what the device sent was just handled, or
         // when the trial of a new rate runs out, which `next_deadline` wakes
@@ -1477,7 +1356,7 @@ impl Worker {
     /// device, for at most [`transport::CLOSE_TIMEOUT`]. Then drops the ports.
     async fn shutdown(&mut self) {
         self.command_queue.close();
-        self.dispatch_rpc_errors(RpcFailure::ProxyClosed, None);
+        self.fail_all();
         // An open on a blocking thread cannot be stopped, and the device it
         // opens must be closed before the next worker opens it.
         if let Some(attempt) = self.attempt.take() {
@@ -1497,6 +1376,12 @@ impl Worker {
         self.inputs.clear();
         self.mounts.clear();
     }
+}
+
+/// Returns `true` if `offered` is within 1.5 percent of `target`, both in bps.
+fn close_to(offered: u32, target: u32) -> bool {
+    let (offered, target) = (f64::from(offered), f64::from(target));
+    offered != 0.0 && ((target - offered) / offered).abs() <= 0.015
 }
 
 /// Logs a packet from the device if `dump` asks for its kind. Logs a device's
@@ -1711,31 +1596,13 @@ mod tests {
         }
     }
 
-    fn insert_rpc(
-        worker: &mut Worker,
-        wire_id: u16,
-        port: u64,
-        original_id: u16,
-        route: DeviceRoute,
-        timeout: Instant,
-    ) {
-        worker.rpc_map.insert(
-            wire_id,
-            RpcMapEntry {
-                target: RpcTarget::Port {
-                    port,
-                    original_id,
-                    name: None,
-                },
-                route,
-                timeout,
-            },
-        );
-        worker
-            .rpc_timeouts
-            .entry(timeout)
-            .or_default()
-            .insert(wire_id);
+    /// Puts a request of `port`, which it sent as `id`, in flight to `route`.
+    /// Returns the id it went out with.
+    fn ask(worker: &mut Worker, port: u64, id: u16, route: DeviceRoute, deadline: Instant) -> u16 {
+        let name = None;
+        let asker = Asker::Port { port, id, name };
+        let kept = worker.calls.keep(Call { route, asker }, deadline);
+        kept.unwrap_or_else(|_| panic!("every id is taken"))
     }
 
     #[test]
@@ -1857,57 +1724,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rpc_replies_restore_independently_and_out_of_order() {
-        let mut worker = idle_worker();
-        let first_route: DeviceRoute = "/1".parse().unwrap();
-        let second_route: DeviceRoute = "/2".parse().unwrap();
-        let timeout = Instant::now() + Duration::from_secs(3);
-        insert_rpc(&mut worker, 20, 3, 100, first_route, timeout);
-        insert_rpc(&mut worker, 21, 4, 101, second_route, timeout);
+    /// A reply goes to the port that asked, under the id it asked with, in
+    /// whatever order the device replies. One from a route the request did
+    /// not go to answers nobody, and the request stays in flight.
+    #[tokio::test]
+    async fn each_reply_goes_to_the_port_that_asked_the_route_it_comes_from() {
+        let (to_engine, mut heard) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            to_engine,
+            ..idle_worker()
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let asked = [(1, 100, "/1"), (2, 100, "/2")].map(|(port, id, route)| {
+            let (mount, outbox) = mount("/");
+            worker.mounts.insert(port, mount);
+            let route = route.parse().unwrap();
+            (
+                ask(&mut worker, port, id, route, deadline),
+                id,
+                route,
+                outbox,
+            )
+        });
 
-        let remap = worker.rpc_restore(21, &second_route).unwrap();
-        assert!(matches!(
-            remap.target,
-            RpcTarget::Port {
-                port: 4,
-                original_id: 101,
-                ..
-            }
-        ));
-        let remap = worker.rpc_restore(20, &first_route).unwrap();
-        assert!(matches!(
-            remap.target,
-            RpcTarget::Port {
-                port: 3,
-                original_id: 100,
-                ..
-            }
-        ));
-        assert!(worker.rpc_map.is_empty());
-        assert!(worker.rpc_timeouts.is_empty());
-    }
+        let reply = |id: u16, route: DeviceRoute| {
+            Packet::rpc_reply(id, route.to_string().as_bytes(), route).unwrap()
+        };
+        let stray = reply(asked[0].0, asked[1].2);
+        worker.dispatch_device_packet(stray).await;
+        for (sent, _, route, _) in asked.iter().rev() {
+            worker.dispatch_device_packet(reply(*sent, *route)).await;
+        }
 
-    #[test]
-    fn rpc_reply_from_the_wrong_route_does_not_consume_the_request() {
-        let mut worker = idle_worker();
-        let requested_route: DeviceRoute = "/1".parse().unwrap();
-        let wrong_route: DeviceRoute = "/2".parse().unwrap();
-        let timeout = Instant::now() + Duration::from_secs(3);
-        insert_rpc(&mut worker, 20, 3, 100, requested_route, timeout);
-
-        assert!(worker.rpc_restore(20, &wrong_route).is_none());
-        assert!(worker.rpc_map.contains_key(&20));
-        assert!(worker.rpc_timeouts[&timeout].contains(&20));
-        let remap = worker.rpc_restore(20, &requested_route).unwrap();
-        assert!(matches!(
-            remap.target,
-            RpcTarget::Port {
-                port: 3,
-                original_id: 100,
-                ..
-            }
-        ));
+        assert!(relay(&mut heard).is_none());
+        for (_, id, route, outbox) in asked {
+            let heard: Vec<_> = answers(&outbox)
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect();
+            assert_eq!(heard, [reply(id, route).as_bytes()]);
+        }
+        assert!(worker.calls.is_empty());
     }
 
     #[test]
@@ -1925,25 +1782,16 @@ mod tests {
             from_client: mpsc::channel(1).1,
         });
 
-        let wire_id = 12;
         let original_id = 7855;
         let timeout = Instant::now() - Duration::from_millis(1);
-        insert_rpc(
-            &mut worker,
-            wire_id,
-            port,
-            original_id,
-            DeviceRoute::root(),
-            timeout,
-        );
+        ask(&mut worker, port, original_id, DeviceRoute::root(), timeout);
 
-        worker.process_rpc_timeouts();
+        worker.fail_late(Instant::now());
 
         assert!(relay(&mut heard).is_none());
         let packet = answers(&outbox).remove(0);
         assert_eq!(rpc_error(&packet), (original_id, RpcError::Timeout));
-        assert!(worker.rpc_map.is_empty());
-        assert!(worker.rpc_timeouts.is_empty());
+        assert!(worker.calls.is_empty());
     }
 
     /// A device that goes away answers nobody, so every port with a request
@@ -1961,10 +1809,10 @@ mod tests {
         worker.mounts.insert(1, first);
         worker.mounts.insert(2, second);
         let deadline = Instant::now() + Duration::from_secs(3);
-        insert_rpc(&mut worker, 20, 1, 100, DeviceRoute::root(), deadline);
-        insert_rpc(&mut worker, 21, 2, 200, DeviceRoute::root(), deadline);
+        ask(&mut worker, 1, 100, DeviceRoute::root(), deadline);
+        ask(&mut worker, 2, 200, DeviceRoute::root(), deadline);
 
-        worker.cancel_active_rpcs();
+        worker.fail_all();
 
         assert!(relay(&mut heard).is_none());
         for (delivered, id) in [(first_delivered, 100), (second_delivered, 200)] {
@@ -1972,8 +1820,7 @@ mod tests {
             assert_eq!(failed.len(), 1, "a request was failed twice");
             assert_eq!(rpc_error(&failed[0]), (id, RpcError::Timeout));
         }
-        assert!(worker.rpc_map.is_empty());
-        assert!(worker.rpc_timeouts.is_empty());
+        assert!(worker.calls.is_empty());
     }
 
     /// A worker that shuts down answers every port with a request waiting
@@ -1989,9 +1836,8 @@ mod tests {
         let (port, delivered) = mount("/");
         worker.mounts.insert(1, port);
         let at: DeviceRoute = "/3".parse().unwrap();
-        insert_rpc(
+        ask(
             &mut worker,
-            20,
             1,
             100,
             at,
@@ -2025,7 +1871,7 @@ mod tests {
         let (port, delivered) = mount("/");
         worker.mounts.insert(1, port);
         let deadline = Instant::now() + MAX_RPC_TIMEOUT;
-        insert_rpc(&mut worker, 20, 1, 100, DeviceRoute::root(), deadline);
+        ask(&mut worker, 1, 100, DeviceRoute::root(), deadline);
         let began = Instant::now();
         let session = |n| Packet::heartbeat_session(n, DeviceRoute::root());
         device.send(&session(1)).await;

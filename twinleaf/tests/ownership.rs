@@ -42,7 +42,6 @@ const RULES: &[Rule] = &[
             "twinleaf-device/",
             "twinleaf-tools/src/tools/simulate/",
             "twinleaf/src/tio/transport/codec/",
-            "twinleaf/src/proxy/engine/tests/settings_sim.rs",
         ],
     },
     // Framing exact bytes without reading the payload, for an endpoint that

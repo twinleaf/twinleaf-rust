@@ -1,5 +1,3 @@
-mod settings_sim;
-
 use super::*;
 use crate::data::fixtures::segment_record;
 use crate::data::DeviceMetadataSnapshot;
@@ -1031,9 +1029,9 @@ async fn a_change_before_the_first_heartbeat_after_a_reconnect_carries_no_table(
 
 /// A heartbeat of a new session with no link loss is a reconnect, as is a
 /// first session other than the one the table in force was read in. The
-/// epoch moves once and the table loads again.
+/// table loads again.
 #[test]
-fn a_new_session_moves_the_epoch_and_loads_the_table_again() {
+fn a_new_session_loads_the_table_again() {
     const BOOTED: u32 = 0x5747_e301;
     let root = DeviceRoute::root();
     for first in [
@@ -1047,13 +1045,11 @@ fn a_new_session_moves_the_epoch_and_loads_the_table_again() {
         proxy.send(first);
         let wait = Duration::from_secs(5);
         tables.recv_timeout(wait).unwrap().expect("the table loads");
-        let epoch = lock(&store).epoch(root);
 
         hash.store(BOOTED + 2, Ordering::SeqCst);
         proxy.send(Packet::heartbeat_session(BOOTED + 2, root));
         let new = tables.recv_timeout(wait).unwrap().expect("it loads again");
 
-        assert_eq!(lock(&store).epoch(root), epoch + 1);
         assert_eq!(new.session, Some(SessionId::new(BOOTED + 2)));
         drop(tables);
         answering.join().expect("the device answers");
@@ -1078,68 +1074,6 @@ async fn a_table_read_in_another_session_than_the_engine_holds_loads_again() {
 
     assert_eq!(stale.session, Some(SessionId::new(BOOTED)));
     assert_eq!(new.session, Some(SessionId::new(BOOTED + 2)));
-    assert_eq!(lock(&store).epoch(root), 1);
-}
-
-/// A table whose load was in flight when the link reconnected is held
-/// once it lands, but is not in force, so a change recorded then carries
-/// no table. The load the reconnect calls for puts its table in force.
-#[test]
-fn a_table_loaded_across_a_reconnect_is_not_in_force() {
-    let (store, proxy) = engine();
-    let root = DeviceRoute::root();
-    proxy.send(Packet::heartbeat(root));
-    let (tables, changes) = (
-        follow(&store, root, REGISTRY),
-        follow(&store, root, CHANGES),
-    );
-    let wait = Duration::from_secs(5);
-    let deadline = StdInstant::now() + wait;
-    let name_of = |packet: &Packet| match packet.payload() {
-        packet::Payload::RpcRequest(request) => match request.method {
-            wire_rpc::Method::ByName(name) => name.to_vec(),
-            wire_rpc::Method::ById(_) => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-
-    // The load is in flight once the engine asks the device's name.
-    let mut asked = Vec::new();
-    while asked
-        .last()
-        .is_none_or(|packet| name_of(packet) != b"dev.name")
-    {
-        asked.push(proxy.sent.recv_timeout(wait).expect("the engine loads"));
-    }
-    proxy.send(Packet::link(LinkStatus::SensorReconnected));
-    for packet in &asked {
-        answer(&proxy, packet, TABLE_HASH);
-    }
-    let landed = loop {
-        assert!(StdInstant::now() < deadline, "the load never landed");
-        if let Ok(Some(loaded)) = tables.try_recv() {
-            break loaded.expect("the table loads");
-        }
-        if let Ok(packet) = proxy.sent.recv_timeout(Duration::from_millis(20)) {
-            answer(&proxy, &packet, TABLE_HASH);
-        }
-    };
-    proxy.send(announcement("test.amplitude", Some(6), &[2], root));
-    let across = changes.recv_timeout(wait).unwrap();
-
-    let answering = answer_table(&proxy);
-    let reloaded = tables
-        .recv_timeout(wait)
-        .unwrap()
-        .expect("the table loads again");
-    proxy.send(announcement("test.amplitude", Some(7), &[3], root));
-    let after = changes.recv_timeout(wait).unwrap();
-
-    assert!(across.rpc_registry().is_none());
-    assert!(!Arc::ptr_eq(&landed, &reloaded));
-    assert!(Arc::ptr_eq(after.rpc_registry().unwrap(), &reloaded));
-    drop((tables, changes));
-    answering.join().expect("the device answers");
 }
 
 /// A device heard again after it went quiet has reconnected, though its
@@ -1223,7 +1157,7 @@ fn the_table_and_settings_load_once_and_follow_announcements() {
     let (store, proxy) = engine();
     let root = DeviceRoute::root();
     let answering = answer_table(&proxy);
-    proxy.send(Packet::heartbeat(root));
+    proxy.send(beat(5, root));
     let settings = follow(&store, root, SETTINGS);
     let wait = Duration::from_secs(5);
 
@@ -1406,7 +1340,7 @@ fn settings_move_by_whole_commits_and_never_by_one_cut_short() {
     let (store, proxy) = engine();
     let root = DeviceRoute::root();
     answer_table(&proxy);
-    proxy.send(Packet::heartbeat(root));
+    proxy.send(beat(5, root));
     let settings = follow(&store, root, SETTINGS);
     let first = settings
         .recv_timeout(Duration::from_secs(5))
@@ -1549,7 +1483,7 @@ async fn a_snapshot_the_proxy_gave_up_on_fails_and_is_taken_again() {
     let (store, proxy) = engine_on(&tasks);
     let device = route("/1");
     let settings = follow(&store, device, SETTINGS);
-    proxy.send(Packet::heartbeat(device));
+    proxy.send(beat(5, device));
     let mut given_up = false;
     let first = loop {
         tokio::select! {
@@ -1579,7 +1513,7 @@ async fn a_snapshot_the_proxy_gave_up_on_fails_and_is_taken_again() {
     assert_eq!(first.version(), None, "a snapshot with a value lost stood");
     assert_eq!(first.get("test.amplitude"), None);
 
-    proxy.send(announcement("test.amplitude", Some(6), &[2], device));
+    proxy.send(beat(5, device));
     let again = loop {
         tokio::select! {
             biased;
@@ -1923,8 +1857,7 @@ fn following(
     mount.watch(1, Watch { route, table: true });
     mounts.add(Arc::clone(&mount));
     let registry = Arc::new(registry(listed));
-    let epoch = lock(&store).epoch(route);
-    lock(&store).set_loaded(route, Ok(Arc::clone(&registry)), epoch);
+    lock(&store).set_registry(route, Ok(Arc::clone(&registry)));
     let mut cache = SettingsCache::new(&registry);
     let shown = settled.map(|settled| cache.settle(settled)).is_some();
     let state = Tracking::Loaded {
@@ -1954,16 +1887,17 @@ const LISTED: [(&str, u16); 3] = [
     ("settings.version", 0x8140),
 ];
 
-/// The heartbeat of session 1 once the settings reach `settings`.
-fn beat(settings: u32) -> Heard {
-    let (session, mut raw) = (crate::proto::SessionId::new(1), [0; 16]);
+/// The heartbeat of the device of [`answer_table`] at `route` once its settings reach `settings`.
+fn beat(settings: u32, route: DeviceRoute) -> Packet {
+    let (session, mut raw) = (crate::proto::SessionId::new(TABLE_HASH), [0; 16]);
     let len = (crate::proto::heartbeat::Heartbeat::Session {
         session,
         settings: Some(settings),
     })
     .write(&mut raw)
     .unwrap();
-    Heard::Packet(Packet::from_slice_prefix(&raw[..len]).unwrap().0)
+    let beat = Packet::from_slice_prefix(&raw[..len]).unwrap().0;
+    beat.with_route(route)
 }
 
 /// The reply `value` to the call `id` of `mount`'s client by `test.amplitude`.
@@ -2043,10 +1977,10 @@ async fn a_held_reply_goes_once_the_settings_cover_it_with_their_value_or_fails_
     let settled = (5, BTreeMap::from([("test.amplitude".to_string(), vec![1])]));
     let (mut engine, mount, outbox, mut asked) = following(&LISTED, Some(settled));
 
-    engine.take_heard(beat(5));
+    engine.take_heard(Heard::Packet(beat(5, DeviceRoute::root())));
     engine.take_heard(answered(&mount, 40, 1));
     assert_eq!(heard(&outbox), ["settings Some(5)", "reply 40 [1]"]);
-    engine.take_heard(beat(7));
+    engine.take_heard(Heard::Packet(beat(7, DeviceRoute::root())));
     engine.take_heard(answered(&mount, 41, 3));
     let refused = Packet::rpc_error(42, RpcError::NotFound, root);
     engine.take_heard(Heard::Answer(Arc::clone(&mount), refused, None));
@@ -2089,7 +2023,7 @@ async fn a_held_reply_waits_for_the_settings_of_its_link_and_fails_with_its_trac
         engine.take_heard(Heard::Packet(Packet::heartbeat(root)));
     };
 
-    engine.take_heard(beat(5));
+    engine.take_heard(Heard::Packet(beat(5, DeviceRoute::root())));
     engine.take_heard(answered(&mount, 40, 1));
     assert_eq!(heard(&outbox), ["reply 40 [1]"]);
     resync(&mut engine, &mut asked, Some(5), 1);
@@ -2104,11 +2038,11 @@ async fn a_held_reply_waits_for_the_settings_of_its_link_and_fails_with_its_trac
     resync(&mut engine, &mut asked, Some(1), 7);
     assert_eq!(heard(&outbox), ["settings Some(1)", "reply 42 [7]"]);
 
-    engine.take_heard(beat(3));
+    engine.take_heard(Heard::Packet(beat(3, DeviceRoute::root())));
     engine.take_heard(answered(&mount, 43, 2));
     resync(&mut engine, &mut asked, None, 2);
     assert_eq!(heard(&outbox), ["settings None"]);
-    engine.take_heard(Heard::Packet(Packet::heartbeat_session(1, root)));
+    engine.take_heard(Heard::Packet(Packet::heartbeat_session(TABLE_HASH, root)));
     assert_eq!(heard(&outbox), ["reply 43 [2]"]);
 
     relinked(&mut engine);

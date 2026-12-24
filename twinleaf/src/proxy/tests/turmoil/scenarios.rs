@@ -355,3 +355,29 @@ fn a_write_returns_once_the_settings_hold_its_commit() {
         sim.run().expect("the scenario");
     });
 }
+
+/// The proxy answers an app's calls while its device sends packets faster than
+/// the proxy handles them. The device sends one each millisecond besides its
+/// heartbeats and replies, and the work of each takes the proxy a millisecond.
+#[test]
+fn a_call_is_answered_while_the_device_sends_more_than_the_proxy_handles() {
+    const OVERLOAD: Duration = Duration::from_secs(2);
+    each_seed(|seed| {
+        let world = Arc::new(World::default());
+        world.rate.store(1000, Ordering::SeqCst);
+        let mut sim = simulation(&world, seed);
+        sim.set_max_message_latency(Duration::from_millis(1));
+        let opening = world.clone();
+        sim.client("app", async move {
+            let connection = open(&opening).await?;
+            let device = connection.device(DeviceRoute::root());
+            packets_take(Duration::from_millis(1));
+            let began = Instant::now();
+            while began.elapsed() < OVERLOAD {
+                device.submit("dev.name", &[]).await?;
+            }
+            Ok(())
+        });
+        run_to_end(&mut sim, seed);
+    });
+}

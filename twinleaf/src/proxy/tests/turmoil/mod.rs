@@ -2,7 +2,8 @@
 //! app each run on a host of their own, on a virtual clock, and the test
 //! cuts, delays and restarts the links between them. The device is the
 //! one `tio simulate` runs, over TCP, and samples once a second. The scenarios
-//! are in `scenarios`, and the generated fault schedules in `faults`.
+//! are in `scenarios`, and the generated fault schedules in `faults`. In
+//! `settings` the device is on UDP, which loses single packets.
 //!
 //! Each scenario runs with several seeds, each on a thread of its own. A
 //! seed sets its messages' delays and every random number the run draws, as
@@ -14,9 +15,11 @@ compile_error!(
     "the turmoil tests need `--cfg tokio_unstable`, under which turmoil seeds each host's runtime"
 );
 
+mod cases;
 mod faults;
 mod recorder;
 mod scenarios;
+mod settings;
 mod trace;
 
 use recorder::{Did, Recorder, STATUS};
@@ -27,7 +30,7 @@ use crate::device::{Connection, Device};
 use crate::proto::DeviceRoute;
 use crate::proxy::tests::fixtures::NAME;
 use crate::proxy::{server, HostOptions, Listen};
-use crate::seam::turmoil::{polls, seeded};
+use crate::seam::turmoil::{packets_take, polls, seeded};
 use crate::session::ProxyAddress;
 use crate::session::Purpose;
 use crate::session::{Presence, Receiver, RecvError};
@@ -55,6 +58,8 @@ struct World {
     child: AtomicBool,
     /// Whether each device withholds its metadata, so a host keeps asking for it, read as it boots.
     withheld: AtomicBool,
+    /// How many samples a second the root's status stream takes, read as the device boots.
+    rate: AtomicU32,
     /// Whether the hub child is silent.
     silent: AtomicBool,
     boots: AtomicU32,
@@ -77,6 +82,7 @@ impl Default for World {
             device,
             child: AtomicBool::default(),
             withheld: AtomicBool::default(),
+            rate: AtomicU32::new(1),
             silent: AtomicBool::default(),
             boots: AtomicU32::default(),
             phase: AtomicU8::default(),
@@ -146,6 +152,7 @@ async fn device(world: Arc<World>) -> ::turmoil::Result {
     };
     let config = Config {
         layout: layout.clone(),
+        samplerate: world.rate.load(Ordering::SeqCst),
         ..Config::quiet(u64::from(boot) * 2 + 1)
     };
     let mut bench = Bench::new(&config, boot, world.device.clone())?;
@@ -298,9 +305,14 @@ fn run_to_end(sim: &mut ::turmoil::Sim<'_>, seed: u64) {
     while !watchdog.step(sim).expect("a step") {}
 }
 
-/// Opens the device through the proxy, as an app does, once the proxy
-/// listens.
+/// Opens the device over TCP as [`open_at`] does.
 async fn open(world: &World) -> std::io::Result<Connection> {
+    open_at(world, &format!("tcp://device:{DEVICE_PORT}")).await
+}
+
+/// Opens the device at `url` through the proxy, as an app does, once the
+/// proxy listens.
+async fn open_at(world: &World, url: &str) -> std::io::Result<Connection> {
     while !world.proxy_listens.load(Ordering::SeqCst) {
         sleep(Duration::from_millis(10)).await;
     }
@@ -308,8 +320,7 @@ async fn open(world: &World) -> std::io::Result<Connection> {
         url: format!("tcp://proxy:{PROXY_PORT}"),
         ensure: None,
     };
-    let device = format!("tcp://device:{DEVICE_PORT}");
-    Connection::open_at_async(&proxy, &device, Purpose::Use, Duration::from_secs(10)).await
+    Connection::open_at_async(&proxy, url, Purpose::Use, Duration::from_secs(10)).await
 }
 
 /// Waits up to `within` for a presence `matches` accepts, and returns how

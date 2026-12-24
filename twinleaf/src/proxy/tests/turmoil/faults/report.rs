@@ -1,19 +1,13 @@
-//! How a run takes the generated cases and reports them, and the variables
-//! of the environment that steer it.
+//! How a run takes the generated cases and reports them.
 
 use super::classes::CLASSES;
 use super::driver::{check, Checked, Run};
 use super::laws::{Broken, OPEN};
-use super::schedule::{drawn, runner, Case};
+use super::schedule::{drawn, Case};
+use super::{runner, shrinks};
 use proptest::test_runner::TestCaseError;
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-/// How many cases a run takes unless `TWINLEAF_TURMOIL_CASES` says.
-const CASES: u64 = 24;
-/// How many times a failing case is shrunk unless
-/// `TWINLEAF_TURMOIL_SHRINKS` says.
-const SHRINKS: u32 = 64;
 
 /// Prints the log of `run`.
 pub(super) fn dump(case: &Case, run: &Run) {
@@ -92,35 +86,6 @@ impl Totals {
             eprintln!("  unjudged {why}");
         }
     }
-}
-
-/// The seeds of the cases a run takes, those `TWINLEAF_TURMOIL_CASE` lists
-/// with commas between when it is set, and otherwise 1 to
-/// `TWINLEAF_TURMOIL_CASES`, or to [`CASES`].
-pub(super) fn case_seeds() -> Vec<u64> {
-    if let Ok(seeds) = std::env::var("TWINLEAF_TURMOIL_CASE") {
-        return seeds
-            .split(',')
-            .map(|seed| seed.trim().parse().expect("a seed"))
-            .collect();
-    }
-    let cases = std::env::var("TWINLEAF_TURMOIL_CASES")
-        .map_or(CASES, |cases| cases.parse().expect("a count"));
-    (1..=cases).collect()
-}
-
-/// How many times a failing case is shrunk.
-fn shrinks() -> u32 {
-    std::env::var("TWINLEAF_TURMOIL_SHRINKS")
-        .map_or(SHRINKS, |shrinks| shrinks.parse().expect("a count"))
-}
-
-/// How many cases run at once, each on a thread of its own with its own
-/// simulation, as `TWINLEAF_TURMOIL_THREADS` says or one per core.
-pub(super) fn threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    std::env::var("TWINLEAF_TURMOIL_THREADS")
-        .map_or(cores, |threads| threads.parse().expect("a count"))
 }
 
 /// Runs the case of `seed`, shrinking it if it fails. Adds what its first

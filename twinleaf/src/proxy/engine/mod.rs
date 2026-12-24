@@ -469,10 +469,9 @@ impl Reply {
 
 /// Where a [`Tracker`] is.
 enum Tracking {
-    /// The table loads, in a load that started in the epoch `started`.
+    /// The table loads.
     Loading {
         load: BoxFuture<'static, Result<RpcRegistry, RpcRegistryError>>,
-        started: u64,
     },
     /// The table is loaded and the settings kept, by a snapshot while one
     /// is taken.
@@ -793,7 +792,6 @@ impl Engine {
     /// Returns the tracking of a new load of the table of the device at
     /// `route`, whose calls the engine sends.
     fn loading(&self, route: DeviceRoute) -> Tracking {
-        let started = lock(&self.store).epoch(route);
         let calls = self.table_calls.0.clone();
         let load = RpcRegistry::load_with(move |name, args| {
             let (resolve, reply) = crate::chan::bounded(1);
@@ -808,7 +806,6 @@ impl Engine {
         });
         Tracking::Loading {
             load: Box::pin(load),
-            started,
         }
     }
 
@@ -824,21 +821,13 @@ impl Engine {
 
     /// Takes the table that the load of the device at `route` read, or why
     /// it failed. Sets it in the store and queues it for each watch that
-    /// follows it. A load that started before the device last reconnected
-    /// puts no table in force, and the table loads again. A table in force
-    /// starts a snapshot of the settings, and one that failed waits to load
-    /// again.
+    /// follows it. A table read in another session than the device reports is
+    /// not in force, and the table loads again. A table in force starts a
+    /// snapshot of the settings, and one that failed waits to load again.
     fn loaded(&mut self, route: DeviceRoute, loaded: Result<RpcRegistry, RpcRegistryError>) {
-        let Some(Tracker {
-            state: Tracking::Loading { started, .. },
-            ..
-        }) = self.trackers.get(&route)
-        else {
-            return;
-        };
         let registry = loaded.map(Arc::new);
         let mut store = lock(&self.store);
-        store.set_loaded(route, registry.clone(), *started);
+        store.set_registry(route, registry.clone());
         let restarted = store.restarted(route);
         if restarted {
             store.reconnect(route);
@@ -873,11 +862,17 @@ impl Engine {
     }
 
     /// Hands a fact about the device at `route` to its tracker, if it has
-    /// one. A tracker that holds back events takes it later.
+    /// one. A tracker that holds back events takes it later. A reconnection
+    /// drops the events held back and loads the table at once, as what the
+    /// device said before says nothing of it now.
     fn tell(&mut self, route: DeviceRoute, event: DeviceEvent) {
         let Some(tracker) = self.trackers.get_mut(&route) else {
             return;
         };
+        if matches!(event, DeviceEvent::NewHash(None)) {
+            tracker.held.clear();
+            return self.load(route);
+        }
         let (registry, cache) = match &mut tracker.state {
             Tracking::Loading { .. }
             | Tracking::Loaded {
@@ -897,12 +892,7 @@ impl Engine {
                 snapshot: None,
             } => (registry, cache),
         };
-        let stale = match &event {
-            DeviceEvent::NewHash(None) => true,
-            DeviceEvent::NewHash(Some(hash)) => Some(*hash) != registry.hash,
-            DeviceEvent::Heartbeat { .. } | DeviceEvent::Setting { .. } => false,
-        };
-        if stale {
+        if matches!(&event, DeviceEvent::NewHash(hash) if *hash != registry.hash) {
             return self.load(route);
         }
         let before = cache.version();
@@ -1043,13 +1033,9 @@ impl Engine {
         if new {
             store.list(DeviceRoute::root(), [route]);
         }
-        let epoch = store.epoch(route);
-        let held = match store.value(route, PRESENCE) {
+        let presence = store.value(route, PRESENCE);
+        let held = match presence {
             Some(Presence::Alive { session }) => Some(session),
-            Some(Presence::Lost { .. }) => {
-                self.reconnect(&mut store, route);
-                None
-            }
             _ => None,
         };
         let session = match packet.payload() {
@@ -1059,11 +1045,12 @@ impl Engine {
         if held != Some(session) {
             store.set(route, PRESENCE, Presence::Alive { session });
         }
-        let restarted = held.flatten().is_some_and(|known| session != Some(known));
-        if restarted || store.restarted(route) {
+        let reconnected = matches!(presence, Some(Presence::Lost { .. }))
+            || held.flatten().is_some_and(|known| session != Some(known))
+            || store.restarted(route);
+        if reconnected {
             self.reconnect(&mut store, route);
         }
-        let reconnected = store.epoch(route) != epoch;
         drop(store);
         if new {
             self.follow_demand();
@@ -1101,7 +1088,11 @@ impl Engine {
                     drop(store);
                     self.mounts.change(route, &change);
                     let ends = setting.ends;
-                    self.tell(route, DeviceEvent::Setting { change, ends });
+                    // Before the device names its session, this may be of an
+                    // earlier boot, and the heartbeat that names it has the count.
+                    if session.is_some() {
+                        self.tell(route, DeviceEvent::Setting { change, ends });
+                    }
                 }
             }
             packet::Payload::Samples(_) => return,
@@ -1257,7 +1248,7 @@ fn poll_loads(
     let finished = trackers
         .iter_mut()
         .find_map(|(route, tracker)| match &mut tracker.state {
-            Tracking::Loading { load, .. } => match load.as_mut().poll(cx) {
+            Tracking::Loading { load } => match load.as_mut().poll(cx) {
                 Poll::Ready(loaded) => Some((*route, loaded)),
                 Poll::Pending => None,
             },

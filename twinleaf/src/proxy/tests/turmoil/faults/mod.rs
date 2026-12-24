@@ -11,13 +11,16 @@ mod schedule;
 
 pub(super) use hosts::{Event, Logged};
 
+use super::cases::{case_seeds, on_threads, runner, shrinks};
 use super::REPLAYED;
 use classes::CLASSES;
 use proptest::strategy::{Strategy, ValueTree};
-use report::{case_seeds, exercise, threads, Totals};
-use schedule::{drawn, drawn_case, runner, valid, Case};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use report::{exercise, Totals};
+use schedule::{drawn, drawn_case, valid, Case};
 use std::time::Duration;
+
+/// How many cases a run takes unless `TWINLEAF_TURMOIL_CASES` says.
+const CASES: u64 = 24;
 
 // The phases of a case.
 
@@ -113,12 +116,12 @@ const LONGEST_BLIP: u64 = 2_500;
 ///   prefer the held session to the heartbeat's,
 ///   `held.flatten().or(beat.session())`.
 /// - S6. In `Worker::dispatch_device_packet` in `proxy/worker.rs`, answer
-///   with `original_id ^ 1` in `self.answer(port, pkt.with_rpc_id(original_id))`.
-///   For the retry, a small patch that keeps each request packet in
-///   `RpcMapEntry`, deletes the `self.cancel_active_rpcs()` under
-///   `if self.device.is_none()` in `Worker::turn`, and sends every request
-///   still in `rpc_map` in the arm `Ok(device) => self.device = Some(device)`
-///   of `Worker::turn`, where it adopts the device.
+///   with `id ^ 1` in `self.answer(port, pkt.with_rpc_id(id), name)`. For the
+///   retry, a small patch that keeps each request packet in `Asker::Port`,
+///   deletes the `self.fail_all()` under `if self.device.is_none()` in
+///   `Worker::turn`, and sends every request still in `calls` in the arm
+///   `Ok(device) => self.device = Some(device)` of `Worker::turn`, where it
+///   adopts the device.
 /// - S8. Make `REOPEN_FOR` in `session/mod.rs` 25 s and 3 s. In
 ///   `Worker::device_received` in `proxy/worker.rs`, delete
 ///   `self.reconnect_deadline = None`. In `Worker::lose_device`, set
@@ -153,7 +156,7 @@ const LONGEST_BLIP: u64 = 2_500;
 ///   `self.status_to_engine(packet::LinkStatus::SensorReconnected)`. In
 ///   `Worker::turn`, wait 5 s in
 ///   `self.next_attempt = Instant::now() + RECONNECT_INTERVAL`.
-/// - L9. Empty `Worker::cancel_active_rpcs` in `proxy/worker.rs`. Delete the
+/// - L9. Empty `Worker::fail_all` in `proxy/worker.rs`. Delete the
 ///   loop `for pending in std::mem::take(&mut self.pending).into_values()`
 ///   in `Worker::lose` in `session/mod.rs`, which fails pending calls.
 /// - L10. In `Mounts::feed` in `proxy/engine/mod.rs`, put link statuses on the
@@ -176,37 +179,17 @@ const LONGEST_BLIP: u64 = 2_500;
 ///   `let retry = self.schedule.next_retry(asked(&self.heard, &self.demand))`.
 ///
 /// The restart check `std::mem::take(&mut device.restarted)` in
-/// `Worker::turn` in `proxy/worker.rs`, and the `self.cancel_active_rpcs()`
+/// `Worker::turn` in `proxy/worker.rs`, and the `self.fail_all()`
 /// it calls, are equivalent here, as section 5 says.
 #[test]
 fn generated_fault_schedules_keep_the_laws() {
-    let seeds = case_seeds();
     let all = std::env::var("TWINLEAF_TURMOIL_ALL").is_ok();
     let totals = std::sync::Mutex::new(Totals::default());
-    let failed = std::sync::Mutex::new(Vec::<(u64, String)>::new());
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
     let started = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        for _ in 0..threads().min(seeds.len()) {
-            scope.spawn(|| {
-                while !stop.load(Ordering::SeqCst) {
-                    let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::SeqCst)) else {
-                        break;
-                    };
-                    if let Some(failure) = exercise(seed, &totals) {
-                        crate::chan::lock(&failed).push((seed, failure));
-                        stop.store(!all, Ordering::SeqCst);
-                    }
-                }
-            });
-        }
-    });
+    let failed = on_threads(&case_seeds(CASES), all, |seed| exercise(seed, &totals));
     let totals = totals.into_inner().expect("the totals");
     totals.print();
     eprintln!("  the run took {:?} of real time", started.elapsed());
-    let mut failed = failed.into_inner().expect("the failures");
-    failed.sort_by_key(|(seed, _)| *seed);
     if let [(_, failure)] = failed.as_slice() {
         panic!("{failure}");
     }

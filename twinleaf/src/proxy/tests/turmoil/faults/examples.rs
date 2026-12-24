@@ -4,6 +4,7 @@
 use super::driver::{simulate, Run};
 use super::hosts::{Event, Seen};
 use super::laws::{status_is, Broken, Judge, OPEN};
+use super::on_threads;
 use super::schedule::{Action, Case, Down, Host, Kinds, Pair, Step, Swarm};
 use crate::session::RecvError;
 use crate::tio::packet::LinkStatus;
@@ -238,24 +239,8 @@ fn a_device_killed_for_12_s_past_the_reconnect_timeout_is_given_up() {
 fn every_app_hears_a_device_given_up_wherever_its_requests_land() {
     let seed = crate::proxy::tests::turmoil::seeds()[0];
     let offsets: Vec<u64> = (860..=960).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failures = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..super::report::threads().min(offsets.len()) {
-            scope.spawn(|| loop {
-                let taken = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let Some(&offset) = offsets.get(taken) else {
-                    break;
-                };
-                if let Some(failure) = given_up_at(seed, offset) {
-                    crate::chan::lock(&failures).push(format!("offset {offset}: {failure}"));
-                }
-            });
-        }
-    });
-    let mut failures = failures.into_inner().expect("the failures");
-    failures.sort();
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let failed = on_threads(&offsets, true, |offset| given_up_at(seed, offset));
+    assert!(failed.is_empty(), "by the offset of the kill, {failed:#?}");
 }
 
 /// Runs the case of [`every_app_hears_a_device_given_up_wherever_its_requests_land`]

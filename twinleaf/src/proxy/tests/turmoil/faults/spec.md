@@ -247,6 +247,7 @@ connections, and step by one within a batch. The checker compares the
 numbers themselves, since a repeat of the last sample makes no boundary
 at all (the gap and step back checks of `StreamTracker::detect_boundary`
 in `twinleaf-data/src/decode/state.rs` see neither a gap nor a step back).
+Only a repeat is an open question. A batch that skips fails as `S1 step`.
 - Safety invariant, checked at every batch.
 - Source the module doc of `proxy`, where a client that falls behind
   loses samples and nothing else, and its section How a packet reaches a
@@ -319,6 +320,7 @@ S6. A reply is the device's answer, from one delivery.
 - (c) A reply never crosses a device reboot. A call the boot that received
   it did not answer ends in an error, never in a later boot's reply. With
   this device, (c) follows from (a) and (b).
+- Another call's nonce in a reply fails as `S6a`. The rest is open.
 - Safety invariant, checked at every `Done` and every device log entry.
 - Source the module doc of `proxy::worker`, which answers a request a
   lost or restarted device leaves with an RPC error, read as never
@@ -329,8 +331,8 @@ S6. A reply is the device's answer, from one delivery.
   requests on the reconnected device.
 
 S7. That settings are as the device announced them (the doc of
-`SettingsCache` in `proxy/engine/settings.rs`) is not checked, as it needs a
-device built on `twinleaf_device`.
+`SettingsCache` in `proxy/engine/settings.rs`) is judged by the suite of its
+own beside this one, `settings.rs`.
 
 S8. A connection ends only for a reason.
 - An app's receivers end with `Disconnected` only if its connection heard
@@ -406,7 +408,7 @@ the device's session there at `H' + B`. A child that rebooted and was
 asked nothing since still answers the old hash last, so the hash it would
 answer is checked too. A table is read once per session, so one read
 before the device's last reboot at that route is out of force. The
-settings half is not checked, as with S7.
+settings half is judged where S7 is.
 - Liveness, checked after the heal.
 - Source the module doc of `proxy::engine`, on presence and the table
   loaded again, the doc of `RpcRegistry` in `session/rpc/registry.rs`, a
@@ -797,7 +799,7 @@ often each is reached.
   session on one connection, which never comes, as each serves one boot.
 - No timing law covers a failing link, since the driver does not know
   when `FailRate` repairs it.
-- Settings are not checked, as S7 and L4 say.
+- Settings are judged in `settings.rs`, as S7 and L4 say.
 - A proxy behind a proxy, a stopping proxy, probes and mounts are not
   generated.
 - The outbox's sample budget, its hard limit and the pump's inlet are

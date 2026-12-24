@@ -52,6 +52,11 @@ pub(crate) mod chan {
         }
     }
 
+    /// Stands for the work one packet of a device takes, and takes no time
+    /// itself. The turmoil backend, on whose clock work takes no time, has it
+    /// take what a test says.
+    pub(crate) async fn work() {}
+
     /// Waits until `deadline`.
     pub(crate) fn sleep_until(deadline: tokio::time::Instant) -> tokio::time::Sleep {
         tokio::time::sleep_until(deadline)

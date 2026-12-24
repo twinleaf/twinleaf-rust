@@ -90,7 +90,7 @@ impl Watch for Recorder {
                         args,
                     })
                 }
-                Event::Note(_) => None,
+                Event::Note(_) | Event::Sent(_) => None,
             }
         };
         if let Some(did) = did {

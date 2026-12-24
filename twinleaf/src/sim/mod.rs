@@ -204,6 +204,9 @@ impl Bench {
                 .ok()
                 .map(|(packet, _)| packet)
         };
-        self.up.extend(up.0.into_iter().filter_map(packet));
+        for packet in up.0.into_iter().filter_map(packet) {
+            self.watch.saw(self.boot, Event::Sent(&packet));
+            self.up.push(packet);
+        }
     }
 }

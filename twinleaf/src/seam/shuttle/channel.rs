@@ -482,6 +482,13 @@ impl<T> fmt::Debug for RecvFut<'_, T> {
 /// every sender is gone.
 pub struct RecvStream<'a, T>(Held<'a, T>, bool);
 
+impl<T> RecvStream<'_, T> {
+    /// Returns how many items the channel holds.
+    pub fn len(&self) -> usize {
+        self.0.receiver().len()
+    }
+}
+
 impl<T> Stream for RecvStream<'_, T> {
     type Item = T;
 

@@ -91,26 +91,22 @@ pub(crate) struct Entry {
     /// The last `rpc.hash` the device announced to the proxy since it last
     /// reconnected.
     announced: Option<u32>,
-    /// How many times the device has reconnected.
-    epoch: u64,
-    /// The epoch the load of the table the store holds started in.
-    loaded_in: u64,
+    /// Whether the device has reconnected since the table held was set.
+    outdated: bool,
     /// The table the proxy names for the changes a client records next.
     named: Option<Arc<RpcRegistry>>,
 }
 
 impl Entry {
     /// Returns the table the proxy's store holds in force for the device.
-    /// That is the table it holds when its load started after the device
-    /// last reconnected, while the table has the hash the device last
-    /// announced since then.
+    /// That is the table set since the device last reconnected, while it has
+    /// the hash the device last announced since then.
     fn in_force(&self) -> Option<Arc<RpcRegistry>> {
         let Some(Ok(table)) = &self.registry.value else {
             return None;
         };
         let same_hash = self.announced.is_none_or(|hash| table.hash == Some(hash));
-        let current = self.loaded_in == self.epoch;
-        (current && same_hash).then(|| Arc::clone(table))
+        (!self.outdated && same_hash).then(|| Arc::clone(table))
     }
 
     /// Returns the table of this device the store holds with `hash` and
@@ -214,8 +210,7 @@ impl Store {
             settings: Slot::new(None, false),
             changes: Slot::new(None, true),
             announced: None,
-            epoch: 0,
-            loaded_in: 0,
+            outdated: false,
             named: None,
         })
     }
@@ -258,36 +253,21 @@ impl Store {
         field(self.devices.get_mut(&route)?).value.clone()
     }
 
-    /// Sets the RPC table of the device at `route`, as loaded in the current
-    /// epoch, and drops the settings read with the table before.
+    /// Sets the RPC table of the device at `route`, and drops the settings
+    /// read with the table before.
     pub(crate) fn set_registry(&mut self, route: DeviceRoute, registry: RegistryState) {
-        let epoch = self.epoch(route);
-        self.set_loaded(route, registry, epoch);
-    }
-
-    /// Sets the RPC table of the device at `route`, from a load that started
-    /// in `started`, which [`epoch`](Self::epoch) gave then, and drops the
-    /// settings read with the table before. A table whose load started
-    /// before the device last reconnected is held but not in force.
-    pub(crate) fn set_loaded(&mut self, route: DeviceRoute, registry: RegistryState, started: u64) {
         let entry = self.entry(route);
         entry.settings.value = None;
-        entry.loaded_in = started;
+        entry.outdated = false;
         entry.registry.set(registry);
     }
 
-    /// Returns the epoch of the device at `route`, which counts how many
-    /// times it has reconnected. A table load reads it as it starts.
-    pub(crate) fn epoch(&mut self, route: DeviceRoute) -> u64 {
-        self.entry(route).epoch
-    }
-
-    /// Starts a new epoch for the device at `route`, as it reconnected and
-    /// may have restarted with another table. The table held is out of force
-    /// until a table whose load started after this is set.
+    /// Takes the table held for the device at `route` out of force until
+    /// one is set, as the device reconnected and may have restarted with
+    /// another.
     pub(crate) fn reconnect(&mut self, route: DeviceRoute) {
         let entry = self.entry(route);
-        entry.epoch += 1;
+        entry.outdated = true;
         entry.announced = None;
     }
 
@@ -760,8 +740,7 @@ mod tests {
 
     /// A table is out of force from the moment the device's link
     /// reconnects, whatever session the device reports then, until a table
-    /// whose load started after the reconnect is set. One whose load started
-    /// before is held but not in force.
+    /// is set.
     #[test]
     fn a_change_after_a_reconnect_carries_no_table_until_the_table_loads_again() {
         let mut store = Store::new(true);
@@ -769,22 +748,17 @@ mod tests {
         alive(&mut store, 7);
         store.set_registry(route, Ok(table_in(1, 7, Some(BYTE))));
 
-        let started = store.epoch(route);
         store.reconnect(route);
         store.set(route, PRESENCE, Presence::Alive { session: None });
         let unheard = record(&mut store, "test.amplitude", &[1]);
         alive(&mut store, 7);
         let beat = record(&mut store, "test.amplitude", &[2]);
-        store.set_loaded(route, Ok(table_in(1, 7, Some(BYTE))), started);
-        let across = record(&mut store, "test.amplitude", &[3]);
         let reloaded = table_in(1, 7, Some(BYTE));
-        let started = store.epoch(route);
-        store.set_loaded(route, Ok(Arc::clone(&reloaded)), started);
+        store.set_registry(route, Ok(Arc::clone(&reloaded)));
         let loaded = record(&mut store, "test.amplitude", &[4]);
 
         assert!(unheard.rpc_registry().is_none());
         assert!(beat.rpc_registry().is_none());
-        assert!(across.rpc_registry().is_none());
         assert!(Arc::ptr_eq(loaded.rpc_registry().unwrap(), &reloaded));
     }
 

@@ -25,6 +25,8 @@ pub enum Event<'a> {
     Ended(SocketAddr),
     /// Its host sent `packet`.
     Received(&'a Packet),
+    /// The layout sent `packet`, whether or not a host was there to take it.
+    Sent(&'a Packet),
     /// A device noted something for a person watching.
     Note(&'a str),
 }
