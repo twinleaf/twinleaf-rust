@@ -1790,9 +1790,10 @@ mod tests {
     }
 
     /// A device that declares a revision may send its next session's heartbeat and record ahead
-    /// of its last session's rows, which still decode under the records they came after.
+    /// of its last session's rows, which still decode under the records they came after. The
+    /// record is asked for again, as the one it sent may be lost.
     #[test]
-    fn a_declared_devices_new_session_leaves_its_streams_as_they_were() {
+    fn a_declared_devices_new_session_asks_for_its_record_and_keeps_its_streams() {
         let mut parser = PacketParser::new(false);
         let device = |session: u32| wire::Device {
             session: crate::proto::SessionId::new(session),
@@ -1807,7 +1808,10 @@ mod tests {
         parser
             .push_packet(checked(&packet::heartbeat_session(43, DeviceRoute::root())))
             .unwrap();
-        announce(&mut parser, wire::Metadata::Device(device(43)));
+        let query = take_query(&mut parser);
+        assert_eq!(query.selectors, vec![]);
+        let record = fixtures::metadata_reply(&[wire::Metadata::Device(device(43))]);
+        parser.apply_metadata_reply(query, &record);
         parser
             .push_packet(checked(&stream_data_packet(1, vec![0; 4])))
             .unwrap();

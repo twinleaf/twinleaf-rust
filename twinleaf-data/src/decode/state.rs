@@ -769,6 +769,9 @@ struct DeviceState {
     /// The record held when the metadata was last dropped to be learned
     /// again, which the next record is told against until it arrives.
     previous: Option<DeviceRecord>,
+    /// Whether a heartbeat has named another session than the device record
+    /// held, which is asked for again.
+    outdated: bool,
     streams: Vec<Option<StreamTracker>>,
     ignore_session: bool,
     query_in_flight: bool,
@@ -790,6 +793,7 @@ impl DeviceState {
             route,
             metadata: None,
             previous: None,
+            outdated: false,
             streams: Vec::new(),
             ignore_session,
             query_in_flight: false,
@@ -1011,6 +1015,7 @@ impl DeviceState {
                     }
                 }
                 self.metadata = Some(incoming);
+                self.outdated = false;
                 self.log_replacement(kind, None, None, &marked);
             }
             Record::Stream(incoming) => {
@@ -1134,8 +1139,12 @@ impl DeviceState {
             Payload::Heartbeat(Heartbeat::Session { session, .. }) => {
                 if let Some(device) = &self.metadata {
                     let device = device.get();
-                    let rebooted = device.session() != session && !device.declares_protocol();
-                    if rebooted && !self.ignore_session {
+                    let restarted = device.session() != session && !self.ignore_session;
+                    // Rows of a declared device's last session may still
+                    // come, and decode under the records held.
+                    if restarted && device.declares_protocol() {
+                        self.outdated = true;
+                    } else if restarted {
                         self.relearn_metadata();
                     }
                 }
@@ -1179,7 +1188,10 @@ impl DeviceState {
         if self.query_in_flight {
             return None;
         }
-        let missing = self.missing_metadata();
+        let missing = match self.outdated {
+            true => vec![wire::MetadataSelector::device()],
+            false => self.missing_metadata(),
+        };
         let selectors = match missing.as_slice() {
             [] => return None,
             [only] if only.mtype == wire::MetadataType::Device => Vec::new(),
