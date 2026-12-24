@@ -19,7 +19,7 @@
 //   this host's plots, and `targets(id)`, the plots a command or a gesture
 //   made on plot `id` acts on; `cursors`, what a person places on the plots;
 //   `pickers`, what the keys open on each plot;
-// - how it looks: `colors`, each signal's colour; `hover`, the time under
+// - how it looks: `colors`, each signal's colour; `hover`, the plot under
 //   the pointer; and the surface it is drawn on, `renderer`, a canvas with
 //   its place, size and pixel ratio (gl.ts), which whoever shows the plots
 //   gives with `surface` and draws each frame with `draw`. `picture(id)` is
@@ -45,7 +45,7 @@ import { makeTab, uid } from './tabs.ts';
 import { counted } from './menus.ts';
 import { toast } from './toast.svelte.ts';
 import * as clock from './clock.ts';
-import type { PlotView, View } from './plot.ts';
+import type { HoverTime, PlotView, View } from './plot.ts';
 import type { Hub } from './hub.svelte.ts';
 import type { Trace } from './session.svelte.ts';
 import type { Colors } from './colors.svelte.ts';
@@ -89,8 +89,8 @@ export type PageServices = Pick<
 export class PlotHost {
   /** Each plot's pickers the keys open, by plot id: `open(action)` opens the one for keymap.ts plot action `action` and says whether it had one. */
   pickers = new Map<string, (action: string) => unknown>();
-  /** The time under the pointer, which every time plot here marks. */
-  hover: { t: number | null } = { t: null };
+  /** The plot under the pointer, whose time every time plot here marks. */
+  hover: HoverTime = { from: null };
   /** The Renderer of the canvas the plots are drawn on, or null before `surface` gives one. */
   renderer: Renderer | null = null;
   /** What the page adds for plots laid out in its tabs (`serve`), or null. */

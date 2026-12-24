@@ -43,7 +43,7 @@ let notices: string[] = [];
 beforeAll(() => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as never);
   // Every token of the theme has a value, so plots read them once.
-  vi.spyOn(window, 'getComputedStyle').mockReturnValue({ getPropertyValue: () => 'black' } as never);
+  vi.spyOn(window, 'getComputedStyle').mockReturnValue({ getPropertyValue: (name: string) => name } as never);
   vi.stubGlobal('devicePixelRatio', 1.5);
   vi.spyOn(toast, 'warning').mockImplementation((text) => notices.push(text));
 });
@@ -86,6 +86,7 @@ const LAWS = {
   gone: 'What is shown again after the hub dropped its start begins at the oldest held, with a notice; past a History lowered since, where it did or as far back as that',
   quiet: 'No notice says that a moment is gone while none is',
   others: 'Back, Forward, an undo and a redo of a gesture leave every other plot',
+  hover: 'Every time plot marks the time under the pointer on one that shows it, and a spectrum only its own frequency',
 
   undo: 'Undo puts back the kind and the cursors of every plot',
   placed: 'Add X cursors and Add Y cursors each place their own pair, on a plot paused for X and as it shows for Y, and Clear takes both',
@@ -139,6 +140,9 @@ class World {
   lowered = false;
   /** The px the wheel has turned one way over each plot short of a step. */
   owed = new WeakMap<PlotView, number>();
+  /** The plot the pointer is over, at what clientX, and where each plot drew a line up and down under a pointer. */
+  pointed: { id: string; x: number } | null = null;
+  marked = new WeakMap<PlotView, number[]>();
   declare hub: Hub; declare ws: Workspace; declare edits: History; declare host: PlotHost; declare page: Page; declare leave: () => void;
 
   constructor({ history, age, delay }: Start) {
@@ -165,6 +169,7 @@ class World {
   open() {
     const hub = (this.hub = new Hub());
     this.asked = [];
+    this.pointed = null;
     hub.text(message('hub', { id: 'test', seq: 0 }));
     SIGNALS.forEach((key, id) => hub.text(trace({ id, name: key, stream: key.split('.')[0], column: key.split('.')[1], rate: RATE, epoch: 'zero' })));
     this.configure();
@@ -186,7 +191,13 @@ class World {
     body.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 400 }) as DOMRect;
     body.checkVisibility = () => ws.shows(id);
     overlay.setPointerCapture = () => {};
-    host.registry.add(new PlotView({
+    let stroke: unknown, from = 0;
+    const lines: number[] = [], recorder = new Proxy(context, {
+      get: (own, k) => (k === 'clearRect' ? () => (lines.length = 0) : k === 'moveTo' ? (x: number) => (from = x) : k === 'lineTo' ? (x: number) => stroke === '--plot-crosshair' && x === from && lines.push(x) : own[k as string]),
+      set: (own, k, v) => ((k === 'strokeStyle' && (stroke = v)), (own[k as string] = v), true),
+    });
+    overlay.getContext = (() => recorder) as never;
+    const pv = new PlotView({
       body, overlay, hub, view: host.view(id), colors: host.colors, plotId: id, renderer: host.renderer!, hoverTime: host.hover, steps: host.history, cursors: host.cursors,
       onFollow: () => host.commands.run('follow', { on: id, from: 'button' }),
       targets: () => host.targets(id).map((p) => host.view(p)),
@@ -196,15 +207,19 @@ class World {
         const plot = ws.plots[id];
         return { kind: plot.kind, captures: false, mode: plot.mode, sides: plot.axisSides, keys: plot.items.map((i) => i.key), floorsHidden: [], xLog: true, yLog: yLogOf(plot), fRange: plot.fRange ?? null, shots: plot.shots, shotCount: plot.shotCount, yFormat: null, xFormat: null, grid: true, xTime: null, readoutAt: null };
       },
-    }));
+    });
+    host.registry.add(pv);
+    this.marked.set(pv, lines);
   }
 
   /** Draws the plots of the open tab, as App's loop does, those gone let go of and those new mounted. */
   draw() {
     flushSync();
     const { host, ws } = this;
-    for (const pv of host.registry) if (!ws.plots[pv.plotId]) (pv.letGo(), host.registry.delete(pv));
+    for (const pv of host.registry) if (!ws.plots[pv.plotId]) (pv.remove(), host.registry.delete(pv));
     for (const id of Object.keys(ws.plots)) if (!host.pv(id)) this.mount(id);
+    // The browser says the pointer left a plot that is hidden.
+    if (this.pointed && !ws.shows(this.pointed.id)) this.leaveAll();
     this.waiting = new Set(Object.keys(ws.plots).filter((id) => this.hub.session.reading(id)));
     host.draw(clock.now());
   }
@@ -415,7 +430,43 @@ class World {
   /** Sends plot `id` a mouse event. */
   fire(id: string, type: string, init: MouseEventInit & { deltaY?: number }) {
     const all = { bubbles: true, cancelable: true, button: 0, ...init };
+    if (type === 'pointermove') {
+      if (this.pointed?.id !== id) this.leaveAll();
+      this.pointed = { id, x: init.clientX! };
+    }
     this.host.pv(id)!.overlay.dispatchEvent(type === 'wheel' ? new WheelEvent(type, all) : new MouseEvent(type, all));
+  }
+  /** Takes the pointer off the plots. */
+  leaveAll() {
+    if (this.pointed) this.host.pv(this.pointed.id)?.overlay.dispatchEvent(new MouseEvent('pointerleave'));
+    this.pointed = null;
+  }
+  /** Holds each plot that shows to mark the time or the frequency under the pointer, and nothing else. */
+  async marks() {
+    // A plot drawn before the one pointed at reads it as it was drawn a frame ago, so two frames.
+    await this.frame();
+    await this.frame();
+    const at = this.pointed && this.host.pv(this.pointed.id), x = this.pointed?.x ?? 0, time = (pv: PlotView) => this.ws.plots[pv.plotId].kind === 'time';
+    const on = at && x >= at.geo!.plot.x && x <= at.geo!.plot.x + at.geo!.plot.w ? at : null;
+    const t = on && time(on) ? on.drawn!.x0 + ((x - on.geo!.plot.x) / on.geo!.plot.w) * (on.drawn!.x1 - on.drawn!.x0) : null;
+    for (const pv of this.host.registry) {
+      if (!this.ws.shows(pv.plotId)) continue;
+      const lines = this.marked.get(pv)!, P = pv.geo!.plot;
+      if (!time(pv)) {
+        law('hover', lines.length === +(pv === on), { lines, spectrum: true });
+        continue;
+      }
+      // A plot drawn before the one pointed at reads where that one was a frame ago. Either may be live, which moves it by a frame, to a whole px of its own.
+      const { x0, x1 } = pv.drawn!, px = t === null ? 0 : P.x + ((t - x0) / (x1 - x0)) * P.w;
+      const moved = (of: PlotView | null | undefined) => of && this.host.view(of.plotId).live ? clock.FRAME_MS / 1000 + (of.drawn!.x1 - of.drawn!.x0) / of.geo!.plot.w : 0;
+      const near = 1.01 + (Math.max(moved(pv), moved(on)) / (x1 - x0)) * P.w;
+      if (t !== null && (Math.abs(px - P.x) < near || Math.abs(px - P.x - P.w) < near)) continue;
+      const shows = t !== null && px > P.x && px < P.x + P.w;
+      law('hover', lines.length === +shows && (!shows || Math.abs(lines[0] - px) <= near), { lines, px, t, x0, x1 });
+    }
+    // A picture is drawn as with no pointer on any plot.
+    this.host.draw(clock.now(), { still: true });
+    for (const pv of this.host.registry) law('hover', !this.ws.shows(pv.plotId) || !this.marked.get(pv)!.length, pv.plotId);
   }
   /** Plot `id`, with those selected with it while it is a time plot, that show time. */
   together(id: string) {
@@ -429,6 +480,13 @@ class World {
 }
 
 const HISTORIES = [60, 300], plot = fc.nat({ max: 3 }), ALONG = [0.02, 0.25, 0.5, 0.98];
+
+const point = step('point', 4, fc.record({ plot, at: fc.constantFrom(...ALONG, null) }), (w, { plot, at }) => still(w, async () => {
+  const id = w.nth(plot);
+  if (at === null) w.leaveAll();
+  else w.fire(id, 'pointermove', w.at(id, at, 0.5));
+  await w.marks();
+}));
 
 const wheel = step('wheel', 6, fc.record({ plot, dy: fc.constantFrom(NOTCH_PX, -NOTCH_PX, 60, -60, 500, -500), n: fc.integer({ min: 1, max: 5 }), gap: fc.constantFrom(16, 100, 300, IDLE_MS - 20), over: fc.constantFrom('plot', 'plot', 'x axis', 'y axis', 'Shift'), at: fc.constantFrom(...ALONG), stop: fc.constantFrom(null, null, null, 'press', 'back') }), async (w, { plot, dy, n, gap, over, at, stop }, then) => {
   const id = w.nth(plot), v = w.host.view(id), pv = w.host.pv(id)!, is = w.ws.plots[id].kind === 'time', x = over === 'plot' || over === 'x axis', time = is && x;
@@ -662,6 +720,7 @@ async function run([start, steps, restart]: Run) {
       await take(step, w, then);
       w.draw();
       await w.rest();
+      await w.marks();
       // The next gesture is a step of its own.
       await w.frame(IDLE_MS);
     }
@@ -716,6 +775,8 @@ const STORIES = [
   story({}, size(8), size(0.1), idle(30_000), idle(30_000)),
   // The px turned short of a notch, over a still wheel and a press, and dropped by a turn the other way.
   story({}, ...[60, 60, 60, 60, -60, -60].map((dy, i) => wheel({ ...turn, dy, stop: i === 2 ? 'press' : null }))),
+  // The pointer over a plot as it pauses, is hidden, and closes under it.
+  story({}, point({ plot: 0, at: 0.5 }), space, point({ plot: 1, at: 0.25 }), point({ plot: 2, at: 0.5 }), point({ plot: 0, at: 0.98 }), close({ plot: 0, away: 0 }), point({ plot: 0, at: 0.5 }), maximize(1), point({ plot: 0, at: null })),
   story({}, wheel({ ...turn, dy: NOTCH_PX, n: 5 }), wheel({ ...turn, stop: 'back' }), wheel({ ...turn, stop: 'press' }), maximize(0), space, tap('y')),
 ];
 

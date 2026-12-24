@@ -118,7 +118,8 @@
   let shape = $state<ShapeId>('screen');
   let unit = $state<Unit>('px');
   let dpi = $state(300);
-  let width = $state(0), height = $state(0);
+  // The width of every image in CSS px, or null for each as wide as its plot on the page, and the height of a custom shape.
+  let width = $state<number | null>(null), height = $state(0);
   let background = $state<'dark' | 'white'>(prefs.dark ? 'dark' : 'white');
   let xTime = $state<'clock' | 'secs'>('clock');
   let xLabel = $state('Time');
@@ -158,8 +159,7 @@
     tab = 'data';
     pane = 'all';
     progress = { busy: null };
-    const s = entries[0]?.screen ?? { w: 640, h: 300 };
-    if (shape === 'screen' || !width) [width, height] = [s.w, s.h];
+    if (shape === 'screen') width = null;
     if (!entries.some((e) => e.cursors) && range === 'cursors') range = 'shows';
   }
 
@@ -224,37 +224,41 @@
     return { title: e.title.trim(), xLabel: xLabel.trim(), caption: left || right ? { left, right } : null };
   }
 
-  // The image's size: `width` by `height` CSS px, shown in `unit`.
-  const sized = $derived(pictureSize({ width, height, unit, dpi }));
-  const aspectOf = (s: ShapeId) => (s === 'screen' ? (current ? current.screen.w / current.screen.h : 2) : SHAPES.find((x) => x[0] === s)![2]);
+  // The size of each plot's image, shown in `unit`.
+  /** Plot `e`'s image in CSS px: as wide as typed, or as on the page, and as high as the shape makes that, 'screen' being its own. */
+  function cssOf(e: Entry) {
+    const w = width ?? e.screen.w, a = shape === 'screen' ? e.screen.w / e.screen.h : SHAPES.find((x) => x[0] === shape)![2];
+    return { width: w, height: a ? Math.round((w / a) * 100) / 100 : height };
+  }
+  /** The picked plot's image in CSS px, and in the file's pixels. */
+  const size = $derived(current ? cssOf(current) : { width: 640, height: 300 });
+  const sized = $derived(pictureSize({ ...size, unit, dpi }));
+  /** The pixels of image file `f`: its plots' images one above another. */
+  function pixelsOf(f: ImageFile): [number, number] {
+    const each = f.entries.map((e) => pictureSize({ ...cssOf(e), unit, dpi }).pixels);
+    return [Math.max(...each.map((p) => p[0])), each.reduce((n, p) => n + p[1], 0)];
+  }
   const inUnit = (v: number) => (unit === 'px' ? Math.round(v) : +(v / UNITS[unit]).toFixed(2));
   function setSide(side: 'w' | 'h', typed: string) {
     const v = Math.max(LEAST_SIDE, Math.round(Number(typed) * UNITS[unit] * 100) / 100);
     if (!isFinite(v)) return;
-    if (side === 'w') {
-      width = v;
-      const a = aspectOf(shape);
-      if (a) height = Math.round((width / a) * 100) / 100;
-    } else {
+    if (side === 'w') width = v;
+    else {
+      width = size.width;
       height = v;
       shape = 'custom';
     }
   }
+  /** Picks shape `s`: 'screen' gives each plot its size on the page, and any other keeps the width, and 'custom' the height too. */
   function setShape(s: ShapeId) {
+    if (s === 'screen') width = null;
+    else ({ width, height } = size);
     shape = s;
-    const a = aspectOf(s);
-    if (s === 'screen' && current) [width, height] = [current.screen.w, current.screen.h];
-    else if (a) height = Math.round((width / a) * 100) / 100;
   }
-  // As on screen, the size is the picked plot's on the page.
-  $effect(() => {
-    const s = current?.screen;
-    if (s && shape === 'screen') untrack(() => ([width, height] = [s.w, s.h]));
-  });
 
   // What the figure shows: the plot picked, at its image's size on Image, at its size on the page on Data.
   let mainWidth = $state(600);
-  const layout = $derived(tab === 'image' ? { width, height, ratio: sized.ratio } : { width: current?.screen.w ?? 640, height: current?.screen.h ?? 300, ratio: 1 });
+  const layout = $derived(tab === 'image' ? { ...size, ratio: sized.ratio } : { width: current?.screen.w ?? 640, height: current?.screen.h ?? 300, ratio: 1 });
   const figure = $derived(tab === 'image' && current ? figureOf(current) : null);
   const scale = $derived(Math.min(1, (mainWidth - 30) / layout.width, PREVIEW_HEIGHT / layout.height));
   const screenRatio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
@@ -262,12 +266,12 @@
   /** Why the image cannot be made at its size, or null: past what the browser draws. */
   let refused = $state<string | null>(null);
   $effect(() => {
-    void [width, height, sized.ratio, figure, files, chosen.length, tab];
+    void [width, height, shape, size, sized.ratio, figure, files, chosen.length, tab];
     if (tab !== 'image' || !current) return void (refused = null);
     const ask = () => {
-      const cut = current.copy.pictureRefused(current.cid, { width, height, ratio: sized.ratio, figure });
-      const stack = files === 'one' && chosen.length > 1 && !canvasFits(sized.pixels[0], sized.pixels[1] * chosen.length) ? 'Too large for this browser' : null;
-      refused = current.copy.renderer ? (cut ?? stack) : null;
+      const cut = current.copy.pictureRefused(current.cid, { ...size, ratio: sized.ratio, figure });
+      const whole = imageFiles.every((f) => canvasFits(...pixelsOf(f))) ? null : 'Too large for this browser';
+      refused = current.copy.renderer ? (cut ?? whole) : null;
     };
     const handle = clock.after(0, ask);
     return () => clock.cancel(handle);
@@ -352,7 +356,11 @@
     });
   }
   const filesShown = $derived(tab === 'image' ? imageFiles : dataFiles);
-  const sizeOf = (f: DataFile | ImageFile) => (tab === 'image' ? sized.pixels[0] * sized.pixels[1] * (f as ImageFile).entries.length * PIXEL_BYTES[imageFormat] : (f as DataFile).samples === null ? null : (f as DataFile).samples! * SAMPLE_BYTES[formatUsed]);
+  const sizeOf = (f: DataFile | ImageFile) => {
+    if (tab !== 'image') return (f as DataFile).samples === null ? null : (f as DataFile).samples! * SAMPLE_BYTES[formatUsed];
+    const [w, h] = pixelsOf(f as ImageFile);
+    return w * h * PIXEL_BYTES[imageFormat];
+  };
 
   /** The span the figure's plot shows, as the inspector reads it. */
   const span = $derived.by(() => {
@@ -465,7 +473,7 @@
       await nextFrame();
       if (e.copy.pv(e.cid) && n >= 2 && !hub.session.reading(e.cid)) break;
     }
-    const fig = figureOf(e), why = e.copy.pictureRefused(e.cid, { width, height, ratio: sized.ratio, figure: fig });
+    const fig = figureOf(e), why = e.copy.pictureRefused(e.cid, { ...cssOf(e), ratio: sized.ratio, figure: fig });
     if (why) throw new Error(why.toLowerCase());
     // A figure lies on the plot's background, which a JPEG, holding no transparency, needs.
     return e.copy.picture(e.cid, { ratio: sized.ratio, figure: fig });
@@ -575,7 +583,7 @@
                 <tr>
                   <td title={f.name}>{shortName(f.name)}</td>
                   <td class="c">{f.holds}</td>
-                  <td class="n">{tab === 'image' ? `${sized.pixels[0]} × ${sized.pixels[1] * (f as ImageFile).entries.length}` : (f as DataFile).samples === null ? '…' : (f as DataFile).samples!.toLocaleString()}</td>
+                  <td class="n">{tab === 'image' ? pixelsOf(f as ImageFile).join(' × ') : (f as DataFile).samples === null ? '…' : (f as DataFile).samples!.toLocaleString()}</td>
                   <td class="n">{sizeOf(f) === null ? '…' : bytesEstimate(sizeOf(f)!)}</td>
                 </tr>
               {:else}
@@ -647,8 +655,8 @@
                   {#each Object.keys(UNITS) as Unit[] as u (u)}<button aria-pressed={unit === u} onclick={() => (unit = u)}>{u}</button>{/each}
                 </span>
               </div>
-              <div class="r"><span>Width</span><span class="unit" data-slot="input-group"><input type="number" step="any" aria-label="Width" value={inUnit(width)} onchange={(e) => setSide('w', e.currentTarget.value)} />{unit}</span></div>
-              <div class="r"><span>Height</span><span class="unit" data-slot="input-group"><input type="number" step="any" aria-label="Height" value={inUnit(height)} onchange={(e) => setSide('h', e.currentTarget.value)} />{unit}</span></div>
+              <div class="r"><span>Width</span><span class="unit" data-slot="input-group"><input type="number" step="any" aria-label="Width" value={inUnit(size.width)} onchange={(e) => setSide('w', e.currentTarget.value)} />{unit}</span></div>
+              <div class="r"><span>Height</span><span class="unit" data-slot="input-group"><input type="number" step="any" aria-label="Height" value={inUnit(size.height)} onchange={(e) => setSide('h', e.currentTarget.value)} />{unit}</span></div>
               {#if unit !== 'px'}
                 <div class="r"><span>Resolution</span><span class="unit" data-slot="input-group"><input type="number" min="72" max="1200" aria-label="Resolution" value={dpi} onchange={(e) => (dpi = Math.min(1200, Math.max(72, Number(e.currentTarget.value) || dpi)))} />dpi</span></div>
               {/if}

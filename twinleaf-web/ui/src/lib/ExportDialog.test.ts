@@ -125,7 +125,12 @@ describe('the export dialog', { timeout: 60_000 }, () => {
 
   it('sizes an image by its shape, sides, units and resolution, saved as large, and refuses one past what the browser draws', async () => {
     const w = await dialog([['sine.sine'], ['aux.saw']]);
+    // Two plots of two shapes on the page.
+    const screens = [ROOM, { width: 500, height: 400 }];
+    Object.assign(document.querySelectorAll<HTMLElement>('.plot-card')[1].style, { width: '500px', height: '400px' });
+    await w.draw();
     const step = fc.oneof(
+      fc.tuple(fc.constantFrom('Show plot 1', 'Show plot 2'), fc.constant(undefined)),
       fc.tuple(fc.constantFrom('Width', 'Height'), fc.integer({ min: 5, max: 60 }).map((v) => v / 4)),
       fc.tuple(fc.constantFrom('Shape'), fc.constantFrom(...SHAPES.map(([id]) => id))),
       fc.tuple(fc.constantFrom('Resolution'), fc.integer({ min: 72, max: 1200 })),
@@ -137,9 +142,12 @@ describe('the export dialog', { timeout: 60_000 }, () => {
         for (const name of ['Image', format, 'px']) await set(name);
         await set('Saved as', one ? 'one' : 'each');
         await set('Shape', 'screen');
-        let unit: keyof typeof UNITS = 'px', dpi = 300, large = false;
+        // `at` is the plot shown, and `same` whether both images are as wide as one another.
+        let unit: keyof typeof UNITS = 'px', dpi = 300, large = false, at = 0, same = false;
         const css = (name: string) => Number(valueOf(name)) * UNITS[unit], sides = () => [css('Width'), css('Height')], room = () => (unit === 'px' ? 0.5 : 0.005 * UNITS[unit]) + 1e-6;
         expect(sides(), 'as on screen').toEqual([ROOM.width, ROOM.height]);
+        /** Each plot's image in CSS px: as wide as the field says once it is set for both, and as on screen keeps the plot's own shape. */
+        const images = () => screens.map((s) => { const width = same ? css('Width') : s.width; return [width, valueOf('Shape') === 'screen' ? (width * s.height) / s.width : css('Height')]; });
         for (const [name, to] of [...steps, ['cm', undefined], ['Resolution', 300]] as const) {
           if (name === 'Resolution' && unit === 'px') expect(control(name), 'px have no resolution').toBeUndefined();
           else {
@@ -147,29 +155,32 @@ describe('the export dialog', { timeout: 60_000 }, () => {
             const v = name === 'Width' || name === 'Height' ? Number(to) * { px: 100, in: 1, cm: 3 }[unit] : to, [was, had] = [sides(), valueOf('Shape')];
             await set(name, v === undefined ? undefined : String(v));
             if (name === 'px' || name === 'in' || name === 'cm') unit = name;
+            if (name.startsWith('Show')) at = Number(name.at(-1)) - 1;
+            if (name === 'Width' || name === 'Height' || name === 'Shape') same = to !== 'screen';
             if (name === 'Resolution') expect(Number(valueOf(name))).toBe((dpi = Number(v)));
             if (name === 'Width' || name === 'Height') expect(Number(valueOf(name)), `${name} ${v} ${unit}`).toBe(+Number(v).toFixed(2));
             expect(valueOf('Shape'), 'a height typed is of any shape').toBe(name === 'Shape' ? to : name === 'Height' ? 'custom' : had);
-            if (name !== 'Width' && name !== 'Height' && to !== 'screen') expect(Math.abs(sides()[0] - was[0]), `${name}: the width as it was`).toBeLessThan(2 * 0.5 + 2);
-            const [, , aspect] = SHAPES.find(([id]) => id === valueOf('Shape'))!, held = aspect ?? (valueOf('Shape') === 'screen' ? ROOM.width / ROOM.height : null);
+            if (name !== 'Width' && name !== 'Height' && to !== 'screen' && (same || !name.startsWith('Show'))) expect(Math.abs(sides()[0] - was[0]), `${name}: the width as it was`).toBeLessThan(2 * 0.5 + 2);
+            const [, , aspect] = SHAPES.find(([id]) => id === valueOf('Shape'))!, held = aspect ?? (valueOf('Shape') === 'screen' ? screens[at].width / screens[at].height : null);
             if (held) expect(Math.abs(sides()[0] / held - sides()[1]), `${name} ${v}: its shape`).toBeLessThan(3 * room() + 0.02);
           }
           await w.frames();
-          const ratio = unit === 'px' ? 1 : dpi / 96, pixels = files()[0][2].split(' × ').map(Number), stack = one ? 2 : 1;
-          pixels.forEach((p, i) => expect(Math.abs(p - sides()[i] * ratio * (i ? stack : 1)), `${valueOf('Width')} × ${valueOf('Height')} ${unit} at ${dpi}: ${p} px`).toBeLessThan((room() * ratio + 1) * 2));
-          large = Math.max(...pixels) > LARGEST;
+          const ratio = unit === 'px' ? 1 : dpi / 96, pixels = files().map((f) => f[2].split(' × ').map(Number)), [a, b] = images(), want = one ? [[Math.max(a[0], b[0]), a[1] + b[1]]] : [a, b];
+          expect(pixels.length).toBe(want.length);
+          pixels.forEach((file, f) => file.forEach((p, i) => expect(Math.abs(p - want[f][i] * ratio), `${name} ${to}: ${valueOf('Width')} × ${valueOf('Height')} ${unit} at ${dpi}: ${p} px, of ${want[f]}`).toBeLessThan((room() * ratio + 1) * 2)));
+          large = Math.max(...pixels.flat()) > LARGEST;
           expect([all('[role=alert]').map(text), control('Save image…')?.matches(':disabled')]).toEqual([large ? ['Too large for this browser'] : [], large]);
         }
-        if (large || valueOf('Shape') === 'screen') await set('Shape', 'square');
-        const [[, holds, size]] = files(), type = format === 'PNG' ? 'png' : 'jpeg';
+        if (large) await set('Shape', 'square');
+        const sizes = files().map((f) => f[2]), [[, holds]] = files(), type = format === 'PNG' ? 'png' : 'jpeg';
         expect(holds).toBe(one ? '2 plots' : '1 signal');
         const made = await w.save(), pictures = await Promise.all(made.map((f) => read(f.blob)));
         expect(made.map((f) => [f.name.replace(/\d{8}-\d{6}/, 'at'), f.blob.type])).toEqual((one ? [''] : ['-sine.sine', '-aux.saw']).map((n) => [`twinleaf-at${n}.${type.replace('e', '')}`, `image/${type}`]));
-        for (const p of pictures) expect(JSON.parse(p).slice(0, 2).join(' × ')).toBe(size);
+        expect(pictures.map((p) => JSON.parse(p).slice(0, 2).join(' × ')), 'each image as large as the table said').toEqual(sizes);
         // One image holds both plots, one above the other.
-        if (one) expect(JSON.parse(pictures[0]).slice(2).map((call: unknown[]) => [call[0], ...call.slice(2)])).toEqual([['drawImage', 0, 0], ['drawImage', 0, JSON.parse(pictures[0])[1] / 2]]);
+        if (one) expect(JSON.parse(pictures[0]).slice(2).map((call: unknown[]) => [call[0], ...call.slice(2)])).toEqual([['drawImage', 0, 0], ['drawImage', 0, JSON.parse(JSON.parse(pictures[0])[2][1])[1]]]);
       }),
-      { numRuns: Math.ceil(fc.readConfigureGlobal().numRuns! / 20), examples: [[[['Shape', 'std'], ['Width', 5], ['in', undefined], ['Shape', 'square'], ['Width', 3], ['Resolution', 200], ['Height', 4]], 'JPEG', true]] },
+      { numRuns: Math.ceil(fc.readConfigureGlobal().numRuns! / 20), examples: [[[['Shape', 'std'], ['Width', 5], ['in', undefined], ['Shape', 'square'], ['Width', 3], ['Resolution', 200], ['Height', 4]], 'JPEG', true], [[['Width', 5], ['Show plot 2', undefined]], 'PNG', false]] },
     );
   });
 

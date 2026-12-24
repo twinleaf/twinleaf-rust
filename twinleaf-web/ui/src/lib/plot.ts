@@ -68,8 +68,8 @@ export interface PlotConfig {
   readoutAt?: At | null; // Where the cursors' readout sits, or null while the page places it, as while it is dragged.
 }
 
-/** The time under the pointer, which every time plot draws a line at. */
-export interface HoverTime { t: number | null; }
+/** The plot the pointer was last over, whose time under it every other time plot marks. */
+export interface HoverTime { from: PlotView | null; }
 
 /** What a slice plot draws of one signal: its x and y values, and a spectrum's noise floor. */
 export interface Slice {
@@ -852,6 +852,18 @@ export class PlotView {
   declare readoutPlace?: { at: string; box: ReadoutBox | 'hidden' | null }; declare readoutShown?: string | null; declare frameEdges?: number[];
   declare letGo: () => void;
 
+  /** Ends the plot as it goes from the surface, the pointer with it, as none is said to leave what is gone. */
+  remove() {
+    this.letGo();
+    this.hover = null;
+  }
+
+  /** The x value under the pointer on this plot, or null where there is none. */
+  under() {
+    const x = this.hover?.x, P = this.geo?.plot;
+    return x !== undefined && P && x >= P.x && x <= P.x + P.w ? this.dataAt(x) : null;
+  }
+
   constructor({ body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, steps, cursors, colors }: PlotViewOptions) {
     cursorTargets ??= (key?: string) => [[this, key]];
     Object.assign(this, { body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, steps, cursors, colors });
@@ -1080,14 +1092,14 @@ export class PlotView {
    */
   draw(perf: number, still = false) {
     if (still) {
-      const { hover, axisHover, windowUntil } = this, { t } = this.hoverTime;
+      const { hover, axisHover, windowUntil } = this, { from } = this.hoverTime;
       Object.assign(this, { hover: null, axisHover: null, windowUntil: -Infinity });
-      this.hoverTime.t = null;
+      this.hoverTime.from = null;
       try {
         this.draw(perf);
       } finally {
         Object.assign(this, { hover, axisHover, windowUntil });
-        this.hoverTime.t = t;
+        this.hoverTime.from = from;
       }
       return;
     }
@@ -1616,10 +1628,10 @@ export class PlotView {
     }
 
     // The hover is where the pointer is now: a live plot scrolls under a still
-    // pointer. Beside the plot, over a y axis, it reads no time.
-    const hx = this.hover?.x ?? null, under = hx !== null && hx >= P.x && hx <= P.x + P.w ? this.dataAt(hx) : null;
-    if (!slice) this.hoverTime.t = under;
-    const hover = slice ? under : this.hoverTime.t, marks = this.markers();
+    // pointer. Beside the plot, over a y axis, it reads no time. A time plot
+    // the pointer is off reads the time under it on another.
+    const from = slice || this.hover ? null : this.hoverTime.from, pointed = this.hover ?? from?.hover;
+    const hover = from ? (from.slice ? null : from.under()) : this.under(), marks = this.markers();
     // A paused plot's history, as a scrollbar along its foot: what it
     // captured, from the oldest time the hub holds to the moment it paused,
     // and the window a thumb over it, as wide as the window is a share of it.
@@ -1758,7 +1770,7 @@ export class PlotView {
     // them, lowest to highest, as one point there would be any of them.
     const halfPx = slice || hover === null ? 0 : (xd[1] - xd[0]) / P.w / 2;
     const now = clock.now(), held = this.hoverRead;
-    const hold = held && this.hover && held.x === this.hover.x && held.y === this.hover.y && now - held.at < READ_MS;
+    const hold = held && pointed && held.x === pointed.x && held.y === pointed.y && now - held.at < READ_MS;
     // What the numbers say, held between reads; the marker reads anew.
     const reads: NonNullable<PlotView['hoverRead']>['reads'] = hold ? held.reads : new Map();
     let near = null as { d: number; t: PlotSignal; read?: { v?: number; span: { lo: number; hi: number } | null } } | null; // the signal whose point at the hover is nearest the pointer, in the pointer's lane
@@ -1827,7 +1839,7 @@ export class PlotView {
       });
     }
     this.showLegend({ rows, cursors: xs || ys.length ? { x: xs, ys } : null });
-    if (!hold) this.hoverRead = this.hover ? { x: this.hover.x, y: this.hover.y, at: now, reads } : null;
+    if (!hold) this.hoverRead = pointed ? { x: pointed.x, y: pointed.y, at: now, reads } : null;
     if (near) {
       const u = near.t.meta.units, key = this.rangeKey(cfg, near.t);
       const { v, span } = near.read ?? {};
@@ -2302,6 +2314,7 @@ export class PlotView {
       const P = this.geo?.plot;
       if (!P) return;
       this.hover = { x: e.clientX, y: e.clientY };
+      this.hoverTime.from = this;
       this.axisHover = onAxis(e) ? e.clientX : null;
       const yAxis = this.yAxisAt(e.clientX, e.clientY);
       // Each region names its drag: an X cursor or the time axis moves

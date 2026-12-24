@@ -403,7 +403,7 @@
     streaming = view.live;
     const unwatch = view.onChange(() => (streaming = view.live));
     return () => {
-      pv.letGo();
+      pv.remove();
       clock.cancel(poll);
       unwatch();
       sizing.disconnect();
