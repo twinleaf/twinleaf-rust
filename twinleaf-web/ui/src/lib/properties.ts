@@ -42,6 +42,8 @@ export interface Row {
   /** Each device's entry, by route. */
   entries: Map<string, RpcInfo>;
   differs: boolean;
+  /** The sentence of the first device that has one of the entry. */
+  about?: string;
   /** The title of its group. */
   group: string;
 }
@@ -76,8 +78,8 @@ export function controlOf(rpc: RpcInfo): Control {
   return 'display';
 }
 
-/** What a device states of entry `rpc`, as text two devices share when they state the same: all but the position of its group, which is each table's own. */
-const stated = (rpc: RpcInfo) => JSON.stringify({ ...rpc, group: undefined });
+/** What a device states of entry `rpc`, as text two devices share when they state the same: all but the position of its group, which is each table's own, and its sentence, which the hub looks up. */
+const stated = (rpc: RpcInfo) => JSON.stringify({ ...rpc, group: undefined, about: undefined });
 
 /**
  * The rows of `devices`, in group order, of the groups whose channel is in
@@ -90,6 +92,7 @@ export function mergeRows(devices: readonly TableDevice[], channels: readonly Ch
       let row = byName.get(rpc.name);
       if (!row) byName.set(rpc.name, (row = { name: rpc.name, rpc, path: groupPath(d.table!, rpc.group), entries: new Map(), differs: false }));
       row.entries.set(d.route, rpc);
+      row.about ??= rpc.about;
       if (stated(rpc) !== stated(row.rpc)) row.differs = true;
     }
   }

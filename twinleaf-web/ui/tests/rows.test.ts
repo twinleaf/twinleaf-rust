@@ -54,7 +54,7 @@ const panel = (id: string) => all('.dock-panel').find((el) => Object.entries(PAN
 const head = (id: string) => panel(id).querySelector<HTMLElement>('.dock-head')!;
 const button = (says: string, within: ParentNode = document) => all('button', within).find((b) => b.textContent!.trim() === says)!;
 const ROWS = 'tr[id^=prop-], .action-grid button';
-const nameOf = (el: HTMLElement) => el.dataset.name ?? el.querySelector<HTMLElement>('.pname')!.title.split('\n')[0];
+const nameOf = (el: HTMLElement) => el.dataset.name ?? el.querySelector<HTMLElement>('.pname')!.dataset.name!;
 /** The row, or the action's button, of a key as 'settings:gain', and where a press on it lands. */
 const row = (key: string) => all(ROWS, panel(key.split(':')[0])).find((el) => nameOf(el) === key.split(':')[1])!;
 const cell = (key: string) => row(key).querySelector<HTMLElement>('td:last-child') ?? row(key);

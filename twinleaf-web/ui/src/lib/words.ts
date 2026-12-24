@@ -331,6 +331,8 @@ export const switches = (n: number, state: string) => `${count(n, 'switch', 'swi
 export const values = (n: number, type: string | null) => `${count(n, 'value', 'values')} (${type})`;
 /** The edit bar's field for values that differ. */
 export const MIXED = '— mixed';
+/** What a name's tooltip says of a row marked ≠, and of one marked !. */
+export const DIFFER = 'The devices differ', DECLARED_APART = 'The devices declare it differently';
 /** The edit bar's label for `n` actions. */
 export const actions = (n: number) => count(n, 'action', 'actions');
 /** The edit bar's buttons, and an action button's tooltip, for `n` devices. */

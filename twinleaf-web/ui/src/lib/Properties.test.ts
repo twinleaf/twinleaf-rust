@@ -34,7 +34,7 @@ import { toast as sonner } from 'svelte-sonner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
 import { change, entry, message, outcome, reply, trace } from '../../tests/fixtures/hub.js';
-import { alone, gone, press, settle, text } from './alone.ts';
+import { alone, gone, press, settle, text, tipOf } from './alone.ts';
 import * as clock from './clock.ts';
 import { writeTables } from './copy.ts';
 import { PANELS, SIDES } from './docks.svelte.ts';
@@ -48,7 +48,7 @@ import type { PanelId } from './docks.svelte.ts';
 import type { Step } from './history.svelte.ts';
 import type { Hub } from './hub.svelte.ts';
 import type { Channel } from './properties.ts';
-import type { RpcInfo } from './protocol.ts';
+import type { GroupInfo, RpcInfo } from './protocol.ts';
 import type { DeviceResult, Left, Notice } from './words.ts';
 
 vi.mock('svelte-sonner');
@@ -587,7 +587,7 @@ async function walk(steps: string) {
   const said: string[] = [], toasts = { '': sonner, success: sonner.success, warning: sonner.warning, error: sonner.error };
   /** Holds the page to the model after `step`. */
   function check(step: string) {
-    const nameIn = (el: HTMLElement) => el.dataset.name ?? el.querySelector<HTMLElement>('.pname')!.title.split('\n')[0];
+    const nameIn = (el: HTMLElement) => el.dataset.name ?? el.querySelector<HTMLElement>('.pname')!.dataset.name!;
     rows = SHOWN.flatMap((id) => all('tr[id^=prop-], .action-grid button', panels[id]).map((el) => ({ key: `${id}:${nameIn(el)}`, el })));
     order = rows.map((r) => r.key);
     const starred = stars.filter((name) => open('favorites') && name.includes(page.propertyFilter) && checked(name).length);
@@ -830,7 +830,8 @@ describe('a panel of devices that state what their entries are', () => {
         const stated = (rpc: RpcInfo) => Object.assign({}, rpc, typeof own[`${route} ${rpc.name}`] === 'object' && own[`${route} ${rpc.name}`]);
         const values = announced.map(([name, v]) => [name, typeof own[`${route} ${name}`] === 'object' ? v : (own[`${route} ${name}`] ?? v)]);
         say('device', { route, name: own[route] ?? 'test', serial: route, presence: 'alive' });
-        say('table', { ...board, route, rpcs: board.rpcs.map(stated) });
+        const groups = board.groups.map((g: GroupInfo) => Object.assign({}, g, own[`${route} ${g.name}/`]));
+        say('table', { ...board, route, groups, rpcs: board.rpcs.map(stated) });
         say('settings', { route, values: Object.fromEntries(values) });
       }
       flushSync();
@@ -857,8 +858,9 @@ describe('a panel of devices that state what their entries are', () => {
 
   // Groups head their rows, a group with its conflict while there is one. A row is named within its group, with what the device states
   // of it beside it. A value has its unit, a choice its name, and a value its owner locks a lock. A device not at the root heads its
-  // column by its route and its name, more than eight have one column between them, and a name's tooltip starts with the whole of it.
-  it('shows its groups, notes, units, names and locks', () => {
+  // column by its route and its name, more than eight have one column between them. A name's tooltip starts with the whole of it, then
+  // the sentence of whichever device has one, which makes no difference between them.
+  it('shows its groups, notes, units, names, locks and sentences', async () => {
     const ramp = boards('ramp', ['/']);
     ramp.set({ '/ ramp.enable': true, '/ ramp.level': 4 });
     expect(ramp.lines()).toEqual([
@@ -870,9 +872,10 @@ describe('a panel of devices that state what their entries are', () => {
       'least (0 … 10 V · floors ramp.level · → ramp.sweep) | 2 V',
       'pace (→ ramp.sweep) | slow',
     ]);
-    expect(ramp.names()[2].title.split('\n')).toEqual(['ramp.most', 'u32 · read/write', '0 … 10 V', 'caps ramp.level', '→ ramp.sweep']);
+    expect(await tipOf(ramp.names()[2])).toEqual(['ramp.most', 'u32 · read/write', '0 … 10 V', 'caps ramp.level', '→ ramp.sweep']);
     const shot = boards('shot', ['/', '/0'], ['setting', 'report']);
-    shot.set({ '/': 'VMR 0412', '/0': 'OMG 0077', '/ shot.conflict': 'shot.rate does not divide the clock', '/0 shot.first': 3 });
+    const told = { '/ shot/': { about: 'One shot after another.' }, '/0 shot.second': { about: 'The second wait.' } };
+    shot.set({ '/': 'VMR 0412', '/0': 'OMG 0077', '/ shot.conflict': 'shot.rate does not divide the clock', '/0 shot.first': 3, ...told });
     expect(shot.lines()).toEqual([
       'Property | VMR 0412 | /0 OMG 0077',
       'Settings',
@@ -886,6 +889,12 @@ describe('a panel of devices that state what their entries are', () => {
       'rest (read-only · ← shot.rate, shot.first, shot.second, hidden) | 38 | 38',
       'conflict≠ (read-only) | shot.rate does not divide the clock | ',
     ]);
+    expect(await tipOf(shot.names()[1])).toContain('The devices differ');
+    expect((await tipOf(shot.names()[2])).slice(0, 2)).toEqual(['shot.second', 'The second wait.']);
+    expect(await tipOf(shot.panel.querySelector('[data-group=shot] span')!)).toEqual(['shot', 'One shot after another.']);
+    const act = boards('dev.reboot', ['/'], ['action']);
+    act.set({ '/ dev.reboot': { about: 'Starts it anew.' } });
+    expect(await tipOf(act.panel.querySelector('[data-name]')!)).toEqual(['Starts it anew.', 'Run on 1 device']);
     const nine = boards('load.power', ['/0', '/1', '/2', '/3', '/4', '/5', '/6', '/7', '/8']);
     nine.set({ '/3 load.power': 6 });
     expect(nine.lines()).toEqual(['Property | 9 devices', 'load', 'power≠ (sets load.current · ← load.current, load.resistance) | 2 values']);

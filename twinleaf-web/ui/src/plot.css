@@ -804,6 +804,10 @@ label > [data-slot=checkbox]::after { content: none; }
 .props-table td:has(.star) { position: relative; }
 .props-table .pname { display: block; overflow: hidden; text-overflow: ellipsis; }
 .props-table tr:hover .pname, .props-table .star.on + .pname { mask-image: linear-gradient(to right, #000 calc(100% - 38px), transparent calc(100% - 20px)); }
+/* What a tooltip says of a setting: its name, its sentence, and under them what it is, fainter. */
+.told { display: grid; gap: 3px; line-height: 1.4; text-wrap: pretty; }
+.told b { font: 600 12px var(--font-data); }
+.told small { font-size: 11px; opacity: 0.7; }
 .props-table .star { position: absolute; right: 0; top: 0; z-index: 1; width: 22px; height: 100%; }
 .props-table tr:hover .star:not(.on, :hover) { opacity: 0.6; }
 .props-table .star:hover { color: var(--foreground); }

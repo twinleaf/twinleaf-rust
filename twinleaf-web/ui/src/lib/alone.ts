@@ -44,7 +44,7 @@ export function alone() {
       },
     }));
     const context = new Map<string, unknown>(Object.entries({ page, history, selection: page.selection, writes: page.writes, commands: plots.commands }));
-    const app = mount(Tips, { target, props: { children }, context });
+    const app = mount(Tips, { target, props: { delay: 0, children }, context });
     ends.unshift(() => (void unmount(app), target.remove()));
     flushSync();
     return target;
@@ -56,6 +56,12 @@ export function alone() {
 export async function settle() {
   for (let i = 0; i < 12; i++) await Promise.resolve();
   flushSync();
+}
+/** Rests the pointer on `el`, and returns each part of what its tooltip says. */
+export async function tipOf(el: Element) {
+  el.dispatchEvent(new MouseEvent('pointermove', { bubbles: true }));
+  await settle();
+  return [...document.querySelectorAll('[data-slot=tooltip-content] .told > *')].map(text);
 }
 /** Presses `el` with the pointer, `mods` held. */
 export function press(el: Element, mods: MouseEventInit = {}) {

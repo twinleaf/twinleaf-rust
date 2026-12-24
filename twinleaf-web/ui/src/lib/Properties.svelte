@@ -3,8 +3,10 @@
   // RPC name, merged and grouped as properties.ts says, of the channels a
   // panel shows, with an edit bar under it for the rows picked, or the row
   // the arrows are on (editbar.ts), under the panel the arrows are in. A
-  // cell's tooltip holds its whole value, which the column may cut short,
-// and a name's its whole name, over its type and access.
+  // cell's tooltip holds its whole value, which the column may cut short.
+  // A name's opens beside it, clear of the rows above and below: the whole
+  // name, the sentence the firmware's source has of the entry, then its type
+  // and access and what the devices state of it. A group's holds its sentence.
   // A panel of actions alone is a row of buttons instead: a click runs its
   // action on every checked device that has it, and Ctrl or Shift picks it
   // as a row, each picked button numbered in the order it runs. Running
@@ -267,13 +269,26 @@
   }
 </script>
 
+<!-- What a tooltip says of an entry or a group: its name, unless what it is at shows that whole, the sentence of it, then each of `facts`. -->
+{#snippet told(name: string | null, about: string | undefined, facts: string[])}
+  <span class="told">{#if name}<b>{name}</b>{/if}{#if about}<span>{about}</span>{/if}{#each facts as fact}<small>{fact}</small>{/each}</span>
+{/snippet}
+
 {#snippet nameCell(row: Row)}
   {@const starred = favorites.has(row.name)}
   <button class="star" class:on={starred} tabindex="-1" aria-pressed={starred} aria-label="{starred ? 'Remove' : 'Add'} {row.name} {starred ? 'from' : 'to'} Favorites" title={starred ? 'Remove from Favorites' : 'Add to Favorites'} onclick={(e) => (e.stopPropagation(), pin(carried(row.name), !starred))}><RiStar /></button>
   {@const said = row.differs ? [] : words.notes(row.rpc)}
-  <span class="pname" style:padding-left="{row.path.length * 10}px" title="{row.name}&#10;{row.rpc.type ?? 'no type'} · {row.rpc.access.join('/') || 'action'}{row.rpc.persistent ? ' · persistent' : ''}{said.map((n) => `\n${n}`).join('')}">
-    {row.path.length ? (row.rpc.label ?? row.name) : row.name}{#if mixed(row)}<b class="mark" title="The devices differ">≠</b>{/if}{#if row.differs}<b class="mark warn" title="The devices declare it differently">!</b>{/if}{#if said.length}<span class="pnote">{said.join(' · ')}</span>{/if}
-  </span>
+  {@const kept = `${row.rpc.type ?? 'no type'} · ${row.rpc.access.join('/') || 'action'}${row.rpc.persistent ? ' · persistent' : ''}`}
+  {@const marks = [mixed(row) && words.DIFFER, row.differs && words.DECLARED_APART].filter((m) => m !== false)}
+  <Tip side="left">
+    {#snippet detail()}{@render told(row.name, row.about, [kept, ...said, ...marks])}{/snippet}
+    {#snippet children(tip)}
+      <!-- The arrows move the row, so a name is no stop of its own for Tab. -->
+      <span {...tip} tabindex={undefined} class="pname" data-name={row.name} style:padding-left="{row.path.length * 10}px">
+        {row.path.length ? (row.rpc.label ?? row.name) : row.name}{#if mixed(row)}<b class="mark">≠</b>{/if}{#if row.differs}<b class="mark warn">!</b>{/if}{#if said.length}<span class="pnote">{said.join(' · ')}</span>{/if}
+      </span>
+    {/snippet}
+  </Tip>
 {/snippet}
 
 {#snippet allCell(row: Row)}
@@ -309,7 +324,8 @@
         {@const failed = failures(row)}
         {@const order = runs.indexOf(row.name) + 1}
         {@const picked = selection.rows.has(prefix + row.name)}
-        <Tip text={failed.length ? failed.join('; ') : words.runOn(reach.length)}>
+        <Tip>
+          {#snippet detail()}{@render told(null, row.about, failed.length ? failed : [words.runOn(reach.length)])}{/snippet}
           {#snippet children(tip)}
             <Button
               {...tip}
@@ -364,7 +380,10 @@
           {@const end = g.conflict}
           {@const said = typeof end === 'object' && 'entry' in end ? devices.map((d) => valueOf(d, end.entry)).find((v): v is string => typeof v === 'string' && v !== '') : undefined}
           <Table.Row class="group-row device-group" data-group={g.key}>
-            <Table.Cell colspan={headings.length} style="padding-left: {4 + g.depth * 10}px">{g.name}{#if said}<span class="conflict" title={said}>{words.conflict(said)}</span>{/if}</Table.Cell>
+            <Table.Cell colspan={headings.length} style="padding-left: {4 + g.depth * 10}px">{#if g.about}<Tip side="left">
+              {#snippet detail()}{@render told(g.name, g.about, [])}{/snippet}
+              {#snippet children(tip)}<span {...tip} tabindex={undefined}>{g.name}</span>{/snippet}
+            </Tip>{:else}{g.name}{/if}{#if said}<span class="conflict" title={said}>{words.conflict(said)}</span>{/if}</Table.Cell>
           </Table.Row>
         {/each}
         <!-- A right-click on a row not picked picks it alone, as a sheet does. -->
