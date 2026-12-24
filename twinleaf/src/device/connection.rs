@@ -690,7 +690,8 @@ impl DeviceTree {
     /// reaches only some devices cannot be taken back. Nothing is sent when
     /// any route is outside this view, is named more than once, has a table
     /// that failed to load or did not load in time, has a table that lacks
-    /// `name`, or has a type that cannot hold `text`. Each such route is
+    /// `name`, or has a type that cannot hold `text`, or when a device wants a
+    /// person asked first and `agreed` does not say one was. Each such route is
     /// then [`Outcome::Refused`] with its [`Refusal`], and every other route
     /// is [`Outcome::Skipped`]. Otherwise the call goes to every device at
     /// once, and each waits for its reply up to the view's timeout. A device
@@ -700,6 +701,7 @@ impl DeviceTree {
         &self,
         name: &str,
         text: Option<&str>,
+        agreed: bool,
         routes: &[DeviceRoute],
     ) -> Vec<(DeviceRoute, Outcome)> {
         let waits = routes.iter().map(|&route| async move {
@@ -712,7 +714,7 @@ impl DeviceTree {
             (route, table)
         });
         let tables = futures_util::future::join_all(waits).await;
-        let planned = match plan(name, text, tables) {
+        let planned = match plan(name, text, agreed, tables) {
             Ok(planned) => planned,
             Err(refused) => return refused,
         };
@@ -1257,7 +1259,9 @@ mod tests {
             asked
         });
 
-        let results = tree.call_each("test.status", Some("3"), &routes).await;
+        let results = tree
+            .call_each("test.status", Some("3"), false, &routes)
+            .await;
 
         let answered = |(_, outcome): &(DeviceRoute, Outcome)| {
             matches!(

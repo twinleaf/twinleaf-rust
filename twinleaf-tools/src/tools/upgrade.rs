@@ -352,7 +352,9 @@ fn open_device(tio: &TioOpts) -> eyre::Result<(Connection, Device)> {
     Ok((connection, device))
 }
 
-fn confirm(prompt: &str, skip_confirm: bool) -> eyre::Result<bool> {
+/// Asks the person at the terminal `prompt`, and returns whether they said
+/// yes, as `skip_confirm` does for them.
+pub(crate) fn confirm(prompt: &str, skip_confirm: bool) -> eyre::Result<bool> {
     if skip_confirm {
         return Ok(true);
     }

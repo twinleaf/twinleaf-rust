@@ -47,6 +47,11 @@ pub(crate) struct Call {
     /// it as an action. Such a call is refused without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) run: Option<bool>,
+    /// True once a person said yes to this very call. A device wants that of
+    /// some calls, which `list_rpcs` marks, and each is refused without it.
+    /// Ask the person first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agreed: Option<bool>,
 }
 
 /// What a glance shows.
@@ -140,7 +145,7 @@ impl Door {
     }
 
     #[tool(
-        description = "Lists the RPCs of the device at `route` whose names hold `filter` (all when absent, at most 200), each with its type, whether it can be read (r) and written (w), and the value the device last announced where it announces one."
+        description = "Lists the RPCs of the device at `route` whose names hold `filter` (all when absent, at most 200), each with its type, whether it can be read (r) and written (w), the value the device last announced where it announces one, and what the device states of it: its unit, its range or the names of its values, what bounds it, what locks it, what it moves, and whether to ask a person before a write."
     )]
     async fn list_rpcs(
         &self,
@@ -153,7 +158,7 @@ impl Door {
     }
 
     #[tool(
-        description = "Calls the RPC `name` on each device of `routes` and says each device's outcome. The devices are called at once, and every device takes the call or none does. With `value`, as text, it is the argument. Without it each device is called with no argument, which reads the RPC where it can be read. An RPC that cannot be read is an action, and a call of it with no value runs it only with `run` true, and is refused without."
+        description = "Calls the RPC `name` on each device of `routes` and says each device's outcome. The devices are called at once, and every device takes the call or none does. With `value`, as text, it is the argument. Without it each device is called with no argument, which reads the RPC where it can be read. An RPC that cannot be read is an action, and a call of it with no value runs it only with `run` true, and is refused without. A call the device wants a person asked about is refused without `agreed` true."
     )]
     async fn call(&self, Parameters(args): Parameters<Call>) -> Result<CallToolResult, ErrorData> {
         answer(match self.heard("call", &args).await {

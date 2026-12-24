@@ -42,6 +42,8 @@
 
 pub(crate) mod cache;
 mod error;
+#[cfg(feature = "json")]
+mod info;
 mod outcome;
 mod registry;
 mod reply;
@@ -54,6 +56,8 @@ pub use crate::proto::rpc::{RpcAccess, RpcMeta, RpcMetaFlags, RpcStringLen, RpcV
 #[doc(inline)]
 pub use crate::tio::rpc::{RpcArgs, RpcDecodeError, RpcReply, RpcReplyFixedSize};
 pub use error::{CallError, RpcErrorPayload};
+#[cfg(feature = "json")]
+pub use info::RpcInfo;
 pub(crate) use outcome::plan;
 pub use outcome::{Outcome, Refusal};
 pub use registry::{

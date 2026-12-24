@@ -4,10 +4,11 @@
 
 use super::tools::{Call, Door, Export, ListRpcs, Log, ReadRows, Span};
 use crate::hub::{Live, Spanned};
-use crate::protocol::{Access, CallReply, Message, Outcome};
+use crate::protocol::{CallReply, Message, Outcome};
 use serde_json::Value;
 use std::sync::Arc;
 use twinleaf::data::csv::MergedColumn;
+use twinleaf::device::rpc::RpcInfo;
 
 pub(super) use super::glance::glance;
 
@@ -184,7 +185,7 @@ pub(super) async fn rpcs(live: &Live, args: ListRpcs) -> Result<String, Failed> 
         .map_err(|(_, why)| format!("the RPC table of {} is not to be had, {why:?}", args.route))?;
     let rpcs: Vec<_> = (table.iter())
         .filter(|desc| !desc.is_protocol())
-        .map(|desc| crate::devices::describe(&table, desc))
+        .map(|desc| RpcInfo::new(&table, desc))
         .collect();
     let at = route.to_string();
     let mut told = live.board.join().newest.into_iter();
@@ -203,18 +204,18 @@ pub(super) async fn rpcs(live: &Live, args: ListRpcs) -> Result<String, Failed> 
     let mut text = String::new();
     for rpc in matching.iter().take(RPCS) {
         let kind = rpc.kind.as_deref().unwrap_or("none");
-        let mut access: String = (rpc.access.iter())
-            .map(|access| match access {
-                Access::Read => 'r',
-                Access::Write => 'w',
-            })
-            .collect();
-        if access.is_empty() {
-            access = "action".into();
-        }
+        let access = match rpc.access {
+            [] => "action",
+            ["read"] => "r",
+            ["write"] => "w",
+            _ => "rw",
+        };
         text += &format!("{:?} {kind} {access}", rpc.name);
         if let Some(value) = settings.get(&rpc.name) {
             text += &format!(" = {}", said(value));
+        }
+        for fact in rpc.facts() {
+            text += &format!(", {fact}");
         }
         text.push('\n');
     }
@@ -249,8 +250,9 @@ pub(super) async fn call(live: &Live, args: Call) -> Result<String, Failed> {
             ));
         }
     }
+    let agreed = args.agreed == Some(true);
     let CallReply { sent, results } =
-        crate::devices::call(&live.tree, &args.name, value, &args.routes).await;
+        crate::devices::call(&live.tree, &args.name, value, agreed, &args.routes).await;
     let mut text: Vec<String> = results.into_iter().map(outcome).collect();
     if !sent {
         text.push("nothing was sent to any device".into());

@@ -3,13 +3,14 @@
 
 use std::io::Write;
 
+use crate::tools::upgrade::confirm;
 use crate::{ProxyHelp, RPCSubcommands, RpcCli, TioOpts};
 use clap::Subcommand;
 use color_eyre::Help;
 use eyre::WrapErr;
 use serde_json::{json, Value};
 use twinleaf::device::rpc::{
-    pipelined, CallError, Channel, RpcAccess, RpcDescriptor, RpcMetaExt, RpcMetaFlags, RpcRegistry,
+    pipelined, CallError, RpcAccess, RpcDescriptor, RpcInfo, RpcMetaExt, RpcMetaFlags, RpcRegistry,
     RpcValue, RpcValueType, RpcValueTypeExt, READ_WINDOW,
 };
 use twinleaf::device::Device;
@@ -116,24 +117,15 @@ fn type_name(desc: &RpcDescriptor) -> Option<String> {
     Some(desc.meta.type_str()).filter(|name| !name.is_empty())
 }
 
-/// The JSON object `tio rpc list --json` prints for `desc`.
-fn describe(desc: &RpcDescriptor) -> Value {
+/// The JSON object `tio rpc list --json` prints for `desc` of `registry`.
+fn describe(registry: &RpcRegistry, desc: &RpcDescriptor) -> Value {
     let flags = desc.meta.flags();
-    let access: &[&str] = match desc.meta.access() {
-        RpcAccess::ReadWrite => &["read", "write"],
-        RpcAccess::ReadOnly => &["read"],
-        RpcAccess::WriteOnly => &["write"],
-        RpcAccess::Action => &[],
-    };
-    json!({
-        "name": desc.full_name,
-        "type": type_name(desc),
-        "access": access,
-        "persistent": desc.meta.is_persistent(),
-        "announced": flags.contains(RpcMetaFlags::ANNOUNCED),
-        "privileged": flags.contains(RpcMetaFlags::PRIVILEGED),
-        "channel": desc.channel().map(Channel::name),
-    })
+    let mut info = json!(RpcInfo::new(registry, desc));
+    // It says a place in a list the array does not hold.
+    info.as_object_mut().map(|info| info.shift_remove("group"));
+    info["announced"] = json!(flags.contains(RpcMetaFlags::ANNOUNCED));
+    info["privileged"] = json!(flags.contains(RpcMetaFlags::PRIVILEGED));
+    info
 }
 
 /// Compiles `texts`, or `**` for every name when there are none.
@@ -159,17 +151,17 @@ fn list_rpcs(tio: &TioOpts, patterns: &[String], all: bool, json: bool) -> eyre:
     let selected = select(&registry, &patterns, all, unlocked(&device));
 
     if json {
-        let rows: Vec<Value> = selected.into_iter().map(describe).collect();
+        let rows: Vec<Value> = (selected.into_iter())
+            .map(|desc| describe(&registry, desc))
+            .collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
     for desc in selected {
-        println!(
-            "{} {}({})",
-            desc.meta.perm_str(),
-            desc.full_name,
-            desc.meta.type_str()
-        );
+        let (access, kind) = (desc.meta.perm_str(), desc.meta.type_str());
+        let facts = RpcInfo::new(&registry, desc).facts().join(", ");
+        let line = format!("{access} {}({kind})  {facts}", desc.full_name);
+        println!("{}", line.trim_end());
     }
     Ok(())
 }
@@ -286,6 +278,18 @@ fn rpc(cli: RpcCli) -> eyre::Result<()> {
     outcome
 }
 
+/// Whether `device` wants a person asked before `name` is called with `arg`,
+/// its encoded argument, as its table says. A call with none that its metadata
+/// calls a read goes without the table, as does one the device knows nothing of.
+fn asks(device: &Device, name: &str, arg: &[u8]) -> bool {
+    let runs = |access| matches!(access, RpcAccess::WriteOnly | RpcAccess::Action);
+    if arg.is_empty() && !(device.rpc_meta(name)).is_ok_and(|meta| runs(meta.access())) {
+        return false;
+    }
+    let table = device.rpc_registry().ok();
+    table.is_some_and(|table| table.find(name).is_some_and(|desc| desc.asks(arg)))
+}
+
 fn call_and_print(device: &Device, cli: &RpcCli) -> eyre::Result<()> {
     let rpc_name = cli.rpc_name.as_deref().unwrap_or_default();
     let req_type = cli.req_type.or_else(|| {
@@ -301,6 +305,14 @@ fn call_and_print(device: &Device, cli: &RpcCli) -> eyre::Result<()> {
             .wrap_err_with(|| format!("could not encode argument for RPC {}", rpc_name))?,
         (Some(_), None) => unreachable!("req_type is set whenever rpc_arg is present"),
     };
+
+    if asks(device, rpc_name, &arg_bytes) {
+        let prompt = format!("The device asks to be sure first. Call {rpc_name}?");
+        let agreed = confirm(&prompt, cli.yes)
+            .wrap_err_with(|| format!("a person has to agree before {rpc_name} is called"))
+            .suggestion("pass --yes to call it with no question, once a person agreed")?;
+        eyre::ensure!(agreed, "{rpc_name} was not called");
+    }
 
     let called = device
         .raw_rpc(rpc_name, &arg_bytes)
@@ -485,11 +497,15 @@ mod tests {
             .unwrap()
         };
 
-        let listed: Vec<Value> =
-            select(&registry, &patterns(&["test.enable", "sync"]), false, false)
-                .into_iter()
-                .map(describe)
-                .collect();
+        let listed: Vec<Value> = select(
+            &registry,
+            &patterns(&["ramp.pace", "sync.status"]),
+            false,
+            false,
+        )
+        .into_iter()
+        .map(|desc| describe(&registry, desc))
+        .collect();
         let read: Vec<Value> = read_selected(
             &device,
             &registry,
@@ -499,20 +515,25 @@ mod tests {
         .iter()
         .map(reading_json)
         .collect();
+        let asked = [&[1][..], &[0], &[]].map(|arg| asks(&device, "ramp.enable", arg));
+        let run = asks(&device, "dev.reboot", &[]);
         proxy.shutdown();
+        assert_eq!(asked, [true, false, false], "turning on, off, and a read");
+        assert!(run, "a run of what the device marks");
 
         assert_eq!(
             listed,
             [
-                json!({"name": "sync.delay", "type": "f32", "access": ["read", "write"],
-                    "persistent": true, "announced": true, "privileged": false,
-                    "channel": "setting"}),
-                json!({"name": "sync.status", "type": "u8", "access": ["read"],
-                    "persistent": false, "announced": true, "privileged": false,
-                    "channel": "report"}),
-                json!({"name": "test.enable", "type": "bool", "access": ["read", "write"],
-                    "persistent": false, "announced": true, "privileged": false,
-                    "channel": "setting"}),
+                json!({"name": "ramp.pace", "type": "u8", "class": "int", "min": "0", "max": "2",
+                    "ranged": true, "length": null, "action": false, "access": ["read", "write"],
+                    "persistent": false, "readable": true, "channel": "setting", "role": "request",
+                    "label": "pace", "choices": ["still", "slow", "fast"],
+                    "moves": [{"output": "ramp.sweep"}], "announced": true, "privileged": false}),
+                json!({"name": "sync.status", "type": "u8", "class": "int", "min": "0",
+                    "max": "255", "length": null, "action": false, "access": ["read"],
+                    "persistent": false, "readable": true, "channel": "report", "role": "report",
+                    "choices": ["legacy", "free run", "holdover", "locked"],
+                    "announced": true, "privileged": false}),
             ]
         );
         assert_eq!(

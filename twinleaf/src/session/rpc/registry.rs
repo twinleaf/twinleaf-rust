@@ -4,12 +4,14 @@
 use super::cache;
 use super::error::CallError;
 use super::reply::{PendingReply, ReadPipeline, READ_WINDOW};
+use super::value::RpcMetaExt;
 use crate::data::ColumnNames;
 use crate::proto::description::{self as wire, Description, Kind, Marks, Range};
 use crate::proto::rpc::{RpcAccess, RpcError, RpcMeta, RpcMetaFlags, RpcValueType};
 use crate::proto::SessionId;
 use crate::tio::rpc::RpcReply;
 use std::collections::BTreeMap;
+use std::fmt;
 use twinleaf_device::rpc::{Channel, Std, STANDARD};
 
 /// The most walks one load makes of a table that keeps changing.
@@ -65,6 +67,11 @@ pub enum RpcRelation {
 
 /// One end of an edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
 pub enum RpcEnd {
     /// The entry of this name.
     Entry(String),
@@ -72,6 +79,25 @@ pub enum RpcEnd {
     Hidden,
     /// What a task of the device takes, by the name the device gives it.
     Output(String),
+}
+
+impl From<&RpcTarget> for RpcEnd {
+    fn from(target: &RpcTarget) -> RpcEnd {
+        match target {
+            RpcTarget::Entry(name) => RpcEnd::Entry(name.clone()),
+            RpcTarget::Hidden => RpcEnd::Hidden,
+        }
+    }
+}
+
+/// Its name quoted and escaped, as it is the device's text.
+impl fmt::Display for RpcEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RpcEnd::Entry(name) | RpcEnd::Output(name) => write!(f, "{name:?}"),
+            RpcEnd::Hidden => f.write_str("a hidden entry"),
+        }
+    }
 }
 
 /// A set of entries a device treats as one.
@@ -166,6 +192,18 @@ impl RpcDescriptor {
             self.meta.access(),
             RpcAccess::ReadOnly | RpcAccess::ReadWrite
         ) && !matches!(self.meta.kind(), RpcValueType::Raw { .. })
+    }
+
+    /// Whether the device wants a person asked before a call with `arg`, its
+    /// encoded argument, empty for none. It never does of a read.
+    pub fn asks(&self, arg: &[u8]) -> bool {
+        let (on, off) = (self.marks.confirm_true, self.marks.confirm_false);
+        match (self.meta.text_type(), arg) {
+            (_, []) if self.is_readable() => false,
+            (RpcValueType::Bool, [0]) => off,
+            (RpcValueType::Bool, [_]) => on,
+            _ => on || off,
+        }
     }
 }
 

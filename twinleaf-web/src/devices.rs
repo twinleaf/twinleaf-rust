@@ -17,16 +17,13 @@ use crate::firmware::Firmware;
 use crate::logbook::Logbook;
 use crate::loss::Losses;
 use crate::protocol::{
-    Access, CallReply, End, GroupInfo, Level, Message, MountInfo, Outcome, Presence, ReadReply,
-    Refusal, RpcInfo, TableInfo, TableState,
+    CallReply, GroupInfo, Level, Message, MountInfo, Outcome, Presence, ReadReply, Refusal,
+    TableInfo, TableState,
 };
 use axum::http::StatusCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use twinleaf::device::rpc::{
-    self, Channel, RpcAccess, RpcDescriptor, RpcEnd, RpcKind, RpcMetaExt, RpcRange, RpcRegistry,
-    RpcRelation, RpcTarget, RpcValueType, RpcValueTypeExt,
-};
+use twinleaf::device::rpc::{self, RpcEnd, RpcInfo, RpcRegistry, RpcValueTypeExt};
 use twinleaf::device::{LinkState, MetadataState, RegistryState};
 use twinleaf::{Device, DeviceRoute, DeviceTree, RecvError};
 
@@ -228,14 +225,14 @@ fn table_message(route: DeviceRoute, update: &RegistryState) -> Message {
             let rpcs = (registry.iter().filter(|desc| desc.group.is_none()))
                 .chain(grouped)
                 .filter(|desc| !desc.is_protocol())
-                .map(|desc| describe(registry, desc))
+                .map(|desc| RpcInfo::new(registry, desc))
                 .collect();
             let groups = (groups.iter().enumerate())
                 .map(|(index, group)| GroupInfo {
                     name: group.name.clone(),
                     parent: group.parent,
                     depth: path(index).len() - 1,
-                    conflict: group.reason.as_ref().map(End::from),
+                    conflict: group.reason.as_ref().map(RpcEnd::from),
                 })
                 .collect();
             TableState::Loaded(TableInfo { rpcs, groups })
@@ -263,151 +260,6 @@ fn settings_values<'a>(
             Some((name.to_string(), value.to_json()))
         })
         .collect()
-}
-
-impl From<&RpcTarget> for End {
-    fn from(target: &RpcTarget) -> End {
-        match target {
-            RpcTarget::Entry(name) => End::Entry(name.clone()),
-            RpcTarget::Hidden => End::Hidden,
-        }
-    }
-}
-
-impl From<&RpcEnd> for End {
-    fn from(end: &RpcEnd) -> End {
-        match end {
-            RpcEnd::Entry(name) => End::Entry(name.clone()),
-            RpcEnd::Hidden => End::Hidden,
-            RpcEnd::Output(name) => End::Output(name.clone()),
-        }
-    }
-}
-
-/// The page's view of one entry of `table`, with what the device states of
-/// it and of the entries and edges that name it.
-pub(crate) fn describe(table: &RpcRegistry, desc: &RpcDescriptor) -> RpcInfo {
-    let access = match desc.meta.access() {
-        RpcAccess::ReadWrite => vec![Access::Read, Access::Write],
-        RpcAccess::ReadOnly => vec![Access::Read],
-        RpcAccess::WriteOnly => vec![Access::Write],
-        RpcAccess::Action => vec![],
-    };
-    let (class, encoded, length) = match desc.meta.text_type() {
-        RpcValueType::Unit | RpcValueType::Raw { .. } => ("none", None, None),
-        RpcValueType::Int { signed, size } => {
-            let bits = u32::from(size) * 8 - u32::from(signed);
-            let (min, max) = (-(i128::from(signed) << bits), (1i128 << bits) - 1);
-            ("int", Some((min.to_string(), max.to_string(), None)), None)
-        }
-        RpcValueType::Float { .. } => ("float", None, None),
-        RpcValueType::Bool => ("bool", None, None),
-        RpcValueType::String { max_len } => ("string", None, max_len.map(|len| len.get())),
-        RpcValueType::Bytes { len } => ("bytes", None, len.map(|len| len.get())),
-    };
-    let stated = desc.range.map(|range| match range {
-        RpcRange::Uint { min, max, step, .. } => (
-            min.to_string(),
-            max.to_string(),
-            step.map(|step| step.to_string()),
-        ),
-        RpcRange::Int { min, max, step, .. } => (
-            min.to_string(),
-            max.to_string(),
-            step.map(|step| step.to_string()),
-        ),
-        RpcRange::Float {
-            size,
-            min,
-            max,
-            step,
-        } => {
-            let text = |value: f64| match size == 4 {
-                true => (value as f32).to_string(),
-                false => value.to_string(),
-            };
-            (text(min), text(max), step.map(text))
-        }
-    });
-    let (min, max, step) = stated
-        .or(encoded)
-        .map_or((None, None, None), |(min, max, step)| {
-            (Some(min), Some(max), step)
-        });
-    let kind = Some(desc.meta.type_str()).filter(|name| !name.is_empty());
-    let role = match desc.kind {
-        RpcKind::Unstated => None,
-        RpcKind::Request => Some("request"),
-        RpcKind::View => Some("view"),
-        RpcKind::Report => Some("report"),
-        RpcKind::Action => Some("action"),
-        RpcKind::Reason => Some("reason"),
-    };
-    let (sets, caps, floors, owned_by) = match &desc.relation {
-        RpcRelation::None => (None, None, None, None),
-        RpcRelation::ViewOf(of) => (Some(of.into()), None, None, None),
-        RpcRelation::UpperLimitOf(of) => (None, Some(of.into()), None, None),
-        RpcRelation::LowerLimitOf(of) => (None, None, Some(of.into()), None),
-        RpcRelation::OwnedBy(by) => (None, None, None, Some(by.into())),
-    };
-    let this = RpcTarget::Entry(desc.full_name.clone());
-    let bounds = |relation: fn(RpcTarget) -> RpcRelation| {
-        (table.iter())
-            .filter(|other| other.relation == relation(this.clone()))
-            .map(|other| End::Entry(other.full_name.clone()))
-            .collect()
-    };
-    let confirm = match (desc.marks.confirm_true, desc.marks.confirm_false, class) {
-        (false, false, _) => None,
-        (true, true, _) => Some("always"),
-        (true, false, "bool") => Some("true"),
-        (false, true, "bool") => Some("false"),
-        (true, false, _) | (false, true, _) => Some("always"),
-    };
-    let choices = match desc.marks.choice {
-        true => desc.names.clone(),
-        false => Vec::new(),
-    };
-    let end = RpcEnd::Entry(desc.full_name.clone());
-    let edges = table.edges();
-    RpcInfo {
-        name: desc.full_name.clone(),
-        class,
-        ranged: desc.range.is_some(),
-        min,
-        max,
-        step,
-        length,
-        action: desc.channel() == Some(Channel::Action) || (access.is_empty() && kind.is_none()),
-        kind,
-        access,
-        persistent: desc.meta.is_persistent(),
-        readable: desc.is_readable(),
-        channel: desc.channel().map(Channel::name),
-        role,
-        unit: Some(desc.unit.clone()).filter(|unit| !unit.is_empty()),
-        group: desc.group,
-        label: (desc.group)
-            .and_then(|group| desc.full_name.strip_prefix(&table.groups()[group].name))
-            .and_then(|rest| rest.strip_prefix('.'))
-            .map(str::to_string),
-        sets,
-        caps,
-        floors,
-        owned_by,
-        capped_by: bounds(RpcRelation::UpperLimitOf),
-        floored_by: bounds(RpcRelation::LowerLimitOf),
-        confirm,
-        choices,
-        moves: (edges.iter())
-            .filter(|(from, _)| *from == end)
-            .map(|(_, to)| to.into())
-            .collect(),
-        follows: (edges.iter())
-            .filter(|(_, to)| *to == end)
-            .map(|(from, _)| from.into())
-            .collect(),
-    }
 }
 
 /// The page's view of what the device at `route` made of a call or a read.
@@ -442,6 +294,7 @@ pub(crate) async fn call(
     tree: &DeviceTree,
     name: &str,
     text: Option<&str>,
+    agreed: bool,
     routes: &[String],
 ) -> CallReply {
     let parsed: Vec<Result<DeviceRoute, String>> = routes
@@ -466,7 +319,7 @@ pub(crate) async fn call(
         };
     }
     let parsed: Vec<DeviceRoute> = parsed.into_iter().filter_map(Result::ok).collect();
-    let each = tree.call_each(name, text, &parsed).await;
+    let each = tree.call_each(name, text, agreed, &parsed).await;
     let sent = !each
         .iter()
         .any(|(_, outcome)| matches!(outcome, rpc::Outcome::Refused(_)));
@@ -591,57 +444,5 @@ pub(crate) mod tests {
             said,
             [(&json!(url), Some(&json!("quiet"))), (&json!(url), None)]
         );
-    }
-
-    /// An entry capped or floored by several entries names each of them,
-    /// in the order of their names.
-    #[test]
-    fn an_entry_names_every_cap_and_floor() {
-        let meta = rpc::RpcMeta::new(
-            RpcValueType::from_name("f32").unwrap(),
-            rpc::RpcMetaFlags::READABLE | rpc::RpcMetaFlags::WRITABLE,
-        );
-        let entry = |name: &str, relation| RpcDescriptor {
-            relation,
-            ..RpcDescriptor::from_meta(meta.bits(), name.to_string())
-        };
-        let level = || RpcTarget::Entry("level".to_string());
-        let table = RpcRegistry::new(vec![
-            entry("level", RpcRelation::None),
-            entry("high", RpcRelation::UpperLimitOf(level())),
-            entry("low", RpcRelation::LowerLimitOf(level())),
-            entry("higher", RpcRelation::UpperLimitOf(level())),
-        ]);
-        let level = table.iter().find(|d| d.full_name == "level").unwrap();
-        let view = serde_json::to_value(describe(&table, level)).unwrap();
-        let high = json!([{ "entry": "high" }, { "entry": "higher" }]);
-        assert_eq!(
-            (&view["capped_by"], &view["floored_by"]),
-            (&high, &json!([{ "entry": "low" }]))
-        );
-    }
-
-    /// An integer's least and greatest are the values its type encodes at
-    /// each end, and its type encodes none past either end.
-    #[test]
-    fn an_integers_range_is_what_its_type_encodes() {
-        let mut ints = 0;
-        for name in RpcValueType::NAMES {
-            let kind = RpcValueType::from_name(name).unwrap();
-            let meta = rpc::RpcMeta::new(kind, rpc::RpcMetaFlags::READABLE);
-            let desc = RpcDescriptor::from_meta(meta.bits(), name.to_string());
-            let info = describe(&RpcRegistry::new(Vec::new()), &desc);
-            let (Some(min), Some(max)) = (info.min, info.max) else {
-                assert_ne!(info.class, "int", "{name}");
-                continue;
-            };
-            ints += 1;
-            let (min, max): (i128, i128) = (min.parse().unwrap(), max.parse().unwrap());
-            for (value, takes) in [(min, true), (max, true), (min - 1, false), (max + 1, false)] {
-                let encoded = kind.encode_text(&value.to_string());
-                assert_eq!(encoded.is_ok(), takes, "{value} as {name}");
-            }
-        }
-        assert_eq!(ints, 8);
     }
 }

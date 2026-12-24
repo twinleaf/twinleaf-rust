@@ -369,7 +369,15 @@ async fn call(
     Json(args): Json<CallRequest>,
 ) -> Result<Response, Refusal> {
     let live = hubs.live().await?;
-    let reply = crate::devices::call(&live.tree, &args.name, Some(&args.value), &args.routes).await;
+    // The page asks the person itself, before it calls.
+    let call = crate::devices::call(
+        &live.tree,
+        &args.name,
+        Some(&args.value),
+        true,
+        &args.routes,
+    );
+    let reply = call.await;
     Ok(Json(reply).into_response())
 }
 

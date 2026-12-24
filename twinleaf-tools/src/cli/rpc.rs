@@ -50,6 +50,10 @@ pub struct RpcCli {
     )]
     pub rep_type: Option<RpcValueType>,
 
+    /// Skip the question asked where the device wants a person to agree first
+    #[arg(short = 'y', long = "yes")]
+    pub yes: bool,
+
     /// Enable debug output
     #[arg(short = 'd', long)]
     pub debug: bool,
@@ -68,9 +72,12 @@ selects nothing else, as `rpc.*` does, shows them.";
 const LIST_ABOUT: &str = "\
 List available RPCs on the device.
 
-With --json, prints an array of
-{name, type, access, persistent, announced, privileged, channel}, where access
-is a subset of [\"read\", \"write\"] and channel is setting, report, protocol,
+After its type comes what the device states of it, as its unit, its range or
+the names of its values, what bounds it, and whether to ask a person first.
+
+With --json, prints an array of objects of name, type, access, persistent,
+announced, privileged, channel, and each fact the device states. access is a
+subset of [\"read\", \"write\"], and channel is setting, report, protocol,
 action, diagnostic, or null where the metadata does not say.";
 
 const GET_ABOUT: &str = "\

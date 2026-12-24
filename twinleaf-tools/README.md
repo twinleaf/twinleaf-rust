@@ -141,9 +141,10 @@ tio dump --data -g "/0/vector"
 ## Device commands
 
 ```sh
-tio rpc list                    # RPCs with their types
+tio rpc list                    # RPCs with their types, units, ranges and limits
 tio rpc {name} [arg]            # call one, with an optional argument
 tio rpc {name} {arg} -t f32     # give the argument type when it is ambiguous
+tio rpc {name} {arg} -y         # with no question where the device asks for one
 tio rpc dump {name}             # read a large RPC value
 tio capture {name}              # trigger a capture RPC and read its data
 ```

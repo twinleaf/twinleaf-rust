@@ -74,7 +74,9 @@ async fn a_call_each_device_takes_reaches_every_device() {
     let tree = connection.tree(DeviceRoute::root());
     let order = [prefixes[1], prefixes[0]];
 
-    let results = tree.call_each("test.status", Some("3"), &order).await;
+    let results = tree
+        .call_each("test.status", Some("3"), false, &order)
+        .await;
 
     let routes: Vec<DeviceRoute> = results.iter().map(|(route, _)| *route).collect();
     assert_eq!(routes, order);
@@ -112,7 +114,9 @@ async fn a_client_that_holds_no_table_gets_its_call_made() {
     let (_devices, proxy, connection, prefixes) = two_devices();
     let tree = connection.tree(DeviceRoute::root());
 
-    let results = tree.call_each("test.status", Some("3"), &prefixes).await;
+    let results = tree
+        .call_each("test.status", Some("3"), false, &prefixes)
+        .await;
 
     let routes: Vec<DeviceRoute> = results.iter().map(|(route, _)| *route).collect();
     assert_eq!(routes, prefixes);
@@ -135,7 +139,7 @@ async fn a_device_that_refuses_a_call_stops_it_for_every_device() {
     let tree = connection.tree(prefixes[0]);
 
     let results = tree
-        .call_each("test.status", Some("3"), &[prefixes[0], prefixes[1]])
+        .call_each("test.status", Some("3"), false, &[prefixes[0], prefixes[1]])
         .await;
     assert!(
         matches!(&results[0], (route, Outcome::Skipped) if *route == prefixes[0]),
@@ -151,12 +155,16 @@ async fn a_device_that_refuses_a_call_stops_it_for_every_device() {
     );
 
     let first = [prefixes[0]];
-    let refused = tree.call_each("test.status", Some("300"), &first).await;
+    let refused = tree
+        .call_each("test.status", Some("300"), false, &first)
+        .await;
     assert!(
         matches!(&refused[0].1, Outcome::Refused(Refusal::DoesNotFit(_))),
         "{refused:?}"
     );
-    let unnamed = tree.call_each("test.nothing", Some("3"), &first).await;
+    let unnamed = tree
+        .call_each("test.nothing", Some("3"), false, &first)
+        .await;
     assert!(
         matches!(&unnamed[..], [(route, Outcome::Refused(Refusal::NoSuchRpc))] if *route == prefixes[0]),
         "{unnamed:?}"
@@ -176,7 +184,9 @@ async fn a_route_named_twice_stops_the_call_for_every_device() {
     let tree = connection.tree(DeviceRoute::root());
     let routes = [prefixes[0], prefixes[1], prefixes[0]];
 
-    let results = tree.call_each("test.status", Some("3"), &routes).await;
+    let results = tree
+        .call_each("test.status", Some("3"), false, &routes)
+        .await;
 
     assert!(
         matches!(
@@ -216,7 +226,9 @@ async fn a_device_lost_after_its_table_loaded_fails_alone() {
     let tree =
         (connection.tree(DeviceRoute::root())).with_timeout(std::time::Duration::from_millis(500));
 
-    let results = tree.call_each("test.status", Some("3"), &prefixes).await;
+    let results = tree
+        .call_each("test.status", Some("3"), false, &prefixes)
+        .await;
 
     assert!(
         matches!(&results[0], (route, Outcome::Ok(Some(RpcValue::U64(3)))) if *route == prefixes[0]),

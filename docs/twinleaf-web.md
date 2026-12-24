@@ -578,11 +578,13 @@ stream's own. Each reads what the hub offers its readers:
 - `list_devices`: each device's newest messages, `Losses::counts`, and
   `Live::signals`, grouped by device and stream.
 - `list_rpcs`: the core's table through `Device::rpc_registry_async`, as a
-  call reads it, and the settings the hub last heard.
+  call reads it, the settings the hub last heard, and `RpcInfo::facts`, what
+  the device states of each.
 - `call`: `devices::call`, which is `DeviceTree::call_each`. A call with no
   value reads each device, every reply decoded by its own table. Of an RPC
   that cannot be read it runs an action, and the door refuses it unless
-  the agent passes `run: true`.
+  the agent passes `run: true`. A call the device wants a person asked about
+  is refused for every device unless the agent passes `agreed: true`.
 - `glance`, `read_rows`, `export`: `Live::span` turns the signal names and
   the span into traces and times in one read, and `Live::export` gives the
   rows. A glance's picture is `Live::window`, and its gaps `Live::gaps`.

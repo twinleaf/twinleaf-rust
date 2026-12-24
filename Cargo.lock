@@ -4506,6 +4506,7 @@ dependencies = [
  "proc-macro2",
  "proptest",
  "proptest-state-machine",
+ "serde",
  "serde_json",
  "serialport",
  "shuttle",

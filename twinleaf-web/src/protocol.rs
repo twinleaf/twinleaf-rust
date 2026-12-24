@@ -137,6 +137,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use twinleaf::device::rpc::{RpcEnd, RpcInfo};
 
 /// One frame of the socket, already encoded, which every page is sent as is.
 #[derive(Clone, Debug, PartialEq)]
@@ -719,104 +720,7 @@ pub(crate) struct GroupInfo {
     /// Names the entry that holds the group's conflict text, which the device
     /// leaves empty while the group holds no write.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) conflict: Option<End>,
-}
-
-/// An entry, or what a task takes, as a bound, a lock or an edge names it.
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum End {
-    /// The entry of this name.
-    Entry(String),
-    /// An entry the session may not see.
-    Hidden,
-    /// What a task of the device takes, by its name.
-    Output(String),
-}
-
-/// One entry of a table as the page lists it. A fact the device does not
-/// state is left out.
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub(crate) struct RpcInfo {
-    pub(crate) name: String,
-    /// The type it takes and returns, or `None` for none.
-    #[serde(rename = "type")]
-    pub(crate) kind: Option<String>,
-    /// The class of value a person types for it: `int`, `float`, `bool`,
-    /// `string`, `bytes` as hex, or `none`.
-    pub(crate) class: &'static str,
-    /// The least and greatest value, as text, the device's stated range or
-    /// else the values an integer's type encodes.
-    pub(crate) min: Option<String>,
-    pub(crate) max: Option<String>,
-    /// Whether `min` and `max` are a range the device states.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) ranged: bool,
-    /// The distance between values of a stated range, as text.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) step: Option<String>,
-    /// The most bytes a string holds, or the bytes a byte array holds.
-    pub(crate) length: Option<u8>,
-    /// Whether a call of it runs it, with no value.
-    pub(crate) action: bool,
-    /// Read, write, both, or neither for an action.
-    pub(crate) access: Vec<Access>,
-    pub(crate) persistent: bool,
-    /// Whether a call with no argument reads its value.
-    pub(crate) readable: bool,
-    /// What it is for, as [`Channel::name`](twinleaf::device::rpc::Channel)
-    /// names it, or `None` where nothing says.
-    pub(crate) channel: Option<&'static str>,
-    /// What it is, `request`, `view`, `report`, `action` or `reason`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) role: Option<&'static str>,
-    /// The unit of its value, left out for none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) unit: Option<String>,
-    /// The position among the table's groups of the group it lies in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) group: Option<usize>,
-    /// Its name without the name of its group.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) label: Option<String>,
-    /// The request a write of this view moves.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) sets: Option<End>,
-    /// The entry that takes no value above this one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) caps: Option<End>,
-    /// The entry that takes no value below this one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) floors: Option<End>,
-    /// The entry whose true value locks this one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) owned_by: Option<End>,
-    /// The entries this one takes no value above, the lowest of them holding.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) capped_by: Vec<End>,
-    /// The entries this one takes no value below, the highest of them holding.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) floored_by: Vec<End>,
-    /// The value whose write asks a person first, `true`, `false` or `always`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) confirm: Option<&'static str>,
-    /// The names of its values, the value being a name's position.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) choices: Vec<String>,
-    /// What a change to it moves.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) moves: Vec<End>,
-    /// What moves it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) follows: Vec<End>,
-}
-
-/// What a call of an entry may do.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Access {
-    Read,
-    Write,
+    pub(crate) conflict: Option<RpcEnd>,
 }
 
 /// `POST /api/call`. Calls one RPC on several devices with one argument.

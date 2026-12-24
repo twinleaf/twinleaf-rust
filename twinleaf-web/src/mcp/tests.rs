@@ -194,7 +194,9 @@ async fn a_device_is_listed_with_its_streams_and_its_words_quoted() {
 
 /// A call with a value sets it on every device it names, or on none when it
 /// refuses one of them, and a call with none, or an empty one, reads each. An
-/// action runs only when the call says run. Each call is a line of the log.
+/// action runs only when the call says run, and a value the device wants a
+/// person asked about is written only when the call says one agreed. Each call
+/// is a line of the log.
 #[tokio::test]
 async fn a_call_reads_and_writes_the_devices_it_names() {
     let config = Config {
@@ -232,6 +234,23 @@ async fn a_call_reads_and_writes_the_devices_it_names() {
     ear.next("settings", announced).await;
     let rpcs = bench.text("list_rpcs", json!({ "route": "/", "filter": "test.amp" }));
     assert_eq!(rpcs.await, "\"test.amplitude\" f64 rw = 2.5");
+    let all = bench.text("list_rpcs", json!({ "route": "/" })).await;
+    let stated = [
+        r#""dev.reboot" none action, ask a person before a run"#,
+        r#""ramp.turns" u32 r = 0"#,
+        r#""ramp.enable" bool rw = false, ask a person before a write of true, moves "ramp.sweep""#,
+        r#""ramp.level" u32 rw = 2, in "V", 0 to 10, at most "ramp.most", at least "ramp.least", refuses a write while "ramp.enable" is true"#,
+        r#""ramp.pace" u8 rw = 1, 0 is "still", 1 is "slow", 2 is "fast", moves "ramp.sweep""#,
+    ];
+    for line in stated {
+        assert!(all.lines().any(|said| said == line), "{all}");
+    }
+    let mut enable = json!({ "name": "ramp.enable", "value": "true", "routes": ["/"] });
+    let refused = bench.text("call", enable.clone()).await;
+    assert!(refused.contains("a person has to agree"), "{refused}");
+    assert!(refused.ends_with(none), "{refused}");
+    enable["agreed"] = json!(true);
+    assert_eq!(bench.text("call", enable).await, "/: ok true");
 
     let run = json!({ "name": "test.drop", "routes": ["/"] });
     for value in [Value::Null, json!("")] {
