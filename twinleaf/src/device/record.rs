@@ -812,9 +812,10 @@ mod tests {
         let (session, proxy) = Session::test_pair();
         let connection = Connection::over(session);
         let tree = connection.tree(route);
-        let tap = tree.packets();
         let spy = Spy::default();
         let mut recorder = Recorder::new(&tree, spy.clone(), RecordMode::Described);
+        // It is offered each packet after the recorder is.
+        let tap = tree.recorded();
         let mut record_until = |last: &Packet| {
             let deadline = Instant::now() + WAIT;
             while !spy.written().ends_with(last.as_bytes()) {
@@ -841,7 +842,8 @@ mod tests {
             proxy.send(packet.clone());
             if number % 64 == 0 || number == last {
                 let tapped = || tap.recv_timeout(WAIT).expect("the tap carries each packet");
-                while tapped().as_bytes() != packet.as_bytes() {}
+                let is_it = |heard: &Packet| heard.as_bytes() == packet.as_bytes();
+                while !matches!(tapped(), Tapped::Packet(heard) if is_it(&heard)) {}
             }
         }
         record_until(&samples(held, route));

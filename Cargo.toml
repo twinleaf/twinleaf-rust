@@ -12,6 +12,11 @@ members = [
 
 resolver = "2"
 
+# The tests run whole simulated networks and long random histories: at this level
+# they take a quarter of the time, and the build twice the CPU.
+[profile.test]
+opt-level = 1
+
 [profile.mutants]
 inherits = "test"
 debug = "none"

@@ -1,5 +1,5 @@
 //! What the hub's connection lost of each device, and where, counted since
-//! the hub started. Every page is sent the counts as they grow.
+//! the hub started. Every page is told the counts as they grow.
 //!
 //! A sample can be lost in four places before the hub's history holds it,
 //! and [`Lost`] counts the rows of a stream lost in each. The hub's buffer
@@ -28,13 +28,13 @@
 //! is one line, with why the device was lost and the link's address where
 //! the hub knows them, and its return another, which says how long it was
 //! down.
-//! The rows a stream lost since the counts were last sent are a line for
-//! each place they were lost, but for those lost with the link down, which
-//! the link's own lines stand for.
+//! The rows a stream lost since the last count of them are a line for each
+//! place they were lost, but for those lost with the link down, which the
+//! link's own lines stand for.
 
-use crate::feed::Feed;
+use crate::board::Board;
 use crate::logbook::{self, Logbook};
-use crate::protocol::{Frame, Level, Link, LossLine, Lost, Message, StreamLoss};
+use crate::protocol::{Level, Link, LossLine, Lost, Message, StreamLoss};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -42,13 +42,13 @@ use twinleaf::data::{Buffer, StreamKey};
 use twinleaf::device::{LinkState, LostCause};
 use twinleaf::DeviceRoute;
 
-/// The counts of every device, and the feed they go out on.
+/// The counts of every device, and the board they are said on.
 pub(crate) struct Losses {
     devices: Mutex<BTreeMap<DeviceRoute, Device>>,
     /// The name and the rate of each stream that lost rows, as its run
     /// last said them.
     names: Mutex<HashMap<StreamKey, (String, f64)>>,
-    feed: Arc<Feed>,
+    board: Arc<Board>,
     /// The log, which each loss is a line of.
     log: Arc<Logbook>,
 }
@@ -64,8 +64,9 @@ struct Device {
     /// up, and when the link dropped, while it is down.
     up: bool,
     down: Option<Instant>,
-    /// What the last message said, or nothing lost before the first.
-    sent: (Link, BTreeMap<String, StreamLoss>),
+    /// What each stream had lost at the last count, which the log's lines
+    /// are up to.
+    streams: BTreeMap<String, StreamLoss>,
 }
 
 impl Device {
@@ -83,11 +84,11 @@ impl Device {
 }
 
 impl Losses {
-    pub(crate) fn new(feed: Arc<Feed>, log: Arc<Logbook>) -> Arc<Losses> {
+    pub(crate) fn new(board: Arc<Board>, log: Arc<Logbook>) -> Arc<Losses> {
         Arc::new(Losses {
             devices: Mutex::new(BTreeMap::new()),
             names: Mutex::new(HashMap::new()),
-            feed,
+            board,
             log,
         })
     }
@@ -146,11 +147,11 @@ impl Losses {
         }
     }
 
-    /// Sends the counts of each device whose counts changed since they were
-    /// last sent, with a line of the log for the rows each stream lost
-    /// meanwhile in each place, and logs how many rows the hub dropped. The
-    /// rows each stream lost are those `buffer`, the hub's, counted.
-    pub(crate) fn send_changed(&self, buffer: &Buffer) {
+    /// Counts the rows each stream lost, which `buffer`, the hub's, holds,
+    /// and says the counts of each device that lost anything, with a line of
+    /// the log for the rows each stream lost since the last count in each
+    /// place. It logs how many rows the hub dropped.
+    pub(crate) fn count(&self, buffer: &Buffer) {
         let now = Instant::now();
         let mut streams = streams(buffer, &mut self.names.lock().unwrap());
         let mut devices = self.devices.lock().unwrap();
@@ -159,20 +160,21 @@ impl Losses {
         }
         let mut dropped = 0;
         for (route, device) in devices.iter_mut() {
-            let counts = (device.link(now), streams.remove(route).unwrap_or_default());
-            if device.sent == counts {
-                continue;
-            }
-            let hub = |streams: &BTreeMap<String, StreamLoss>| -> u64 {
-                streams.values().map(|stream| stream.lost.hub).sum()
-            };
-            dropped += hub(&counts.1) - hub(&device.sent.1);
-            for (stream, now) in &counts.1 {
-                let before = device.sent.1.get(stream).copied().unwrap_or_default();
+            let streams = streams.remove(route).unwrap_or_default();
+            for (stream, now) in &streams {
+                let before = device.streams.get(stream).copied().unwrap_or_default();
+                dropped += now.lost.hub - before.lost.hub;
                 self.lines(*route, stream, &now.lost, &before.lost);
             }
-            self.feed.message(&message(*route, &counts));
-            device.sent = counts;
+            device.streams = streams;
+            let link = device.link(now);
+            if link.times > 0 || !device.streams.is_empty() {
+                self.board.say(Message::Loss {
+                    route: route.to_string(),
+                    link,
+                    streams: device.streams.clone(),
+                });
+            }
         }
         if dropped > 0 {
             // The lines above say it in the log.
@@ -222,35 +224,6 @@ impl Losses {
             }
         }
     }
-
-    /// The counts last sent of each device that lost anything, for a page's
-    /// snapshot.
-    pub(crate) fn snapshot(&self) -> Vec<Frame> {
-        let devices = self.devices.lock().unwrap();
-        let lost = devices
-            .iter()
-            .filter(|(_, device)| device.sent != Default::default());
-        lost.map(|(route, device)| message(*route, &device.sent).frame())
-            .collect()
-    }
-
-    /// The counts last sent of the device at `route`, how often its link
-    /// dropped and the rows each of its streams lost, or `None` for a device
-    /// not counted.
-    pub(crate) fn counts(
-        &self,
-        route: DeviceRoute,
-    ) -> Option<(Link, BTreeMap<String, StreamLoss>)> {
-        let devices = self.devices.lock().unwrap();
-        devices.get(&route).map(|device| device.sent.clone())
-    }
-
-    /// How often the link to the device at `route` dropped.
-    #[cfg(test)]
-    pub(crate) fn drops(&self, route: DeviceRoute) -> u64 {
-        let devices = self.devices.lock().unwrap();
-        devices.get(&route).map_or(0, |device| device.drops)
-    }
 }
 
 /// The rows each stream `buffer` counted lost, by the stream's device and
@@ -286,155 +259,82 @@ fn streams(
     streams
 }
 
-/// The rows `buffer` counted lost of stream `stream` of the device at
-/// `route`.
-#[cfg(test)]
-pub(crate) fn of(buffer: &Buffer, route: DeviceRoute, stream: &str) -> Lost {
-    let streams = streams(buffer, &mut HashMap::new());
-    let lost = streams.get(&route).and_then(|streams| streams.get(stream));
-    lost.map(|stream| stream.lost).unwrap_or_default()
-}
-
-/// The message of the `counts` of the device at `route`.
-fn message(route: DeviceRoute, (link, streams): &(Link, BTreeMap<String, StreamLoss>)) -> Message {
-    Message::Loss {
-        route: route.to_string(),
-        link: *link,
-        streams: streams.clone(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logbook::tests::heard as lines;
+    use crate::board::tests::Ear;
+    use proptest::prelude::*;
+    use serde_json::{json, Value};
     use std::time::Duration;
 
-    /// The counts over `feed`, with a log of their own on it.
-    fn losses(feed: Arc<Feed>) -> Arc<Losses> {
-        Losses::new(feed.clone(), Logbook::new(feed))
-    }
+    proptest! {
+        /// A link that was up and goes down is one drop, however often it is
+        /// said to be down, and its outage lasts from when it went down until
+        /// it is up. The drop and the return are a line of the log each, with
+        /// why the device was lost and where the link is, as far as they are
+        /// known. A device that lost nothing has no counts.
+        #[test]
+        fn a_link_that_was_up_drops_once_until_it_is_up_again(
+            steps in prop::collection::vec((any::<bool>(), 0..3u64, any::<bool>()), 1..12),
+        ) {
+            let board = Board::new();
+            let mut ear = Ear::of(&board);
+            let losses = Losses::new(board.clone(), Logbook::new(board.clone()));
+            let (root, url) = (DeviceRoute::root(), "udp://127.0.0.1:1".to_string());
+            let served = LinkState { url: url.clone() };
+            let near = |said: &Value, seconds: f64| (said.as_f64().unwrap() - seconds).abs() < 2.0;
+            let (mut up, mut times, mut lasted, mut down) = (false, 0, 0.0, None::<Instant>);
+            for (drops, ago, known) in steps {
+                let link = known.then_some(&served);
+                let (was_up, was_down) = (up, down);
+                up = !drops;
+                if drops {
+                    let since = Instant::now() - Duration::from_secs(5 * ago);
+                    losses.link_down(root, since, known.then_some(LostCause::Quiet), link);
+                    if was_up {
+                        times += 1;
+                        down = Some(since);
+                    }
+                } else {
+                    losses.link_up(root, link);
+                    lasted += down.take().map_or(0.0, |since| since.elapsed().as_secs_f64());
+                }
+                losses.count(&Buffer::new(0));
 
-    /// The loss messages `rx` heard, as JSON.
-    fn heard(rx: &mut tokio::sync::broadcast::Receiver<Arc<Frame>>) -> Vec<serde_json::Value> {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|frame| match &*frame {
-                Frame::Text(text) => serde_json::from_str::<serde_json::Value>(text).unwrap(),
-                Frame::Binary(_) => panic!("a loss is a message"),
-            })
-            .filter(|message| message["type"] == "loss")
-            .collect()
-    }
-
-    /// A link that drops is counted once however often it is said to be
-    /// down, and its outage lasts from when it went down until it is up. A
-    /// message goes out only when the counts changed, and a snapshot holds
-    /// the last.
-    #[test]
-    fn a_link_that_drops_is_counted_once_with_how_long_it_was_down() {
-        let feed = Feed::new();
-        let mut rx = feed.subscribe().1;
-        let losses = losses(feed);
-        let root = DeviceRoute::root();
-        losses.send_changed(&Buffer::new(0));
-        assert!(heard(&mut rx).is_empty(), "nothing was lost");
-
-        let since = Instant::now() - Duration::from_secs(3);
-        losses.link_down(root, since, None, None);
-        losses.send_changed(&Buffer::new(0));
-        assert!(heard(&mut rx).is_empty(), "a link never up did not drop");
-        losses.link_up(root, None);
-        losses.link_down(root, since, None, None);
-        losses.link_down(root, Instant::now(), None, None);
-        losses.link_up(root, None);
-        losses.link_up(root, None);
-        losses.send_changed(&Buffer::new(0));
-        losses.send_changed(&Buffer::new(0));
-        let sent = heard(&mut rx);
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert_eq!(sent[0]["type"], "loss");
-        assert_eq!(sent[0]["route"], "/");
-        assert_eq!(sent[0]["link"]["times"], 1);
-        let seconds = sent[0]["link"]["seconds"].as_f64().unwrap();
-        assert!((3.0..3.5).contains(&seconds), "{seconds}");
-        assert_eq!(sent[0]["streams"], serde_json::json!({}));
-        assert_eq!(losses.snapshot().len(), 1);
-        let (link, streams) = losses.counts(root).unwrap();
-        assert_eq!((link.times, link.seconds), (1, seconds));
-        assert!(streams.is_empty());
-        assert!(losses.counts("/4".parse().unwrap()).is_none());
-    }
-
-    /// A link that drops is a line of the log as it drops, and its return
-    /// another, which says how long it was down. A link said down again
-    /// while it is down, or up while it is up, is no line.
-    #[test]
-    fn a_link_that_drops_and_returns_is_two_lines_of_the_log() {
-        let feed = Feed::new();
-        let mut rx = feed.subscribe().1;
-        let losses = losses(feed);
-        let root = DeviceRoute::root();
-        losses.link_down(root, Instant::now(), None, None);
-        losses.link_up(root, None);
-        assert!(lines(&mut rx).is_empty(), "a link never up did not drop");
-        let since = Instant::now() - Duration::from_secs(2);
-        losses.link_down(root, since, None, None);
-        losses.link_down(root, Instant::now(), None, None);
-        losses.link_up(root, None);
-        losses.link_up(root, None);
-        let said = lines(&mut rx);
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert_eq!(said[0]["level"], "error");
-        assert_eq!(said[0]["source"], "proxy");
-        assert_eq!(said[0]["route"], "/");
-        assert_eq!(
-            said[0]["loss"],
-            serde_json::json!({"cause": "link", "seconds": null})
-        );
-        assert_eq!(said[1]["level"], "info");
-        assert_eq!(said[1]["loss"]["cause"], "link");
-        assert!(said[1]["loss"].get("url").is_none(), "the proxy said none");
-        let seconds = said[1]["loss"]["seconds"].as_f64().unwrap();
-        assert!((2.0..2.5).contains(&seconds), "{seconds}");
-
-        // With why the device was lost and what the proxy says of the link,
-        // the drop's line carries why and where, and the return's where.
-        let link = LinkState {
-            url: "udp://127.0.0.1:1".to_string(),
-        };
-        losses.link_down(root, Instant::now(), Some(LostCause::Quiet), Some(&link));
-        losses.link_up(root, Some(&link));
-        let said = lines(&mut rx);
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert_eq!(
-            said[0]["loss"],
-            serde_json::json!({"cause": "link", "seconds": null, "why": "quiet", "url": "udp://127.0.0.1:1"})
-        );
-        assert_eq!(said[1]["loss"]["url"], "udp://127.0.0.1:1");
-        assert!(said[1]["loss"].get("why").is_none());
-    }
-
-    /// While a link is down its outage grows with each send.
-    #[test]
-    fn an_outage_that_lasts_grows_until_the_link_is_up() {
-        let feed = Feed::new();
-        let mut rx = feed.subscribe().1;
-        let losses = losses(feed);
-        losses.link_up(DeviceRoute::root(), None);
-        losses.link_down(
-            DeviceRoute::root(),
-            Instant::now() - Duration::from_secs(10),
-            None,
-            None,
-        );
-        losses.send_changed(&Buffer::new(0));
-        std::thread::sleep(Duration::from_millis(250));
-        losses.send_changed(&Buffer::new(0));
-        let seconds: Vec<f64> = heard(&mut rx)
-            .iter()
-            .map(|sent| sent["link"]["seconds"].as_f64().unwrap())
-            .collect();
-        assert_eq!(seconds.len(), 2);
-        assert!(seconds[0] >= 10.0 && seconds[1] > seconds[0], "{seconds:?}");
+                let mut lines = ear.heard(&["log"]);
+                let news = if drops { was_up } else { was_down.is_some() };
+                prop_assert_eq!(lines.len(), usize::from(news));
+                if let Some(line) = lines.pop() {
+                    let (mut level, mut loss) = ("info", json!({"cause": "link"}));
+                    loss["seconds"] = line["loss"]["seconds"].clone();
+                    if known {
+                        loss["url"] = json!(url);
+                    }
+                    match was_down {
+                        Some(since) => {
+                            prop_assert!(near(&loss["seconds"], since.elapsed().as_secs_f64()));
+                        }
+                        None => {
+                            level = "error";
+                            loss["seconds"] = Value::Null;
+                            if known {
+                                loss["why"] = json!("quiet");
+                            }
+                        }
+                    }
+                    prop_assert_eq!((&line["level"], &line["route"]), (&json!(level), &json!("/")));
+                    prop_assert_eq!(&line["loss"], &loss);
+                }
+                let told = board.join().newest;
+                prop_assert_eq!(told.len(), usize::from(times > 0));
+                for told in told {
+                    let told = serde_json::to_value(told).unwrap();
+                    let outage = down.map_or(0.0, |since| since.elapsed().as_secs_f64());
+                    prop_assert!(near(&told["link"]["seconds"], lasted + outage));
+                    prop_assert_eq!((&told["route"], &told["streams"]), (&json!("/"), &json!({})));
+                    prop_assert_eq!(&told["link"]["times"], &json!(times));
+                }
+            }
+        }
     }
 }

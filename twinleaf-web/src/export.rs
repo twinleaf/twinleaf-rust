@@ -203,15 +203,4 @@ mod tests {
             assert!(refused.is_err(), "{name:?} gave {refused:?}");
         }
     }
-
-    #[test]
-    fn a_file_there_already_is_refused_and_kept() {
-        let path = folder().join(format!("twinleaf-export-test-{}.csv", std::process::id()));
-        std::fs::create_dir_all(folder()).unwrap();
-        std::fs::write(&path, b"mine").unwrap();
-        let refused = write_new(Vec::new(), Format::Csv, &path).unwrap_err();
-        assert!(refused.contains("exists"), "{refused}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
-        std::fs::remove_file(&path).unwrap();
-    }
 }

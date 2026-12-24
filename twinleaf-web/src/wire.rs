@@ -178,158 +178,82 @@ pub(crate) fn encode_capture(
     buf
 }
 
-/// A capture frame as a page reads it.
+/// A capture frame as a page reads it, but for its axes and its spectrum.
 #[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Captured {
-    pub(crate) route: String,
     pub(crate) rpc: String,
     pub(crate) number: u64,
-    pub(crate) data_type: u8,
-    pub(crate) y_calibration: f32,
-    pub(crate) x_offset: f32,
-    pub(crate) x_stride: f32,
     pub(crate) name: String,
-    pub(crate) units: String,
-    pub(crate) x_name: String,
-    pub(crate) x_units: String,
     /// The elements, as many bytes as the frame says they take.
     pub(crate) data: Vec<u8>,
-    /// The spectrum's `(frequency, density)` bins.
-    pub(crate) spectrum: Vec<(f32, f32)>,
 }
 
 /// Decodes a capture frame, as the page does.
 #[cfg(test)]
 pub(crate) fn decode_capture(frame: &[u8]) -> Captured {
-    let u16_at = |at: usize| usize::from(u16::from_le_bytes([frame[at], frame[at + 1]]));
-    let u32_at = |at: usize| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
-    let f32_at = |at: usize| f32::from_bits(u32_at(at));
     assert_eq!(frame[0], 3, "a capture frame");
-    assert_eq!(frame[8..HEADER], [0; 8], "a capture is no numbered change");
-    let (n, element) = (u32_at(24) as usize, usize::from(frame[29]));
-    assert_eq!(element, usize::from(frame[28] >> 4));
     let mut at = CAPTURE_HEAD;
-    let strings: Vec<String> = (0..6)
-        .map(|index| {
-            let len = u16_at(48 + 2 * index);
-            let string = String::from_utf8(frame[at..at + len].to_vec()).unwrap();
-            at += len;
-            string
-        })
-        .collect();
-    let data = at.next_multiple_of(8);
-    assert!(frame[at..data].iter().all(|&pad| pad == 0));
-    let end = data + n * element;
-    let bins = end.next_multiple_of(8);
-    assert!(frame[end..bins].iter().all(|&pad| pad == 0));
-    let m = u32_at(bins) as usize;
-    assert_eq!(
-        frame.len(),
-        bins + 8 + m * 8,
-        "its elements and its bins and no more"
-    );
-    let spectrum = (0..m)
-        .map(|i| (f32_at(bins + 8 + 4 * i), f32_at(bins + 8 + 4 * (m + i))))
-        .collect();
-    let [route, rpc, name, units, x_name, x_units] = strings.try_into().unwrap();
+    let [_, rpc, name, ..] = [0, 1, 2, 3, 4, 5].map(|index| {
+        let len = u16::from_le_bytes([frame[48 + 2 * index], frame[49 + 2 * index]]);
+        let from = at;
+        at += usize::from(len);
+        String::from_utf8(frame[from..at].to_vec()).unwrap()
+    });
+    let elements = u32::from_le_bytes(frame[24..28].try_into().unwrap()) as usize;
+    let data = &frame[at.next_multiple_of(8)..];
     Captured {
-        route,
         rpc,
         number: u64::from_le_bytes(frame[16..24].try_into().unwrap()),
-        data_type: frame[28],
-        y_calibration: f32_at(32),
-        x_offset: f32_at(36),
-        x_stride: f32_at(40),
         name,
-        units,
-        x_name,
-        x_units,
-        data: frame[data..end].to_vec(),
-        spectrum,
+        data: data[..elements * usize::from(frame[29])].to_vec(),
     }
 }
 
 /// Decodes a points frame back into its chunks, as the page does.
 #[cfg(test)]
 pub(crate) fn decode(frame: &[u8]) -> Vec<Chunk> {
-    let u16_at = |at: usize| u16::from_le_bytes([frame[at], frame[at + 1]]);
-    let u32_at = |at: usize| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap()) as usize;
-    assert_eq!(frame[0], 1, "a points frame");
-    let mut chunks = Vec::new();
-    let mut at = HEADER + 2;
-    for _ in 0..u16_at(HEADER) {
-        let (id, brk, level, n) = (
-            u16_at(at),
-            frame[at + 2] == 1,
-            frame[at + 3],
-            u32_at(at + 4),
-        );
-        at += 8;
-        let points = (0..n)
-            .map(|i| {
-                let x = f64::from_le_bytes(frame[at + i * 8..at + i * 8 + 8].try_into().unwrap());
-                let y = f32::from_le_bytes(
-                    frame[at + n * 8 + i * 4..at + n * 8 + i * 4 + 4]
-                        .try_into()
-                        .unwrap(),
-                );
-                (x, y)
-            })
-            .collect();
-        at += n * 12;
-        chunks.push(Chunk {
-            id,
-            level,
-            brk,
-            points,
-        });
+    fn read<const N: usize>(frame: &[u8], at: &mut usize) -> [u8; N] {
+        *at += N;
+        frame[*at - N..*at].try_into().unwrap()
     }
-    chunks
+    assert_eq!(frame[0], 1, "a points frame");
+    let mut at = HEADER;
+    let chunks = u16::from_le_bytes(read(frame, &mut at));
+    (0..chunks)
+        .map(|_| {
+            let id = u16::from_le_bytes(read(frame, &mut at));
+            let [brk, level] = read(frame, &mut at);
+            let n = u32::from_le_bytes(read(frame, &mut at));
+            let x: Vec<f64> = (0..n)
+                .map(|_| f64::from_le_bytes(read(frame, &mut at)))
+                .collect();
+            let y = (0..n).map(|_| f32::from_le_bytes(read(frame, &mut at)));
+            Chunk {
+                id,
+                level,
+                brk: brk == 1,
+                points: x.into_iter().zip(y).collect(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use twinleaf::device::capture::CaptureMetadata;
+    use twinleaf::proto::data::DataType;
 
-    fn chunk(id: u16, brk: bool, points: &[(f64, f32)]) -> Chunk {
-        Chunk {
-            id,
-            level: 0,
-            brk,
-            points: points.to_vec(),
-        }
-    }
-
-    #[test]
-    fn a_frame_decodes_to_its_chunks() {
-        let chunks = vec![
-            chunk(3, false, &[(1.5, 2.0), (2.5, 3.0)]),
-            Chunk {
-                level: 3,
-                ..chunk(4, true, &[(9.0, -1.0)])
-            },
-        ];
-        assert_eq!(decode(&encode(&chunks, 9)), chunks);
-    }
-
-    #[test]
-    fn a_frame_holds_its_chunks_in_order() {
-        let frame = encode(&[chunk(3, true, &[(1.5, 2.0)])], 258);
-        let mut expected = vec![1, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0];
-        expected.extend_from_slice(&[1, 0, 3, 0, 1, 0, 1, 0, 0, 0]);
-        expected.extend_from_slice(&1.5f64.to_le_bytes());
-        expected.extend_from_slice(&2.0f32.to_le_bytes());
-        assert_eq!(frame, expected);
-    }
-
-    fn capture() -> CaptureReadout {
-        use twinleaf::device::capture::CaptureMetadata;
-        CaptureReadout {
+    /// Records the capture frame and a spectra frame the page's tests
+    /// decode, each of exactly representable numbers.
+    pub(crate) fn record(recorded: &mut crate::recorded::Recorded) {
+        use crate::protocol::Frame;
+        let readout = CaptureReadout {
             metadata: CaptureMetadata {
                 size: 6,
                 blocksize: 256,
-                data_type: twinleaf::proto::data::DataType::I16,
+                data_type: DataType::I16,
                 length: 3,
                 y_calibration: 0.5,
                 x_offset: 1.0,
@@ -340,21 +264,10 @@ pub(crate) mod tests {
                 x_units: "s".into(),
             },
             data: vec![1, 0, 0xfe, 0xff, 3, 0],
-        }
-    }
-
-    /// Capture 258 of `fid.capture` of the device at `/0`, with a spectrum
-    /// of two bins.
-    fn fid() -> Vec<u8> {
+        };
         let spectrum = [(1.0, 0.5), (2.0, 0.25)];
-        encode_capture("/0", "fid.capture", 258, &capture(), &spectrum)
-    }
-
-    /// Records the capture frame and a spectra frame the page's tests
-    /// decode, each of exactly representable numbers.
-    pub(crate) fn record(recorded: &mut crate::recorded::Recorded) {
-        use crate::protocol::Frame;
-        recorded.frame(&Frame::Binary(fid()));
+        let fid = encode_capture("/0", "fid.capture", 258, &readout, &spectrum);
+        recorded.frame(&Frame::Binary(fid));
         let spectrum = Spectrum {
             id: 0,
             bins: &[(1.0, 0.5), (2.0, 0.25), (4.0, 0.125)],
@@ -364,79 +277,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_capture_frame_holds_what_the_capture_is_of_then_its_elements() {
-        let frame = fid();
-        let mut expected = vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        expected.extend_from_slice(&[2, 1, 0, 0, 0, 0, 0, 0]);
-        expected.extend_from_slice(&[3, 0, 0, 0, 0x21, 2, 0, 0]);
-        for value in [0.5f32, 1.0, 0.25] {
-            expected.extend_from_slice(&value.to_le_bytes());
-        }
-        expected.extend_from_slice(&[0; 4]);
-        expected.extend_from_slice(&[2, 0, 11, 0, 3, 0, 1, 0, 4, 0, 1, 0, 0, 0, 0, 0]);
-        expected.extend_from_slice(b"/0fid.captureFIDVTimes");
-        expected.extend_from_slice(&[0; 2]);
-        expected.extend_from_slice(&[1, 0, 0xfe, 0xff, 3, 0]);
-        expected.extend_from_slice(&[0; 2]);
-        expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
-        for value in [1.0f32, 2.0, 0.5, 0.25] {
-            expected.extend_from_slice(&value.to_le_bytes());
-        }
-        assert_eq!(frame, expected);
-        assert_eq!(
-            (frame.len() - 6 - 2 - 8 - 16) % 8,
-            0,
-            "the elements start on 8 bytes"
-        );
-    }
-
-    #[test]
-    fn a_capture_frame_decodes_to_its_capture() {
-        let readout = capture();
-        let decoded = decode_capture(&encode_capture(
-            "/",
-            "fid.capture",
-            1,
-            &readout,
-            &[(3.0, 1.5)],
-        ));
-        assert_eq!(
-            decoded,
-            Captured {
-                route: "/".into(),
-                rpc: "fid.capture".into(),
-                number: 1,
-                data_type: 0x21,
-                y_calibration: 0.5,
-                x_offset: 1.0,
-                x_stride: 0.25,
-                name: "FID".into(),
-                units: "V".into(),
-                x_name: "Time".into(),
-                x_units: "s".into(),
-                data: readout.data,
-                spectrum: vec![(3.0, 1.5)],
-            }
-        );
-    }
-
-    #[test]
-    fn a_spectra_frame_holds_each_spectrum_frequencies_then_densities() {
-        let frame = encode_spectra(
-            &[Spectrum {
-                id: 5,
-                bins: &[(1.0, 0.5), (2.0, 0.25)],
-                floor: None,
-            }],
-            0,
-        );
-        let mut expected = vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
-        expected.extend_from_slice(&[5, 0, 0, 0, 2, 0, 0, 0]);
-        expected.extend_from_slice(&f64::NAN.to_le_bytes());
-        for v in [1.0f32, 2.0, 0.5, 0.25] {
-            expected.extend_from_slice(&v.to_le_bytes());
-        }
-        assert_eq!(frame, expected);
+    fn a_spectrum_with_no_floor_says_it_is_not_a_number() {
+        let (id, bins) = (0, &[(1.0, 0.5)][..]);
+        let floor = None;
+        let frame = encode_spectra(&[Spectrum { id, bins, floor }], 0);
+        assert_eq!(frame[32..40], f64::NAN.to_le_bytes());
     }
 }

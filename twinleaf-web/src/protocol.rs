@@ -21,12 +21,10 @@
 //!   all it holds of any hub with it.
 //! - A change comes after it, numbered one more than the change before. It
 //!   is a points frame as each flush has new points, a spectrum frame per
-//!   trace as each is estimated, a [`Message::Trace`] as a new column
-//!   appears, a device's message as the proxy learns more of it, a
-//!   [`Message::Log`] as a line of the log is taken, or
+//!   trace as each is estimated, any of the snapshot's newest messages as it
+//!   changes, a [`Message::Log`] as a line of the log is taken, or
 //!   [`Message::Clear`] when the decimation or a trace's rate changes or
-//!   a trace's times start over, followed by the history again and a
-//!   [`Message::Config`]. A message of
+//!   a trace's times start over, followed by the history again. A message of
 //!   a snapshot carries no number and a binary frame of one carries 0.
 //!
 //! The server sends a snapshot as a page connects, and again in place of the
@@ -148,7 +146,7 @@ pub(crate) enum Frame {
 }
 
 /// A text frame of the socket.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(crate) enum Message {
     /// Starts a snapshot. `id` names the hub, which a window request names
@@ -305,10 +303,11 @@ pub(crate) struct Installed {
 }
 
 /// What the catalog of published firmware holds for a device.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub(crate) enum CatalogState {
     /// No page has asked the hub to look the device up.
+    #[default]
     Unchecked,
     /// The hub is looking it up.
     Checking,
@@ -676,7 +675,7 @@ pub(crate) struct TraceInfo {
 }
 
 /// One device the hub mounted, the subtree `source` of `url` at `prefix`.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub(crate) struct MountInfo {
     pub(crate) url: String,
     pub(crate) source: String,
@@ -692,7 +691,7 @@ pub(crate) enum Presence {
 }
 
 /// A device's RPC table as it loaded, or why it did not.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(untagged)]
 pub(crate) enum TableState {
     Loaded(TableInfo),
@@ -701,7 +700,7 @@ pub(crate) enum TableState {
 
 /// A loaded RPC table, its entries ungrouped by name and then each group's
 /// in the device's order, a group before the groups in it.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub(crate) struct TableInfo {
     pub(crate) rpcs: Vec<RpcInfo>,
     /// The groups the device states, which an entry names by position.
@@ -710,7 +709,7 @@ pub(crate) struct TableInfo {
 }
 
 /// A set of entries a device treats as one.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub(crate) struct GroupInfo {
     pub(crate) name: String,
     /// The position of the group it lies in.
@@ -737,7 +736,7 @@ pub(crate) enum End {
 
 /// One entry of a table as the page lists it. A fact the device does not
 /// state is left out.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub(crate) struct RpcInfo {
     pub(crate) name: String,
     /// The type it takes and returns, or `None` for none.
@@ -1041,14 +1040,6 @@ impl IntoResponse for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn json_of(message: &Message) -> Value {
-        match message.frame() {
-            Frame::Text(text) => serde_json::from_str(&text).unwrap(),
-            Frame::Binary(_) => unreachable!(),
-        }
-    }
 
     /// The form of `message`, its type and an upgrade's source.
     fn form(message: &PageMessage) -> &'static str {
@@ -1101,22 +1092,5 @@ mod tests {
         }
         let unsent: Vec<&str> = FORMS.into_iter().filter(|f| !sent.contains(f)).collect();
         assert!(unsent.is_empty(), "no file sends {unsent:?}");
-    }
-
-    #[test]
-    fn a_refusal_names_the_ask_and_carries_no_number() {
-        let refused = Message::Refused {
-            ask: Ask::Cancel,
-            route: "/".into(),
-            error: "the upgrade of / is uploading and cannot be cancelled".into(),
-        };
-        assert_eq!(
-            json_of(&refused),
-            json!({"type": "refused", "ask": "cancel", "route": "/",
-                "error": "the upgrade of / is uploading and cannot be cancelled"})
-        );
-        for (ask, name) in [(Ask::Upgrade, "upgrade"), (Ask::Retry, "retry")] {
-            assert_eq!(serde_json::to_value(ask).unwrap(), name);
-        }
     }
 }

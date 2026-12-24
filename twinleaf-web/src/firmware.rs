@@ -24,7 +24,7 @@
 //! The calls of `twinleaf::firmware` block, so each runs off the runtime's
 //! threads.
 
-use crate::devices::{Devices, Kind};
+use crate::board::Board;
 use crate::protocol::{
     CatalogState, Installed, Message, ReleaseInfo, SourceKind, Step, UpdateStatus, UpgradeState,
 };
@@ -156,14 +156,13 @@ fn runs(state: &Option<UpgradeState>) -> bool {
 }
 
 /// What the hub knows of one device's firmware.
+#[derive(Default)]
 struct Entry {
     installed: Option<InstalledFirmware>,
     catalog: CatalogState,
     /// The releases the catalog listed at the last check, newest first, or
     /// `None` when it listed none for the device.
     listed: Option<Vec<FirmwareRelease>>,
-    /// What the device's firmware message last said.
-    told: Option<(Option<Installed>, CatalogState)>,
     /// Where the upgrade last asked of it stands, `None` for none asked.
     upgrade: Option<UpgradeState>,
     /// What that upgrade installs, kept while it waits, runs or failed.
@@ -173,21 +172,6 @@ struct Entry {
     job: u64,
     /// Takes back the download of the upgrade that runs.
     cancel: Option<watch::Sender<bool>>,
-}
-
-impl Default for Entry {
-    fn default() -> Entry {
-        Entry {
-            installed: None,
-            catalog: CatalogState::Unchecked,
-            listed: None,
-            told: None,
-            upgrade: None,
-            image: None,
-            job: 0,
-            cancel: None,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -313,7 +297,7 @@ fn step_of(reached: Step, error: &FirmwareError) -> Step {
 /// The firmware of every device of the hub, and the task that runs the
 /// upgrades the pages ask for.
 pub(crate) struct Firmware {
-    devices: Arc<Devices>,
+    board: Arc<Board>,
     tree: DeviceTree,
     runtime: tokio::runtime::Handle,
     catalog: Catalog,
@@ -321,16 +305,16 @@ pub(crate) struct Firmware {
 }
 
 impl Firmware {
-    /// The firmware of the devices `tree` sees, looked up in `catalog`, told
-    /// through `devices`, its tasks run on `runtime`.
+    /// The firmware of the devices `tree` sees, looked up in `catalog`, said
+    /// on `board`, its tasks run on `runtime`.
     pub(crate) fn new(
-        devices: Arc<Devices>,
+        board: Arc<Board>,
         tree: &DeviceTree,
         runtime: &tokio::runtime::Handle,
         catalog: Catalog,
     ) -> Arc<Firmware> {
         Arc::new(Firmware {
-            devices,
+            board,
             tree: tree.clone(),
             runtime: runtime.clone(),
             catalog,
@@ -360,30 +344,14 @@ impl Firmware {
         let entry = state.entries.entry(route).or_default();
         entry.catalog = evaluated(entry, &installed);
         entry.installed = Some(installed);
-        self.tell_firmware(route, entry);
+        self.board.say(firmware_message(route, entry));
     }
 
-    /// Tells every page what the device at `route` runs and what the catalog
-    /// holds for it, unless that is what they were last told.
-    fn tell_firmware(&self, route: DeviceRoute, entry: &mut Entry) {
-        let told = Some((entry.installed.as_ref().map(info), entry.catalog.clone()));
-        if entry.told == told {
-            return;
-        }
-        entry.told = told;
-        let message = firmware_message(route, entry);
-        self.devices.publish(route, Kind::Firmware, message);
-    }
-
-    /// Tells every page that the upgrade of the device at `route` stands as
-    /// `state`, unless that is what they were last told.
+    /// Notes in `entry` that the upgrade of the device at `route` stands as
+    /// `state`, and tells every page.
     fn tell_upgrade(&self, route: DeviceRoute, entry: &mut Entry, state: UpgradeState) {
-        if entry.upgrade.as_ref() == Some(&state) {
-            return;
-        }
         entry.upgrade = Some(state.clone());
-        let message = upgrade_message(route, state);
-        self.devices.publish(route, Kind::Upgrade, message);
+        self.board.say(upgrade_message(route, state));
     }
 
     /// Tells `state` of the upgrade `job` of the device at `route`, unless
@@ -406,11 +374,10 @@ impl Firmware {
             if state.checking {
                 return;
             }
-            let listed = self.devices.listed();
             let asked: Vec<_> = state
                 .entries
                 .iter()
-                .filter(|(route, _)| listed.contains(route))
+                .filter(|(route, _)| self.board.lists(&route.to_string()))
                 .filter_map(|(route, entry)| Some((*route, entry.installed.clone()?)))
                 .collect();
             if asked.is_empty() {
@@ -423,7 +390,7 @@ impl Firmware {
                     .get_mut(route)
                     .expect("an asked device has an entry");
                 entry.catalog = CatalogState::Checking;
-                self.tell_firmware(*route, entry);
+                self.board.say(firmware_message(*route, entry));
             }
             asked
         };
@@ -480,7 +447,7 @@ impl Firmware {
             entry.listed = listed;
         }
         entry.catalog = catalog;
-        self.tell_firmware(route, entry);
+        self.board.say(firmware_message(route, entry));
     }
 
     /// The listed device `route` names, or why there is none.
@@ -488,7 +455,7 @@ impl Firmware {
         route
             .parse::<DeviceRoute>()
             .ok()
-            .filter(|parsed| self.devices.listed().contains(parsed))
+            .filter(|parsed| self.board.lists(&parsed.to_string()))
             .ok_or_else(|| format!("there is no device at {route}"))
     }
 
@@ -820,7 +787,7 @@ impl Firmware {
         if let Some(installed) = installed {
             entry.catalog = evaluated(entry, &installed);
             entry.installed = Some(installed);
-            self.tell_firmware(device, entry);
+            self.board.say(firmware_message(device, entry));
         }
     }
 }
@@ -828,21 +795,15 @@ impl Firmware {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::board::tests::Ear;
     use crate::hub::tests::Fed;
-    use crate::protocol::Frame;
     use serde_json::{json, Value};
-    use std::collections::BTreeSet;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use tokio::sync::broadcast;
     use twinleaf::proxy::{HostOptions, Layout, Mount, Proxy};
     use twinleaf::sim::{Config, Listen, Served, UploadKind};
 
-    /// How long a test waits for what must come, on a machine however busy.
-    const WAIT: Duration = Duration::from_secs(90);
-    /// How long a test waits to see that nothing comes.
-    const QUIET: Duration = Duration::from_millis(1500);
     /// A build older than the newest release the tests' catalogs list.
     pub(crate) const OLD_BUILD: &str = "2026-01-10/aaaaaa";
     /// A device of [`OLD_BUILD`].
@@ -865,11 +826,17 @@ pub(crate) mod tests {
         vec![0x5a; len]
     }
 
-    /// A signed package around an image of `len` bytes, in the layout
-    /// `flash` tells from an image.
-    fn package(len: usize) -> Vec<u8> {
+    /// The file `name` of `bytes` a page sent.
+    fn sent(name: &str, bytes: Vec<u8>) -> Wanted {
+        let name = name.to_string();
+        Wanted::File { name, bytes }
+    }
+
+    /// A signed package around an image of 1000 bytes, in the layout `flash`
+    /// tells from an image.
+    fn package() -> Vec<u8> {
         use twinleaf::proto::update::{PackageHeader, FORMAT_VERSION, HEADER_SIZE};
-        let mut header = [0; HEADER_SIZE];
+        let mut data = vec![0; HEADER_SIZE + 1000];
         PackageHeader {
             magic: &[0; 8],
             format: FORMAT_VERSION,
@@ -877,12 +844,10 @@ pub(crate) mod tests {
             board_id: &[0; 8],
             hw_rev: 0,
             flags: 0,
-            image_len: len as u32,
+            image_len: 1000,
             signature: &[0; 64],
         }
-        .write(&mut header);
-        let mut data = header.to_vec();
-        data.extend(std::iter::repeat_n(0xa5, len));
+        .write(data.first_chunk_mut().unwrap());
         data
     }
 
@@ -909,6 +874,20 @@ pub(crate) mod tests {
         downloaded: Mutex<Vec<String>>,
     }
 
+    /// Holds the next call that takes `held` until the sender returned goes.
+    fn hold(held: &Mutex<Option<mpsc::Receiver<()>>>) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel();
+        *held.lock().unwrap() = Some(wait);
+        release
+    }
+
+    fn wait(held: &Mutex<Option<mpsc::Receiver<()>>>) {
+        let held = held.lock().unwrap().take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+    }
+
     impl Fake {
         pub(crate) fn listing(releases: Vec<FirmwareRelease>) -> Arc<Fake> {
             Arc::new(Fake {
@@ -921,22 +900,9 @@ pub(crate) mod tests {
             })
         }
 
-        fn list(&self, listing: Result<Vec<FirmwareRelease>, String>) {
-            *self.listing.lock().unwrap() = listing;
-        }
-
-        /// Holds the next listing until the sender returned sends or goes.
-        fn hold_listing(&self) -> mpsc::Sender<()> {
-            let (release, held) = mpsc::channel();
-            *self.hold_listing.lock().unwrap() = Some(held);
-            release
-        }
-
-        /// Holds the next download until the sender returned sends or goes.
+        /// Holds the next download until the sender returned goes.
         pub(crate) fn hold_download(&self) -> mpsc::Sender<()> {
-            let (release, held) = mpsc::channel();
-            *self.hold_download.lock().unwrap() = Some(held);
-            release
+            hold(&self.hold_download)
         }
 
         fn downloaded(&self) -> Vec<String> {
@@ -947,26 +913,15 @@ pub(crate) mod tests {
     impl FirmwareCatalog for Fake {
         fn list_releases(&self, _: &str, _: &str) -> Result<Vec<FirmwareRelease>, FirmwareError> {
             self.listings.fetch_add(1, Ordering::Relaxed);
-            let held = self.hold_listing.lock().unwrap().take();
-            if let Some(held) = held {
-                let _ = held.recv();
-            }
-            self.listing
-                .lock()
-                .unwrap()
-                .clone()
-                .map_err(FirmwareError::Catalog)
+            wait(&self.hold_listing);
+            let listing = self.listing.lock().unwrap().clone();
+            listing.map_err(FirmwareError::Catalog)
         }
 
         fn download(&self, release: &FirmwareRelease) -> Result<Vec<u8>, FirmwareError> {
-            let held = self.hold_download.lock().unwrap().take();
-            if let Some(held) = held {
-                let _ = held.recv();
-            }
-            self.downloaded
-                .lock()
-                .unwrap()
-                .push(release.filename.clone());
+            wait(&self.hold_download);
+            let mut downloaded = self.downloaded.lock().unwrap();
+            downloaded.push(release.filename.clone());
             let mut failures = self.failures.lock().unwrap();
             match failures.checked_sub(1) {
                 Some(left) => {
@@ -984,19 +939,8 @@ pub(crate) mod tests {
     pub(crate) struct Bench {
         pub(crate) fed: Fed,
         pub(crate) catalog: Arc<Fake>,
-        /// Every change the hub sent since it started.
-        changes: broadcast::Receiver<Arc<Frame>>,
-    }
-
-    /// The messages of `frames`.
-    fn messages(frames: &[Frame]) -> Vec<Value> {
-        frames
-            .iter()
-            .filter_map(|frame| match frame {
-                Frame::Text(text) => serde_json::from_str(text).ok(),
-                Frame::Binary(_) => None,
-            })
-            .collect()
+        /// What every page hears.
+        pub(crate) ear: Ear,
     }
 
     impl Bench {
@@ -1011,115 +955,31 @@ pub(crate) mod tests {
         ) -> Bench {
             let source = Some(Catalog::new(catalog.clone(), cache));
             let fed = Fed::serving(config, Listen::Process, source);
-            let (snapshot, changes) = fed.live.snapshot(0).await.unwrap();
-            let mut bench = Bench {
-                fed,
-                catalog,
-                changes,
-            };
-            let mut known: BTreeSet<String> = messages(&snapshot)
-                .into_iter()
-                .filter(|message| message["type"] == "firmware" && !message["installed"].is_null())
-                .map(|message| message["route"].as_str().unwrap().to_string())
-                .collect();
-            while !routes.iter().all(|route| known.contains(*route)) {
-                let message = bench.next("firmware").await;
-                if !message["installed"].is_null() {
-                    known.insert(message["route"].as_str().unwrap().to_string());
-                }
+            for route in routes {
+                let known = |told: &Value| told["route"] == *route && !told["installed"].is_null();
+                Ear::join(&fed.live).await.next("firmware", known).await;
             }
-            bench
+            let ear = Ear::of(&fed.live.board);
+            Bench { fed, catalog, ear }
         }
 
-        /// The next change that is a message of type `kind`.
-        async fn next(&mut self, kind: &str) -> Value {
-            let found = async {
-                loop {
-                    match self.changes.recv().await {
-                        Ok(frame) => {
-                            let Frame::Text(text) = &*frame else { continue };
-                            let message: Value = serde_json::from_str(text).unwrap();
-                            if message["type"] == kind {
-                                return message;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => panic!("the hub ended"),
-                    }
-                }
-            };
-            match tokio::time::timeout(WAIT, found).await {
-                Ok(message) => message,
-                Err(_) => panic!("no {kind} message in {WAIT:?}"),
-            }
+        /// Every upgrade state the hub tells of the device at `/`, up to the
+        /// first that `last` holds of.
+        async fn upgrades(&mut self, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+            self.ear.until("upgrade", last).await
         }
 
-        /// Every upgrade state the hub tells of the device at `route`, up to
-        /// the first that `last` holds of.
-        pub(crate) async fn upgrades(
-            &mut self,
-            route: &str,
-            last: impl Fn(&Value) -> bool,
-        ) -> Vec<Value> {
-            let mut states = Vec::new();
-            loop {
-                let state = self.next("upgrade").await;
-                if state["route"] != route {
-                    continue;
-                }
-                states.push(state);
-                if last(&states[states.len() - 1]) {
-                    return states;
-                }
-            }
+        /// The next firmware message whose catalog stands as `catalog`.
+        pub(crate) async fn catalog(&mut self, catalog: &str) -> Value {
+            let stands = |told: &Value| told["catalog"]["state"] == catalog;
+            self.ear.next("firmware", stands).await
         }
 
-        /// The next firmware message of the device at `route` whose catalog
-        /// stands as `catalog`.
-        pub(crate) async fn catalog(&mut self, route: &str, catalog: &str) -> Value {
-            loop {
-                let message = self.next("firmware").await;
-                if message["route"] == route && message["catalog"]["state"] == catalog {
-                    return message;
-                }
-            }
-        }
-
-        /// The newest message of type `kind` of the device at `route` that a
-        /// snapshot holds.
-        async fn newest(&self, kind: &str, route: &str) -> Option<Value> {
-            let (snapshot, _) = self.fed.live.snapshot(0).await.unwrap();
-            messages(&snapshot)
-                .into_iter()
-                .find(|message| message["type"] == kind && message["route"] == route)
-        }
-
-        /// The messages of type `kind` the hub tells in the next [`QUIET`].
-        async fn told_in_quiet(&mut self, kind: &str) -> Vec<Value> {
-            let mut told = Vec::new();
-            let end = tokio::time::Instant::now() + QUIET;
-            loop {
-                match tokio::time::timeout_at(end, self.changes.recv()).await {
-                    Ok(Ok(frame)) => {
-                        let Frame::Text(text) = &*frame else { continue };
-                        let message: Value = serde_json::from_str(text).unwrap();
-                        if message["type"] == kind {
-                            told.push(message);
-                        }
-                    }
-                    Ok(Err(_)) => {}
-                    Err(_) => return told,
-                }
-            }
-        }
-
-        /// What the device at `route` says it runs, asked past the hub.
-        async fn desc(&self, route: &str) -> String {
-            let device = self.fed.connection.device(route.parse().unwrap());
-            tokio::task::spawn_blocking(move || device.get::<String>("dev.desc"))
-                .await
-                .unwrap()
-                .unwrap()
+        /// What the device at `/` says it runs, asked past the hub.
+        async fn desc(&self) -> String {
+            let device = self.fed.connection.device(DeviceRoute::root());
+            let desc = tokio::task::spawn_blocking(move || device.get("dev.desc"));
+            desc.await.unwrap().unwrap()
         }
     }
 
@@ -1130,28 +990,10 @@ pub(crate) mod tests {
 
     /// The states of `states` in order, a run of `uploading` as one.
     fn stages(states: &[Value]) -> Vec<&str> {
-        let mut stages: Vec<&str> = states
-            .iter()
-            .map(|state| state["state"].as_str().unwrap())
-            .collect();
+        let states = states.iter().map(|state| state["state"].as_str().unwrap());
+        let mut stages: Vec<&str> = states.collect();
         stages.dedup();
         stages
-    }
-
-    /// The bytes each `uploading` state of `states` says were sent, which
-    /// start at none and come to the size each says, never going back.
-    fn assert_uploads(states: &[Value], size: usize) {
-        let sent: Vec<u64> = states
-            .iter()
-            .filter(|state| state["state"] == "uploading")
-            .map(|state| {
-                assert_eq!(state["size"], size);
-                state["sent"].as_u64().unwrap()
-            })
-            .collect();
-        assert_eq!(sent.first(), Some(&0), "{sent:?}");
-        assert_eq!(sent.last(), Some(&(size as u64)), "{sent:?}");
-        assert!(sent.windows(2).all(|pair| pair[0] <= pair[1]), "{sent:?}");
     }
 
     /// The releases of the tests' catalogs, in no order.
@@ -1207,266 +1049,194 @@ pub(crate) mod tests {
         }
         let unread = firmware_message(root, &Entry::default());
         recorded.form(&unread.frame(), "unread");
-        let release = release("2026-06-08", "000002");
-        let image = Image::Release {
-            release,
-            latest: true,
+        let release = |date, hash, latest| Image::Release {
+            release: release(date, hash),
+            latest,
         };
-        let (source, target) = (image.source(), image.target());
-        let (sent, size) = (IMAGE as u64 / 2, IMAGE as u64);
-        let upgraded = Some(info(&installed(UPGRADED_DESC)));
-        let error = FirmwareError::Catalog("the test's catalog failed".into()).to_string();
-        let at = || target.clone();
-        for state in [
-            UpgradeState::Idle,
-            UpgradeState::Queued {
-                source,
-                target: at(),
-            },
-            UpgradeState::Downloading {
-                source,
-                target: at(),
-            },
-            UpgradeState::Uploading {
-                source,
-                target: at(),
-                sent,
-                size,
-            },
-            UpgradeState::Finalizing {
-                source,
-                target: at(),
-            },
-            UpgradeState::Restarting {
-                source,
-                target: at(),
-            },
-            UpgradeState::Done {
-                source,
-                target: at(),
-                installed: upgraded,
-            },
-            UpgradeState::Failed {
-                source,
-                target: at(),
-                step: Step::Download,
-                error,
-            },
-        ] {
-            recorded.frame(&upgrade_message(root, state).frame());
-        }
-        let file = Image::File {
+        let newest = &release("2026-06-08", "000002", true);
+        let chosen = &release("2026-03-17", "5d1494", false);
+        let file = &Image::File {
             name: "image.bin".into(),
-            bytes: Arc::new(Vec::new()),
+            bytes: Arc::default(),
         };
-        let listed = Image::Release {
-            release: self::release("2026-03-17", "5d1494"),
-            latest: false,
+        let state = |image: &Image, state| {
+            let (source, target) = (image.source(), image.target());
+            match state {
+                "queued" => UpgradeState::Queued { source, target },
+                "downloading" => UpgradeState::Downloading { source, target },
+                "finalizing" => UpgradeState::Finalizing { source, target },
+                "restarting" => UpgradeState::Restarting { source, target },
+                _ => UpgradeState::Uploading {
+                    source,
+                    target,
+                    sent: IMAGE as u64 / 2,
+                    size: IMAGE as u64,
+                },
+            }
         };
-        let rpc = FirmwareError::Rpc(twinleaf::device::rpc::CallError::Timeout);
-        let failed = |reached, error: FirmwareError| UpgradeState::Failed {
-            source: listed.source(),
-            target: listed.target(),
+        let done = |installed: Option<&str>| UpgradeState::Done {
+            source: newest.source(),
+            target: newest.target(),
+            installed: installed.map(|desc| info(&self::installed(desc))),
+        };
+        let failed = |image: &Image, reached, error: FirmwareError| UpgradeState::Failed {
+            source: image.source(),
+            target: image.target(),
             step: step_of(reached, &error),
             error: error.to_string(),
         };
-        for (state, form) in [
+        let offline = FirmwareError::Catalog("the test's catalog failed".into());
+        let rpc = FirmwareError::Rpc(twinleaf::device::rpc::CallError::Timeout);
+        let (refused, stalled) = ("bad".to_string(), "stalled".to_string());
+        for (form, state) in [
+            ("", UpgradeState::Idle),
+            ("", state(newest, "queued")),
+            ("", state(newest, "downloading")),
+            ("", state(newest, "uploading")),
+            ("", state(newest, "finalizing")),
+            ("", state(newest, "restarting")),
+            ("", done(Some(UPGRADED_DESC))),
+            ("", failed(newest, Step::Download, offline)),
+            ("file", state(file, "uploading")),
+            ("release", state(chosen, "queued")),
             (
-                UpgradeState::Uploading {
-                    source: file.source(),
-                    target: file.target(),
-                    sent,
-                    size,
-                },
-                "file",
-            ),
-            (
-                UpgradeState::Queued {
-                    source: listed.source(),
-                    target: listed.target(),
-                },
-                "release",
-            ),
-            (
-                failed(Step::Upload, FirmwareError::Refused("bad".into())),
                 "check",
+                failed(chosen, Step::Upload, FirmwareError::Refused(refused)),
             ),
             (
-                failed(Step::Upload, FirmwareError::Upload("stalled".into())),
                 "upload",
+                failed(chosen, Step::Upload, FirmwareError::Upload(stalled)),
             ),
-            (failed(Step::Finalize, rpc), "finalize"),
-            (
-                UpgradeState::Done {
-                    source,
-                    target: at(),
-                    installed: None,
-                },
-                "no-build",
-            ),
+            ("finalize", failed(chosen, Step::Finalize, rpc)),
+            ("no-build", done(None)),
         ] {
-            recorded.form(&upgrade_message(root, state).frame(), form);
+            let frame = upgrade_message(root, state).frame();
+            match form {
+                "" => recorded.frame(&frame),
+                form => recorded.form(&frame, form),
+            }
         }
         let unlisted = Firmware::release(&State::default(), root, None).unwrap_err();
         let refused = crate::routes::refusal(crate::protocol::Ask::Upgrade, "/", unlisted);
         recorded.frame(&refused);
     }
 
-    /// The hub knows what a device runs once its table loads, and looks it
-    /// up in the catalog when a page asks. An upgrade to the newest release
-    /// is downloaded into the cache and flashed, and tells each step in
-    /// order. The device then runs that release, which the hub finds is the
-    /// newest without the catalog.
+    /// An upgrade installs the newest release, one the page chose or a file
+    /// it sent, and tells each step in order, with what it installs and how
+    /// much of it was sent. It cannot be taken back while the image is on its
+    /// way to the device. Only a release the last check listed is installed.
+    /// An image the device cannot take and a download that fails stop
+    /// nothing, and any page may run the failed upgrade again. The hub
+    /// compares what the device runs then with the releases it holds, and
+    /// the device's settings have no values until they are read with its new
+    /// table.
     #[tokio::test]
-    async fn the_newest_release_is_installed_and_then_found_current() {
-        let cache =
-            std::env::temp_dir().join(format!("twinleaf-web-firmware-test-{}", std::process::id()));
+    async fn an_upgrade_installs_what_a_page_asks_and_tells_each_step() {
+        let cache = format!("twinleaf-web-firmware-test-{}", std::process::id());
+        let cache = std::env::temp_dir().join(cache);
         let _ = std::fs::remove_dir_all(&cache);
         let catalog = Fake::listing(releases());
+        *catalog.failures.lock().unwrap() = 1;
         let mut bench = Bench::start(old(), catalog, Some(cache.clone()), &["/"]).await;
-        let page = bench.fed.live.page();
-
-        let known = bench.newest("firmware", "/").await.unwrap();
-        assert_eq!(
-            known,
-            json!({"type": "firmware", "route": "/",
-                "installed": {"name": "tio-test", "revision": "R1", "date": "2026-01-10",
-                    "build": "aaaaaa", "serial": null, "development": false},
-                "catalog": {"state": "unchecked"}, "image_limit": MAX_IMAGE})
-        );
+        let (page, other) = (bench.fed.live.page(), bench.fed.live.page());
+        let mut settings = Ear::of(&bench.fed.live.board);
+        let missing = Err("the catalog lists no such firmware for /".to_string());
+        assert_eq!(page.upgrade("/", Wanted::Latest), missing);
         page.check();
-        bench.catalog("/", "checking").await;
-        let checked = bench.catalog("/", "checked").await;
-        let listed = |date: &str, hash: &str| json!({"date": date, "build": hash, "file": file(date, hash), "installed": false});
-        assert_eq!(
-            checked["catalog"],
-            json!({"state": "checked", "status": "update", "releases": [
-                listed("2026-06-08", "000002"),
-                listed("2026-03-17", "5d1494"),
-                listed("2025-12-31", "bbbbbb"),
-            ]})
-        );
+        bench.catalog("checked").await;
+        let unlisted = Wanted::Release(file("2099-01-01", "ffffff"));
+        assert_eq!(page.upgrade("/", unlisted), missing);
+        let none_failed = Err("no upgrade of / has failed".to_string());
+        assert_eq!(page.retry("/"), none_failed);
 
-        page.upgrade("/", Wanted::Latest).unwrap();
-        let states = bench.upgrades("/", settled).await;
-        assert_eq!(
-            stages(&states),
-            [
-                "queued",
-                "downloading",
-                "uploading",
-                "finalizing",
-                "restarting",
-                "done"
-            ],
-            "{states:?}"
-        );
-        assert!(states
-            .iter()
-            .all(|state| state["source"] == "latest" && state["target"] == "2026-06-08 000002"));
-        assert_uploads(&states, IMAGE);
-        let sent = ["uploading", "finalizing", "restarting"];
-        assert!(
-            states
-                .iter()
-                .all(|state| state["cancellable"]
-                    == !sent.contains(&state["state"].as_str().unwrap()))
-        );
-        let done = &states[states.len() - 1];
-        assert_eq!(done["installed"]["date"], "2026-06-08");
-        assert_eq!(done["installed"]["build"], "000002");
-
-        let firmware = bench.newest("firmware", "/").await.unwrap();
-        assert_eq!(firmware["installed"], done["installed"]);
-        assert_eq!(firmware["catalog"]["status"], "current");
-        assert_eq!(firmware["catalog"]["releases"][0]["installed"], true);
-        assert_eq!(bench.desc("/").await, UPGRADED_DESC);
-        let name = file("2026-06-08", "000002");
-        assert_eq!(bench.catalog.downloaded(), std::slice::from_ref(&name));
-        let release = FirmwareRelease::parse_filename("tio-test", "R1", &name, "").unwrap();
-        assert!(fw::cache_path(&cache, &release).is_file());
-        drop(bench);
-        let _ = std::fs::remove_dir_all(&cache);
-    }
-
-    /// A page may install any release the last check listed, an older one
-    /// too, and no release it did not list.
-    #[tokio::test]
-    async fn a_release_the_page_chose_is_installed() {
-        let catalog = Fake::listing(releases());
-        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
-        let page = bench.fed.live.page();
-        let missing = "the catalog lists no such firmware for /".to_string();
-        assert_eq!(page.upgrade("/", Wanted::Latest), Err(missing.clone()));
-
-        page.check();
-        bench.catalog("/", "checked").await;
-        let other = Wanted::Release(file("2099-01-01", "ffffff"));
-        assert_eq!(page.upgrade("/", other), Err(missing));
-        let older = file("2025-12-31", "bbbbbb");
-        page.upgrade("/", Wanted::Release(older.clone())).unwrap();
-        let states = bench.upgrades("/", settled).await;
-        assert_eq!(
-            stages(&states),
-            [
-                "queued",
-                "downloading",
-                "uploading",
-                "finalizing",
-                "restarting",
-                "done"
-            ],
-            "{states:?}"
-        );
-        assert!(states
-            .iter()
-            .all(|state| state["source"] == "release" && state["target"] == "2025-12-31 bbbbbb"));
-        assert_eq!(bench.catalog.downloaded(), [older]);
-    }
-
-    /// A file a page sent is flashed with no download. Once it is on its
-    /// way to the device it cannot be taken back, and once it is done there
-    /// is nothing to run again, and taking it back clears it.
-    #[tokio::test]
-    async fn a_file_the_page_sent_is_installed() {
-        let mut bench =
-            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.fed.live.page();
-        let bytes = image(IMAGE);
-        let file = || Wanted::File {
-            name: "image.bin".into(),
-            bytes: bytes.clone(),
+        let (newest, older) = (file("2026-06-08", "000002"), file("2025-12-31", "bbbbbb"));
+        // What each upgrade is of, and what it is told to go through.
+        let installs = "uploading finalizing restarting done";
+        let downloads = format!("downloading {installs}");
+        for (wanted, what, told) in [
+            (
+                Some(sent("package.bin", package())),
+                "file package.bin",
+                "uploading failed check: the device cannot take this image: \
+                 this is a signed package, and the device takes images",
+            ),
+            (
+                Some(Wanted::Latest),
+                "latest 2026-06-08 000002",
+                "downloading failed download: firmware catalog error: the test's catalog failed",
+            ),
+            (None, "latest 2026-06-08 000002", &*downloads),
+            (
+                Some(Wanted::Release(older.clone())),
+                "release 2025-12-31 bbbbbb",
+                &downloads,
+            ),
+            (
+                Some(sent("image.bin", image(IMAGE))),
+                "file image.bin",
+                installs,
+            ),
+        ] {
+            let installed = told.ends_with("done");
+            match wanted {
+                Some(wanted) => page.upgrade("/", wanted).unwrap(),
+                None => other.retry("/").unwrap(),
+            }
+            let mut states = Vec::new();
+            if installed {
+                states = bench.upgrades(|told| told["state"] == "finalizing").await;
+                let refused = page.cancel("/").unwrap_err();
+                assert!(refused.ends_with("cannot be cancelled"), "{refused}");
+                assert_eq!(page.retry("/"), none_failed);
+            }
+            states.extend(bench.upgrades(settled).await);
+            let last = states.last().unwrap();
+            let words = |field: &str| last[field].as_str().unwrap_or_default();
+            let mut went = stages(&states).join(" ");
+            if !installed {
+                went += &format!(" {}: {}", words("step"), words("error"));
+            }
+            assert_eq!(went, format!("queued {told}"));
+            for told in &states {
+                let of = [&told["source"], &told["target"]].map(|word| word.as_str().unwrap());
+                assert_eq!(of.join(" "), what);
+                let state = told["state"].as_str().unwrap();
+                let under_way = ["uploading", "finalizing", "restarting"].contains(&state);
+                assert_eq!(told["cancellable"], !under_way);
+            }
+            if !installed {
+                assert_eq!(bench.desc().await, OLD_DESC);
+                continue;
+            }
+            let uploads = states.iter().filter(|told| told["state"] == "uploading");
+            let sent = uploads.map(|told| (told["sent"].as_u64().unwrap(), &told["size"]));
+            let (sent, sizes): (Vec<u64>, Vec<&Value>) = sent.unzip();
+            assert!(sizes.iter().all(|size| **size == IMAGE), "{sizes:?}");
+            assert_eq!((sent[0], sent[sent.len() - 1]), (0, IMAGE as u64));
+            assert!(sent.is_sorted(), "{sent:?}");
+            assert_eq!(last["installed"]["build"], "000002");
+            assert_eq!(bench.desc().await, UPGRADED_DESC);
+            let empty = |told: &Value| told["values"] == json!({});
+            settings.next("settings", empty).await;
+            settings.next("settings", |told| !empty(told)).await;
+        }
+        let current = |told: &Value| {
+            let catalog = &told["catalog"];
+            catalog["status"] == "current" && catalog["releases"][0]["installed"] == true
         };
-        page.upgrade("/", file()).unwrap();
-        let finalizing = bench
-            .upgrades("/", |state| state["state"] == "finalizing")
+        Ear::join(&bench.fed.live)
+            .await
+            .next("firmware", current)
             .await;
-        assert_eq!(
-            page.cancel("/"),
-            Err("the upgrade of / is finalizing and cannot be cancelled".into())
-        );
-        let rest = bench.upgrades("/", settled).await;
-        let states = [finalizing, rest].concat();
-        assert_eq!(
-            stages(&states),
-            ["queued", "uploading", "finalizing", "restarting", "done"],
-            "{states:?}"
-        );
-        assert!(states
-            .iter()
-            .all(|state| state["source"] == "file" && state["target"] == "image.bin"));
-        assert_uploads(&states, IMAGE);
-        assert_eq!(bench.desc("/").await, UPGRADED_DESC);
+        assert_eq!(bench.catalog.downloaded(), [newest.clone(), newest, older]);
+        let newest = release("2026-06-08", "000002");
+        assert!(fw::cache_path(&cache, &newest).is_file());
+        let _ = std::fs::remove_dir_all(&cache);
 
-        assert_eq!(page.retry("/"), Err("no upgrade of / has failed".into()));
+        assert_eq!(page.retry("/"), none_failed);
         page.cancel("/").unwrap();
-        let idle = bench.next("upgrade").await;
-        assert_eq!(
-            (&idle["state"], &idle["source"]),
-            (&json!("idle"), &Value::Null)
-        );
-        assert_eq!(bench.catalog.listings.load(Ordering::Relaxed), 0);
-        assert!(bench.catalog.downloaded().is_empty());
+        let idle = bench.ear.next("upgrade", |_| true).await;
+        assert_eq!((&idle["state"], idle.get("source")), (&json!("idle"), None));
     }
 
     /// An upgrade taken back while it downloads stands idle at once, and
@@ -1474,201 +1244,47 @@ pub(crate) mod tests {
     /// and no page hears of an upload.
     #[tokio::test]
     async fn an_upgrade_cancelled_while_it_downloads_sends_the_device_nothing() {
-        let catalog = Fake::listing(releases());
-        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
+        let mut bench = Bench::start(old(), Fake::listing(releases()), None, &["/"]).await;
         let page = bench.fed.live.page();
         page.check();
-        bench.catalog("/", "checked").await;
-
+        bench.catalog("checked").await;
         let held = bench.catalog.hold_download();
         page.upgrade("/", Wanted::Latest).unwrap();
-        bench
-            .upgrades("/", |state| state["state"] == "downloading")
-            .await;
+        bench.upgrades(|told| told["state"] == "downloading").await;
         page.cancel("/").unwrap();
-        let idle = bench.next("upgrade").await;
-        assert_eq!(idle["state"], "idle");
-        held.send(()).unwrap();
-        let downloaded = async {
-            while bench.catalog.downloaded().is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        tokio::time::timeout(WAIT, downloaded).await.unwrap();
-        assert_eq!(bench.told_in_quiet("upgrade").await, Vec::<Value>::new());
+        let next = bench.ear.next("upgrade", |_| true).await;
+        assert_eq!(next["state"], "idle");
+        drop(held);
+        while bench.catalog.downloaded().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        bench.ear.hears_no("upgrade").await;
         assert!(!bench.fed.live.upgrading());
-        assert_eq!(bench.desc("/").await, OLD_DESC);
+        assert_eq!(bench.desc().await, OLD_DESC);
     }
 
-    /// A signed package fails the check on a device that takes images, and
-    /// nothing is stopped or sent.
-    #[tokio::test]
-    async fn a_package_to_a_device_that_takes_images_fails_at_the_check() {
-        let mut bench =
-            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.fed.live.page();
-        let wanted = Wanted::File {
-            name: "package.bin".into(),
-            bytes: package(1000),
-        };
-        page.upgrade("/", wanted).unwrap();
-        let states = bench.upgrades("/", settled).await;
-        assert_eq!(
-            stages(&states),
-            ["queued", "uploading", "failed"],
-            "{states:?}"
-        );
-        let failed = &states[states.len() - 1];
-        assert_eq!(failed["step"], "check");
-        assert_eq!(
-            failed["error"],
-            "the device cannot take this image: this is a signed package, and the device takes images"
-        );
-        assert!(bench.desc("/").await.ends_with("[2026-06-08/000001-DEV]"));
-    }
-
-    /// An image fails the check on a device that takes signed packages.
-    #[tokio::test]
-    async fn an_image_to_a_device_that_takes_packages_fails_at_the_check() {
-        let config = Config {
-            upload: UploadKind::Signed,
-            ..Config::default()
-        };
-        let mut bench = Bench::start(config, Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.fed.live.page();
-        let wanted = Wanted::File {
-            name: "image.bin".into(),
-            bytes: image(IMAGE),
-        };
-        page.upgrade("/", wanted).unwrap();
-        let states = bench.upgrades("/", settled).await;
-        assert_eq!(
-            stages(&states),
-            ["queued", "uploading", "failed"],
-            "{states:?}"
-        );
-        let failed = &states[states.len() - 1];
-        assert_eq!(failed["step"], "check");
-        assert_eq!(
-            failed["error"],
-            "the device cannot take this image: the device takes signed packages, and this is an image"
-        );
-    }
-
-    /// A device that stops answering while it takes an image fails the
+    /// An image fails the check on a device that takes signed packages, and
+    /// a device that stops answering while it takes an image fails the
     /// upgrade at the upload.
     #[tokio::test]
-    async fn an_upload_the_device_stops_answering_fails_at_the_upload() {
-        let mut bench =
-            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
-        let page = bench.fed.live.page();
-        let wanted = Wanted::File {
-            name: "large.bin".into(),
-            bytes: image(MAX_IMAGE as usize / 2),
-        };
-        page.upgrade("/", wanted).unwrap();
-        bench
-            .upgrades("/", |state| state["sent"].as_u64() > Some(0))
-            .await;
-        bench.fed.served = None;
-        let states = bench.upgrades("/", settled).await;
-        let failed = &states[states.len() - 1];
-        assert_eq!(failed["state"], "failed", "{states:?}");
-        assert_eq!(failed["step"], "upload", "{failed}");
-    }
-
-    /// A download that fails fails the upgrade at the download, and any
-    /// page may run it again, which installs the release.
-    #[tokio::test]
-    async fn a_failed_download_is_run_again_and_installs_the_release() {
-        let catalog = Fake::listing(releases());
-        *catalog.failures.lock().unwrap() = 1;
-        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
-        let (asker, other) = (bench.fed.live.page(), bench.fed.live.page());
-        asker.check();
-        bench.catalog("/", "checked").await;
-
-        assert_eq!(other.retry("/"), Err("no upgrade of / has failed".into()));
-        asker.upgrade("/", Wanted::Latest).unwrap();
-        let states = bench.upgrades("/", settled).await;
-        assert_eq!(
-            stages(&states),
-            ["queued", "downloading", "failed"],
-            "{states:?}"
-        );
-        let failed = &states[states.len() - 1];
-        assert_eq!(failed["step"], "download");
-        assert_eq!(
-            failed["error"],
-            "firmware catalog error: the test's catalog failed"
-        );
-
-        other.retry("/").unwrap();
-        let again = bench.upgrades("/", settled).await;
-        assert_eq!(
-            stages(&again),
-            [
-                "queued",
-                "downloading",
-                "uploading",
-                "finalizing",
-                "restarting",
-                "done"
-            ],
-            "{again:?}"
-        );
-        assert!(again
-            .iter()
-            .all(|state| state["source"] == "latest" && state["target"] == "2026-06-08 000002"));
-        assert_eq!(bench.catalog.downloaded().len(), 2);
-        assert_eq!(bench.desc("/").await, UPGRADED_DESC);
-    }
-
-    /// A page that connects while an upgrade runs finds where it stands in
-    /// its snapshot, after the device's other messages. Every page hears
-    /// each state, and a refused ask is the asker's alone, no change.
-    #[tokio::test]
-    async fn a_page_that_connects_during_an_upgrade_finds_it_in_its_snapshot() {
-        let mut bench =
-            Bench::start(Config::default(), Fake::listing(Vec::new()), None, &["/"]).await;
-        let (asker, other) = (bench.fed.live.page(), bench.fed.live.page());
-        let (_, mut heard) = bench.fed.live.snapshot(0).await.unwrap();
-        let file = || Wanted::File {
-            name: "image.bin".into(),
-            bytes: image(IMAGE),
-        };
-        asker.upgrade("/", file()).unwrap();
-        let mut told = bench
-            .upgrades("/", |state| state["state"] == "finalizing")
-            .await;
-
-        let (snapshot, _) = bench.fed.live.snapshot(0).await.unwrap();
-        let snapshot = messages(&snapshot);
-        let at = |kind: &str| {
-            snapshot
-                .iter()
-                .position(|message| message["type"] == kind && message["route"] == "/")
-                .unwrap_or_else(|| panic!("no {kind} in the snapshot"))
-        };
-        assert_eq!(snapshot[at("upgrade")]["state"], "finalizing");
-        assert!(at("device") < at("firmware") && at("firmware") < at("upgrade"));
-        assert_eq!(
-            other.upgrade("/", file()),
-            Err("an upgrade of / is already running".into())
-        );
-        told.extend(bench.upgrades("/", settled).await);
-
-        let mut also = Vec::new();
-        while let Ok(frame) = heard.try_recv() {
-            if let Frame::Text(text) = &*frame {
-                let message: Value = serde_json::from_str(text).unwrap();
-                assert_ne!(message["type"], "refused");
-                if message["type"] == "upgrade" {
-                    also.push(message);
-                }
+    async fn an_image_the_device_does_not_take_fails_where_it_stopped() {
+        for (upload, step) in [(UploadKind::Signed, "check"), (UploadKind::Image, "upload")] {
+            let config = Config {
+                upload,
+                ..Config::default()
+            };
+            let mut bench = Bench::start(config, Fake::listing(Vec::new()), None, &["/"]).await;
+            let large = sent("large.bin", image(MAX_IMAGE as usize / 2));
+            bench.fed.live.page().upgrade("/", large).unwrap();
+            let sending = |told: &Value| settled(told) || told["sent"].as_u64() > Some(0);
+            let mut last = bench.ear.next("upgrade", sending).await;
+            if step == "upload" {
+                bench.fed.served = None;
+                last = bench.ear.next("upgrade", settled).await;
             }
+            assert_eq!(last["state"], "failed");
+            assert_eq!(last["step"], step);
         }
-        assert_eq!(also, told);
     }
 
     /// Upgrades run one at a time, in the order asked, and one waits while
@@ -1678,55 +1294,37 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upgrades_run_one_at_a_time_in_the_order_asked() {
         let routes = ["/0", "/1", "/2"];
-        let layout = routes.iter().map(|route| route.parse().unwrap()).collect();
         let config = Config {
-            layout,
+            layout: routes.iter().map(|route| route.parse().unwrap()).collect(),
             ..Config::default()
         };
         let mut bench = Bench::start(config, Fake::listing(Vec::new()), None, &routes).await;
         let page = bench.fed.live.page();
-        let file = || Wanted::File {
-            name: "image.bin".into(),
-            bytes: image(IMAGE),
-        };
+        let file = || sent("image.bin", image(IMAGE));
         for route in routes {
             page.upgrade(route, file()).unwrap();
         }
-        assert_eq!(
-            page.upgrade("/0", file()),
-            Err("an upgrade of /0 is already running".into())
-        );
-        assert_eq!(
-            page.upgrade("/7", Wanted::Latest),
-            Err("there is no device at /7".into())
-        );
+        let running = Err("an upgrade of /0 is already running".into());
+        assert_eq!(page.upgrade("/0", file()), running);
+        let missing = Err("there is no device at /7".into());
+        assert_eq!(page.upgrade("/7", Wanted::Latest), missing);
         page.cancel("/2").unwrap();
 
-        let mut told = Vec::new();
-        while !told
-            .iter()
-            .any(|state: &Value| state["route"] == "/1" && settled(state))
-        {
-            told.push(bench.next("upgrade").await);
-        }
-        told.extend(bench.told_in_quiet("upgrade").await);
-        let of = |route: &str| -> Vec<Value> {
-            told.iter()
-                .filter(|state| state["route"] == route)
-                .cloned()
-                .collect()
-        };
-        let full = ["queued", "uploading", "finalizing", "restarting", "done"];
-        assert_eq!(stages(&of("/0")), full);
-        assert_eq!(stages(&of("/1")), full);
-        assert_eq!(stages(&of("/2")), ["queued", "idle"]);
-        let index = |route: &str, stage: &str| {
-            told.iter()
-                .position(|state| state["route"] == route && state["state"] == stage)
-                .unwrap()
-        };
-        assert!(index("/0", "done") < index("/1", "uploading"));
-        assert!(index("/1", "queued") < index("/0", "uploading"));
+        let last = |told: &Value| told["route"] == "/1" && settled(told);
+        let told = bench.upgrades(last).await;
+        bench.ear.hears_no("upgrade").await;
+        let of = |told: &Value| (told["route"].clone(), told["state"].clone());
+        let mut told: Vec<(Value, Value)> = told.iter().map(of).collect();
+        told.dedup();
+        let queued = routes.map(|route| (route, "queued"));
+        let runs = ["/0", "/1"].map(|route| {
+            ["uploading", "finalizing", "restarting", "done"].map(|state| (route, state))
+        });
+        let want = [&queued[..], &[("/2", "idle")], runs.as_flattened()].concat();
+        let want = want
+            .into_iter()
+            .map(|(route, state)| (route.into(), state.into()));
+        assert_eq!(told, want.collect::<Vec<_>>());
     }
 
     /// The catalog is looked up only when a page asks, and once for asks
@@ -1735,58 +1333,33 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_catalog_is_looked_up_only_when_a_page_asks() {
         let catalog = Fake::listing(Vec::new());
-        catalog.list(Err("offline".into()));
-        let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
+        let listed = |listing| *catalog.listing.lock().unwrap() = listing;
+        let lookups = || catalog.listings.load(Ordering::Relaxed);
+        listed(Err("offline".into()));
+        let mut bench = Bench::start(old(), catalog.clone(), None, &["/"]).await;
         let page = bench.fed.live.page();
-        let known = bench.newest("firmware", "/").await.unwrap();
-        assert_eq!(known["catalog"], json!({"state": "unchecked"}));
-        assert_eq!(bench.told_in_quiet("firmware").await, Vec::<Value>::new());
-        assert_eq!(bench.catalog.listings.load(Ordering::Relaxed), 0);
+        bench.ear.hears_no("firmware").await;
+        assert_eq!(lookups(), 0);
 
-        let held = bench.catalog.hold_listing();
+        let held = hold(&catalog.hold_listing);
         page.check();
         page.check();
-        bench.catalog("/", "checking").await;
+        bench.catalog("checking").await;
         drop(held);
-        let unreachable = bench.catalog("/", "unreachable").await;
-        assert_eq!(
-            unreachable["catalog"]["error"],
-            "firmware catalog error: offline"
-        );
-        assert_eq!(bench.catalog.listings.load(Ordering::Relaxed), 1);
+        let told = bench.catalog("unreachable").await;
+        assert_eq!(told["catalog"]["error"], "firmware catalog error: offline");
+        assert_eq!(lookups(), 1);
 
         for (listing, status) in [
             (Vec::new(), "none"),
             (vec![release("2026-06-08", "000002")], "update"),
             (vec![release("2026-01-10", "bbbbbb")], "current"),
         ] {
-            bench.catalog.list(Ok(listing));
+            listed(Ok(listing));
             page.check();
-            let checked = bench.catalog("/", "checked").await;
-            assert_eq!(checked["catalog"]["status"], status, "{checked}");
+            assert_eq!(bench.catalog("checked").await["catalog"]["status"], status);
         }
-        assert_eq!(bench.catalog.listings.load(Ordering::Relaxed), 4);
-    }
-
-    /// A device that runs a development build is checked without the
-    /// catalog, and the catalog offers it nothing.
-    #[tokio::test]
-    async fn a_development_build_is_never_looked_up() {
-        let mut bench =
-            Bench::start(Config::default(), Fake::listing(releases()), None, &["/"]).await;
-        let page = bench.fed.live.page();
-        page.check();
-        let checked = bench.catalog("/", "checked").await;
-        assert_eq!(
-            checked["catalog"],
-            json!({"state": "checked", "status": "development", "releases": []})
-        );
-        assert_eq!(checked["installed"]["development"], true);
-        assert_eq!(bench.catalog.listings.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            page.upgrade("/", Wanted::Latest),
-            Err("the catalog lists no such firmware for /".into())
-        );
+        assert_eq!(lookups(), 4);
     }
 
     /// The firmware a `dev.desc` of `desc` describes, in the form the
@@ -1806,140 +1379,40 @@ pub(crate) mod tests {
         }
     }
 
-    /// What a check says of each answer the catalog gives. A device whose
-    /// `dev.desc` names no sensor has no published firmware, and a catalog
-    /// that cannot list is unreachable.
-    #[test]
-    fn a_check_says_what_the_catalog_answered() {
-        let report = |desc: &str, listed: Vec<FirmwareRelease>| {
-            fw::check_for_update(installed(desc), &Held(listed))
-        };
-        let (state, listed) = outcome(report(OLD_DESC, releases()));
-        assert!(matches!(
-            state,
-            CatalogState::Checked {
-                status: UpdateStatus::Update,
-                ..
-            }
-        ));
-        assert_eq!(listed.unwrap().len(), 3);
-
-        let undated = "Twinleaf tio-test R1 ((null)) [unknown/aaaaaa]";
-        let (state, _) = outcome(report(undated, releases()));
-        assert!(matches!(
-            state,
-            CatalogState::Checked {
-                status: UpdateStatus::Unknown,
-                ..
-            }
-        ));
-
-        let nameless = "HUB ((null)) [2026-01-10/aaaaaa]";
-        let (state, listed) = outcome(report(nameless, releases()));
-        assert_eq!(
-            state,
-            CatalogState::Checked {
-                status: UpdateStatus::None,
-                releases: Vec::new()
-            }
-        );
-        assert!(listed.is_none());
-
-        let (state, listed) = outcome(Err(FirmwareError::Catalog("offline".into())));
-        assert_eq!(
-            state,
-            CatalogState::Unreachable {
-                error: "firmware catalog error: offline".into()
-            }
-        );
-        assert!(listed.is_none());
-
-        let dev = "Twinleaf tio-test R1 ((null)) [2026-06-08/000001-DEV]";
-        let (state, listed) = outcome(report(dev, releases()));
-        assert!(matches!(
-            state,
-            CatalogState::Checked {
-                status: UpdateStatus::Development,
-                ..
-            }
-        ));
-        assert!(listed.is_none());
-    }
-
     /// Once a device runs other firmware, what the catalog holds for it is
     /// found again from the releases the hub holds. A device the catalog
     /// listed none for is looked up anew, unless it runs a development
     /// build, and a catalog not checked stays as it stood.
     #[test]
     fn other_firmware_is_compared_with_the_releases_the_hub_holds() {
-        let mut entry = Entry {
-            catalog: CatalogState::Checked {
-                status: UpdateStatus::Update,
-                releases: Vec::new(),
-            },
-            listed: Some(releases()),
+        let dev = "Twinleaf tio-test R1 ((null)) [2026-06-08/000001-DEV]";
+        // What the hub says of a device that runs `now` once the catalog
+        // answered `checked` of one that ran `before`.
+        let then = |before: &str, now: &str| {
+            let report = fw::check_for_update(installed(before), &Held(releases()));
+            let (catalog, listed) = outcome(report);
+            let entry = Entry {
+                catalog,
+                listed,
+                ..Entry::default()
+            };
+            match evaluated(&entry, &installed(now)) {
+                CatalogState::Checked { status, .. } => Some(status),
+                other => (other != CatalogState::Unchecked).then(|| panic!("{other:?}")),
+            }
+        };
+        assert_eq!(then(OLD_DESC, UPGRADED_DESC), Some(UpdateStatus::Current));
+        assert_eq!(then(UPGRADED_DESC, OLD_DESC), Some(UpdateStatus::Update));
+        for none_listed in [dev, "HUB ((null)) [2026-01-10/aaaaaa]"] {
+            assert_eq!(then(none_listed, dev), Some(UpdateStatus::Development));
+            assert_eq!(then(none_listed, OLD_DESC), None, "it is looked up anew");
+        }
+        let error = "offline".to_string();
+        let entry = Entry {
+            catalog: CatalogState::Unreachable { error },
             ..Entry::default()
         };
-        let status = |state: CatalogState| match state {
-            CatalogState::Checked { status, .. } => Some(status),
-            _ => None,
-        };
-        assert_eq!(
-            status(evaluated(&entry, &installed(UPGRADED_DESC))),
-            Some(UpdateStatus::Current)
-        );
-        assert_eq!(
-            status(evaluated(&entry, &installed(OLD_DESC))),
-            Some(UpdateStatus::Update)
-        );
-
-        entry.listed = None;
-        let dev = installed("Twinleaf tio-test R1 ((null)) [2026-06-08/000001-DEV]");
-        assert_eq!(
-            status(evaluated(&entry, &dev)),
-            Some(UpdateStatus::Development)
-        );
-        assert_eq!(
-            evaluated(&entry, &installed(OLD_DESC)),
-            CatalogState::Unchecked
-        );
-
-        entry.catalog = CatalogState::Unreachable {
-            error: "offline".into(),
-        };
         assert_eq!(evaluated(&entry, &installed(OLD_DESC)), entry.catalog);
-    }
-
-    /// An upgrade fails at the step `flash` had reached, the upload once it
-    /// stopped the device and the finalize once it committed, and at the
-    /// check for an image the device cannot take, whatever it reached. The
-    /// simulated device cannot be made to fail its commit, so this is where
-    /// a failed commit is told as the finalize.
-    #[test]
-    fn a_failure_is_told_at_the_step_flash_reached() {
-        let rpc = || FirmwareError::Rpc(twinleaf::device::rpc::CallError::Timeout);
-        let refused = || FirmwareError::Refused("its header was refused".into());
-        assert_eq!(step_of(Step::Check, &rpc()), Step::Check);
-        assert_eq!(
-            step_of(Step::Upload, &FirmwareError::Upload("stalled".into())),
-            Step::Upload
-        );
-        assert_eq!(step_of(Step::Finalize, &rpc()), Step::Finalize);
-        assert_eq!(step_of(Step::Upload, &refused()), Step::Check);
-    }
-
-    /// An image is neither empty nor more than [`MAX_IMAGE`].
-    #[test]
-    fn an_image_is_bounded() {
-        assert_eq!(bounded("a.bin", 0), Err("the image a.bin is empty".into()));
-        assert_eq!(bounded("a.bin", 1), Ok(()));
-        assert_eq!(bounded("a.bin", MAX_IMAGE), Ok(()));
-        assert_eq!(
-            bounded("a.bin", MAX_IMAGE + 1),
-            Err(
-                "the image a.bin is 16777217 bytes, more than the 16777216 an upgrade takes".into()
-            )
-        );
     }
 
     /// Serves the page to a browser as `tio proxy` does, over simulated

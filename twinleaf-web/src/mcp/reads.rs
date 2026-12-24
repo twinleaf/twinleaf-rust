@@ -1,9 +1,8 @@
 //! What each tool reads of the hub and says of it. Each reads through what
-//! the hub offers its readers, `Live`, its devices, its log and its counts
-//! of what was lost, and says what it read as short text.
+//! the hub offers its readers, `Live`, what its board tells a page and its
+//! log, and says what it read as short text.
 
 use super::tools::{Call, Door, Export, ListRpcs, Log, ReadRows, Span};
-use crate::devices::Kind;
 use crate::hub::{Live, Spanned};
 use crate::protocol::{Access, CallReply, Message, Outcome};
 use serde_json::Value;
@@ -97,23 +96,28 @@ pub(super) async fn span_rows(
 }
 
 pub(super) async fn devices(live: &Live) -> Result<String, Failed> {
-    let routes = live.devices.listed();
-    if routes.is_empty() {
-        return Err("the hub has no device mounted yet".into());
-    }
+    let told = live.board.join().newest;
+    let routes = told.iter().find_map(|message| match message {
+        Message::Routes { routes, .. } if !routes.is_empty() => Some(routes),
+        _ => None,
+    });
+    let routes = routes.ok_or("the hub has no device mounted yet")?;
     let signals = live.signals().await.map_err(retired)?;
     let mut text = String::new();
-    for &route in &routes {
-        let at = route.to_string();
-        text += &at;
-        match live.devices.newest(route, Kind::Device) {
-            Some(Message::Device {
+    for at in routes {
+        text += at;
+        let known = told.iter().find_map(|message| match message {
+            Message::Device {
+                route,
                 name,
                 serial,
                 firmware,
                 presence,
-                ..
-            }) => {
+            } if route == at => Some((name, serial, firmware, presence)),
+            _ => None,
+        });
+        match known {
+            Some((name, serial, firmware, presence)) => {
                 if let Some(name) = name {
                     text += &format!(" {name:?}");
                 }
@@ -125,16 +129,23 @@ pub(super) async fn devices(live: &Live) -> Result<String, Failed> {
                 }
                 text += &format!(", {}\n", word(presence));
             }
-            _ => text += ", unknown\n",
+            None => text += ", unknown\n",
         }
-        let counts = live.losses.counts(route);
+        let counts = told.iter().find_map(|message| match message {
+            Message::Loss {
+                route,
+                link,
+                streams,
+            } if route == at => Some((link, streams)),
+            _ => None,
+        });
         if let Some((link, _)) = &counts {
             if link.times > 0 {
                 let (times, seconds) = (link.times, num(link.seconds));
                 text += &format!("  link dropped {times} times, {seconds} s down\n");
             }
         }
-        let mine = (signals.iter()).filter(|((device, _), _)| *device == at);
+        let mine = (signals.iter()).filter(|((device, _), _)| device == at);
         for ((_, stream), columns) in mine {
             let named: Vec<String> = (columns.iter())
                 .map(|signal| match signal.units.as_str() {
@@ -175,10 +186,13 @@ pub(super) async fn rpcs(live: &Live, args: ListRpcs) -> Result<String, Failed> 
         .filter(|desc| !desc.is_protocol())
         .map(|desc| crate::devices::describe(&table, desc))
         .collect();
-    let settings = match live.devices.newest(route, Kind::Settings) {
-        Some(Message::Settings { values, .. }) => values,
-        _ => Default::default(),
-    };
+    let at = route.to_string();
+    let mut told = live.board.join().newest.into_iter();
+    let announced = told.find_map(|message| match message {
+        Message::Settings { route, values } if route == at => Some(values),
+        _ => None,
+    });
+    let settings = announced.unwrap_or_default();
     let filter = args.filter.unwrap_or_default();
     let matching: Vec<_> = (rpcs.iter())
         .filter(|rpc| rpc.name.contains(&filter))

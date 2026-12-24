@@ -14,7 +14,8 @@
 //!
 //! What a page hears, and what it may ask, is in `protocol`, and the binary
 //! frames of points, spectra and captures are in `wire`. The hub is in
-//! `hub`, the devices and their RPCs in `devices`, the captures taken
+//! `hub`, what it tells every page and gives a page that joins goes through
+//! `board`, the devices and their RPCs are in `devices`, the captures taken
 //! for the pages that ask in `captures`, the devices' firmware and the
 //! upgrades the pages ask for in `firmware`, the log's lines in `logbook`,
 //! the routes in `routes`, and the checks every connection and request pass
@@ -26,11 +27,11 @@
 //! a line of the log.
 
 mod assets;
+mod board;
 mod captures;
 mod devices;
 mod discover;
 mod export;
-mod feed;
 mod firmware;
 mod guard;
 mod hub;
@@ -105,36 +106,33 @@ mod tests {
     /// closes.
     async fn answer_as_from(peer: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await;
+        let mut client = client.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         serve(routes::router(false), stream, peer.parse().unwrap());
-        client
-            .write_all(b"GET /api/mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        let request = b"GET /api/mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        client.write_all(request).await.unwrap();
         let mut answer = Vec::new();
         let _ = client.read_to_end(&mut answer).await;
         String::from_utf8_lossy(&answer).into_owned()
     }
 
     #[tokio::test]
-    async fn another_machine_is_closed_unread() {
-        for peer in [
-            "192.168.1.5:50000",
-            "[::ffff:10.0.0.1]:50000",
-            "[fe80::1]:50000",
-        ] {
-            assert_eq!(answer_as_from(peer).await, "", "{peer} was answered");
-        }
-    }
-
-    #[tokio::test]
-    async fn this_machine_is_served() {
-        for peer in ["127.0.0.1:50000", "[::1]:50000", "[::ffff:127.0.0.1]:50000"] {
-            let answer = answer_as_from(peer).await;
+    async fn this_machine_is_served_and_another_is_closed_unread() {
+        for peer in ["127.0.0.1", "127.255.0.9", "[::1]", "[::ffff:127.0.0.1]"] {
+            let answer = answer_as_from(&format!("{peer}:50000")).await;
             assert!(answer.starts_with("HTTP/1.1 200"), "{peer} got {answer:?}");
+        }
+        for peer in [
+            "192.168.1.5",
+            "0.0.0.0",
+            "[::]",
+            "[::ffff:10.0.0.1]",
+            "[fe80::1]",
+            "[::2]",
+        ] {
+            let answer = answer_as_from(&format!("{peer}:50000")).await;
+            assert_eq!(answer, "", "{peer} was answered");
         }
     }
 }

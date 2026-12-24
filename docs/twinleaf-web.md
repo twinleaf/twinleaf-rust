@@ -57,9 +57,9 @@ The server sends no CORS headers, and hyper's `header_read_timeout` is set.
 |---|---|
 | `protocol` | every message and request type, and the contract below |
 | `wire` | the binary frames: points, spectra and captures |
-| `feed` | the channel of changes, which numbers each one |
+| `board` | what the hub tells every page: the newest message of each thing, and the numbered changes |
 | `hub` | `Live` (one connection to the proxy, its `Hub` of traces, its devices) and how it ends |
-| `devices` | each device's newest identity, RPC table, settings and captures; calls and reads |
+| `devices` | the task that hears each device and says what it is; calls and reads |
 | `loss` | what was lost of each device and stream before the hub's history held it, by where |
 | `captures` | the captures pages ask for: the task that takes each capture RPC's, and each page's outbox |
 | `firmware` | what each device runs, the catalog of published firmware, and the upgrades pages ask for, one at a time |
@@ -80,8 +80,8 @@ The page holds one hub's state and comes to hold it one way, from a
 snapshot:
 
 1. **Snapshot**, as a socket opens and whenever a page fell more than 1024
-   changes behind (`Lagged`): `hub {id, seq, behind}`, a `trace` per trace, one
-   points frame of all history sent so far, `config`, `memory`, `routes`, then each
+   changes behind (`Lagged`): `hub {id, seq, behind}`, a `trace` per trace,
+   `config`, one points frame of all history sent so far, `memory`, `routes`, then each
    listed device's newest `device`, `table`, `settings`, `captures`, a
    `capture` per capture RPC the hub has taken, `firmware` once the hub
    read what it runs and `upgrade` once a page asked an upgrade of it, a
@@ -90,7 +90,7 @@ snapshot:
    The page drops
    everything of any hub and builds a new `Session` from it. `behind` is
    how many changes the page fell behind, 0 as a socket opens.
-2. **Changes**, each numbered `seq` one more than the last (`feed.rs`):
+2. **Changes**, each numbered `seq` one more than the last (`board.rs`):
    points frames (every 16 ms), one spectra frame per round (every 100 ms),
    `trace` for a new column, device messages (`firmware` and `upgrade`
    among them), `memory` when what the buffer
@@ -103,11 +103,12 @@ snapshot:
    frame naming a trace the session does not have, makes the page close its
    socket and open another (`Hub.resync`). A retired hub closes the socket.
 
-Devices are latest-value state, as the proxy keeps them: the hub keeps the
-newest of each kind, sends a message only when it changes (a heartbeat
-sends nothing), and sends a device's messages only while `routes` lists it
-(a device listed again sends its newest again). Only points and spectra
-stream.
+All of it but the points, the spectra and the log is latest-value state, as
+the proxy keeps its own: the hub's board keeps the newest message of each
+thing and sends one only when it changes (a heartbeat sends nothing). It
+sends a device's messages only while `routes` lists the device, and a
+`capture` only while the device's `captures` lists its RPC; what is listed
+again sends its newest again.
 
 The page sends `spectra {traces}`, naming the trace ids its
 open tab shows as spectra, after each snapshot and when that set changes.

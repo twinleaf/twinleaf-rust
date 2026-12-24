@@ -110,65 +110,46 @@ fn name(frame: &Frame) -> String {
     }
 }
 
-/// The paths of the files under `dir`, as `under` and their names.
-fn kept(dir: &Path, under: &str) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// The paths in [`FOLDER`] of the files there and in its folders.
+fn kept() -> Vec<String> {
+    let of = |dir: &'static str| {
+        let entries = std::fs::read_dir(Path::new(FOLDER).join(dir)).into_iter();
+        let files = entries.flatten().map(Result::unwrap);
+        let files = files.filter(|entry| entry.file_type().unwrap().is_file());
+        files.map(move |file| format!("{dir}{}", file.file_name().to_str().unwrap()))
     };
-    let mut paths = Vec::new();
-    for entry in entries.map(Result::unwrap) {
-        let path = format!("{under}{}", entry.file_name().to_str().unwrap());
-        if entry.file_type().unwrap().is_dir() {
-            paths.extend(kept(&entry.path(), &format!("{path}/")));
-        } else {
-            paths.push(path);
-        }
-    }
-    paths
+    let folders = ["", "http/", "snapshot/"];
+    folders.into_iter().flat_map(of).collect()
 }
 
 /// The files the page's tests read are what the hub sends now.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_page_tests_read_what_the_hub_sends() {
-    use crate::devices::Kind;
+    use crate::board::tests::Ear;
     use crate::firmware::tests::{old, Bench, Fake};
-    use crate::protocol::{Message, Presence};
-    use twinleaf::DeviceRoute;
 
     let bench = Bench::start(old(), Fake::listing(Vec::new()), None, &["/"]).await;
     // The hub knows what the device runs. The test waits until it also
     // knows the device is alive and what its captures are of.
-    let devices = &bench.fed.live.devices;
-    let root = DeviceRoute::root();
-    let started = std::time::Instant::now();
-    while !matches!(
-        devices.newest(root, Kind::Device),
-        Some(Message::Device {
-            presence: Presence::Alive,
-            ..
-        })
-    ) || devices.newest(root, Kind::Captures).is_none()
-    {
-        assert!(
-            started.elapsed().as_secs() < 30,
-            "the device is not all known"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let live = &bench.fed.live;
+    let alive = |told: &serde_json::Value| told["presence"] == "alive";
+    Ear::join(live).await.next("device", alive).await;
+    Ear::join(live).await.next("captures", |_| true).await;
+    let simulated = live.board.join().newest;
 
     let mut recorded = Recorded::default();
-    let settings = crate::devices::tests::settings(&bench.fed.live.tree).await;
-    crate::hub::tests::record(&mut recorded, devices, settings);
+    let settings = crate::devices::tests::settings(&live.tree).await;
+    crate::hub::tests::record(&mut recorded, simulated, settings);
     crate::logbook::tests::record(&mut recorded);
     crate::devices::tests::record(&mut recorded);
     crate::captures::tests::record(&mut recorded);
     crate::firmware::tests::record(&mut recorded);
     crate::wire::tests::record(&mut recorded);
     crate::discover::tests::record(&mut recorded);
-    crate::routes::tests::record(&mut recorded, &bench.fed.live).await;
+    crate::routes::tests::record(&mut recorded, live).await;
 
     let folder = Path::new(FOLDER);
-    let stale: Vec<String> = (kept(folder, "").into_iter())
+    let stale: Vec<String> = (kept().into_iter())
         .filter(|path| !recorded.0.contains_key(path))
         .collect();
     if std::env::var_os("TWINLEAF_WEB_RECORD").is_some() {

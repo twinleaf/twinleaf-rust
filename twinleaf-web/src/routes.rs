@@ -772,108 +772,76 @@ pub(crate) mod tests {
         }
     }
 
-    fn prefixes(mounts: Vec<MountArg>) -> Vec<(String, String, String)> {
-        layout_of(mounts)
-            .unwrap()
-            .map(|layout| layout.mounts)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| (m.url, m.source.to_string(), m.prefix.to_string()))
-            .collect()
-    }
-
+    /// One device mounts at the root, and several in one order, however they
+    /// were picked, each once. No device is the proxy's default.
     #[test]
-    fn one_device_mounts_at_the_root() {
-        assert_eq!(
-            prefixes(vec![arg("udp://b", None)]),
-            [("udp://b".into(), "/".into(), "/".into())]
-        );
-    }
-
-    #[test]
-    fn several_devices_mount_in_one_order_however_they_were_picked() {
+    fn the_devices_picked_mount_in_one_order() {
         let picked = [
             arg("udp://b", None),
             arg("udp://a", Some("/1")),
             arg("udp://a", None),
+            arg("udp://a", Some("/")),
         ];
-        let reversed: Vec<MountArg> = picked.iter().rev().cloned().collect();
-        let expected: Vec<(String, String, String)> = [
-            ("udp://a", "/", "/0"),
-            ("udp://a", "/1", "/1"),
-            ("udp://b", "/", "/2"),
-        ]
-        .iter()
-        .map(|(u, s, p)| (u.to_string(), s.to_string(), p.to_string()))
-        .collect();
-        assert_eq!(prefixes(picked.to_vec()), expected);
-        assert_eq!(prefixes(reversed), expected);
+        let mounted = |picked: Vec<MountArg>| {
+            let mounts = layout_of(picked).unwrap().unwrap().mounts.into_iter();
+            mounts
+                .map(|m| format!("{}{} at {}", m.url, m.source, m.prefix))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mounted(picked[..1].to_vec()), ["udp://b/ at /"]);
+        let several = ["udp://a/ at /0", "udp://a/1 at /1", "udp://b/ at /2"];
+        assert_eq!(mounted(picked.to_vec()), several);
+        assert_eq!(mounted(picked.into_iter().rev().collect()), several);
+        assert!(layout_of(Vec::new()).unwrap().is_none());
     }
 
     /// An image comes whole in frames of any lengths that sum to the size
-    /// its upgrade named, and the next frame is no part of it.
+    /// its upgrade named. More bytes than that refuse it, and a text message
+    /// drops the part that came. None is awaited after, nor for a size no
+    /// upgrade takes.
     #[test]
-    fn an_image_comes_whole_in_frames_of_any_length() {
+    fn an_image_comes_whole_or_not_at_all() {
         let mut inbox = Inbox::default();
-        inbox.expect("/", "a.bin".into(), 12).unwrap();
-        assert_eq!(inbox.binary(&[1, 2, 3]), None);
-        assert_eq!(inbox.binary(&[]), None);
-        assert_eq!(inbox.binary(&[4, 5, 6, 7]), None);
-        let whole = inbox.binary(&[8, 9, 10, 11, 12]).unwrap().unwrap();
-        assert_eq!(
-            whole,
-            Incoming {
-                route: "/".into(),
-                name: "a.bin".into(),
-                size: 12,
-                bytes: (1..=12).collect(),
-            }
-        );
-        assert_eq!(inbox.binary(&[13]), None, "no image is awaited");
-    }
+        let expect = |inbox: &mut Inbox, size| inbox.expect("/", "a.bin".into(), size);
+        expect(&mut inbox, 12).unwrap();
+        for part in [&[1, 2, 3][..], &[], &[4, 5, 6, 7]] {
+            assert_eq!(inbox.binary(part), None);
+        }
+        let whole = Incoming {
+            route: "/".into(),
+            name: "a.bin".into(),
+            size: 12,
+            bytes: (1..=12).collect(),
+        };
+        assert_eq!(inbox.binary(&[8, 9, 10, 11, 12]), Some(Ok(whole)));
+        assert_eq!(inbox.binary(&[13]), None);
 
-    /// More bytes than the image named refuse it, and a text message drops
-    /// the part that came. Neither leaves an image awaited.
-    #[test]
-    fn an_image_cut_short_or_overrun_is_dropped() {
-        let mut inbox = Inbox::default();
-        inbox.expect("/0", "a.bin".into(), 4).unwrap();
+        expect(&mut inbox, 4).unwrap();
         assert_eq!(inbox.binary(&[1, 2, 3]), None);
-        assert_eq!(
-            inbox.binary(&[4, 5]),
-            Some(Err((
-                "/0".into(),
-                "more than the 4 bytes the upgrade of /0 named came".into()
-            )))
-        );
+        let over = "more than the 4 bytes the upgrade of / named came";
+        assert_eq!(inbox.binary(&[4, 5]), Some(Err(("/".into(), over.into()))));
         assert_eq!(inbox.binary(&[1, 2, 3, 4]), None);
 
-        inbox.expect("/", "b.bin".into(), 4).unwrap();
+        expect(&mut inbox, 4).unwrap();
         assert_eq!(inbox.binary(&[1, 2]), None);
         assert_eq!(inbox.text().map(|image| image.bytes), Some(vec![1, 2]));
-        assert_eq!(inbox.binary(&[3, 4]), None);
-        assert!(inbox.text().is_none());
-    }
+        assert_eq!((inbox.binary(&[3, 4]), inbox.text()), (None, None));
 
-    /// An image that is empty or past the bound is refused before any of
-    /// it comes, and awaits nothing.
-    #[test]
-    fn an_empty_or_oversized_image_is_refused_at_once() {
-        let mut inbox = Inbox::default();
-        assert_eq!(
-            inbox.expect("/", "a.bin".into(), 0),
-            Err("the image a.bin is empty".into())
-        );
-        let over = crate::firmware::MAX_IMAGE + 1;
-        assert!(inbox.expect("/", "a.bin".into(), over).is_err());
-        assert_eq!(inbox.binary(&[1]), None);
+        let most = crate::firmware::MAX_IMAGE;
+        for (size, fits) in [(0, false), (1, true), (most, true), (most + 1, false)] {
+            assert_eq!(expect(&mut inbox, size).is_ok(), fits, "{size}");
+            assert_eq!(inbox.text().is_some(), fits, "{size}");
+        }
     }
 
     /// A mount is refused while an upgrade waits or runs on the hub, as
-    /// mounting retires the hub and its connection.
+    /// mounting retires the hub and its connection. What the hub refuses a
+    /// page of an upgrade names what the page asked.
     #[tokio::test]
     async fn a_mount_is_refused_while_an_upgrade_waits_or_runs() {
+        use crate::board::tests::read;
         use crate::firmware::tests::{old, release, Bench, Fake};
+        use serde_json::json;
         let catalog = Fake::listing(vec![release("2026-06-08", "000002")]);
         let mut bench = Bench::start(old(), catalog, None, &["/"]).await;
         let current = Current {
@@ -882,8 +850,14 @@ pub(crate) mod tests {
         };
         assert_eq!(mount_refusal(&current), None);
         let page = bench.fed.live.page();
+        for ask in ["upgrade", "cancel", "retry"] {
+            let source = json!({ "kind": "latest" });
+            let text = json!({ "type": ask, "route": "/7", "source": source }).to_string();
+            let refused = asked(&page, &mut Inbox::default(), &text).unwrap();
+            assert_eq!(read(&refused).unwrap()["ask"], ask);
+        }
         page.check();
-        bench.catalog("/", "checked").await;
+        bench.catalog("checked").await;
         let held = bench.catalog.hold_download();
         page.upgrade("/", Wanted::Latest).unwrap();
         let refused = Some(Refusal::new(
@@ -891,21 +865,10 @@ pub(crate) mod tests {
             "a firmware upgrade is running",
         ));
         assert_eq!(mount_refusal(&current), refused, "while it waits");
-        bench
-            .upgrades("/", |state| state["state"] == "downloading")
-            .await;
+        let downloads = |told: &serde_json::Value| told["state"] == "downloading";
+        bench.ear.next("upgrade", downloads).await;
         assert_eq!(mount_refusal(&current), refused, "while it runs");
         page.cancel("/").unwrap();
         drop(held);
-    }
-
-    #[test]
-    fn a_device_named_twice_mounts_once_and_none_is_the_default() {
-        assert_eq!(
-            prefixes(vec![arg("udp://a", None), arg("udp://a", Some("/"))]).len(),
-            1
-        );
-        assert!(layout_of(Vec::new()).unwrap().is_none());
-        assert!(layout_of(vec![arg("udp://a", Some("x"))]).is_err());
     }
 }

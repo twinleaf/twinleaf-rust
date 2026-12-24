@@ -251,10 +251,13 @@ mod tests {
         assert_eq!(rows_in(&picture, axes.column(8.0), BLUE), [0]);
     }
 
-    /// An empty span draws only the grid, and the PNG is of the picture's size.
+    /// An empty span draws only the grid, and the PNG is of the picture's
+    /// size. A range of one value is widened around it.
     #[test]
     fn an_empty_span_is_the_grid_alone() {
-        let axes = Axes::new((0.0, 1.0), (0.0, 0.0));
+        let axes = Axes::new((0.0, 1.0), (5.0, 5.0));
+        assert_eq!(axes.y, (4.95, 5.05));
+        assert!((axes.row(5.0) - (HEIGHT - 1) as f64 / 2.0).abs() < 1e-6);
         let mut picture = Picture::new();
         picture.plot(&axes, 0, &[]);
         picture.plot(&axes, 0, &[vec![]]);
@@ -264,13 +267,5 @@ mod tests {
         assert_eq!(&png[1..4], b"PNG");
         // The header chunk's width and height, big endian.
         assert_eq!(&png[16..24], &[0, 0, 3, 32, 0, 0, 1, 44]);
-    }
-
-    /// A range of one value is widened around it.
-    #[test]
-    fn a_flat_signal_lies_on_the_middle_line() {
-        let axes = Axes::new((0.0, 1.0), (5.0, 5.0));
-        assert_eq!(axes.y, (4.95, 5.05));
-        assert!((axes.row(5.0) - (HEIGHT - 1) as f64 / 2.0).abs() < 1e-6);
     }
 }

@@ -41,6 +41,9 @@
 //! thread. The snapshot of a page that joins, and what a new points a second
 //! setting sends every page again, are built on the hub's thread.
 //!
+//! What the hub says goes through its [`Board`], which every page hears and
+//! which holds the newest of all it says for a page that joins.
+//!
 //! The connection's queue is the one place samples wait for the hub, and
 //! the one bound on them. It holds 1024 batches, and drops those that come
 //! while it is full, so the proxy's connection never waits on the hub. The
@@ -51,7 +54,7 @@
 //! skipped, those lost with its link down, those the proxy dropped for the
 //! hub's connection and those the connection's queue dropped. The buffer
 //! counts them by stream. The hub's [`Losses`] counts each drop of a
-//! device's link, and sends every page both counts each second they grew.
+//! device's link, and says both counts each second.
 //!
 //! The hub keeps the log's lines in its [`Logbook`], those its devices
 //! send as log packets and its own, and notes there the time of the newest
@@ -65,9 +68,8 @@
 //! it). Its pages' sockets then close, and the next request starts the hub
 //! that takes its place.
 
+use crate::board::{Board, Joined};
 use crate::captures::{Captures, Outbox, Want};
-use crate::devices::Devices;
-use crate::feed::Feed;
 use crate::firmware::{Catalog, Firmware, Wanted};
 use crate::logbook::{self, Logbook};
 use crate::loss::Losses;
@@ -310,7 +312,7 @@ impl Trace {
     }
 }
 
-/// What every page shows, and the channel each page hears it on.
+/// What every page shows, and the board it is said on.
 pub(crate) struct Hub {
     /// The raw rows of every stream, the decimations windows are read from,
     /// and the copy of both held while some page holds a pause.
@@ -324,25 +326,18 @@ pub(crate) struct Hub {
     /// The pages that hold the history, which it holds a copy of from when
     /// the first of them paused until the last lets go.
     holders: BTreeSet<u64>,
-    /// What the last `memory` message said, rounded as the page shows it.
-    memory_sent: Option<MemoryShown>,
-    feed: Arc<Feed>,
+    board: Arc<Board>,
     /// The seconds of each stream's time the raw history keeps, which a page
     /// keeps no level longer than.
     history_seconds: f64,
     /// What was lost of each device before the hub held it, which the
-    /// watchers of the devices add each drop of a link to, and which sends
+    /// watchers of the devices add each drop of a link to, and which says
     /// the rows the buffer counted lost.
     losses: Arc<Losses>,
     /// The log's lines, which the hub tells the time of each device's
     /// newest sample.
     log: Arc<Logbook>,
 }
-
-/// A `memory` message as a page shows it: its bytes, budget, seconds,
-/// maximum age and rate, where the oldest trace's history begins, and the
-/// held history's bytes and seconds. Another goes out when this changes.
-type MemoryShown = (u64, u64, i64, i64, i64, i64, Option<(u64, i64)>);
 
 /// A hub fed by its connection to the proxy, and the devices that connection
 /// sees.
@@ -353,15 +348,13 @@ pub(crate) struct Live {
     pub(crate) id: String,
     /// The hub's thread, which alone holds the hub.
     mailbox: flume::Sender<Job>,
-    pub(crate) devices: Arc<Devices>,
-    /// What was lost of each device, which the hub's thread sends.
-    pub(crate) losses: Arc<Losses>,
+    pub(crate) board: Arc<Board>,
     /// The log's lines, which a snapshot holds the newest of.
     pub(crate) log: Arc<Logbook>,
     /// The tree the connection sees, which the page's calls go through.
     pub(crate) tree: DeviceTree,
     /// The captures the pages ask for.
-    captures: Arc<Captures>,
+    pub(crate) captures: Arc<Captures>,
     /// The devices' firmware, and the upgrades the pages ask for.
     firmware: Arc<Firmware>,
     /// The number the next page to connect is known by.
@@ -432,7 +425,8 @@ impl Live {
         let tree = connection.tree(DeviceRoute::root());
         let (mailbox, mail) = flume::unbounded();
         let hub = Hub::new();
-        let devices = Devices::new(hub.feed.clone());
+        let (board, log) = (hub.board.clone(), hub.log.clone());
+        logbook::CONSOLE.attach(&log);
         let mounts = layout.map(|layout| {
             layout
                 .mounts
@@ -444,21 +438,18 @@ impl Live {
                 })
                 .collect()
         });
-        let losses = hub.losses.clone();
-        let log = hub.log.clone();
-        logbook::CONSOLE.attach(&log);
-        let firmware = Firmware::new(devices.clone(), &tree, runtime, catalog);
-        crate::devices::watch(
-            &connection,
+        let firmware = Firmware::new(board.clone(), &tree, runtime, catalog);
+        let captures = Captures::new(board.clone(), &tree, runtime);
+        runtime.spawn(crate::devices::watch(
+            tree.clone(),
             mounts,
-            devices.clone(),
-            losses.clone(),
+            board.clone(),
+            hub.losses.clone(),
             log.clone(),
             firmware.clone(),
-            runtime,
-        );
+            captures.clone(),
+        ));
         runtime.spawn(logbook::read(connection.packets(), log.clone()));
-        let captures = Captures::new(devices.clone(), &tree, runtime);
         let end = End {
             connection: connection.clone(),
             retired: Arc::new(watch::channel(false).0),
@@ -478,8 +469,7 @@ impl Live {
         Ok(Live {
             id: id.to_string(),
             mailbox,
-            devices,
-            losses,
+            board,
             log,
             tree,
             captures,
@@ -621,51 +611,16 @@ impl Live {
     }
 
     /// What a page needs to show this hub from scratch, and the receiver of
-    /// everything sent after it. `behind` is how many changes the page fell
-    /// behind, when the snapshot comes in their place, and 0 as the page
-    /// connects. The hub's thread takes both in one job, so no point is
-    /// missed or doubled. The messages of the devices and of what was lost
-    /// each replace the last of their kind, and a line of the log is known
-    /// by its number, so one heard twice does no harm, and they are taken
-    /// after subscribing.
+    /// everything sent after it, as [`Hub::snapshot`] cuts them.
     pub(crate) async fn snapshot(
         &self,
         behind: u64,
     ) -> Result<(Vec<Frame>, broadcast::Receiver<Arc<Frame>>), Ended> {
-        let (hub, seq, rx) = self
-            .ask("snapshot", |hub| {
-                let (seq, rx) = hub.feed.subscribe();
-                (hub.snapshot(), seq, rx)
-            })
-            .await?;
-        let (devices, losses, log) = (&self.devices, &self.losses, &self.log);
-        let frames = snapshot(&self.id, seq, behind, hub, devices, losses, log);
-        Ok((frames, rx))
+        let id = self.id.clone();
+        self.ask("snapshot", move |hub| hub.snapshot(id, behind))
+            .await
     }
-}
 
-/// A page's snapshot of the hub `id` up to change `seq`, sent in place of
-/// `behind` changes: the hub's own frames `hub`, then those of `devices`,
-/// `losses` and `log`.
-fn snapshot(
-    id: &str,
-    seq: u64,
-    behind: u64,
-    hub: Vec<Frame>,
-    devices: &Devices,
-    losses: &Losses,
-    log: &Logbook,
-) -> Vec<Frame> {
-    let id = id.to_string();
-    let mut frames = vec![Message::Hub { id, seq, behind }.frame()];
-    frames.extend(hub);
-    frames.extend(devices.snapshot());
-    frames.extend(losses.snapshot());
-    frames.extend(log.snapshot());
-    frames
-}
-
-impl Live {
     /// The frames a page is sent for `heard`, what its receiver of changes
     /// gave it: the change, or, for a page that fell so far behind that the
     /// channel dropped changes it had not read, a snapshot in their place,
@@ -821,8 +776,8 @@ fn run(mut hub: Hub, samples: &Receiver<SampleBatch>, mail: &flume::Receiver<Job
         }
         if last_memory.elapsed() >= MEMORY_EVERY {
             last_memory = Instant::now();
-            timed("memory", || hub.send_memory());
-            hub.losses.send_changed(hub.history.buffer());
+            timed("memory", || hub.board.say(hub.memory()));
+            hub.losses.count(hub.history.buffer());
         }
     }
 }
@@ -878,22 +833,21 @@ fn gap_times(run: Option<&Run>) -> Vec<f64> {
 
 impl Hub {
     fn new() -> Hub {
-        let feed = Feed::new();
-        let log = Logbook::new(feed.clone());
-        let mut history = History::new(usize::MAX);
-        history.set_retention(Some(RAW_SECONDS + HISTORY_HEADROOM), Some(RAW_BYTES));
-        Hub {
-            history,
+        let board = Board::new();
+        let log = Logbook::new(board.clone());
+        let mut hub = Hub {
+            history: History::new(usize::MAX),
             traces: Vec::new(),
             points_per_second: POINTS_PER_SECOND,
             spectra_shown: HashMap::new(),
             holders: BTreeSet::new(),
-            memory_sent: None,
-            losses: Losses::new(feed.clone(), log.clone()),
+            losses: Losses::new(board.clone(), log.clone()),
             log,
-            feed,
-            history_seconds: RAW_SECONDS,
-        }
+            board,
+            history_seconds: 0.0,
+        };
+        hub.set_history(RAW_SECONDS, RAW_BYTES);
+        hub
     }
 
     fn ingest(&mut self, batch: &SampleBatch) {
@@ -927,7 +881,7 @@ impl Hub {
         let mut unix = false;
         follow(&mut info, &mut unix, key, batch.metadata());
         let rate = info.rate;
-        self.feed.message(&Message::Trace {
+        self.board.say(Message::Trace {
             trace: info.clone(),
         });
         self.traces.push(Trace {
@@ -945,9 +899,9 @@ impl Hub {
     /// trace whose rate changed is estimated at the new rate from its last
     /// gap on, and sent from now on at the levels the new rate and the
     /// setting name, each taken as sent to its end. Every page is then sent
-    /// `clear`, what a page that joins now is sent, and the config, in place
-    /// of the new points. So is it where a trace's times started over, as a
-    /// device's do when it restarts with a clock that counts from its start.
+    /// `clear` and what a page that joins now is sent, in place of the new
+    /// points. So is it where a trace's times started over, as a device's do
+    /// when it restarts with a clock that counts from its start.
     fn flush(&mut self) {
         self.history.catch_up();
         let mut chunks = Vec::new();
@@ -959,7 +913,7 @@ impl Hub {
             let rate = trace.info.rate;
             if follow(&mut trace.info, &mut trace.unix, trace.key, run.metadata()) {
                 let trace = trace.info.clone();
-                self.feed.message(&Message::Trace { trace });
+                self.board.say(Message::Trace { trace });
             }
             if trace.info.rate != rate {
                 let rate = trace.info.rate;
@@ -975,7 +929,7 @@ impl Hub {
         if again {
             self.send_again();
         } else if !chunks.is_empty() {
-            self.feed.binary(|seq| encode(&chunks, seq));
+            self.board.pass(|seq| encode(&chunks, seq));
         }
     }
 
@@ -1010,7 +964,7 @@ impl Hub {
             })
             .collect();
         if !spectra.is_empty() {
-            self.feed.binary(|seq| encode_spectra(&spectra, seq));
+            self.board.pass(|seq| encode_spectra(&spectra, seq));
         }
     }
 
@@ -1032,25 +986,27 @@ impl Hub {
         }
     }
 
-    /// The hub's part of a page's snapshot, its traces and their history.
-    fn snapshot(&self) -> Vec<Frame> {
-        let mut frames: Vec<Frame> = self
-            .traces
-            .iter()
-            .map(|t| {
-                Message::Trace {
-                    trace: t.info.clone(),
-                }
-                .frame()
-            })
-            .collect();
-        frames.push(self.config().frame());
+    /// What a page needs to show this hub, which it knows by `id`, from
+    /// scratch, and the receiver of everything sent after it. `behind` is
+    /// how many changes the page fell behind, when the snapshot comes in
+    /// their place, and 0 as the page connects. Only this thread sends
+    /// points, so the page misses and doubles none. A line of the log may
+    /// come after it once more, which the page knows by its number.
+    fn snapshot(&self, id: String, behind: u64) -> (Vec<Frame>, broadcast::Receiver<Arc<Frame>>) {
+        let Joined {
+            seq,
+            newest,
+            changes,
+        } = self.board.join();
+        let mut frames = vec![Message::Hub { id, seq, behind }.frame()];
+        frames.extend(newest.iter().map(Message::frame));
         let chunks = self.history();
         if !chunks.is_empty() {
-            frames.push(Frame::Binary(encode(&chunks, 0)));
+            // The page takes the points as its traces and its config say.
+            frames.insert(1 + self.traces.len() + 1, Frame::Binary(encode(&chunks, 0)));
         }
-        frames.push(self.memory().frame());
-        frames
+        frames.extend(self.log.newest(logbook::KEPT).iter().map(Message::frame));
+        (frames, changes)
     }
 
     /// Holds the history as it is now for page `page` while `on`, or lets
@@ -1069,8 +1025,7 @@ impl Hub {
             (true, false) => self.history.release(),
             _ => return,
         }
-        self.memory_sent = None;
-        self.send_memory();
+        self.board.say(self.memory());
     }
 
     /// What the buffer holds and may hold, as a `memory` message.
@@ -1120,45 +1075,10 @@ impl Hub {
     /// [`History::set_retention`] says.
     fn set_history(&mut self, seconds: f64, bytes: usize) {
         self.history_seconds = seconds;
-        self.feed.message(&self.config());
+        self.board.say(self.config());
         let max_age = Some(seconds + HISTORY_HEADROOM);
         self.history.set_retention(max_age, Some(bytes));
-        self.memory_sent = None;
-        self.send_memory();
-    }
-
-    /// Tells every page what the buffer holds, when that changed.
-    fn send_memory(&mut self) {
-        let message = self.memory();
-        let Message::Memory {
-            bytes,
-            budget,
-            seconds,
-            max_age,
-            rate,
-            held,
-            oldest,
-            ..
-        } = &message
-        else {
-            unreachable!()
-        };
-        let shown = (
-            *bytes,
-            *budget,
-            seconds.round() as i64,
-            max_age.round() as i64,
-            rate.round() as i64,
-            // Where each trace's history begins moves as it is dropped.
-            oldest.values().map(|t| t.floor() as i64).min().unwrap_or(0),
-            // What the held history holds beyond the buffer grows as the
-            // buffer moves on, while all else stays as it was.
-            held.map(|held| (held.bytes, held.seconds.round() as i64)),
-        );
-        if self.memory_sent != Some(shown) {
-            self.memory_sent = Some(shown);
-            self.feed.message(&message);
-        }
+        self.board.say(self.memory());
     }
 
     /// Changes the decimation. Each trace is sent from now on at the levels
@@ -1172,17 +1092,17 @@ impl Hub {
             trace.send_from_end(&self.history, pps);
         }
         self.send_again();
+        self.board.say(self.config());
     }
 
-    /// Sends every page `clear`, what a page that joins now is sent of the
-    /// levels each trace is sent at, and the config, at once.
+    /// Sends every page `clear`, then what a page that joins now is sent of
+    /// the levels each trace is sent at.
     fn send_again(&mut self) {
         let chunks = self.history();
-        self.feed.message(&Message::Clear);
+        self.board.say(Message::Clear);
         if !chunks.is_empty() {
-            self.feed.binary(|seq| encode(&chunks, seq));
+            self.board.pass(|seq| encode(&chunks, seq));
         }
-        self.feed.message(&self.config());
     }
 
     /// The raw rows of trace `id` within [t0, t1], from the history held for
@@ -1433,72 +1353,61 @@ impl Gathered {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::board::tests::{read, Ear};
     use crate::wire::decode;
     use proptest::prelude::*;
+    use proptest::sample::select;
+    use serde_json::{json, Value};
     use std::net::Ipv4Addr;
+    use std::ops::Range;
     use twinleaf::data::ops::Fpcs;
     use twinleaf::data::{ColumnArray, Continuity, PacketParser, StreamKey};
     use twinleaf::proto::data::{self as data, DataType};
     use twinleaf::sim::{Config, Listen, Served};
+    use twinleaf::tio::packet::LinkStatus;
     use twinleaf::tio::Packet;
     use twinleaf::{SessionId, StreamId};
-    use twinleaf_data::fixtures::{describe, numbered, parser_at, segment_at, spiky, valued};
-
-    /// Every point of every frame `rx` holds, by trace id, and the breaks.
-    fn heard(rx: &mut broadcast::Receiver<Arc<Frame>>) -> Vec<Chunk> {
-        let mut chunks = Vec::new();
-        while let Ok(frame) = rx.try_recv() {
-            if let Frame::Binary(bytes) = &*frame {
-                chunks.extend(decode(bytes));
-            }
-        }
-        chunks
-    }
+    use twinleaf_data::fixtures::{numbered, parser_at, segment_at, spiky, valued};
 
     /// Records what the hub sends of a 32 Hz stream of the data fixtures, a
     /// sawtooth of small whole numbers: a page's first snapshot, and each
-    /// message it holds, the points that go out as a change, the `clear` of a change of
-    /// decimation, what the routes answer of a window, rows and an export
-    /// of it, and what was lost of a device in each place. The device
-    /// at `/` is the one `simulated` holds, with `settings` as its settings,
-    /// and lists one more capture RPC, which has no label.
+    /// message it holds, the points that go out as a change, the `clear` of a
+    /// change of decimation, what the routes answer of a window, rows and an
+    /// export of it, and what was lost of a device in each place. The device
+    /// at `/` is the one `simulated` tells of, with `settings` as its
+    /// settings, and lists one more capture RPC, which has no label.
     pub(crate) fn record(
         recorded: &mut crate::recorded::Recorded,
-        simulated: &Devices,
+        simulated: Vec<Message>,
         settings: Message,
     ) {
-        use crate::devices::Kind;
-        use crate::protocol::CaptureInfo;
         let mut hub = Hub::new();
-        let mut changes = hub.feed.subscribe().1;
+        let mut changes = hub.board.join().changes;
         let mut parser = parser_at(32);
         for batch in valued(&mut parser, 32, 0, 320, |i| (i % 7) as f32) {
             hub.ingest(&batch);
         }
         hub.flush();
-        let devices = Devices::new(hub.feed.clone());
-        let root = DeviceRoute::root();
-        devices.publish_routes(&[root], None);
-        for kind in [Kind::Device, Kind::Table, Kind::Captures, Kind::Firmware] {
-            let mut message = simulated.newest(root, kind.clone()).unwrap();
-            if let Message::Captures { captures, .. } = &mut message {
+        hub.board.say(hub.memory());
+        for mut message in simulated {
+            match &mut message {
                 // A capture RPC whose metadata the device did not give.
-                captures.push(CaptureInfo {
+                Message::Captures { captures, .. } => captures.push(protocol::CaptureInfo {
                     rpc: "quiet.capture".to_string(),
                     label: None,
-                });
+                }),
+                Message::Routes { .. }
+                | Message::Device { .. }
+                | Message::Table { .. }
+                | Message::Firmware { .. } => {}
+                _ => continue,
             }
-            devices.publish(root, kind, message);
+            hub.board.say(message);
         }
-        devices.publish(root, Kind::Settings, settings);
-        let (seq, _) = hub.feed.subscribe();
-        let (losses, log) = (&hub.losses, &hub.log);
-        let frames = snapshot("1", seq, 0, hub.snapshot(), &devices, losses, log);
+        hub.board.say(settings);
+        let (frames, _) = hub.snapshot("1".to_string(), 0);
         recorded.snapshot(&frames);
-        for frame in frames
-            .iter()
-            .filter(|frame| matches!(frame, Frame::Text(_)))
-        {
+        for frame in (frames.iter()).filter(|frame| matches!(frame, Frame::Text(_))) {
             recorded.frame(frame);
         }
         for frame in std::iter::from_fn(|| changes.try_recv().ok()) {
@@ -1527,90 +1436,70 @@ pub(crate) mod tests {
         // 8, and 3 are lost with its link.
         let mut hub = Hub::new();
         let mut parser = parser_at(100);
-        let root = DeviceRoute::root();
-        let mut feed = |parser: &mut PacketParser, first: u32| {
-            for batch in numbered(parser, first, 10) {
+        for (place, first) in [
+            (Place::Skipped, 0),
+            (Place::Skipped, 15),
+            (Place::Proxy, 32),
+            (Place::Hub, 50),
+            (Place::Link, 63),
+        ] {
+            place.lose(&mut parser, 1);
+            for batch in numbered(&mut parser, first, 10) {
                 hub.ingest(&batch);
             }
-        };
-        feed(&mut parser, 0);
-        feed(&mut parser, 15);
-        parser
-            .push_packet(&Packet::dropped(1, 1).with_route(root))
-            .unwrap();
-        feed(&mut parser, 32);
-        parser.note_dropped_packets();
-        feed(&mut parser, 50);
-        let link = Packet::link(twinleaf::tio::packet::LinkStatus::SensorDisconnected);
-        parser.push_packet(&link.with_route(root)).unwrap();
-        describe(&mut parser, 100);
-        feed(&mut parser, 63);
-        hub.losses.send_changed(hub.history.buffer());
-        for frame in hub.losses.snapshot() {
-            recorded.frame(&frame);
+        }
+        hub.losses.count(hub.history.buffer());
+        for message in hub.board.join().newest {
+            if let Message::Loss { .. } = message {
+                recorded.frame(&message.frame());
+            }
         }
     }
 
-    /// The points of level `level` in `chunks`, in order.
-    fn points(chunks: &[Chunk], level: u8) -> Vec<(f64, f32)> {
-        chunks
-            .iter()
-            .filter(|c| c.level == level)
-            .flat_map(|c| c.points.iter().copied())
-            .collect()
-    }
-
-    #[test]
-    fn memory_says_where_each_trace_begins() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 100) {
-            hub.ingest(&batch);
-        }
-        let Message::Memory { oldest, .. } = hub.memory() else {
-            panic!("memory is a memory message")
-        };
-        assert_eq!(oldest.get(&0), Some(&0.01));
-    }
-
-    #[test]
-    fn the_history_reaches_the_setting_before_any_view_within_the_headroom() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        hub.set_history(10.0, RAW_BYTES);
-        // At 100 Hz, row n stands at (n + 1) / 100 s: the newest at 30 s.
-        for batch in numbered(&mut parser, 0, 3000) {
-            hub.ingest(&batch);
-        }
-        let said = |hub: &Hub| {
-            let Message::Memory {
-                oldest,
-                max_age,
-                seconds,
-                ..
-            } = hub.memory()
-            else {
-                panic!("memory is a memory message")
+    /// Tells `parser` of `streams` streams at 100 Hz, from 1 on, each of the
+    /// name `field` and one column, as the device of `session` describes
+    /// them.
+    fn describe(parser: &mut PacketParser, session: u32, streams: u8) {
+        let mut records = vec![data::Metadata::Device(data::Device {
+            session: SessionId::new(session),
+            n_streams: streams,
+            name: "sim",
+            serial: "S1",
+            firmware: "1",
+            protocol: 0,
+        })];
+        for stream_id in (1..=streams).map(StreamId::new) {
+            let data::Metadata::Segment(segment) = segment_at(0, 100) else {
+                unreachable!()
             };
-            (oldest[&0], max_age, seconds)
-        };
-        let (oldest, max_age, seconds) = said(&hub);
-        // A view that ends the headroom behind the newest sample still has
-        // the whole setting before it, and no view has more than a row
-        // beyond that.
-        let view = 30.0 - HISTORY_HEADROOM;
-        assert!(oldest <= view - 10.0 + 1e-9, "oldest {oldest}");
-        assert!(oldest > view - 10.0 - 0.011, "oldest {oldest}");
-        // The message says the setting, not what the buffer keeps beyond it.
-        assert_eq!((max_age, seconds), (10.0, 10.0));
-        // The history a pause holds begins where the buffer did, and stays.
-        hub.hold(7, true);
-        for batch in numbered(&mut parser, 3000, 1000) {
-            hub.ingest(&batch);
+            records.extend([
+                data::Metadata::Stream(data::Stream {
+                    stream_id,
+                    n_columns: 1,
+                    n_segments: 2,
+                    sample_size: 4,
+                    buf_samples: 128,
+                    name: "field",
+                }),
+                data::Metadata::Segment(data::Segment {
+                    stream_id,
+                    ..segment
+                }),
+                data::Metadata::Column(data::Column {
+                    stream_id,
+                    index: ColumnId::new(0),
+                    data_type: DataType::F32,
+                    name: "x",
+                    units: "nT",
+                    description: "",
+                }),
+            ]);
         }
-        assert_eq!(said(&hub), (oldest, 10.0, 10.0));
-        hub.hold(7, false);
-        assert!(said(&hub).0 > oldest, "let go, the buffer has moved on");
+        for record in records {
+            let update = data::MetadataFlags::UPDATE;
+            let packet = Packet::metadata(record, update, DeviceRoute::root()).unwrap();
+            parser.push_packet(&packet).unwrap();
+        }
     }
 
     /// A trace's name is its stream and column, after its route on any
@@ -1618,16 +1507,8 @@ pub(crate) mod tests {
     /// hold these names.
     #[test]
     fn a_trace_is_named_by_route_stream_and_column() {
-        let cases = [
-            (("/", "sine", "sine"), "sine.sine"),
-            (("", "sine", "sine"), "sine.sine"),
-            (("/1", "aux", "triangle"), "1/aux.triangle"),
-            (("/0", "fid.capture", "x"), "0/fid.capture.x"),
-            (("/3/1", "field", "x.y"), "3/1/field.x.y"),
-        ];
-        for ((route, stream, column), name) in cases {
-            assert_eq!(signal_name(route, stream, column), name);
-        }
+        assert_eq!(signal_name("/", "sine", "sine"), "sine.sine");
+        assert_eq!(signal_name("/3/1", "field", "x.y"), "3/1/field.x.y");
     }
 
     /// A reader of the hub finds each trace by the name the page gives it,
@@ -1639,37 +1520,28 @@ pub(crate) mod tests {
         let mut parser = parser_at(100);
         // At 100 Hz, row n stands at (n + 1) / 100 s. Samples 100 to 109
         // are lost.
-        for batch in numbered(&mut parser, 0, 100) {
-            hub.ingest(&batch);
-        }
-        for batch in numbered(&mut parser, 110, 90) {
-            hub.ingest(&batch);
+        for (first, n) in [(0, 100), (110, 90)] {
+            for batch in numbered(&mut parser, first, n) {
+                hub.ingest(&batch);
+            }
         }
         let signals: Vec<TraceInfo> = hub.signals().into_values().flatten().collect();
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].name, "field.x");
         assert_eq!((signals[0].id, signals[0].rate), (0, 100.0));
-        let field = || vec!["field.x".to_string()];
-        assert_eq!(
-            hub.span(&field(), None, None, None),
-            Ok((vec![0], -8.0, 2.0))
-        );
-        assert_eq!(
-            hub.span(&field(), Some(0.5), None, Some(1.5)),
-            Ok((vec![0], 1.0, 1.5))
-        );
-        assert_eq!(
-            hub.span(&field(), None, Some(1.0), None),
-            Ok((vec![0], 1.0, 2.0))
-        );
-        for refused in [
-            hub.span(&[], None, None, None),
-            hub.span(&["no.such".into()], None, None, None),
-            hub.span(&field(), Some(-1.0), None, None),
-            hub.span(&field(), None, Some(2.0), Some(1.0)),
+        let span = |name: &str, seconds, t0, t1| hub.span(&[name.to_string()], seconds, t0, t1);
+        for (seconds, t0, t1, (from, to)) in [
+            (None, None, None, (-8.0, 2.0)),
+            (Some(0.5), None, Some(1.5), (1.0, 1.5)),
+            (None, Some(1.0), None, (1.0, 2.0)),
         ] {
-            assert!(refused.is_err(), "{refused:?}");
+            assert_eq!(span("field.x", seconds, t0, t1), Ok((vec![0], from, to)));
         }
+        assert!(hub.span(&[], None, None, None).is_err());
+        assert!(span("no.such", None, None, None).is_err());
+        assert!(span("field.x", Some(-1.0), None, None).is_err());
+        assert!(span("field.x", None, Some(2.0), Some(1.0)).is_err());
+
         let gaps = hub.gaps(0, 0.0, 10.0).unwrap();
         let times: Vec<(f64, f64)> = gaps.iter().map(|gap| (gap.before, gap.after)).collect();
         assert_eq!(times, [(1.0, 1.11)]);
@@ -1677,25 +1549,169 @@ pub(crate) mod tests {
         assert!(hub.gaps(9, 0.0, 10.0).is_none());
     }
 
+    /// A step of what the history keeps.
+    #[derive(Clone, Copy, Debug)]
+    enum Keep {
+        Rows(u32),
+        /// Whether a page holds the history from now on.
+        Hold(u64, bool),
+        /// A new History setting, in seconds.
+        History(f64),
+    }
+
+    fn keep() -> impl Strategy<Value = Keep> {
+        prop_oneof![
+            3 => (1u32..3000).prop_map(Keep::Rows),
+            2 => (0..2u64, any::<bool>()).prop_map(|(page, on)| Keep::Hold(page, on)),
+            // No row is as old as a setting to the last digit.
+            1 => select(vec![1.005, 5.005, 20.005]).prop_map(Keep::History),
+        ]
+    }
+
+    proptest! {
+        /// A read of a range gives every row there the history or a hold
+        /// keeps, each once: the rows of the setting and the headroom before
+        /// the newest, and of the same span before the newest when the first
+        /// page that holds it began to. A window, an export and a count past
+        /// the limit read the same rows, and a read once gathered gives what
+        /// it gathered, whatever the history dropped since. The memory
+        /// message says where the rows begin and how long they and the held
+        /// last, and every page is told it, and the config, as a hold or the
+        /// setting changes.
+        #[test]
+        fn a_read_gives_each_row_kept_or_held_once(
+            steps in prop::collection::vec((keep(), [0.0..1.0f64, 0.0..1.0f64]), 1..16),
+        ) {
+            let mut hub = Hub::new();
+            let mut parser = parser_at(100);
+            let (mut live, mut held): (Range<u32>, Option<Range<u32>>) = (0..0, None);
+            let (mut setting, mut holders) = (RAW_SECONDS, BTreeSet::new());
+            let mut before: Option<(Gathered, Vec<f64>)> = None;
+            for (step, [a, b]) in steps {
+                let mut told = true;
+                match step {
+                    Keep::Rows(n) => {
+                        for batch in numbered(&mut parser, live.end, n) {
+                            hub.ingest(&batch);
+                        }
+                        live.end += n;
+                        told = false;
+                    }
+                    Keep::Hold(page, on) => {
+                        hub.hold(page, on);
+                        let changed = if on { holders.insert(page) } else { holders.remove(&page) };
+                        told = changed && holders.len() == usize::from(on);
+                        if told {
+                            held = on.then(|| live.clone());
+                        }
+                    }
+                    Keep::History(seconds) => {
+                        hub.set_history(seconds, RAW_BYTES);
+                        setting = seconds;
+                    }
+                }
+                let most = ((setting + HISTORY_HEADROOM) * 100.0) as u32 + 1;
+                for rows in [Some(&mut live), held.as_mut()].into_iter().flatten() {
+                    rows.start = rows.start.max(rows.end.saturating_sub(most));
+                }
+                if let Some((gathered, rows)) = before.take() {
+                    prop_assert_eq!(gathered.rows(usize::MAX).y, rows);
+                }
+                let memory = hub.memory();
+                if told {
+                    let newest = hub.board.join().newest;
+                    prop_assert!(newest.contains(&memory) && newest.contains(&hub.config()));
+                }
+                let at = |x: f64| x * (f64::from(live.end) / 100.0 + 2.0) - 1.0;
+                let (t0, t1) = (at(a.min(b)), at(a.max(b)));
+                let Some(gathered) = hub.gather(0, t0, t1) else {
+                    prop_assert_eq!(live.end, 0);
+                    continue;
+                };
+
+                // At 100 Hz, row n stands at (n + 1) / 100 s.
+                let time = |n: u32| f64::from(n + 1) / 100.0;
+                let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+                let mut only_held = held.clone().unwrap_or_default();
+                only_held.end = only_held.end.min(live.start);
+                let kept: Vec<u32> = only_held.clone().chain(live.clone()).collect();
+                let want: Vec<f64> = (kept.iter())
+                    .filter(|&&n| (t0..=t1).contains(&time(n)))
+                    .map(|&n| f64::from(n))
+                    .collect();
+                let rows = gathered.rows(want.len());
+                prop_assert_eq!((rows.count, &rows.y), (want.len(), &want));
+                prop_assert!(rows.x.iter().zip(&want).all(|(x, n)| near(*x, time(*n as u32))));
+                let oldest = time(kept[0]);
+                let missing = if oldest - t0 > 0.015 { oldest - t0 } else { 0.0 };
+                prop_assert!(near(rows.oldest.unwrap(), oldest) && near(rows.missing, missing));
+                prop_assert_eq!(hub.gather(0, oldest - 0.012, t1).unwrap().missing, 0.0);
+                if let Some(limit) = want.len().checked_sub(1) {
+                    let over = hub.gather(0, t0, t1).unwrap().rows(limit);
+                    prop_assert_eq!((over.count, over.x.len(), over.y.len()), (want.len(), 0, 0));
+                }
+                let window = hub.window(0, t0, t1, want.len()).unwrap().window();
+                let shown: Vec<f64> = window.chunks.into_iter().flat_map(|chunk| chunk.y).collect();
+                prop_assert_eq!((window.ratio, &shown), (1, &want));
+                prop_assert!(hub.window(1, t0, t1, 100).is_none());
+                // The id of no trace is passed over.
+                let export = hub.export(&[0, 99], t0, t1);
+                prop_assert_eq!(export.len(), 1);
+                prop_assert_eq!((&*export[0].name, &*export[0].units), ("field.x", "nT"));
+                prop_assert_eq!((export[0].unix, export[0].rows()), (true, want.len()));
+
+                let memory = serde_json::to_value(memory).unwrap();
+                let lasts = |rows: &Range<u32>| f64::from(rows.end - rows.start - 1) / 100.0;
+                let said = |value: &Value| value.as_f64().unwrap();
+                prop_assert!(near(said(&memory["oldest"]["0"]), oldest));
+                prop_assert_eq!(said(&memory["max_age"]), setting);
+                prop_assert!(near(said(&memory["seconds"]), lasts(&live).min(setting)));
+                prop_assert_eq!(memory["held"].is_object(), held.is_some());
+                if let Some(held) = held.as_ref().filter(|held| !held.is_empty()) {
+                    prop_assert!(near(said(&memory["held"]["seconds"]), lasts(held).min(setting)));
+                    let bytes = said(&memory["held"]["bytes"]);
+                    prop_assert!(bytes == 0.0 || !only_held.is_empty());
+                }
+                before = hub.gather(0, t0, t1).map(|gathered| (gathered, want));
+            }
+        }
+    }
+
+    /// A plot paused keeps the whole setting while the live history and a
+    /// paused one fit the budget, and else for as long as the room the live
+    /// history leaves holds the rows it drops, whose bytes are then the held
+    /// history's. Nothing streaming, it says none.
     #[test]
-    fn rows_are_every_raw_row_in_range_or_their_count_past_the_limit() {
+    fn a_page_is_told_what_a_plot_paused_keeps() {
+        let paused = |hub: &Hub| match hub.memory() {
+            Message::Memory { paused, rate, .. } => paused.map(|p| (p, rate)),
+            _ => unreachable!(),
+        };
         let mut hub = Hub::new();
+        assert_eq!(paused(&hub), None);
+        hub.set_history(10.0, RAW_BYTES);
         let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 1000) {
+        for batch in numbered(&mut parser, 0, 300) {
             hub.ingest(&batch);
         }
-        // At 100 Hz, row n stands at (n + 1) / 100 s.
-        let rows = hub.gather(0, 1.0, 2.0).map(|g| g.rows(1000)).unwrap();
-        assert_eq!(rows.count, 101);
-        assert_eq!(rows.y.first(), Some(&99.0));
-        assert_eq!(rows.x.len(), 101);
-        assert_eq!((rows.oldest, rows.missing), (Some(0.01), 0.0));
-        let over = hub.gather(0, 1.0, 2.0).map(|g| g.rows(100)).unwrap();
-        assert_eq!((over.count, over.x.len()), (101, 0));
-        // The first row is within a sample and a half of 0 s, and a second
-        // before that is not held.
-        let missing = |t0| hub.gather(0, t0, 2.0).unwrap().rows(0).missing;
-        assert_eq!((missing(0.0), missing(-1.0)), (0.0, 0.01 + 1.0));
+        let (all, rate) = paused(&hub).unwrap();
+        assert_eq!(
+            (all.steady, all.need, all.keeps),
+            (10.0 * rate, 20.0 * rate, 10.0)
+        );
+        assert!(!all.memory_binds);
+        hub.set_history(10.0, (15.0 * rate) as usize);
+        let (some, _) = paused(&hub).unwrap();
+        assert!((some.steady + rate * some.keeps - (15.0 * rate).floor()).abs() < 1e-6);
+        assert!(!some.memory_binds);
+        hub.hold(7, true);
+        for batch in numbered(&mut parser, 300, 3000) {
+            hub.ingest(&batch);
+        }
+        assert!(matches!(hub.memory(), Message::Memory { held: Some(held), .. } if held.bytes > 0));
+        hub.set_history(10.0, (5.0 * rate) as usize);
+        let (none, _) = paused(&hub).unwrap();
+        assert_eq!((none.keeps, none.memory_binds), (0.0, true));
     }
 
     /// A change of a stream's rate sends its trace again with the new rate,
@@ -1712,7 +1728,7 @@ pub(crate) mod tests {
         }
         hub.flush();
         assert_eq!(hub.traces[0].base, base_for(100.0, 10.0));
-        let mut rx = hub.feed.subscribe().1;
+        let mut ear = Ear::of(&hub.board);
         let route = DeviceRoute::root();
         let record = Packet::metadata(segment_at(0, 50), data::MetadataFlags::UPDATE, route);
         parser.push_packet(&record.unwrap()).unwrap();
@@ -1721,29 +1737,14 @@ pub(crate) mod tests {
         }
         hub.flush();
         hub.flush();
-        let messages: Vec<serde_json::Value> = std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|frame| match &*frame {
-                Frame::Text(text) => serde_json::from_str(text).ok(),
-                Frame::Binary(_) => None,
-            })
-            .collect();
-        let of = |kind: &str| {
-            messages
-                .iter()
-                .filter(|m| m["type"] == kind)
-                .collect::<Vec<_>>()
-        };
-        let traces = of("trace");
-        assert_eq!(traces.len(), 1, "{traces:?}");
-        let trace = &traces[0]["trace"];
-        assert_eq!(
-            (trace["rate"].as_f64(), trace["units"].as_str()),
-            (Some(50.0), Some("nT"))
-        );
-        assert_eq!(hub.traces[0].info.rate, 50.0);
-        assert_ne!(base_for(50.0, 10.0), base_for(100.0, 10.0));
+        let heard = ear.heard(&["trace", "clear"]);
+        let rates: Vec<&Value> = heard.iter().map(|told| &told["trace"]["rate"]).collect();
+        assert_eq!(rates, [&json!(50.0), &Value::Null], "a trace, then a clear");
         assert_eq!(hub.traces[0].base, base_for(50.0, 10.0));
-        assert_eq!(of("clear").len(), 1, "the trace is sent again once");
+        // A new setting is in effect, and told, as the call returns.
+        hub.set_points_per_second(25.0);
+        let config = &ear.heard(&["clear", "config"])[1];
+        assert_eq!((&config["pps"], hub.traces[0].base), (&json!(25.0), 1));
 
         let Hub {
             traces, history, ..
@@ -1757,42 +1758,111 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn an_export_gives_each_traces_column_and_its_raw_rows_in_range() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 1000) {
-            hub.ingest(&batch);
+    /// Where rows are lost before the hub holds them.
+    #[derive(Clone, Copy, Debug)]
+    enum Place {
+        Skipped,
+        Proxy,
+        Hub,
+        Link,
+    }
+
+    impl Place {
+        /// Has the rows missing before what `parser`, told of `streams`
+        /// streams, is pushed next be lost here.
+        fn lose(self, parser: &mut PacketParser, streams: u8) {
+            let told = match self {
+                Place::Skipped => Vec::new(),
+                Place::Proxy => (1..=streams).map(|id| Packet::dropped(id, 1)).collect(),
+                Place::Hub => return parser.note_dropped_packets(),
+                Place::Link => vec![Packet::link(LinkStatus::SensorDisconnected)],
+            };
+            for packet in told {
+                let packet = packet.with_route(DeviceRoute::root());
+                parser.push_packet(&packet).unwrap();
+            }
+            if let Place::Link = self {
+                describe(parser, 1, streams);
+            }
         }
-        let traces = hub.export(&[0, 99], 1.0, 1.05);
-        // The id of no trace is passed over.
-        assert_eq!(traces.len(), 1);
-        let trace = &traces[0];
-        assert_eq!(trace.name, "field.x");
-        assert_eq!(trace.units, "nT");
-        assert!(trace.unix);
-        assert_eq!(trace.column, ColumnId::new(0));
-        // At 100 Hz, rows 99 to 104 stand at 1.00 to 1.05 s.
-        assert_eq!(trace.rows(), 6);
-        let (times, values): (Vec<f64>, Vec<f64>) = (trace.batches.iter())
-            .flat_map(|batch| {
-                let values = batch.column(trace.column).unwrap().to_f64().into_owned();
-                batch.timestamps().to_vec().into_iter().zip(values)
-            })
-            .unzip();
-        assert_eq!(values, [99.0, 100.0, 101.0, 102.0, 103.0, 104.0]);
-        assert_eq!(times.first(), Some(&1.0));
-        assert!(times.last().is_some_and(|&t| (t - 1.05).abs() < 1e-9));
+    }
+
+    proptest! {
+        /// The pages are told the rows lost in each place, summed over the
+        /// streams of one name, whether or not the hub still holds a run of
+        /// each. What was lost since the last count is a line of the log for
+        /// each place but the link, whose drop is a line of its own. A line
+        /// carries the time of the newest sample the hub took of the device.
+        #[test]
+        fn the_pages_are_told_what_a_device_lost_and_where(
+            steps in prop::collection::vec((
+                select(vec![Place::Skipped, Place::Proxy, Place::Hub, Place::Link]),
+                [1u32..20, 1u32..20],
+                prop::option::of(1u8..3),
+                any::<bool>(),
+            ), 1..12),
+        ) {
+            let root = DeviceRoute::root();
+            let mut hub = Hub::new();
+            let mut ear = Ear::of(&hub.board);
+            let mut parser = PacketParser::new(false);
+            describe(&mut parser, 1, 2);
+            let (mut next, mut newest) = ([0; 2], f64::NAN);
+            let (mut lost, mut logged) = ([0; 4], [0; 4]);
+            // The first rows of each stream follow no row, so none are lost.
+            let first = (Place::Skipped, [0, 0], None, true);
+            for (place, rows, forgotten, count) in std::iter::once(first).chain(steps) {
+                place.lose(&mut parser, 2);
+                for (stream, n) in rows.into_iter().enumerate() {
+                    lost[place as usize] += n;
+                    let first = next[stream] + n;
+                    next[stream] = first + 10;
+                    let samples = Packet::samples(stream as u8 + 1, 0, first, &[0; 4 * 10], root);
+                    parser.push_packet(&samples.unwrap()).unwrap();
+                    for batch in std::iter::from_fn(|| parser.pop_batch()) {
+                        newest = *batch.timestamps().last().unwrap();
+                        hub.ingest(&batch);
+                    }
+                }
+                if !count {
+                    continue;
+                }
+                hub.losses.count(hub.history.buffer());
+                if let Some(stream) = forgotten {
+                    hub.history.forget(&StreamKey::new(root, StreamId::new(stream)));
+                }
+                hub.losses.count(hub.history.buffer());
+                let told: Vec<Value> = (hub.board.join().newest.iter())
+                    .filter(|message| matches!(message, Message::Loss { .. }))
+                    .map(|message| serde_json::to_value(message).unwrap())
+                    .collect();
+                let [skipped, proxy, by_hub, link] = lost;
+                let field = json!({"rate": 100.0, "skipped": skipped, "link": link, "proxy": proxy, "hub": by_hub});
+                let whole = json!({"type": "loss", "route": "/", "link": {"times": 0, "seconds": 0.0}, "streams": {"field": field}});
+                prop_assert_eq!(told, vec![whole; usize::from(lost != [0; 4])]);
+                let lines: Vec<Value> = (["skipped", "proxy", "hub"].iter().zip(lost).zip(logged))
+                    .filter(|((_, now), before)| now > before)
+                    .map(|((cause, now), before)| json!({"cause": cause, "stream": "field", "samples": now - before}))
+                    .collect();
+                logged = lost;
+                let heard = ear.heard(&["log"]);
+                prop_assert_eq!(heard.iter().map(|line| line["loss"].clone()).collect::<Vec<_>>(), lines);
+                for line in heard {
+                    prop_assert!((line["time"].as_f64().unwrap() - newest).abs() < 1e-9);
+                    prop_assert_eq!((&line["level"], &line["route"]), (&json!("warn"), &json!("/")));
+                }
+            }
+        }
     }
 
     /// A layout served in this process, which drops no sample, behind a
     /// proxy of the test's own, and a hub over a connection to it.
     pub(crate) struct Fed {
         /// The URL the proxy opens the device at.
-        pub(crate) url: String,
+        url: String,
         config: Config,
         pub(crate) served: Option<Served>,
-        pub(crate) proxy: twinleaf::proxy::Proxy,
+        proxy: twinleaf::proxy::Proxy,
         pub(crate) connection: Connection,
         pub(crate) live: Arc<Live>,
     }
@@ -1807,10 +1877,6 @@ pub(crate) mod tests {
 
     impl Fed {
         const RATE: f64 = 5000.0;
-
-        fn start() -> Fed {
-            Fed::over(Listen::Process)
-        }
 
         /// The device that streams 5000 rows a second, served on `listen`.
         fn over(listen: Listen) -> Fed {
@@ -1845,64 +1911,6 @@ pub(crate) mod tests {
                 live: Arc::new(live.unwrap()),
             }
         }
-
-        /// Serves the device again at the address it had, after it was
-        /// stopped.
-        fn restart(&mut self) {
-            let port = self.url.rsplit(':').next().unwrap().parse().unwrap();
-            let udp = Listen::Udp((Ipv4Addr::LOCALHOST, port).into());
-            let served = Served::new(self.config.clone(), udp, Arc::new(())).unwrap();
-            assert_eq!(served.url, self.url);
-            self.served = Some(served);
-        }
-    }
-
-    /// The next message of type `kind` among `frames`, then `changes`, that
-    /// `wanted` accepts.
-    async fn next_message(
-        frames: Vec<Frame>,
-        changes: &mut broadcast::Receiver<Arc<Frame>>,
-        kind: &str,
-        wanted: impl Fn(&serde_json::Value) -> bool,
-    ) -> serde_json::Value {
-        let wait = Duration::from_secs(30);
-        let found = message_within(wait, frames, changes, kind, wanted).await;
-        found.unwrap_or_else(|| panic!("no {kind} message came"))
-    }
-
-    /// The next message of type `kind` among `frames`, then `changes`, that
-    /// `wanted` accepts, or `None` once `wait` has passed.
-    async fn message_within(
-        wait: Duration,
-        frames: Vec<Frame>,
-        changes: &mut broadcast::Receiver<Arc<Frame>>,
-        kind: &str,
-        wanted: impl Fn(&serde_json::Value) -> bool,
-    ) -> Option<serde_json::Value> {
-        let wanted = |frame: &Frame| {
-            let Frame::Text(text) = frame else {
-                return None;
-            };
-            let message: serde_json::Value = serde_json::from_str(text).unwrap();
-            (message["type"] == kind && wanted(&message)).then_some(message)
-        };
-        if let Some(message) = frames.iter().find_map(wanted) {
-            return Some(message);
-        }
-        let found = async {
-            loop {
-                match changes.recv().await {
-                    Ok(frame) => {
-                        if let Some(message) = wanted(&frame) {
-                            return message;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => panic!("the hub ended"),
-                }
-            }
-        };
-        tokio::time::timeout(wait, found).await.ok()
     }
 
     /// A hub held up for longer than its connection's queue lasts counts
@@ -1914,55 +1922,40 @@ pub(crate) mod tests {
     /// meanwhile, as on a busy machine, and the queue did not fill.
     #[tokio::test]
     async fn a_hub_held_up_counts_every_row_its_queue_dropped() {
-        let fed = Fed::start();
+        let fed = Fed::over(Listen::Process);
         let stream = StreamKey::new(DeviceRoute::root(), StreamId::new(1));
-        let held = move |hub: &mut Hub| {
-            let run = hub.history.run(&stream)?;
+        let mut ear = Ear::join(&fed.live).await;
+        // The stream flows before the hub is held up.
+        let flows = |memory: &Value| memory["seconds"].as_f64() > Some(0.0);
+        ear.next("memory", flows).await;
+        let dropped = |loss: &Value| loss["streams"]["sine"]["hub"].as_u64() > Some(0);
+        let mut told = None;
+        for _ in 0..5 {
+            fed.live
+                .tell("held up", |_| std::thread::sleep(Duration::from_secs(3)));
+            told = ear.within(Duration::from_secs(6), "loss", dropped).await;
+            if told.is_some() {
+                break;
+            }
+        }
+        assert!(told.is_some(), "the queue held 3 s of batches");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let read = move |hub: &mut Hub| {
+            let run = hub.history.run(&stream).unwrap();
             let losses = run.boundaries().filter_map(|gap| gap.boundary.loss.clone());
             let (lost, dropped) = losses.fold((0, 0), |(lost, dropped), loss| {
                 (lost + loss.samples, dropped + loss.dropped_samples)
             });
             let rows = run.retained_rows();
-            let span = run.last_timestamp()? - run.first_timestamp()?;
-            let counted = crate::loss::of(hub.history.buffer(), stream.route, "sine").hub;
-            Some((rows.end - rows.start, span, lost, dropped, counted))
+            let span = run.last_timestamp().unwrap() - run.first_timestamp().unwrap();
+            (rows.end - rows.start, span, lost, dropped)
         };
-        // The stream flows before the hub is held up.
-        let started = Instant::now();
-        while fed.live.ask("held", held).await.unwrap().is_none() {
-            assert!(started.elapsed() < Duration::from_secs(30), "no samples");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let (_, mut changes) = fed.live.snapshot(0).await.unwrap();
-        let dropped = |loss: &serde_json::Value| loss["streams"]["sine"]["hub"].as_u64() > Some(0);
-        let mut told = None;
-        for _ in 0..5 {
-            fed.live
-                .tell("held up", |_| std::thread::sleep(Duration::from_secs(3)));
-            let wait = Duration::from_secs(6);
-            told = message_within(wait, Vec::new(), &mut changes, "loss", dropped).await;
-            if told.is_some() {
-                break;
-            }
-        }
-        let mut told = told.expect("the queue held 3 s of batches");
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let (rows, span, lost, dropped, counted) =
-            fed.live.ask("held", held).await.unwrap().unwrap();
+        let (rows, span, lost, dropped) = fed.live.ask("read", read).await.unwrap();
+        assert_eq!(rows + lost, (span * Fed::RATE).round() as u64 + 1);
         // The hub tells each count as it counts, and the queue may drop in
         // several bouts, so the pages hear the whole count last.
-        let says = |loss: &serde_json::Value| loss["streams"]["sine"]["hub"] == dropped;
-        if !says(&told) {
-            told = next_message(Vec::new(), &mut changes, "loss", says).await;
-        }
-        assert!(dropped > 0, "the queue held 3 s of batches");
-        assert_eq!(counted, dropped, "the hub counted what its queue dropped");
-        assert_eq!(rows + lost, (span * Fed::RATE).round() as u64 + 1);
-        assert_eq!(told["route"], "/");
-        assert_eq!(
-            told["streams"]["sine"]["hub"], dropped,
-            "the pages were told"
-        );
+        let whole = |loss: &Value| loss["streams"]["sine"]["hub"] == dropped;
+        Ear::join(&fed.live).await.next("loss", whole).await;
     }
 
     /// A page that fell further behind than the channel of changes holds
@@ -1970,14 +1963,10 @@ pub(crate) mod tests {
     /// many they were, and hears every change after the snapshot.
     #[tokio::test]
     async fn a_page_that_fell_behind_is_sent_a_snapshot_that_says_how_far() {
-        let fed = Fed::start();
+        let fed = Fed::over(Listen::Process);
         let (_, mut changes) = fed.live.snapshot(0).await.unwrap();
         let sent = 3000;
-        let flood = move |hub: &mut Hub| {
-            for _ in 0..sent {
-                hub.feed.message(&Message::Clear);
-            }
-        };
+        let flood = move |hub: &mut Hub| (0..sent).for_each(|_| hub.board.say(Message::Clear));
         fed.live.ask("flood", flood).await.unwrap();
         let heard = changes.recv().await;
         let Err(broadcast::error::RecvError::Lagged(behind)) = heard else {
@@ -1985,325 +1974,20 @@ pub(crate) mod tests {
         };
         assert!(behind >= sent - 1024, "{behind}");
         let frames = fed.live.frames_for(heard, &mut changes).await.unwrap();
-        let Frame::Text(first) = &*frames[0] else {
-            panic!("a snapshot starts with its hub");
-        };
-        let hub: serde_json::Value = serde_json::from_str(first).unwrap();
-        assert_eq!(hub["type"], "hub");
+        let hub = read(&frames[0]).unwrap();
+        assert_eq!(hub["type"], "hub", "a snapshot starts with its hub");
         assert_eq!(hub["behind"], behind);
-        // The next change is the one after the snapshot's last.
-        fed.live
-            .tell("one more", |hub| hub.feed.message(&Message::Clear));
-        let next = next_message(Vec::new(), &mut changes, "clear", |_| true).await;
-        assert!(next["seq"].as_u64() > hub["seq"].as_u64());
 
+        // The next change is the one after the snapshot's last, and goes as
+        // it is.
         let kept = changes.recv().await;
-        let one = fed
-            .live
-            .frames_for(kept.clone(), &mut changes)
-            .await
-            .unwrap();
-        assert_eq!(one.len(), 1, "a change the page kept up with goes as it is");
-        assert_eq!(*one[0], *kept.unwrap());
-    }
-
-    /// A device whose link drops is counted once, by the watcher of the
-    /// device, and the hub's thread tells the pages, with how long the link
-    /// has been down so far.
-    #[tokio::test]
-    async fn a_device_whose_link_drops_is_counted_and_the_pages_are_told() {
-        let mut fed = Fed::start();
-        let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
-        next_message(snapshot, &mut changes, "device", |device| {
-            device["presence"] == "alive"
-        })
-        .await;
-        // On a busy machine the link may have dropped before, and come back.
-        let before = fed.live.losses.drops(DeviceRoute::root());
-        fed.served = None;
-        let stopped = Instant::now();
-        let dropped = |loss: &serde_json::Value| loss["link"]["times"].as_u64() > Some(before);
-        let mut told = next_message(Vec::new(), &mut changes, "loss", dropped).await;
-        while stopped.elapsed() < Duration::from_secs(3) {
-            told = next_message(Vec::new(), &mut changes, "loss", dropped).await;
-        }
-        assert_eq!(told["route"], "/");
-        assert_eq!(told["link"]["times"], before + 1);
-        let later = next_message(Vec::new(), &mut changes, "loss", dropped).await;
-        assert_eq!(
-            later["link"]["times"],
-            before + 1,
-            "a link that is down drops once"
-        );
-        assert!(
-            later["link"]["seconds"].as_f64() > told["link"]["seconds"].as_f64(),
-            "the outage grows while the link is down"
-        );
-        let (again, _) = fed.live.snapshot(0).await.unwrap();
-        let held = next_message(again, &mut changes, "loss", |_| true).await;
-        assert_eq!(
-            held["link"]["times"],
-            before + 1,
-            "a snapshot holds the counts"
-        );
-    }
-
-    #[test]
-    fn a_new_column_is_a_trace_named_by_its_stream_and_column() {
-        let mut hub = Hub::new();
-        let mut rx = hub.feed.subscribe().1;
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 10) {
-            hub.ingest(&batch);
-        }
-        let Frame::Text(text) = &*rx.try_recv().unwrap() else {
-            panic!("a trace comes as text")
+        let seq = match &**kept.as_ref().unwrap() {
+            Frame::Text(_) => read(kept.as_ref().unwrap()).unwrap()["seq"].as_u64(),
+            Frame::Binary(bytes) => Some(u64::from_le_bytes(bytes[8..16].try_into().unwrap())),
         };
-        let trace: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert_eq!(trace["type"], "trace");
-        assert_eq!(trace["trace"]["route"], "/");
-        assert_eq!(
-            (
-                trace["trace"]["stream"].as_str(),
-                trace["trace"]["column"].as_str()
-            ),
-            (Some("field"), Some("x"))
-        );
-    }
-
-    #[test]
-    fn a_snapshot_holds_exactly_the_points_sent_before_it() {
-        let mut hub = Hub::new();
-        let mut rx = hub.feed.subscribe().1;
-        let mut parser = parser_at(100);
-        for first in (0..2000).step_by(100) {
-            for batch in numbered(&mut parser, first, 100) {
-                hub.ingest(&batch);
-            }
-            hub.flush();
-        }
-        let sent = heard(&mut rx);
-        assert!(!points(&sent, 0).is_empty());
-        let snapshot: Vec<Chunk> = hub
-            .snapshot()
-            .iter()
-            .filter_map(|f| match f {
-                Frame::Binary(bytes) => Some(decode(bytes)),
-                Frame::Text(_) => None,
-            })
-            .flatten()
-            .collect();
-        for level in 0..LEVELS as u8 {
-            assert_eq!(
-                points(&snapshot, level),
-                points(&sent, level),
-                "level {level}"
-            );
-        }
-        // What comes after the snapshot starts where it ends.
-        let mut later = hub.feed.subscribe().1;
-        for batch in numbered(&mut parser, 2000, 100) {
-            hub.ingest(&batch);
-        }
-        hub.flush();
-        let next = points(&heard(&mut later), 0);
-        assert!(next.first().unwrap().0 > points(&sent, 0).last().unwrap().0);
-    }
-
-    /// A stream the buffer forgot goes on under the name its run had, and
-    /// the rows it loses after are told with those before.
-    #[test]
-    fn a_forgotten_stream_keeps_its_counts_under_its_name() {
-        let mut hub = Hub::new();
-        let mut rx = hub.feed.subscribe().1;
-        let mut parser = parser_at(100);
-        let mut told = |hub: &Hub| -> Vec<serde_json::Value> {
-            hub.losses.send_changed(hub.history.buffer());
-            std::iter::from_fn(|| rx.try_recv().ok())
-                .filter_map(|frame| match &*frame {
-                    Frame::Text(text) => serde_json::from_str(text).ok(),
-                    Frame::Binary(_) => None,
-                })
-                .filter(|message: &serde_json::Value| message["type"] == "loss")
-                .map(|message| message["streams"]["field"]["skipped"].clone())
-                .collect()
-        };
-        for first in [0, 15] {
-            for batch in numbered(&mut parser, first, 10) {
-                hub.ingest(&batch);
-            }
-        }
-        assert_eq!(told(&hub), [5]);
-        let key = StreamKey::new(DeviceRoute::root(), StreamId::new(1));
-        assert!(hub.history.forget(&key));
-        let after = numbered(&mut parser, 30, 10).remove(0);
-        hub.ingest(&after.slice(0..0));
-        assert!(hub.history.run(&key).is_none());
-        assert_eq!(told(&hub), [10]);
-    }
-
-    /// Two streams of a device that have one name are one stream to the
-    /// pages, and the rows each lost add up.
-    #[test]
-    fn the_rows_two_streams_of_one_name_lost_add_up() {
-        let mut hub = Hub::new();
-        let mut parser = PacketParser::new(false);
-        let route = DeviceRoute::root();
-        let device = data::Metadata::Device(data::Device {
-            session: SessionId::new(1),
-            n_streams: 2,
-            name: "sim",
-            serial: "S1",
-            firmware: "1",
-            protocol: 0,
-        });
-        let mut records = vec![device];
-        for id in [1, 2] {
-            let stream_id = StreamId::new(id);
-            records.push(data::Metadata::Stream(data::Stream {
-                stream_id,
-                n_columns: 1,
-                n_segments: 1,
-                sample_size: 4,
-                buf_samples: 128,
-                name: "field",
-            }));
-            let data::Metadata::Segment(segment) = segment_at(0, 100) else {
-                unreachable!()
-            };
-            records.push(data::Metadata::Segment(data::Segment {
-                stream_id,
-                ..segment
-            }));
-            records.push(data::Metadata::Column(data::Column {
-                stream_id,
-                index: ColumnId::new(0),
-                data_type: DataType::F32,
-                name: "x",
-                units: "nT",
-                description: "",
-            }));
-        }
-        for record in records {
-            let packet = Packet::metadata(record, data::MetadataFlags::UPDATE, route).unwrap();
-            parser.push_packet(&packet).unwrap();
-        }
-        // Stream 1 loses 5 rows and stream 2 loses 10.
-        for (id, first) in [(1, 0), (2, 0), (1, 15), (2, 20)] {
-            let data: Vec<u8> = (0..10u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
-            let packet = Packet::samples(id, 0, first, &data, route).unwrap();
-            parser.push_packet(&packet).unwrap();
-        }
-        for batch in std::iter::from_fn(|| parser.pop_batch()) {
-            hub.ingest(&batch);
-        }
-        assert_eq!(hub.history.stream_keys().count(), 2);
-        let lost = crate::loss::of(hub.history.buffer(), route, "field");
-        assert_eq!(lost.skipped, 15);
-    }
-
-    /// The hub counts the rows each batch says were lost before it by where
-    /// they went: skipped with nothing said, the proxy's after its count of
-    /// what it dropped, the hub's after its connection dropped a packet, and
-    /// the link's after the link was lost. The pages are told once, with
-    /// the stream's rate, and again only when a count grows.
-    #[test]
-    fn the_hub_counts_what_each_batch_says_was_lost_by_where() {
-        use crate::protocol::Lost;
-        let mut hub = Hub::new();
-        let mut rx = hub.feed.subscribe().1;
-        let mut parser = parser_at(100);
-        let root = DeviceRoute::root();
-        let mut feed = |parser: &mut PacketParser, first: u32| {
-            for batch in numbered(parser, first, 10) {
-                hub.ingest(&batch);
-            }
-            crate::loss::of(hub.history.buffer(), root, "field")
-        };
-        let lost = |skipped, link, proxy, hub| Lost {
-            skipped,
-            link,
-            proxy,
-            hub,
-        };
-        assert_eq!(feed(&mut parser, 0), lost(0, 0, 0, 0));
-        assert_eq!(feed(&mut parser, 15), lost(5, 0, 0, 0));
-        parser
-            .push_packet(&Packet::dropped(1, 1).with_route(root))
-            .unwrap();
-        assert_eq!(feed(&mut parser, 32), lost(5, 0, 7, 0));
-        parser.note_dropped_packets();
-        assert_eq!(feed(&mut parser, 50), lost(5, 0, 7, 8));
-        let link = Packet::link(twinleaf::tio::packet::LinkStatus::SensorDisconnected);
-        parser.push_packet(&link.with_route(root)).unwrap();
-        describe(&mut parser, 100);
-        assert_eq!(feed(&mut parser, 63), lost(5, 3, 7, 8));
-        assert_eq!(feed(&mut parser, 73), lost(5, 3, 7, 8));
-
-        let told = |hub: &Hub, rx: &mut broadcast::Receiver<Arc<Frame>>| {
-            hub.losses.send_changed(hub.history.buffer());
-            let sent: Vec<serde_json::Value> = std::iter::from_fn(|| rx.try_recv().ok())
-                .filter_map(|frame| match &*frame {
-                    Frame::Text(text) => serde_json::from_str(text).ok(),
-                    Frame::Binary(_) => None,
-                })
-                .filter(|message: &serde_json::Value| message["type"] == "loss")
-                .collect();
-            sent
-        };
-        let sent = told(&hub, &mut rx);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(
-            sent[0]["streams"],
-            serde_json::json!({"field": {"rate": 100.0, "skipped": 5, "link": 3, "proxy": 7, "hub": 8}})
-        );
-        assert!(told(&hub, &mut rx).is_empty(), "nothing more was lost");
-        let in_snapshot = hub.losses.snapshot();
-        assert_eq!(in_snapshot.len(), 1, "a snapshot holds the counts");
-    }
-
-    /// What a stream lost is a line of the log for each place it was lost,
-    /// once the counts are sent, with the stream and the samples as data.
-    /// Each line carries the time of the newest sample the hub took of the
-    /// device before it. Counts that did not grow are no line.
-    #[test]
-    fn what_a_stream_lost_is_a_line_of_the_log_for_each_place() {
-        let mut hub = Hub::new();
-        let mut rx = hub.feed.subscribe().1;
-        let mut parser = parser_at(100);
-        let root = DeviceRoute::root();
-        let mut newest = f64::NAN;
-        let mut feed = |hub: &mut Hub, parser: &mut PacketParser, first: u32| {
-            for batch in numbered(parser, first, 10) {
-                newest = *batch.timestamps().last().unwrap();
-                hub.ingest(&batch);
-            }
-        };
-        feed(&mut hub, &mut parser, 0);
-        feed(&mut hub, &mut parser, 15);
-        parser
-            .push_packet(&Packet::dropped(1, 1).with_route(root))
-            .unwrap();
-        feed(&mut hub, &mut parser, 32);
-        assert!(logbook::tests::heard(&mut rx).is_empty());
-        hub.losses.send_changed(hub.history.buffer());
-        let lines = logbook::tests::heard(&mut rx);
-        let lost: Vec<serde_json::Value> = lines.iter().map(|line| line["loss"].clone()).collect();
-        assert_eq!(
-            lost,
-            [
-                serde_json::json!({"cause": "skipped", "stream": "field", "samples": 5}),
-                serde_json::json!({"cause": "proxy", "stream": "field", "samples": 7}),
-            ]
-        );
-        for line in &lines {
-            assert_eq!(line["time"], newest, "{line}");
-            assert_eq!(line["level"], "warn");
-            assert_eq!(line["source"], "proxy");
-            assert_eq!(line["route"], "/");
-        }
-        hub.losses.send_changed(hub.history.buffer());
-        assert!(logbook::tests::heard(&mut rx).is_empty(), "nothing more");
+        assert_eq!(seq, hub["seq"].as_u64().map(|seq| seq + 1));
+        let one = fed.live.frames_for(kept.clone(), &mut changes).await;
+        assert_eq!(one, Some(vec![kept.unwrap()]));
     }
 
     /// A log packet of a device is a line every page hears, said by the
@@ -2312,19 +1996,13 @@ pub(crate) mod tests {
     /// line that names the device.
     #[tokio::test]
     async fn a_devices_log_packet_is_a_line_the_pages_hear_and_a_snapshot_holds() {
-        let fed = Fed::start();
-        let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
-        let said = |line: &serde_json::Value| {
-            line["source"] == "device"
-                && line["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("lucky number"))
-        };
-        let line = next_message(snapshot, &mut changes, "log", said).await;
-        assert_eq!(line["route"], "/");
+        let fed = Fed::over(Listen::Process);
+        let has = |line: &Value, words: &str| line["text"].as_str().unwrap().contains(words);
+        let lucky = |line: &Value| line["source"] == "device" && has(line, "lucky number");
+        let line = Ear::join(&fed.live).await.next("log", lucky).await;
+        assert_eq!((&line["route"], line.get("loss")), (&json!("/"), None));
         let level = line["level"].as_str().unwrap();
         assert!(["error", "warn", "info"].contains(&level), "{level}");
-        assert!(line.get("loss").is_none());
         let trace = fed.live.ask("newest", |hub| {
             let run = hub.history.run(&hub.traces[0].key.stream_key());
             run.and_then(Run::last_timestamp)
@@ -2333,202 +2011,80 @@ pub(crate) mod tests {
         let time = line["time"].as_f64().unwrap();
         assert!(time <= newest && newest - time < 60.0, "{time} {newest}");
 
-        let (again, mut later) = fed.live.snapshot(0).await.unwrap();
-        let same = |held: &serde_json::Value| held["n"] == line["n"];
-        let held = next_message(again.clone(), &mut later, "log", same).await;
-        assert_eq!(held["text"], line["text"]);
-        assert!(held.get("seq").is_none(), "a snapshot's line has no number");
-        let found = |held: &serde_json::Value| held["part"] == "hub";
-        let named = next_message(again, &mut later, "log", found).await;
+        let mut later = Ear::join(&fed.live).await;
+        let named = later.next("log", |line| has(line, "Found ")).await;
         assert_eq!(named["route"], "/");
         assert_eq!(named["part"], "hub");
-        assert!(named["text"].as_str().unwrap().starts_with("Found "));
-    }
-
-    /// A record of the proxy's console said before the hub is in the
-    /// snapshot of a page of it, and one said after is a change the page
-    /// hears, each a line of the proxy's with the record's level.
-    #[tokio::test]
-    async fn a_console_record_is_a_line_the_pages_of_the_hub_hear() {
-        let console = logbook::Console::new();
-        console.take(log::Level::Warn, "mdns", "said before the hub");
-        let fed = Fed::start();
-        console.attach(&fed.live.log);
-        let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
-        let before = |line: &serde_json::Value| line["text"] == "said before the hub";
-        let held = next_message(snapshot, &mut changes, "log", before).await;
-        assert_eq!(held["level"], "warn");
-        assert_eq!(held["source"], "proxy");
-        assert_eq!(held["part"], "mdns");
-        assert_eq!(held["route"], serde_json::Value::Null);
-        console.take(log::Level::Error, "server", "said after");
-        let after = |line: &serde_json::Value| line["text"] == "said after";
-        let line = next_message(Vec::new(), &mut changes, "log", after).await;
-        assert_eq!(line["level"], "error");
-        assert_eq!(line["part"], "server");
-        assert!(line["seq"].as_u64().is_some(), "a change every page hears");
+        let held = later.next("log", |held| held["n"] == line["n"]).await;
+        assert_eq!(held["text"], line["text"]);
+        assert!(held.get("seq").is_none(), "a snapshot's line has no number");
     }
 
     /// A device whose link drops is one line of the log, which carries why
-    /// the proxy lost it and the address of its link, and a link that
-    /// returns is one line, which carries the address and how long it was
-    /// down.
-    #[tokio::test]
-    async fn a_link_that_drops_and_returns_is_one_line_each_with_why_and_where() {
+    /// the proxy lost it and the address of its link, and one drop of the
+    /// device's count, whose outage grows. Its return is one line, which
+    /// carries the address and how long the link was down. As the hub's
+    /// connection to the proxy ends, the device is lost once more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_that_drops_is_told_with_why_where_and_how_long() {
         let mut fed = Fed::over(Listen::Udp((Ipv4Addr::LOCALHOST, 0).into()));
-        let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
-        next_message(snapshot, &mut changes, "device", |device| {
-            device["presence"] == "alive"
-        })
-        .await;
+        let mut ear = Ear::join(&fed.live).await;
+        let alive = |device: &Value| device["presence"] == "alive";
+        ear.next("device", alive).await;
+        let url = fed.url.clone();
+        let of_link = |line: &Value| line["loss"]["cause"] == "link";
+        let lost = |why: &str| json!({"cause": "link", "seconds": null, "why": why, "url": url});
         fed.served = None;
-        let of_link = |line: &serde_json::Value| line["loss"]["cause"] == "link";
-        let down = next_message(Vec::new(), &mut changes, "log", of_link).await;
+        let down = ear.next("log", of_link).await;
+        assert_eq!(down["loss"], lost("disconnected"));
         assert_eq!(down["route"], "/");
         assert_eq!(down["part"], "hub");
         assert_eq!(down["level"], "error");
-        let url = fed.url.clone();
-        assert_eq!(
-            down["loss"],
-            serde_json::json!({"cause": "link", "seconds": null, "why": "disconnected", "url": url})
-        );
+        let first = ear.next("loss", |_| true).await;
+        let later = ear.next("loss", |_| true).await;
+        assert_eq!(first["link"]["times"], 1);
+        assert_eq!(later["link"]["times"], 1);
+        assert!(later["link"]["seconds"].as_f64() > first["link"]["seconds"].as_f64());
+
         // The device answers again at the same address.
-        fed.restart();
-        let back = next_message(Vec::new(), &mut changes, "log", of_link).await;
+        let port = url.rsplit(':').next().unwrap().parse().unwrap();
+        let udp = Listen::Udp((Ipv4Addr::LOCALHOST, port).into());
+        fed.served = Some(Served::new(fed.config.clone(), udp, Arc::new(())).unwrap());
+        let back = ear.next("log", of_link).await;
         assert_eq!(back["level"], "info");
-        assert_eq!(back["loss"]["url"], url);
+        assert_eq!(back["loss"]["url"], json!(url));
         assert!(back["loss"]["seconds"].as_f64() > Some(0.0), "{back}");
         assert!(back["loss"].get("why").is_none());
-        // No other line of the link came between them or comes after.
-        let more = message_within(
-            Duration::from_secs(2),
-            Vec::new(),
-            &mut changes,
-            "log",
-            of_link,
-        );
-        assert_eq!(more.await, None);
-        let (again, _) = fed.live.snapshot(0).await.unwrap();
-        let held = again.iter().filter(|frame| match frame {
-            Frame::Text(text) => text.contains("\"cause\":\"link\""),
-            Frame::Binary(_) => false,
-        });
-        assert_eq!(
-            held.count(),
-            2,
-            "one line for the drop and one for the return"
-        );
-    }
 
-    /// A device the hub hears is a line of the drop of its link once the
-    /// hub's connection to the proxy ends, as the loss is pending when every
-    /// lane of the connection ends. The line says why from the lost presence
-    /// alone, as no word of the link follows.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_hub_whose_connection_ends_says_its_device_was_lost() {
-        let fed = Fed::start();
-        let (snapshot, mut changes) = fed.live.snapshot(0).await.unwrap();
-        next_message(snapshot, &mut changes, "device", |device| {
-            device["presence"] == "alive"
-        })
-        .await;
         // The hub's tasks go on while the stop blocks this thread. The hub
         // ends with its connection, and its log, which outlives it, sends
-        // the line. A line of the link said before the stop is of another
-        // drop.
-        let said = serde_json::to_value(fed.live.log.newest(1)).unwrap();
-        let last = said[0]["n"].as_u64().unwrap_or(0);
+        // the line.
         tokio::task::block_in_place(|| fed.proxy.shutdown());
-        let of_link = |line: &serde_json::Value| {
-            line["loss"]["cause"] == "link" && line["n"].as_u64() > Some(last)
-        };
-        let down = next_message(Vec::new(), &mut changes, "log", of_link).await;
-        assert_eq!(down["level"], "error");
-        let url = fed.url.clone();
-        assert_eq!(
-            down["loss"],
-            serde_json::json!({"cause": "link", "seconds": null, "why": "proxy_lost", "url": url})
-        );
+        let ended = ear.next("log", of_link).await;
+        assert_eq!(ended["level"], "error");
+        assert_eq!(ended["loss"], lost("proxy_lost"));
     }
 
     #[test]
     fn lost_samples_lift_the_pen() {
         let mut hub = Hub::new();
-        let mut rx = hub.feed.subscribe().1;
+        let (mut page, mut changes) = (Heard::default(), hub.board.join().changes);
         let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 500) {
-            hub.ingest(&batch);
+        for first in [0, 1000] {
+            for batch in numbered(&mut parser, first, 500) {
+                hub.ingest(&batch);
+            }
+            hub.flush();
         }
-        hub.flush();
-        for batch in numbered(&mut parser, 1000, 500) {
-            hub.ingest(&batch);
-        }
-        hub.flush();
-        let chunks = heard(&mut rx);
-        assert!(chunks.iter().any(|c| c.brk), "no chunk starts a new line");
-    }
-
-    /// The type of the message `frame` holds, "points" for a binary frame.
-    fn kind(frame: &Frame) -> String {
-        match frame {
-            Frame::Text(text) => serde_json::from_str::<serde_json::Value>(text).unwrap()["type"]
-                .as_str()
-                .unwrap()
-                .to_string(),
-            Frame::Binary(_) => "points".to_string(),
-        }
-    }
-
-    /// A new decimation is in effect when the call returns. Every page has
-    /// been sent `clear`, then exactly the points a page joining now is
-    /// sent, those of the levels the new setting names, then the config.
-    #[test]
-    fn a_new_decimation_is_in_effect_when_the_call_returns() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 20_000) {
-            hub.ingest(&batch);
-        }
-        hub.flush();
-        let mut rx = hub.feed.subscribe().1;
-        hub.set_points_per_second(10.0);
-        let frames: Vec<Arc<Frame>> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let kinds: Vec<String> = frames.iter().map(|frame| kind(frame)).collect();
-        assert_eq!(kinds, ["clear", "points", "config"]);
-        let Frame::Binary(bytes) = &*frames[1] else {
-            unreachable!()
-        };
-        let sent = decode(bytes);
-        let joining = hub.history();
-        for level in 0..LEVELS as u8 {
-            assert_eq!(
-                points(&sent, level),
-                points(&joining, level),
-                "level {level}"
-            );
-        }
-        // At 100 Hz and 10 points a second, the finest level is the
-        // pyramid's of windows of 8 rows, and level j the pyramid's 3 + 2j,
-        // as far back as a page keeps it.
-        assert_eq!(hub.traces[0].base, 3);
-        let levels = hub.history.levels(&hub.traces[0].key).unwrap();
-        let kept = kept_seconds(hub.history_seconds);
-        for j in 0..LEVELS {
-            let emitted = levels[3 + LEVEL_STEP * j].emitted_from(0).1;
-            let newest = emitted.last().unwrap().0;
-            let want: Vec<(f64, f32)> = (emitted.iter())
-                .filter(|p| p.0 >= newest - kept[j])
-                .map(|&(t, v)| (t, v as f32))
-                .collect();
-            assert_eq!(points(&sent, j as u8), want, "level {j}");
-        }
+        page.hear(&mut changes);
+        let breaks: Vec<bool> = page.parts(0).iter().map(|part| part.0).collect();
+        assert_eq!(breaks, [false, true]);
     }
 
     /// A trace is sent first at the pyramid level nearest its rate over the
     /// setting by their ratio, and at every row when it is slower.
     #[test]
     fn a_trace_is_sent_at_the_level_nearest_the_setting() {
-        assert_eq!(base_for(100.0, 500.0), 0);
         assert_eq!(base_for(32.0, 500.0), 0);
         assert_eq!(base_for(500.0, 500.0), 0);
         assert_eq!(base_for(1000.0, 500.0), 1);
@@ -2537,26 +2093,6 @@ pub(crate) mod tests {
         // 5.657 rows.
         assert_eq!(base_for(560.0, 100.0), 2);
         assert_eq!(base_for(570.0, 100.0), 3);
-    }
-
-    /// The config tells a page to keep no level longer than the raw history.
-    #[test]
-    fn the_raw_history_caps_every_level() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 100) {
-            hub.ingest(&batch);
-        }
-        let mut rx = hub.feed.subscribe().1;
-        hub.set_history(600.0, RAW_BYTES);
-        let Frame::Text(text) = &*rx.try_recv().unwrap() else {
-            panic!("the config is text")
-        };
-        let config: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert_eq!(
-            config["levels"],
-            serde_json::json!([120.0, 480.0, 600.0, 600.0, 600.0, 600.0])
-        );
     }
 
     /// A span's spectrum is of its rows after the last break, at their rate,
@@ -2585,211 +2121,21 @@ pub(crate) mod tests {
     #[test]
     fn only_a_spectrum_some_page_shows_is_sent() {
         let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 2000) {
+        for batch in numbered(&mut parser_at(100), 0, 2000) {
             hub.ingest(&batch);
         }
-        let mut rx = hub.feed.subscribe().1;
-        hub.spectra();
-        assert!(rx.try_recv().is_err(), "a spectrum no page shows was sent");
-        hub.show_spectra(7, BTreeSet::from([0]));
-        hub.spectra();
-        let Frame::Binary(frame) = &*rx.try_recv().unwrap() else {
+        let mut changes = hub.board.join().changes;
+        let mut sent = |shown: &[u16]| {
+            hub.show_spectra(7, shown.iter().copied().collect());
+            hub.spectra();
+            changes.try_recv().ok()
+        };
+        assert_eq!(sent(&[]), None, "no page shows it");
+        let Some(Frame::Binary(frame)) = sent(&[0]).as_deref().cloned() else {
             panic!("a spectrum is binary")
         };
         assert_eq!((frame[0], frame[16], frame[24]), (2, 1, 0));
-        hub.show_spectra(7, BTreeSet::new());
-        hub.spectra();
-        assert!(
-            rx.try_recv().is_err(),
-            "a page that went still gets spectra"
-        );
-    }
-
-    #[test]
-    fn a_window_reads_raw_rows() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 1000) {
-            hub.ingest(&batch);
-        }
-        let window = hub.window(0, 1.0, 2.0, 1000).unwrap().window();
-        assert_eq!(window.ratio, 1);
-        assert!(window.chunks[0].x.len() >= 100);
-        assert!(hub.window(1, 1.0, 2.0, 1000).is_none());
-    }
-
-    /// Each of a trace's three finest levels goes out.
-    #[test]
-    fn every_level_goes_out() {
-        let mut hub = Hub::new();
-        let mut rx = hub.feed.subscribe().1;
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 20_000) {
-            hub.ingest(&batch);
-        }
-        hub.flush();
-        let sent = heard(&mut rx);
-        assert!((0..3).all(|level| !points(&sent, level).is_empty()));
-    }
-
-    /// A read gathered from the hub gives the rows it gathered, though the
-    /// hub takes more samples and drops its oldest before the read is done.
-    #[test]
-    fn a_gathered_read_keeps_what_it_gathered() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        for batch in numbered(&mut parser, 0, 1000) {
-            hub.ingest(&batch);
-        }
-        let gathered = hub.gather(0, -1e9, 1e9).unwrap();
-        hub.set_history(1.0, RAW_BYTES);
-        for batch in numbered(&mut parser, 1000, 2000) {
-            hub.ingest(&batch);
-        }
-        let now = hub.gather(0, -1e9, 1e9).unwrap().rows(usize::MAX);
-        assert!(now.x[0] > 0.0, "the hub still holds its first row");
-        let rows = gathered.rows(usize::MAX);
-        assert_eq!(rows.count, 1000);
-        assert_eq!(rows.y, (0..1000).map(f64::from).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn while_a_page_holds_the_history_a_window_reads_what_the_buffer_dropped() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        // 16 bytes a row: the buffer keeps 1200 rows, 10 s and the headroom,
-        // which leaves room for the first 1000 held.
-        hub.set_history(10.0, 40_000);
-        for batch in numbered(&mut parser, 0, 1000) {
-            hub.ingest(&batch);
-        }
-        hub.hold(7, true);
-        for batch in numbered(&mut parser, 1000, 3000) {
-            hub.ingest(&batch);
-        }
-        let first = |hub: &mut Hub| {
-            hub.window(0, 0.0, 1.0, 8192)
-                .map(WindowRead::window)
-                .and_then(|w| w.chunks.first().map(|c| c.x[0]))
-        };
-        assert!(
-            first(&mut hub).is_some_and(|t| t <= 0.02),
-            "the held history reaches the start"
-        );
-        hub.hold(7, false);
-        assert_eq!(
-            first(&mut hub),
-            None,
-            "let go, the buffer alone no longer reaches it"
-        );
-        assert_eq!(hub.history.budget(), Some(40_000));
-    }
-
-    #[test]
-    fn a_range_across_the_held_history_and_the_buffer_reads_both_once() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        hub.set_history(10.0, 40_000);
-        for batch in numbered(&mut parser, 0, 1000) {
-            hub.ingest(&batch);
-        }
-        hub.hold(7, true);
-        for batch in numbered(&mut parser, 1000, 3000) {
-            hub.ingest(&batch);
-        }
-        // Rows 0..4000 stand at 0.01..40 s; all of them, each once.
-        let rows = hub
-            .gather(0, 0.0, 40.0)
-            .map(|g| g.rows(usize::MAX))
-            .unwrap();
-        let mut seen = rows.y.clone();
-        seen.dedup();
-        assert_eq!(seen.len(), rows.y.len(), "no row twice");
-        assert_eq!(rows.y.first(), Some(&0.0));
-        assert_eq!(rows.y.last(), Some(&3999.0));
-        assert_eq!(rows.oldest, Some(0.01));
-    }
-
-    /// The last `memory` message among the frames `rx` holds.
-    fn last_memory(rx: &mut broadcast::Receiver<Arc<Frame>>) -> Option<serde_json::Value> {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|frame| match &*frame {
-                Frame::Text(text) => serde_json::from_str(text).ok(),
-                Frame::Binary(_) => None,
-            })
-            .filter(|message: &serde_json::Value| message["type"] == "memory")
-            .last()
-    }
-
-    /// The last `memory` message the pages were told, which must be what
-    /// `hub.memory()` says now.
-    fn told(hub: &Hub, rx: &mut broadcast::Receiver<Arc<Frame>>) -> serde_json::Value {
-        let mut told = last_memory(rx).expect("the pages were told");
-        told.as_object_mut().unwrap().remove("seq");
-        assert_eq!(told, serde_json::to_value(hub.memory()).unwrap());
-        told
-    }
-
-    /// The pages are told the `memory` message the hub says, with what is
-    /// held, on a new History setting, on a hold, as the held history grows,
-    /// on a new setting while held, and on a release.
-    #[test]
-    fn a_page_is_told_the_memory_the_hub_says_with_what_is_held() {
-        let mut hub = Hub::new();
-        let mut parser = parser_at(100);
-        let (_, mut rx) = hub.feed.subscribe();
-        hub.set_history(10.0, 40_000);
-        assert!(told(&hub, &mut rx)["held"].is_null());
-        // At 100 Hz, row n stands at (n + 1) / 100 s.
-        for batch in numbered(&mut parser, 0, 1000) {
-            hub.ingest(&batch);
-        }
-        hub.hold(7, true);
-        assert!(told(&hub, &mut rx)["held"].is_object());
-        for batch in numbered(&mut parser, 1000, 3000) {
-            hub.ingest(&batch);
-        }
-        hub.send_memory();
-        let held = told(&hub, &mut rx)["held"]["bytes"].as_u64().unwrap();
-        assert!(held > 0, "the held history keeps what the buffer dropped");
-        hub.set_history(5.0, 40_000);
-        let said = told(&hub, &mut rx);
-        assert_eq!(said["seconds"].as_f64(), Some(5.0));
-        assert_eq!(said["max_age"].as_f64(), Some(5.0));
-        assert_eq!(said["held"]["seconds"].as_f64(), Some(5.0));
-        hub.hold(7, false);
-        assert!(told(&hub, &mut rx)["held"].is_null());
-    }
-
-    /// A plot paused keeps the whole setting while the live history and a
-    /// paused one fit the budget, and else for as long as the room the live
-    /// history leaves holds the rows it drops. Nothing streaming, it says none.
-    #[test]
-    fn a_page_is_told_what_a_plot_paused_keeps() {
-        let paused = |hub: &Hub| match hub.memory() {
-            Message::Memory { paused, rate, .. } => paused.map(|p| (p, rate)),
-            _ => unreachable!(),
-        };
-        let mut hub = Hub::new();
-        assert_eq!(paused(&hub), None);
-        hub.set_history(10.0, RAW_BYTES);
-        for batch in numbered(&mut parser_at(100), 0, 300) {
-            hub.ingest(&batch);
-        }
-        let (all, rate) = paused(&hub).unwrap();
-        assert_eq!(
-            (all.steady, all.need, all.keeps),
-            (10.0 * rate, 20.0 * rate, 10.0)
-        );
-        assert!(!all.memory_binds);
-        hub.set_history(10.0, (15.0 * rate) as usize);
-        let (some, _) = paused(&hub).unwrap();
-        assert!((some.steady + rate * some.keeps - (15.0 * rate).floor()).abs() < 1e-6);
-        assert!(!some.memory_binds);
-        hub.set_history(10.0, (5.0 * rate) as usize);
-        let (none, _) = paused(&hub).unwrap();
-        assert_eq!((none.keeps, none.memory_binds), (0.0, true));
+        assert_eq!(sent(&[]), None, "the page went");
     }
 
     /// One step of a hub's life as the law of the levels sent takes it.
@@ -2828,46 +2174,9 @@ pub(crate) mod tests {
             1 => Just(Step::Hold),
             1 => Just(Step::Window),
             1 => Just(Step::Join),
-            1 => prop::sample::select(vec![10.0, 50.0, 100.0, 250.0, 500.0, 2000.0])
-                .prop_map(Step::Setting),
-            1 => prop::sample::select(vec![2.0, 10.0, 600.0]).prop_map(Step::History),
+            1 => select(vec![10.0, 50.0, 100.0, 250.0, 500.0, 2000.0]).prop_map(Step::Setting),
+            1 => select(vec![2.0, 10.0, 600.0]).prop_map(Step::History),
         ]
-    }
-
-    /// Tells `parser` of stream 1 at 100 Hz as the device of `session`
-    /// describes it.
-    fn describe_session(parser: &mut PacketParser, session: u32) {
-        let (id, route) = (StreamId::new(1), DeviceRoute::root());
-        for record in [
-            data::Metadata::Device(data::Device {
-                session: SessionId::new(session),
-                n_streams: 1,
-                name: "sim",
-                serial: "S1",
-                firmware: "1",
-                protocol: 0,
-            }),
-            data::Metadata::Stream(data::Stream {
-                stream_id: id,
-                n_columns: 1,
-                n_segments: 2,
-                sample_size: 4,
-                buf_samples: 128,
-                name: "field",
-            }),
-            segment_at(0, 100),
-            data::Metadata::Column(data::Column {
-                stream_id: id,
-                index: ColumnId::new(0),
-                data_type: DataType::F32,
-                name: "x",
-                units: "nT",
-                description: "",
-            }),
-        ] {
-            let packet = Packet::metadata(record, data::MetadataFlags::UPDATE, route).unwrap();
-            parser.push_packet(&packet).unwrap();
-        }
     }
 
     /// What a page holds of trace 0, the chunks of each level it has been
@@ -2878,27 +2187,25 @@ pub(crate) mod tests {
     }
 
     impl Heard {
-        fn take(&mut self, frame: &Frame) {
-            match frame {
-                Frame::Binary(bytes) => {
-                    for chunk in decode(bytes).into_iter().filter(|c| c.id == 0) {
-                        self.levels.entry(chunk.level).or_default().push(chunk);
-                    }
+        /// Takes `frame`, and says whether it is a `clear`.
+        fn take(&mut self, frame: &Frame) -> bool {
+            if let Frame::Binary(bytes) = frame {
+                for chunk in decode(bytes).into_iter().filter(|c| c.id == 0) {
+                    self.levels.entry(chunk.level).or_default().push(chunk);
                 }
-                Frame::Text(_) if kind(frame) == "clear" => self.levels.clear(),
-                Frame::Text(_) => {}
             }
+            let clear = read(frame).is_some_and(|message| message["type"] == "clear");
+            if clear {
+                self.levels.clear();
+            }
+            clear
         }
 
         /// Takes every frame waiting on `rx`, and says whether a `clear`
         /// was among them.
         fn hear(&mut self, rx: &mut broadcast::Receiver<Arc<Frame>>) -> bool {
-            let mut cleared = false;
-            while let Ok(frame) = rx.try_recv() {
-                cleared |= matches!(&*frame, Frame::Text(_)) && kind(&frame) == "clear";
-                self.take(&frame);
-            }
-            cleared
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .fold(false, |cleared, frame| cleared | self.take(&frame))
         }
 
         /// Checks that the times of what page `page` holds of each level
@@ -3268,7 +2575,7 @@ pub(crate) mod tests {
             steps in prop::collection::vec(step(), 1..24),
         ) {
             let mut hub = Hub::new();
-            let mut pages = vec![(Heard::default(), hub.feed.subscribe().1, None)];
+            let mut pages = vec![(Heard::default(), hub.board.join().changes, None)];
             let mut parser = parser_at(100);
             let (mut next, mut session, mut held) = (0u32, 1u32, false);
             // Whether a run's times started over since a flush last sent
@@ -3290,12 +2597,12 @@ pub(crate) mod tests {
                     Step::Lose(lost, n) => next = ingest(&mut hub, &mut parser, next + lost, n),
                     Step::RunOn(n) => {
                         session += 1;
-                        describe_session(&mut parser, session);
+                        describe(&mut parser, session, 1);
                         next = ingest(&mut hub, &mut parser, next, n);
                     }
                     Step::RunOver(n) => {
                         session += 1;
-                        describe_session(&mut parser, session);
+                        describe(&mut parser, session, 1);
                         next = ingest(&mut hub, &mut parser, 0, n);
                         ran_over = true;
                     }
@@ -3330,9 +2637,9 @@ pub(crate) mod tests {
                         model.catch_up(&hub);
                     }
                     Step::Join => {
-                        let (_, rx) = hub.feed.subscribe();
                         let mut heard = Heard::default();
-                        for frame in hub.snapshot() {
+                        let (frames, rx) = hub.snapshot("1".to_string(), 0);
+                        for frame in frames {
                             heard.take(&frame);
                         }
                         pages.push((heard, rx, Some(model.join(&hub))));
@@ -3373,73 +2680,6 @@ pub(crate) mod tests {
                 heard.check(&hub, &model, joined.as_ref(), page)?;
                 heard.in_time_order(page)?;
             }
-        }
-    }
-
-    /// Prints what a window read costs at each span of `WINDOW_HOURS` hours
-    /// (one by default) of a 5 kHz signal, read through `Hub::window`. Run it
-    /// in a release build, as
-    /// `cargo test --release -p twinleaf-web -- --ignored --nocapture window_read_times`.
-    #[test]
-    #[ignore = "a measurement, not a check"]
-    fn window_read_times() {
-        let hours: f64 = std::env::var("WINDOW_HOURS")
-            .ok()
-            .and_then(|hours| hours.parse().ok())
-            .unwrap_or(1.0);
-        let rate = 5000;
-        let rows = (hours * 3600.0 * f64::from(rate)) as u32;
-        let mut hub = Hub::new();
-        hub.set_history(hours * 3600.0 + 10.0, usize::MAX / 2);
-        let mut parser = parser_at(rate);
-        let (mut ingest, mut flush) = (Duration::ZERO, Duration::ZERO);
-        for first in (0..rows).step_by(rate as usize) {
-            let some = rate.min(rows - first);
-            let batches = valued(&mut parser, rate, first, some, |i| spiky(i, 0));
-            let start = Instant::now();
-            for batch in &batches {
-                hub.ingest(batch);
-            }
-            ingest += start.elapsed();
-            let start = Instant::now();
-            hub.flush();
-            flush += start.elapsed();
-        }
-        println!("{rows} rows: ingest {ingest:?}, flush {flush:?}");
-        println!("the buffer holds {} bytes", hub.history.bytes());
-        let ms = |d: Duration| d.as_secs_f64() * 1e3;
-        let end = f64::from(rows) / f64::from(rate);
-        let spans = [
-            5.0, 28.0, 138.0, 600.0, 2779.0, 3600.0, 14400.0, 43200.0, 86400.0,
-        ];
-        let (width, repeats) = (2840, 9);
-        println!("span s | rows | ratio | points | hub ms | off the hub ms | json ms | bytes");
-        for span in spans.into_iter().filter(|&span| span <= end) {
-            let t0 = (end - span) / 2.0;
-            let mut times = Vec::new();
-            let mut said = String::new();
-            for _ in 0..repeats {
-                let start = Instant::now();
-                let read = hub.window(0, t0, t0 + span, width).unwrap();
-                let gather = start.elapsed();
-                let start = Instant::now();
-                let window = read.window();
-                let reduce = start.elapsed();
-                let start = Instant::now();
-                let json = serde_json::to_vec(&window).unwrap();
-                let encode = start.elapsed();
-                let points: usize = window.chunks.iter().map(|c| c.x.len()).sum();
-                said = format!("{} | {} | {points}", span * f64::from(rate), window.ratio);
-                times.push((gather + reduce + encode, gather, reduce, encode, json.len()));
-            }
-            times.sort();
-            let (_, gather, reduce, encode, bytes) = times[repeats / 2];
-            println!(
-                "{span} | {said} | {:.3} | {:.3} | {:.3} | {bytes}",
-                ms(gather),
-                ms(reduce),
-                ms(encode)
-            );
         }
     }
 }

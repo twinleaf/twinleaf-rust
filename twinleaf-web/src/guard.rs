@@ -85,32 +85,9 @@ fn names_this_machine(host: &str) -> bool {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::routing::{get, post};
+    use axum::routing::get;
     use axum::Router;
     use tower::ServiceExt;
-
-    #[test]
-    fn only_loopback_peers_are_answered() {
-        for peer in [
-            "127.0.0.1:50000",
-            "127.255.0.9:50000",
-            "[::1]:50000",
-            "[::ffff:127.0.0.1]:50000",
-        ] {
-            assert!(answers(peer.parse().unwrap()), "{peer} was refused");
-        }
-        for peer in [
-            "192.168.1.5:50000",
-            "10.0.0.1:50000",
-            "0.0.0.0:50000",
-            "[::]:50000",
-            "[::ffff:192.168.1.5]:50000",
-            "[fe80::1]:50000",
-            "[::2]:50000",
-        ] {
-            assert!(!answers(peer.parse().unwrap()), "{peer} was answered");
-        }
-    }
 
     #[test]
     fn loopback_names_pass_and_others_do_not() {
@@ -139,74 +116,38 @@ mod tests {
         }
     }
 
-    fn app() -> Router {
-        Router::new()
-            .route("/", get(|| async { "page" }))
-            .route("/set", post(|| async { "set" }))
-            .layer(axum::middleware::from_fn(guard))
-    }
-
-    async fn status(request: Request<Body>) -> StatusCode {
-        app().oneshot(request).await.unwrap().status()
-    }
-
-    fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request<Body> {
-        let mut builder = axum::http::Request::builder().method(method).uri(path);
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
+    /// A request passes when it names this machine and, as a change or as a
+    /// socket's upgrade, comes from this server's own page or from no page.
+    /// A link on another site may open the page.
+    #[tokio::test]
+    async fn a_request_passes_for_this_machine_and_from_its_own_page() {
+        let app = Router::new()
+            .route("/", get(|| async { "page" }).post(|| async { "set" }))
+            .layer(axum::middleware::from_fn(guard));
+        let local = Some("localhost:7855");
+        let own = Some("http://localhost:7855");
+        let other = Some("http://evil.com");
+        let (page, refused) = (StatusCode::OK, StatusCode::FORBIDDEN);
+        for (method, host, origin, upgrade, answer) in [
+            ("GET", local, None, None, page),
+            ("GET", Some("evil.com:7855"), None, None, refused),
+            ("GET", None, None, None, refused),
+            ("GET", local, other, None, page),
+            ("GET", local, other, Some("websocket"), refused),
+            ("GET", local, own, Some("websocket"), page),
+            ("POST", local, other, None, refused),
+            ("POST", local, own, None, page),
+            ("POST", local, None, None, page),
+        ] {
+            let mut request = axum::http::Request::builder().method(method).uri("/");
+            for (name, value) in [("host", host), ("origin", origin), ("upgrade", upgrade)] {
+                if let Some(value) = value {
+                    request = request.header(name, value);
+                }
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, answer, "{method} {host:?} {origin:?} {upgrade:?}");
         }
-        builder.body(Body::empty()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_rebound_host_is_refused() {
-        assert_eq!(
-            status(request("GET", "/", &[("host", "evil.com:7855")])).await,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            status(request("GET", "/", &[])).await,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            status(request("GET", "/", &[("host", "localhost:7855")])).await,
-            StatusCode::OK
-        );
-    }
-
-    #[tokio::test]
-    async fn a_change_from_another_site_is_refused() {
-        let local = ("host", "localhost:7855");
-        let elsewhere = [local, ("origin", "http://evil.com")];
-        assert_eq!(
-            status(request("POST", "/set", &elsewhere)).await,
-            StatusCode::FORBIDDEN
-        );
-        let own = [local, ("origin", "http://localhost:7855")];
-        assert_eq!(status(request("POST", "/set", &own)).await, StatusCode::OK);
-        // No origin means no browser page sent it.
-        assert_eq!(
-            status(request("POST", "/set", &[local])).await,
-            StatusCode::OK
-        );
-    }
-
-    #[tokio::test]
-    async fn an_upgrade_from_another_site_is_refused() {
-        let upgrade = [
-            ("host", "localhost:7855"),
-            ("upgrade", "websocket"),
-            ("origin", "http://evil.com"),
-        ];
-        assert_eq!(
-            status(request("GET", "/", &upgrade)).await,
-            StatusCode::FORBIDDEN
-        );
-        // A plain page load from a link on another site is allowed.
-        let navigation = [("host", "localhost:7855"), ("origin", "http://evil.com")];
-        assert_eq!(
-            status(request("GET", "/", &navigation)).await,
-            StatusCode::OK
-        );
     }
 }

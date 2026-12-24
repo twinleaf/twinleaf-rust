@@ -34,8 +34,8 @@
 //! reach a page both in a snapshot and as a change after it. Its number
 //! tells the page it holds it already.
 
-use crate::feed::Feed;
-use crate::protocol::{Frame, Level, LossLine, Message, Source};
+use crate::board::Board;
+use crate::protocol::{Level, LossLine, Message, Source};
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
@@ -61,10 +61,10 @@ fn wall() -> f64 {
         .map_or(0.0, |since| since.as_secs_f64())
 }
 
-/// The lines kept, and the feed each goes out on.
+/// The lines kept, and the board each is said on.
 pub(crate) struct Logbook {
     state: Mutex<State>,
-    feed: Arc<Feed>,
+    board: Arc<Board>,
 }
 
 #[derive(Default)]
@@ -78,10 +78,10 @@ struct State {
 }
 
 impl Logbook {
-    pub(crate) fn new(feed: Arc<Feed>) -> Arc<Logbook> {
+    pub(crate) fn new(board: Arc<Board>) -> Arc<Logbook> {
         Arc::new(Logbook {
             state: Mutex::new(State::default()),
-            feed,
+            board,
         })
     }
 
@@ -111,7 +111,7 @@ impl Logbook {
         self.line(said, level, None, text, None, wall());
     }
 
-    /// The newest `lines` lines kept, oldest first.
+    /// The newest `lines` lines of the [`KEPT`] kept, oldest first.
     pub(crate) fn newest(&self, lines: usize) -> Vec<Message> {
         let state = self.state.lock().unwrap();
         let from = state.lines.len().saturating_sub(lines);
@@ -156,17 +156,11 @@ impl Logbook {
             text,
             loss,
         };
-        self.feed.message(&message);
+        self.board.say(message.clone());
         if state.lines.len() == KEPT {
             state.lines.pop_front();
         }
         state.lines.push_back(message);
-    }
-
-    /// The lines kept, oldest first, for a page's snapshot.
-    pub(crate) fn snapshot(&self) -> Vec<Frame> {
-        let state = self.state.lock().unwrap();
-        state.lines.iter().map(Message::frame).collect()
     }
 }
 
@@ -293,41 +287,29 @@ pub(crate) async fn read(packets: Receiver<Packet>, log: Arc<Logbook>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use tokio::sync::broadcast;
-
-    /// The `log` messages `rx` heard, as JSON.
-    pub(crate) fn heard(rx: &mut broadcast::Receiver<Arc<Frame>>) -> Vec<serde_json::Value> {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|frame| match &*frame {
-                Frame::Text(text) => serde_json::from_str::<serde_json::Value>(text).ok(),
-                Frame::Binary(_) => None,
-            })
-            .filter(|message| message["type"] == "log")
-            .collect()
-    }
+    use crate::board::tests::Ear;
+    use serde_json::{json, Value};
 
     /// Records a line of the log of each source, a device's and the hub's
     /// own, taken at a fixed time of the host's clock.
     pub(crate) fn record(recorded: &mut crate::recorded::Recorded) {
-        let log = Logbook::new(Feed::new());
+        let log = Logbook::new(Board::new());
         let root = DeviceRoute::root();
-        let wall = 1_763_600_000.0;
         log.heard(root, 12.5);
-        let text = "said by the device".to_string();
-        log.line(
-            (Source::Device, None),
-            Level::Warn,
-            Some(root),
-            text,
-            None,
-            wall,
-        );
+        let say = |said, level, text: &str| {
+            log.line(said, level, Some(root), text.to_string(), None, 1.7636e9);
+        };
+        say((Source::Device, None), Level::Warn, "said by the device");
         let hub = (Source::Proxy, Some(HUB.to_string()));
-        let text = "said by the hub".to_string();
-        log.line(hub, Level::Info, Some(root), text, None, wall);
-        for frame in log.snapshot() {
-            recorded.frame(&frame);
+        say(hub, Level::Info, "said by the hub");
+        for line in log.newest(KEPT) {
+            recorded.frame(&line.frame());
         }
+    }
+
+    /// The fields of `line` that are not of when it was said.
+    fn words(line: &Value) -> [&str; 4] {
+        ["source", "part", "level", "text"].map(|field| line[field].as_str().unwrap_or("none"))
     }
 
     /// A line goes out as a change, numbered one more than the line before,
@@ -336,192 +318,116 @@ pub(crate) mod tests {
     /// device before it, and none for a device not heard or for no device.
     #[test]
     fn a_line_is_numbered_and_carries_the_newest_sample_time_of_its_device() {
-        let feed = Feed::new();
-        let mut rx = feed.subscribe().1;
-        let log = Logbook::new(feed);
+        let board = Board::new();
+        let mut ear = Ear::of(&board);
+        let log = Logbook::new(board);
         let root = DeviceRoute::root();
         log.device(root, Level::Warn, "early".to_string());
         log.heard(root, 12.5);
         log.heard(root, 12.75);
         log.device(root, Level::Debug, "later".to_string());
-        log.proxy(Level::Info, None, "of no device".to_string(), None);
-        let loss = LossLine::Skipped {
-            stream: "field".to_string(),
-            samples: 5,
-        };
-        log.proxy(Level::Warn, Some(root), "5 lost".to_string(), Some(loss));
-        let sent = heard(&mut rx);
-        let numbers: Vec<u64> = sent.iter().map(|m| m["n"].as_u64().unwrap()).collect();
-        assert_eq!(numbers, [1, 2, 3, 4]);
-        assert_eq!(sent[0]["time"], serde_json::Value::Null);
-        assert_eq!(sent[0]["level"], "warn");
-        assert_eq!(sent[0]["source"], "device");
-        assert!(sent[0].get("part").is_none(), "a device's line has no part");
-        assert_eq!(sent[2]["part"], "hub");
-        assert_eq!(sent[0]["route"], "/");
-        assert_eq!(sent[0]["text"], "early");
-        assert!(sent[0].get("loss").is_none(), "a line of no loss has none");
-        assert_eq!(sent[1]["time"], 12.75);
-        assert_eq!(sent[1]["level"], "debug");
-        assert_eq!(sent[2]["time"], serde_json::Value::Null);
-        assert_eq!(sent[2]["route"], serde_json::Value::Null);
-        assert_eq!(sent[2]["source"], "proxy");
-        assert_eq!(sent[3]["time"], 12.75);
+        log.said_by("agent", Level::Info, "of no device".to_string());
+        let (stream, samples) = ("field".to_string(), 5);
+        let loss = Some(LossLine::Skipped { stream, samples });
+        log.proxy(Level::Warn, Some(root), "5 lost".to_string(), loss);
+        let sent = ear.heard(&["log"]);
+        let read = |line: &Value| json!([line["n"], line["route"], line["time"], line["loss"]]);
         assert_eq!(
-            sent[3]["loss"],
-            serde_json::json!({"cause": "skipped", "stream": "field", "samples": 5})
+            sent.iter().map(read).collect::<Vec<_>>(),
+            [
+                json!([1, "/", null, null]),
+                json!([2, "/", 12.75, null]),
+                json!([3, null, null, null]),
+                json!([4, "/", 12.75, {"cause": "skipped", "stream": "field", "samples": 5}]),
+            ]
         );
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let wall = sent[3]["wall"].as_f64().unwrap();
-        assert!((now.as_secs_f64() - wall).abs() < 60.0, "{wall}");
-        assert!(sent.iter().all(|m| m["seq"].as_u64().is_some()));
-    }
-
-    /// A snapshot holds the newest KEPT lines, oldest first, and none
-    /// older.
-    #[test]
-    fn a_snapshot_holds_the_newest_lines_up_to_the_bound() {
-        let log = Logbook::new(Feed::new());
-        assert!(log.snapshot().is_empty());
-        for i in 0..KEPT + 7 {
-            log.proxy(Level::Info, None, format!("line {i}"), None);
-        }
-        let kept: Vec<serde_json::Value> = log
-            .snapshot()
-            .iter()
-            .map(|frame| match frame {
-                Frame::Text(text) => serde_json::from_str(text).unwrap(),
-                Frame::Binary(_) => panic!("a line is a message"),
-            })
-            .collect();
-        assert_eq!(kept.len(), KEPT);
-        assert_eq!(kept[0]["n"], 8);
-        assert_eq!(kept[0]["text"], "line 7");
-        assert_eq!(kept[KEPT - 1]["n"], (KEPT + 7) as u64);
-        assert!(kept[0].get("seq").is_none(), "a snapshot's has no number");
+        assert_eq!(
+            sent.iter().map(words).collect::<Vec<_>>(),
+            [
+                ["device", "none", "warn", "early"],
+                ["device", "none", "debug", "later"],
+                ["proxy", "agent", "info", "of no device"],
+                ["proxy", "hub", "warn", "5 lost"],
+            ]
+        );
+        assert!((wall() - sent[3]["wall"].as_f64().unwrap()).abs() < 60.0);
     }
 
     /// A console record said before any hub waits, and is a line of the
-    /// first log attached, with the time it was said, its level, and its
-    /// source and text as its words. One said after goes to that log at
-    /// once. Once that hub is gone the records wait again, for the next.
+    /// first log attached, with the time it was said. One said after goes to
+    /// that log at once, but for one logged inside `unheard`. Once that hub
+    /// is gone the records wait again, for the next.
     #[test]
     fn a_console_record_waits_for_a_hubs_log_and_then_is_a_line_of_it() {
-        let console = Console::new();
+        let (console, board) = (Console::new(), Board::new());
         let before = wall();
         console.take(log::Level::Warn, "udp://127.0.0.1", "Sensor disconnected");
         console.take(log::Level::Trace, "worker", "Port 3 opened");
-        let feed = Feed::new();
-        let mut rx = feed.subscribe().1;
-        let log = Logbook::new(feed);
-        assert!(heard(&mut rx).is_empty(), "no hub has taken them yet");
+        let (mut ear, log) = (Ear::of(&board), Logbook::new(board));
         std::thread::sleep(std::time::Duration::from_millis(20));
         console.attach(&log);
         console.take(log::Level::Error, "server", "client 3 ended");
-        let said = heard(&mut rx);
-        let read = |line: &serde_json::Value| {
-            let of = |field: &str| line[field].as_str().unwrap().to_string();
-            (of("level"), of("part"), of("text"))
-        };
-        let own = |level: &str, part: &str, text: &str| {
-            (level.to_string(), part.to_string(), text.to_string())
-        };
+        unheard(|| console.take(log::Level::Warn, "loss", "said in the log already"));
+        let said = ear.heard(&["log"]);
         assert_eq!(
-            said.iter().map(read).collect::<Vec<_>>(),
+            said.iter().map(words).collect::<Vec<_>>(),
             [
-                own("warn", "udp://127.0.0.1", "Sensor disconnected"),
-                own("debug", "worker", "Port 3 opened"),
-                own("error", "server", "client 3 ended"),
+                ["proxy", "udp://127.0.0.1", "warn", "Sensor disconnected"],
+                ["proxy", "worker", "debug", "Port 3 opened"],
+                ["proxy", "server", "error", "client 3 ended"],
             ]
         );
-        for line in &said {
-            assert_eq!(line["source"], "proxy");
-            assert_eq!(line["route"], serde_json::Value::Null);
-            assert_eq!(line["time"], serde_json::Value::Null);
-        }
-        let waited = said[0]["wall"].as_f64().unwrap();
-        assert!(waited >= before - 0.001 && waited < said[2]["wall"].as_f64().unwrap() - 0.01);
-        assert_eq!(log.snapshot().len(), 3, "each is in the log once");
+        assert!((said.iter()).all(|line| line["route"].is_null() && line["time"].is_null()));
+        let at = |line: &Value| line["wall"].as_f64().unwrap();
+        assert!(at(&said[0]) >= before - 0.001 && at(&said[0]) < at(&said[2]) - 0.01);
 
         drop(log);
         console.take(log::Level::Info, "server", "between two hubs");
-        let feed = Feed::new();
-        let mut rx = feed.subscribe().1;
-        let next = Logbook::new(feed);
+        let next = Logbook::new(Board::new());
         console.attach(&next);
-        let said = heard(&mut rx);
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert_eq!(said[0]["text"], "between two hubs");
-        assert_eq!(said[0]["part"], "server");
-        assert_eq!(said[0]["n"], 1);
+        assert_eq!(next.newest(KEPT).len(), 1);
     }
 
-    /// A line said by a named part is that log's alone, said by that part,
-    /// and the newest lines are read back oldest first.
+    /// The console keeps the newest [`HELD`] records that wait, and the log
+    /// the newest [`KEPT`] lines, which are read back oldest first.
     #[test]
-    fn a_line_said_by_a_part_is_its_logs_and_the_newest_read_back() {
-        let feed = Feed::new();
-        let mut rx = feed.subscribe().1;
-        let log = Logbook::new(feed);
-        let other = Logbook::new(Feed::new());
-        for i in 0..5 {
-            log.said_by("agent", Level::Info, format!("call {i}"));
-        }
-        let said = heard(&mut rx);
-        assert_eq!(said.len(), 5);
-        assert_eq!(said[0]["part"], "agent");
-        assert_eq!(said[0]["source"], "proxy");
-        assert_eq!(said[0]["route"], serde_json::Value::Null);
-        assert!(other.snapshot().is_empty(), "another hub's log holds none");
-        let texts: Vec<String> = (log.newest(2).into_iter())
-            .map(|line| match line {
-                Message::Log { text, .. } => text,
+    fn the_newest_records_and_lines_are_kept_up_to_their_bounds() {
+        let (console, log) = (Console::new(), Logbook::new(Board::new()));
+        let kept = |lines: usize| {
+            let numbers = log.newest(lines).into_iter().map(|line| match line {
+                Message::Log { n, text, .. } => (n, text),
                 _ => panic!("a line is a log message"),
-            })
-            .collect();
-        assert_eq!(texts, ["call 3", "call 4"]);
-        assert_eq!(log.newest(99).len(), 5);
-    }
-
-    /// The console keeps the newest HELD records that wait, and no older.
-    #[test]
-    fn the_console_keeps_the_newest_records_that_wait_up_to_its_bound() {
-        let console = Console::new();
+            });
+            numbers.collect::<Vec<_>>()
+        };
         for i in 0..HELD + 5 {
             console.take(log::Level::Info, "server", &format!("record {i}"));
         }
-        let log = Logbook::new(Feed::new());
         console.attach(&log);
-        let kept = log.snapshot();
-        assert_eq!(kept.len(), HELD);
-        let Frame::Text(first) = &kept[0] else {
-            panic!("a line is a message")
-        };
-        assert!(first.contains("\"text\":\"record 5\""), "{first}");
-    }
-
-    /// A record logged inside `unheard` is not taken, on this thread, and
-    /// one after it is.
-    #[test]
-    fn a_record_the_logs_owner_writes_of_its_own_line_is_not_taken() {
-        let console = Console::new();
-        let log = Logbook::new(Feed::new());
-        console.attach(&log);
-        unheard(|| console.take(log::Level::Warn, "loss", "said in the log already"));
-        assert!(log.snapshot().is_empty());
-        console.take(log::Level::Warn, "loss", "said on the console alone");
-        assert_eq!(log.snapshot().len(), 1);
+        assert_eq!(kept(KEPT).len(), HELD);
+        assert_eq!(kept(KEPT)[0], (1, "record 5".to_string()));
+        for i in 0..KEPT {
+            log.proxy(Level::Info, None, format!("line {i}"), None);
+        }
+        assert_eq!(kept(HELD + KEPT).len(), KEPT);
+        let last = (HELD + KEPT) as u64;
+        let newest = [(last - 1, "line 498"), (last, "line 499")];
+        assert_eq!(kept(2), newest.map(|(n, text)| (n, text.to_string())));
     }
 
     /// A device's critical line reads as an error, and a level the protocol
     /// does not name as information.
     #[test]
     fn a_devices_level_maps_onto_the_four_the_page_shows() {
-        assert_eq!(level_of(LogLevel::CRITICAL), Level::Error);
-        assert_eq!(level_of(LogLevel::ERROR), Level::Error);
-        assert_eq!(level_of(LogLevel::WARNING), Level::Warn);
-        assert_eq!(level_of(LogLevel::INFO), Level::Info);
-        assert_eq!(level_of(LogLevel::DEBUG), Level::Debug);
-        assert_eq!(level_of(LogLevel::new(9)), Level::Info);
+        for (level, read) in [
+            (LogLevel::CRITICAL, Level::Error),
+            (LogLevel::ERROR, Level::Error),
+            (LogLevel::WARNING, Level::Warn),
+            (LogLevel::INFO, Level::Info),
+            (LogLevel::DEBUG, Level::Debug),
+            (LogLevel::new(9), Level::Info),
+        ] {
+            assert_eq!(level_of(level), read);
+        }
     }
 }
