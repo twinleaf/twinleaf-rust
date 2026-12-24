@@ -1,5 +1,5 @@
 //! The terminal UI parts the tools share. [`run`] drives a [`Screen`], which
-//! holds an [`RpcConsole`]. [`scroll`] has the scroll math of list views, and
+//! holds an [`RpcConsole`]. [`scroll`] has what list views share, and
 //! [`selector`] is the device picker of `tio list`.
 
 mod rpc_console;

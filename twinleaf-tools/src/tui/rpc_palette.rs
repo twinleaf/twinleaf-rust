@@ -6,29 +6,27 @@
 //! [`PaletteEvent`], which asks the console to make a call, switch routes or
 //! close.
 
-use std::cmp::min;
+use std::cmp::Reverse;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use super::rpc_console::RouteRpcState;
-use crate::tui::scroll::{follow_scroll, wheel_scroll, NAV_MARGIN};
-use nucleo_matcher::{Config, Matcher, Utf32Str};
+use crate::tui::scroll::{follow_scroll, render_scrollbar, wheel_scroll, NAV_MARGIN};
+use nucleo_matcher::{Matcher, Utf32Str};
 use ratatui::{
     crossterm::event::{
         KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
-    layout::{Constraint, Direction, Layout, Margin, Position, Rect},
-    prelude::Stylize,
+    layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Block, Borders, List, Paragraph},
     Frame,
 };
 use tui_prompts::{State, TextState};
-use twinleaf::device::rpc::{
-    RpcDescriptor, RpcMetaExt, RpcRegistry, RpcValueType, RpcValueTypeExt,
-};
-use twinleaf::device::Settings;
+use twinleaf::device::rpc::{RpcMetaExt, RpcRegistry, RpcValueType, RpcValueTypeExt};
 use twinleaf::DeviceRoute;
+
 const RPCLIST_MAX_LEN: usize = 12;
 /// The close hint in the title of the input block. Clicking it closes the
 /// palette.
@@ -44,96 +42,49 @@ pub struct RpcReq {
     pub rep_type: Option<RpcValueType>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokRole {
-    Method,
-    Flag,
-    FlagVal,
-    Arg,
-}
-
-struct ParsedLine {
-    method: Option<String>,
-    arg: Option<String>,
+/// The call a line of input asks for.
+#[derive(Default)]
+struct ParsedLine<'a> {
+    method: Option<&'a str>,
+    args: Vec<&'a str>,
     req_type: Option<RpcValueType>,
     rep_type: Option<RpcValueType>,
     bad_type: Option<String>,
-    roles: Vec<(std::ops::Range<usize>, TokRole)>,
+    /// The style of each token after the method, which shows what the token
+    /// is taken as.
+    styles: Vec<(Range<usize>, Style)>,
 }
 
-/// Splits `line` into (byte range, text) tokens on whitespace.
-fn tokenize(line: &str) -> Vec<(std::ops::Range<usize>, &str)> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, ch) in line.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(s) = start.take() {
-                out.push((s..i, &line[s..i]));
-            }
-        } else if start.is_none() {
-            start = Some(i);
-        }
-    }
-    if let Some(s) = start {
-        out.push((s..line.len(), &line[s..]));
-    }
-    out
-}
-
-fn parse_palette_line(line: &str) -> ParsedLine {
-    let toks = tokenize(line);
-    let mut method = None;
-    let mut arg_parts: Vec<&str> = Vec::new();
-    let mut req_type = None;
-    let mut rep_type = None;
-    let mut bad_type = None;
-    let mut roles = Vec::with_capacity(toks.len());
-
-    let mut i = 0;
-    while i < toks.len() {
-        let (range, tok) = (toks[i].0.clone(), toks[i].1);
-        if method.is_none() {
-            method = Some(tok.to_string());
-            roles.push((range, TokRole::Method));
-            i += 1;
-            continue;
-        }
-        match tok {
-            "-t" | "--req-type" | "-T" | "--rep-type" => {
-                roles.push((range, TokRole::Flag));
-                let is_req = matches!(tok, "-t" | "--req-type");
-                match toks.get(i + 1) {
-                    Some((vrange, vtok)) => {
-                        roles.push((vrange.clone(), TokRole::FlagVal));
-                        match RpcValueType::from_name(vtok) {
-                            Some(t) if is_req => req_type = Some(t),
-                            Some(t) => rep_type = Some(t),
-                            None => bad_type = Some((*vtok).to_string()),
-                        }
-                        i += 2;
-                    }
-                    None => {
-                        bad_type = Some(format!("{} needs a type", tok));
-                        i += 1;
-                    }
-                }
-            }
-            _ => {
-                roles.push((range, TokRole::Arg));
-                arg_parts.push(tok);
-                i += 1;
+fn parse_palette_line(line: &str) -> ParsedLine<'_> {
+    let mut at = 0;
+    let mut tokens = (line.split_inclusive(char::is_whitespace)).filter_map(|piece| {
+        let (start, token) = (at, piece.trim_end());
+        at += piece.len();
+        (!token.is_empty()).then_some((start..start + token.len(), token))
+    });
+    let mut parsed = ParsedLine::default();
+    while let Some((range, token)) = tokens.next() {
+        if parsed.method.is_none() {
+            parsed.method = Some(token);
+        } else if !["-t", "--req-type", "-T", "--rep-type"].contains(&token) {
+            parsed.styles.push((range, Color::Green.into()));
+            parsed.args.push(token);
+        } else {
+            let flag = (Color::Magenta, Modifier::DIM);
+            parsed.styles.push((range, flag.into()));
+            let Some((range, name)) = tokens.next() else {
+                parsed.bad_type = Some(format!("{token} needs a type"));
+                break;
+            };
+            parsed.styles.push((range, Color::Magenta.into()));
+            match RpcValueType::from_name(name) {
+                None => parsed.bad_type = Some(name.to_string()),
+                kind if ["-t", "--req-type"].contains(&token) => parsed.req_type = kind,
+                kind => parsed.rep_type = kind,
             }
         }
     }
-
-    ParsedLine {
-        method,
-        arg: (!arg_parts.is_empty()).then(|| arg_parts.join(" ")),
-        req_type,
-        rep_type,
-        bad_type,
-        roles,
-    }
+    parsed
 }
 
 /// The outcome of [`RpcPalette::handle_key`]. It tells the host to dispatch
@@ -152,184 +103,107 @@ enum Zone {
     Arg,
 }
 
-/// Which list the captured [`HitZones`] geometry describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ListKind {
+/// What the list of the palette is of, which decides what the keys do.
+#[derive(Default)]
+enum Mode {
+    /// The RPCs that match the input. Next to an argument, it is the
+    /// signature of the RPC.
     #[default]
-    None,
-    Suggestions,
-    RoutePicker,
+    Rpcs,
+    /// The commands submitted that contain `query`, which Ctrl+R opens.
+    History { query: String, selected: usize },
+    /// The device routes, which Left on empty input opens.
+    Routes {
+        routes: Vec<DeviceRoute>,
+        selected: usize,
+        /// Index of the first visible row.
+        scroll: usize,
+    },
 }
 
 /// Screen geometry captured during `render` for mouse hit-testing.
 /// Zero-sized rects mean the element isn't currently shown.
 #[derive(Debug, Default)]
 struct HitZones {
+    /// The list, of suggestions, or of routes if `list_routes`.
     list: Rect,
-    list_kind: ListKind,
+    list_routes: bool,
     /// First visible row of the rendered list.
     list_start: usize,
+    /// How many rows a list has room for.
+    list_rows: usize,
     /// The `[route]` prefix in the input line.
     route: Rect,
     /// The `CLOSE_HINT` title.
     close: Rect,
-    visible_rows: usize,
+}
+
+/// What the mouse can be over in the [`HitZones`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    /// A row of the list, by its index among all of them.
+    Row(usize),
+    Route,
+    Close,
 }
 
 struct Suggestion {
     name: String,
+    /// The characters of `name` that match the input.
     positions: Vec<u32>,
 }
 
-/// One snapshot from before a suggestion was accepted. `accepted_name` is the
-/// suggestion that was accepted. Popping the entry re-selects it in the
-/// restored list.
-struct UndoEntry {
-    input: String,
-    accepted_name: String,
-}
-
+#[derive(Default)]
 pub struct RpcPalette {
-    input_state: TextState<'static>,
+    input: TextState<'static>,
+    mode: Mode,
     suggestions: Vec<Suggestion>,
-    selected: Option<usize>,
+    selected: usize,
     scroll: usize,
-    last_rpc_result: Option<(String, Color)>,
-    last_rpc_command: String,
-    in_flight: bool,
+    /// The input before each suggestion was accepted, and the name accepted,
+    /// which is selected again when the input is restored.
+    undo_stack: Vec<(String, String)>,
+    /// The commands submitted, oldest first.
     history: Vec<String>,
-    picker: Option<HistoryPicker>,
-    route_picker: Option<RoutePicker>,
-    undo_stack: Vec<UndoEntry>,
+    last_rpc_result: Option<(String, Color)>,
+    in_flight: bool,
     matcher: Matcher,
     zones: HitZones,
+    hover: Option<Spot>,
     last_click: Option<(Instant, usize)>,
-    hovered: Option<usize>,
-    hover_route: bool,
-    hover_close: bool,
-}
-
-impl Default for RpcPalette {
-    fn default() -> Self {
-        Self {
-            input_state: TextState::default(),
-            suggestions: Vec::new(),
-            selected: None,
-            scroll: 0,
-            last_rpc_result: None,
-            last_rpc_command: String::new(),
-            in_flight: false,
-            history: Vec::new(),
-            picker: None,
-            route_picker: None,
-            undo_stack: Vec::new(),
-            matcher: Matcher::new(Config::DEFAULT),
-            zones: HitZones::default(),
-            last_click: None,
-            hovered: None,
-            hover_route: false,
-            hover_close: false,
-        }
-    }
-}
-
-/// The history sub-mode, a filterable list of past submitted commands that
-/// Ctrl+R opens.
-#[derive(Debug, Default)]
-struct HistoryPicker {
-    /// Query text typed into the picker's own filter line.
-    query: String,
-    /// Indices into `RpcPalette.history`, newest-first, matching `query`.
-    filtered: Vec<usize>,
-    /// Position within `filtered`.
-    selected: usize,
-}
-
-impl HistoryPicker {
-    fn refilter(&mut self, history: &[String]) {
-        let q = self.query.as_str();
-        self.filtered = history
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, h)| q.is_empty() || h.contains(q))
-            .map(|(i, _)| i)
-            .collect();
-        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
-    }
-
-    fn selected_entry<'a>(&self, history: &'a [String]) -> Option<&'a str> {
-        self.filtered
-            .get(self.selected)
-            .and_then(|&i| history.get(i))
-            .map(|s| s.as_str())
-    }
-}
-
-/// The route sub-mode, which Left on empty input opens to pick an active
-/// device route.
-struct RoutePicker {
-    routes: Vec<DeviceRoute>,
-    selected: usize,
-    /// Index of the first visible row.
-    scroll: usize,
-}
-
-impl RoutePicker {
-    fn commit(&self) -> PaletteEvent {
-        PaletteEvent::SelectRoute(self.routes[self.selected])
-    }
-
-    fn step(&mut self, forward: bool) {
-        if forward {
-            let last = self.routes.len().saturating_sub(1);
-            self.selected = (self.selected + 1).min(last);
-        } else {
-            self.selected = self.selected.saturating_sub(1);
-        }
-    }
 }
 
 impl RpcPalette {
-    /// Focuses the input and repopulates the suggestions. Call it when
-    /// entering RPC mode.
-    pub fn enter(&mut self, registry: Option<&RpcRegistry>) {
-        self.input_state.focus();
-        self.update_suggestions(registry);
-    }
-
-    /// Blurs the input. Call it when leaving RPC mode.
+    /// Drops the route picker, the undo stack and the hover highlight. Call
+    /// it when leaving RPC mode.
     pub fn exit(&mut self) {
-        self.input_state.blur();
-        self.route_picker = None;
+        if let Mode::Routes { .. } = self.mode {
+            self.mode = Mode::Rpcs;
+        }
         self.undo_stack.clear();
         self.clear_hover();
     }
 
-    /// Drops the hover highlights. Call it when the mouse leaves the palette.
+    /// Drops the hover highlight. Call it when the mouse leaves the palette.
     pub fn clear_hover(&mut self) {
-        self.hovered = None;
-        self.hover_route = false;
-        self.hover_close = false;
+        self.hover = None;
     }
 
     /// Returns the number of suggestion rows to display, without borders. An
     /// open sub-picker sets it.
     pub fn suggestion_rows(&self) -> u16 {
-        let len = if let Some(picker) = &self.picker {
-            picker.filtered.len().clamp(1, RPCLIST_MAX_LEN)
-        } else if let Some(rp) = &self.route_picker {
-            rp.routes.len().clamp(1, RPCLIST_MAX_LEN)
-        } else if self.current_zone() == Zone::Arg || self.suggestions.is_empty() {
-            1
-        } else {
-            self.suggestions.len().min(RPCLIST_MAX_LEN)
+        let len = match &self.mode {
+            Mode::History { query, .. } => matching(&self.history, query).len(),
+            Mode::Routes { routes, .. } => routes.len(),
+            Mode::Rpcs if self.current_zone() == Zone::Arg => 1,
+            Mode::Rpcs => self.suggestions.len(),
         };
-        len.try_into().unwrap_or(u16::MAX)
+        len.clamp(1, RPCLIST_MAX_LEN) as u16
     }
 
     pub fn last_rpc_command(&self) -> &str {
-        &self.last_rpc_command
+        let line = self.history.last().map_or("", String::as_str);
+        line.split_whitespace().next().unwrap_or("")
     }
 
     pub fn set_rpc_result(&mut self, msg: String, color: Color) {
@@ -344,109 +218,135 @@ impl RpcPalette {
         &mut self,
         key: KeyEvent,
         registry: Option<&RpcRegistry>,
-        route: &DeviceRoute,
+        route: DeviceRoute,
         available_routes: &[DeviceRoute],
-        footer_height: u16,
     ) -> PaletteEvent {
         if key.kind != KeyEventKind::Press {
             return PaletteEvent::Consumed;
         }
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
         // Ctrl+C exits the palette regardless of sub-mode.
-        if matches!(key.code, KeyCode::Char('c')) && key.modifiers == KeyModifiers::CONTROL {
+        if ctrl && key.code == KeyCode::Char('c') {
             return PaletteEvent::Exit;
         }
-        if self.picker.is_some() {
-            self.handle_picker_key(key, registry);
-            return PaletteEvent::Consumed;
+        match self.mode {
+            Mode::Rpcs => {}
+            Mode::History { .. } => return self.handle_history_key(key, registry),
+            Mode::Routes { .. } => return self.handle_route_key(key),
         }
-        if self.route_picker.is_some() {
-            return self.handle_route_picker_key(key);
-        }
-
-        let zone = self.current_zone();
-        match key.code {
-            KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
-                self.open_history_picker();
-                PaletteEvent::Consumed
+        match (key.code, self.current_zone()) {
+            (KeyCode::Char('r'), _) if ctrl => {
+                let query = String::new();
+                self.mode = Mode::History { query, selected: 0 };
             }
-            KeyCode::Esc => {
-                if self.input_state.value().is_empty() {
-                    PaletteEvent::Exit
-                } else {
-                    self.clear_input(registry);
-                    PaletteEvent::Consumed
-                }
+            (KeyCode::Esc, Zone::Empty) => return PaletteEvent::Exit,
+            (KeyCode::Esc, _) => {
+                self.undo_stack.clear();
+                self.set_input(String::new(), registry);
             }
-            KeyCode::Up => {
+            (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown, zone) => {
                 if zone != Zone::Arg {
-                    self.select_prev(footer_height);
+                    self.move_selection(key.code);
                 }
-                PaletteEvent::Consumed
             }
-            KeyCode::Down => {
-                if zone != Zone::Arg {
-                    self.select_next(footer_height);
+            (KeyCode::Left, Zone::Empty) => self.open_route_picker(available_routes, route),
+            (KeyCode::Left, Zone::RpcName) => {
+                // Repeated, it takes `dev.foo.bar` to `dev.foo.`, then to
+                // `dev.`, then to an empty input.
+                if !self.pop_undo(registry) {
+                    let input = self.input.value();
+                    let segments = input.strip_suffix('.').unwrap_or(input);
+                    let kept = segments.rfind('.').map_or("", |dot| &input[..=dot]);
+                    self.set_input(kept.to_string(), registry);
                 }
-                PaletteEvent::Consumed
             }
-            KeyCode::PageUp => {
-                if zone != Zone::Arg {
-                    self.select_page(footer_height, false);
+            (KeyCode::Left, Zone::Arg) => {
+                let (name, arg) = self.input.value().split_once(' ').unwrap_or_default();
+                let (name, has_arg) = (name.to_string(), !arg.trim().is_empty());
+                if has_arg || !self.pop_undo(registry) {
+                    self.set_input(name, registry);
                 }
-                PaletteEvent::Consumed
             }
-            KeyCode::PageDown => {
-                if zone != Zone::Arg {
-                    self.select_page(footer_height, true);
-                }
-                PaletteEvent::Consumed
+            (KeyCode::Enter, Zone::Arg) => {
+                let line = self.input.value().to_string();
+                return self.submit(line, registry, route);
             }
-            KeyCode::Left => match zone {
-                Zone::Empty => {
-                    self.open_route_picker(available_routes, route);
-                    PaletteEvent::Consumed
-                }
-                Zone::RpcName => {
-                    if !self.pop_undo(registry) {
-                        self.delete_segment();
-                        self.update_suggestions(registry);
-                    }
-                    PaletteEvent::Consumed
-                }
-                Zone::Arg => {
-                    let restored = !self.has_arg_content() && self.pop_undo(registry);
-                    if !restored {
-                        self.clear_arg(registry);
-                    }
-                    PaletteEvent::Consumed
-                }
-            },
-            KeyCode::Right | KeyCode::Tab | KeyCode::Char(' ') => match zone {
-                Zone::Empty | Zone::RpcName => {
-                    self.commit_to_arg(registry);
-                    PaletteEvent::Consumed
-                }
-                Zone::Arg => {
-                    self.input_state.handle_key_event(key);
-                    PaletteEvent::Consumed
-                }
-            },
-            KeyCode::Enter => match zone {
-                Zone::Empty | Zone::RpcName => {
-                    self.commit_to_arg(registry);
-                    PaletteEvent::Consumed
-                }
-                Zone::Arg => match self.submit_command(route, registry) {
-                    Some(req) => PaletteEvent::Submit(req),
-                    None => PaletteEvent::Consumed,
-                },
-            },
+            (
+                KeyCode::Right | KeyCode::Tab | KeyCode::Char(' ') | KeyCode::Enter,
+                Zone::Empty | Zone::RpcName,
+            ) => self.commit_to_arg(registry),
+            (KeyCode::Right | KeyCode::Tab | KeyCode::Char(' '), Zone::Arg) => {
+                self.input.handle_key_event(key);
+            }
             _ => {
-                self.input_state.handle_key_event(key);
+                self.input.handle_key_event(key);
                 self.update_suggestions(registry);
-                PaletteEvent::Consumed
             }
         }
+        PaletteEvent::Consumed
+    }
+
+    fn handle_history_key(
+        &mut self,
+        key: KeyEvent,
+        registry: Option<&RpcRegistry>,
+    ) -> PaletteEvent {
+        let Mode::History { query, selected } = &mut self.mode else {
+            return PaletteEvent::Consumed;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Rpcs;
+                return PaletteEvent::Consumed;
+            }
+            KeyCode::Enter => {
+                let line = matching(&self.history, query).into_iter().nth(*selected);
+                if let Some(line) = line.map(str::to_string) {
+                    self.mode = Mode::Rpcs;
+                    self.set_input(line, registry);
+                }
+                return PaletteEvent::Consumed;
+            }
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected += 1,
+            KeyCode::Backspace => {
+                query.pop();
+            }
+            KeyCode::Char(c) if KeyModifiers::SHIFT.contains(key.modifiers) => query.push(c),
+            _ => {}
+        }
+        let last = matching(&self.history, query).len().saturating_sub(1);
+        *selected = (*selected).min(last);
+        PaletteEvent::Consumed
+    }
+
+    fn handle_route_key(&mut self, key: KeyEvent) -> PaletteEvent {
+        let Mode::Routes {
+            routes,
+            selected,
+            scroll,
+        } = &mut self.mode
+        else {
+            return PaletteEvent::Consumed;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Rpcs,
+            KeyCode::Enter | KeyCode::Right => {
+                let route = routes[*selected];
+                self.mode = Mode::Rpcs;
+                return PaletteEvent::SelectRoute(route);
+            }
+            KeyCode::Up | KeyCode::Down => {
+                *selected = match key.code {
+                    KeyCode::Up => selected.saturating_sub(1),
+                    _ => (*selected + 1).min(routes.len() - 1),
+                };
+                let rows = self.zones.list_rows;
+                *scroll = follow_scroll(*scroll, *selected, rows, routes.len(), NAV_MARGIN);
+            }
+            _ => {}
+        }
+        PaletteEvent::Consumed
     }
 
     /// Handles a mouse event. The host calls this for mouse events within the
@@ -455,85 +355,65 @@ impl RpcPalette {
         &mut self,
         mouse: MouseEvent,
         registry: Option<&RpcRegistry>,
-        route: &DeviceRoute,
+        route: DeviceRoute,
         available_routes: &[DeviceRoute],
-        footer_height: u16,
     ) -> PaletteEvent {
-        self.hover_route = hit(self.zones.route, mouse);
-        self.hover_close = hit(self.zones.close, mouse);
-        self.hovered = self.hovered_row(mouse);
+        let at = Position::new(mouse.column, mouse.row);
+        self.hover = self.spot_at(at);
         // The history picker (Ctrl+R) is out of scope for mouse support.
-        if self.picker.is_some() {
+        if let Mode::History { .. } = self.mode {
             return PaletteEvent::Consumed;
         }
-        let left_click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
-        if left_click && self.hover_close {
-            return PaletteEvent::Exit;
-        }
-        if left_click && self.hover_route {
-            // A second click on the route button cancels the picker, like Esc.
-            if self.route_picker.is_none() {
-                self.open_route_picker(available_routes, route);
-            } else {
-                self.route_picker = None;
+        let suggesting = registry.is_some() && self.current_zone() != Zone::Arg;
+        match (mouse.kind, self.hover) {
+            (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown, _) => {
+                let (scroll, len) = match &mut self.mode {
+                    Mode::Routes { routes, scroll, .. } => (scroll, routes.len()),
+                    _ if suggesting => (&mut self.scroll, self.suggestions.len()),
+                    _ => return PaletteEvent::Consumed,
+                };
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                *scroll = wheel_scroll(*scroll, down, self.zones.list_rows, len);
+                self.zones.list_start = *scroll;
+                self.hover = self.spot_at(at);
             }
-            return PaletteEvent::Consumed;
-        }
-        if self.route_picker.is_some() {
-            return match mouse.kind {
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
-                    let visible = self.visible_rows(footer_height);
-                    if let Some(picker) = self.route_picker.as_mut() {
-                        picker.scroll =
-                            wheel_scroll(picker.scroll, down, visible, picker.routes.len());
-                        self.zones.list_start = picker.scroll;
-                    }
-                    self.hovered = self.hovered_row(mouse);
-                    PaletteEvent::Consumed
+            (MouseEventKind::Down(MouseButton::Left), Some(spot)) => match (spot, &self.mode) {
+                (Spot::Close, _) => return PaletteEvent::Exit,
+                // A second click on the route button cancels the picker, like Esc.
+                (Spot::Route, Mode::Routes { .. }) => self.mode = Mode::Rpcs,
+                (Spot::Route, _) => self.open_route_picker(available_routes, route),
+                (Spot::Row(row), Mode::Routes { routes, .. }) if self.zones.list_routes => {
+                    let route = routes[row];
+                    self.mode = Mode::Rpcs;
+                    return PaletteEvent::SelectRoute(route);
                 }
-                MouseEventKind::Down(MouseButton::Left) => self.click_route_picker_row(mouse),
-                _ => PaletteEvent::Consumed,
-            };
-        }
-        if registry.is_none() || self.current_zone() == Zone::Arg {
-            return PaletteEvent::Consumed;
-        }
-        match mouse.kind {
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
-                let visible = self.visible_rows(footer_height);
-                self.scroll = wheel_scroll(self.scroll, down, visible, self.suggestions.len());
-                self.zones.list_start = self.scroll;
-                self.hovered = self.hovered_row(mouse);
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                return self.click_suggestion(mouse, registry, route)
-            }
+                (Spot::Row(row), Mode::Rpcs) if suggesting && !self.zones.list_routes => {
+                    return self.click_suggestion(row, registry, route);
+                }
+                _ => {}
+            },
             _ => {}
         }
         PaletteEvent::Consumed
     }
 
-    /// Returns the row of the active list under the cursor, or `None` if the
-    /// geometry captured at the last render no longer matches the open list.
-    fn hovered_row(&self, mouse: MouseEvent) -> Option<usize> {
-        let len = match self.zones.list_kind {
-            ListKind::None => return None,
-            ListKind::Suggestions => self.suggestions.len(),
-            ListKind::RoutePicker => self.route_picker.as_ref()?.routes.len(),
-        };
-        self.row_at(mouse, self.zones.list_kind)
-            .filter(|&i| i < len)
-    }
-
-    /// Returns the absolute row index at `mouse`, if the last render drew a
-    /// `kind` list there.
-    fn row_at(&self, mouse: MouseEvent, kind: ListKind) -> Option<usize> {
-        if self.zones.list_kind != kind || !hit(self.zones.list, mouse) {
-            return None;
+    /// Returns what is at `at` in the geometry of the last render. A row that
+    /// is gone from its list since does not count.
+    fn spot_at(&self, at: Position) -> Option<Spot> {
+        let zones = &self.zones;
+        if zones.route.contains(at) {
+            return Some(Spot::Route);
         }
-        Some(self.zones.list_start + (mouse.row - self.zones.list.y) as usize)
+        if zones.close.contains(at) {
+            return Some(Spot::Close);
+        }
+        let len = match (&self.mode, zones.list_routes) {
+            (_, false) => self.suggestions.len(),
+            (Mode::Routes { routes, .. }, true) => routes.len(),
+            (_, true) => 0,
+        };
+        let row = zones.list_start + usize::from(at.y.checked_sub(zones.list.y)?);
+        (zones.list.contains(at) && row < len).then_some(Spot::Row(row))
     }
 
     /// Selects the clicked suggestion row and leaves the input text as it is.
@@ -541,185 +421,56 @@ impl RpcPalette {
     /// argument.
     fn click_suggestion(
         &mut self,
-        mouse: MouseEvent,
+        row: usize,
         registry: Option<&RpcRegistry>,
-        route: &DeviceRoute,
+        route: DeviceRoute,
     ) -> PaletteEvent {
-        let Some(idx) = self.row_at(mouse, ListKind::Suggestions) else {
-            return PaletteEvent::Consumed;
-        };
-        if idx >= self.suggestions.len() {
-            return PaletteEvent::Consumed;
-        }
-        self.selected = Some(idx);
-
+        self.selected = row;
         let now = Instant::now();
-        let is_double = matches!(self.last_click.take(),
-            Some((t, prev)) if prev == idx && now.duration_since(t) < Duration::from_millis(400));
-        if is_double {
-            let name = self.suggestions[idx].name.clone();
-            let req = RpcReq {
-                route: *route,
-                meta: None,
-                method: name.clone(),
-                arg: None,
-                req_type: None,
-                rep_type: None,
-            };
-            return PaletteEvent::Submit(self.dispatch(registry, req, name));
+        match self.last_click.take() {
+            Some((then, prev))
+                if prev == row && now.duration_since(then) < Duration::from_millis(400) =>
+            {
+                self.submit(self.suggestions[row].name.clone(), registry, route)
+            }
+            _ => {
+                self.last_click = Some((now, row));
+                PaletteEvent::Consumed
+            }
         }
-        self.last_click = Some((now, idx));
-        PaletteEvent::Consumed
-    }
-
-    /// Selects and commits the clicked route picker row, as Enter does.
-    fn click_route_picker_row(&mut self, mouse: MouseEvent) -> PaletteEvent {
-        let Some(idx) = self.row_at(mouse, ListKind::RoutePicker) else {
-            return PaletteEvent::Consumed;
-        };
-        let Some(mut picker) = self.route_picker.take() else {
-            return PaletteEvent::Consumed;
-        };
-        if idx >= picker.routes.len() {
-            self.route_picker = Some(picker);
-            return PaletteEvent::Consumed;
-        }
-        picker.selected = idx;
-        picker.commit()
     }
 
     fn current_zone(&self) -> Zone {
-        let input = self.input_state.value();
-        if input.is_empty() {
-            Zone::Empty
-        } else if input.contains(' ') {
-            Zone::Arg
-        } else {
-            Zone::RpcName
+        match self.input.value() {
+            "" => Zone::Empty,
+            input if input.contains(' ') => Zone::Arg,
+            _ => Zone::RpcName,
         }
     }
 
     fn rpc_name_part(&self) -> &str {
-        let input = self.input_state.value();
+        let input = self.input.value();
         input.split_whitespace().next().unwrap_or("")
     }
 
-    /// Trims the trailing dotted segment. Repeated, it takes `dev.foo.bar` to
-    /// `dev.foo.`, then to `dev.`, then to an empty input.
-    fn delete_segment(&mut self) {
-        let input = self.input_state.value();
-        let new_val = if let Some(stripped) = input.strip_suffix('.') {
-            match stripped.rfind('.') {
-                Some(idx) => stripped[..=idx].to_string(),
-                None => String::new(),
-            }
-        } else {
-            match input.rfind('.') {
-                Some(idx) => input[..=idx].to_string(),
-                None => String::new(),
-            }
-        };
-        self.input_state = TextState::new().with_value(new_val);
-        self.input_state.focus();
-        self.input_state.move_end();
+    /// Puts `value` in the input, with the cursor after it.
+    fn set_input(&mut self, value: String, registry: Option<&RpcRegistry>) {
+        self.input = TextState::new().with_value(value);
+        self.input.move_end();
+        self.update_suggestions(registry);
     }
 
-    fn open_history_picker(&mut self) {
-        let mut picker = HistoryPicker::default();
-        picker.refilter(&self.history);
-        self.picker = Some(picker);
-    }
-
-    fn handle_picker_key(&mut self, key: KeyEvent, registry: Option<&RpcRegistry>) {
-        let mut picker = match self.picker.take() {
-            Some(p) => p,
-            None => return,
-        };
-        match key.code {
-            KeyCode::Esc => { /* drop picker */ }
-            KeyCode::Enter => {
-                if let Some(entry) = picker.selected_entry(&self.history) {
-                    let entry = entry.to_string();
-                    self.input_state = TextState::new().with_value(entry);
-                    self.input_state.focus();
-                    self.input_state.move_end();
-                    self.update_suggestions(registry);
-                } else {
-                    self.picker = Some(picker);
-                }
-            }
-            KeyCode::Up => {
-                picker.selected = picker.selected.saturating_sub(1);
-                self.picker = Some(picker);
-            }
-            KeyCode::Down => {
-                let last = picker.filtered.len().saturating_sub(1);
-                picker.selected = (picker.selected + 1).min(last);
-                self.picker = Some(picker);
-            }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.refilter(&self.history);
-                self.picker = Some(picker);
-            }
-            KeyCode::Char(c)
-                if key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT =>
-            {
-                picker.query.push(c);
-                picker.refilter(&self.history);
-                self.picker = Some(picker);
-            }
-            _ => {
-                self.picker = Some(picker);
-            }
-        }
-    }
-
-    fn open_route_picker(&mut self, routes: &[DeviceRoute], current: &DeviceRoute) {
+    fn open_route_picker(&mut self, routes: &[DeviceRoute], current: DeviceRoute) {
         if routes.is_empty() {
             return;
         }
-        let routes = routes.to_vec();
-        let selected = routes.iter().position(|r| r == current).unwrap_or(0);
-        let scroll = follow_scroll(
-            0,
+        let selected = routes.iter().position(|&r| r == current).unwrap_or(0);
+        let rows = self.zones.list_rows;
+        self.mode = Mode::Routes {
+            routes: routes.to_vec(),
             selected,
-            self.zones.visible_rows,
-            routes.len(),
-            NAV_MARGIN,
-        );
-        self.route_picker = Some(RoutePicker {
-            routes,
-            selected,
-            scroll,
-        });
-    }
-
-    fn handle_route_picker_key(&mut self, key: KeyEvent) -> PaletteEvent {
-        let mut picker = match self.route_picker.take() {
-            Some(p) => p,
-            None => return PaletteEvent::Consumed,
+            scroll: follow_scroll(0, selected, rows, routes.len(), NAV_MARGIN),
         };
-        match key.code {
-            KeyCode::Esc => PaletteEvent::Consumed,
-            KeyCode::Enter | KeyCode::Right => picker.commit(),
-            KeyCode::Up | KeyCode::Down => {
-                picker.step(key.code == KeyCode::Down);
-                picker.scroll = follow_scroll(
-                    picker.scroll,
-                    picker.selected,
-                    self.zones.visible_rows,
-                    picker.routes.len(),
-                    NAV_MARGIN,
-                );
-                self.route_picker = Some(picker);
-                PaletteEvent::Consumed
-            }
-            _ => {
-                self.route_picker = Some(picker);
-                PaletteEvent::Consumed
-            }
-        }
     }
 
     /// Renders the palette into `area`. The caller reserves its vertical
@@ -728,695 +479,351 @@ impl RpcPalette {
         &mut self,
         f: &mut Frame,
         area: Rect,
-        route: &DeviceRoute,
+        route: DeviceRoute,
         rpc: &RouteRpcState,
         blink: bool,
     ) {
-        let registry = rpc.registry();
-        let settings = rpc.settings();
-        let (loading_message, status) = rpc.status();
-        let footer_height = area.height;
         self.zones = HitZones {
-            visible_rows: self.visible_rows(footer_height),
+            list_rows: RPCLIST_MAX_LEN.min(area.height.saturating_sub(5).into()),
             ..HitZones::default()
         };
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Max(self.suggestion_rows() + 2),
-                Constraint::Length(std::cmp::min(1, footer_height.saturating_sub(1))),
-                Constraint::Length(if footer_height > 2 { 2 } else { 1 }),
-            ])
-            .split(area);
+        let [list, result, input] = Layout::vertical([
+            Constraint::Max(self.suggestion_rows() + 2),
+            Constraint::Length(area.height.saturating_sub(1).min(1)),
+            Constraint::Length(if area.height > 2 { 2 } else { 1 }),
+        ])
+        .areas(area);
+        let spinner = if blink { "◐" } else { "◑" };
 
-        if footer_height > 3 {
-            let (rows, title_left, title_right): (Vec<Line>, Line, Line) = if let Some(picker) =
-                &self.picker
-            {
-                let visible_rows = self.visible_rows(footer_height);
-                let end = visible_rows.min(picker.filtered.len());
-                let items = picker.filtered[..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &hist_idx)| {
-                        let text = self.history.get(hist_idx).map(|s| s.as_str()).unwrap_or("");
-                        let line = Line::from(Span::raw(text.to_string()));
-                        if i == picker.selected {
-                            line.bold()
-                        } else {
-                            line.dim()
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let rows = if items.is_empty() {
-                    let msg = if self.history.is_empty() {
-                        "(no history yet)"
-                    } else {
-                        "(no matches)"
+        self.render_list(f, list, rpc, spinner);
+        if let Some((msg, color)) = &self.last_rpc_result {
+            let mut spans = Vec::new();
+            if self.in_flight {
+                spans.extend([Span::styled(spinner, *color), Span::raw(" ")]);
+            }
+            spans.push(Span::styled(msg, (*color, Modifier::BOLD)));
+            f.render_widget(Paragraph::new(Line::from(spans)), result);
+        }
+        self.render_input(f, input, route, rpc.registry(), blink);
+    }
+
+    /// Draws the list of the mode in its box.
+    fn render_list(&mut self, f: &mut Frame, area: Rect, rpc: &RouteRpcState, spinner: &str) {
+        let (registry, rows) = (rpc.registry(), self.zones.list_rows);
+        let (loading_message, status) = rpc.status();
+        let window = |scroll: usize, len: usize| {
+            let start = scroll.min(len.saturating_sub(rows));
+            start..(start + rows).min(len)
+        };
+        let hovered = |row| self.hover == Some(Spot::Row(row));
+        // The first row shown, in a list that the mouse can use.
+        let mut list_start = None;
+        let (title, keys, lines): (String, String, Vec<Line>) = match &self.mode {
+            Mode::History { query, selected } => {
+                let found = matching(&self.history, query).into_iter().take(rows);
+                let line = |(row, line)| Line::styled(line, row_style(row == *selected, false));
+                let mut lines: Vec<Line> = found.enumerate().map(line).collect();
+                if lines.is_empty() {
+                    let none = match self.history.is_empty() {
+                        true => "(no history yet)",
+                        false => "(no matches)",
                     };
-                    vec![Line::from(Span::styled(
-                        msg,
-                        Style::default().fg(Color::DarkGray),
-                    ))]
-                } else {
-                    items
-                };
-                let title = format!(" History: {}▏", picker.query);
-                (
-                    rows,
-                    Line::from(title).left_aligned(),
-                    Line::from(" ↑ | ↓ | Esc ").right_aligned(),
-                )
-            } else if let Some(rp) = &self.route_picker {
-                let visible_rows = self.visible_rows(footer_height);
-                let start = rp.scroll.min(rp.routes.len().saturating_sub(visible_rows));
-                let end = (start + visible_rows).min(rp.routes.len());
-                let items = rp.routes[start..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        let idx = start + i;
-                        let text = format!("{}", r);
-                        let mut line = Line::from(Span::raw(text));
-                        if idx == rp.selected {
-                            line = line.bold();
-                        } else if self.hovered != Some(idx) {
-                            line = line.dim();
-                        }
-                        if self.hovered == Some(idx) {
-                            line = line.bg(Color::DarkGray);
-                        }
-                        line
-                    })
-                    .collect::<Vec<_>>();
-                let rows = if items.is_empty() {
-                    vec![Line::from(Span::raw("(no routes)"))]
-                } else {
-                    items
-                };
-                (
-                    rows,
-                    Line::from(" Routes ").left_aligned(),
-                    Line::from(" ↑ | ↓ | Enter ").right_aligned(),
-                )
-            } else if self.current_zone() == Zone::Arg {
-                let rpc_name = self.rpc_name_part().to_string();
-                let sig = registry
-                    .and_then(|r| r.find(&rpc_name))
-                    .map(rpc_signature)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_default();
-                let mut spans = vec![Span::styled(
-                    rpc_name,
-                    Style::default().add_modifier(Modifier::BOLD),
-                )];
-                if !sig.is_empty() {
-                    spans.push(Span::raw("  "));
-                    spans.push(Span::styled(
-                        sig,
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::DIM),
-                    ));
+                    lines.push(Span::styled(none, Color::DarkGray).into());
                 }
-                (
-                    vec![Line::from(spans)],
-                    Line::from(" Argument ").left_aligned(),
-                    Line::from(" Enter | ← clear ").right_aligned(),
-                )
-            } else {
-                let items: Vec<Line> = if registry.is_some() {
-                    let visible_rows = self.visible_rows(footer_height);
-                    let start = self.effective_scroll(visible_rows);
-                    let end = if visible_rows == 0 {
-                        start
-                    } else {
-                        (start + visible_rows).min(self.suggestions.len())
-                    };
-                    self.suggestions[start..end]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, sugg)| {
-                            let is_sel = Some(start + i) == self.selected;
-                            let is_hover = Some(start + i) == self.hovered;
-                            self.render_suggestion_line(sugg, registry, settings, is_sel, is_hover)
-                        })
-                        .collect()
+                (format!(" History: {query}▏"), " ↑ | ↓ | Esc ".into(), lines)
+            }
+            Mode::Routes {
+                routes,
+                selected,
+                scroll,
+            } => {
+                let shown = window(*scroll, routes.len());
+                list_start = Some(shown.start);
+                let style = |row| row_style(row == *selected, hovered(row));
+                let line = |row: usize| Line::styled(routes[row].to_string(), style(row));
+                let lines = shown.map(line).collect();
+                (" Routes ".into(), " ↑ | ↓ | Enter ".into(), lines)
+            }
+            Mode::Rpcs if self.current_zone() == Zone::Arg => {
+                let name = self.rpc_name_part();
+                let signature = rpc_signature(registry, name);
+                let line = Line::from(vec![
+                    Span::styled(name, Modifier::BOLD),
+                    Span::raw("  "),
+                    Span::styled(signature, (Color::DarkGray, Modifier::DIM)),
+                ]);
+                let keys = " Enter | ← clear ".into();
+                (" Argument ".into(), keys, vec![line])
+            }
+            Mode::Rpcs => {
+                let lines = if registry.is_some() {
+                    let shown = window(self.scroll, self.suggestions.len());
+                    list_start = Some(shown.start);
+                    let line = |row| self.suggestion_line(row, hovered(row), rpc);
+                    shown.map(line).collect()
                 } else {
-                    vec![Line::from(vec![
-                        Span::styled(spinner_frame(blink), Style::default().fg(Color::Cyan)),
-                        Span::raw(format!(" {}", loading_message)),
-                    ])]
+                    let message = Span::raw(format!(" {loading_message}"));
+                    vec![vec![Span::styled(spinner, Color::Cyan), message].into()]
                 };
-                let rows = if items.is_empty() {
-                    vec![Line::from(Span::raw(""))]
-                } else {
-                    items
+                let keys = match status {
+                    "" => " ↑ | ↓ | ^R ".into(),
+                    status => format!(" {status} | ↑ | ↓ | ^R "),
                 };
-                (
-                    rows,
-                    Line::from(" RPCs ").left_aligned(),
-                    Line::from(suggestions_title(status)).right_aligned(),
-                )
+                (" RPCs ".into(), keys, lines)
+            }
+        };
+        let block = Block::bordered()
+            .title(title)
+            .title(Line::from(keys).right_aligned());
+        let inner = block.inner(area);
+        f.render_widget(List::new(lines).block(block), area);
+
+        if let Some(start) = list_start {
+            self.zones.list = inner;
+            self.zones.list_routes = matches!(self.mode, Mode::Routes { .. });
+            self.zones.list_start = start;
+            if !self.zones.list_routes {
+                let area = area.inner(Margin::new(0, 1));
+                render_scrollbar(f, area, start, rows, self.suggestions.len());
+            }
+        }
+    }
+
+    /// Returns one suggestion row with fuzzy-match highlights and, when
+    /// known, the registry's permission and type signature and the setting's
+    /// value trailing in dim.
+    fn suggestion_line(&self, row: usize, hovered: bool, rpc: &RouteRpcState) -> Line<'_> {
+        let Suggestion { name, positions } = &self.suggestions[row];
+        let letters = name.chars().enumerate().map(|(i, ch)| {
+            let style = match positions.binary_search(&(i as u32)) {
+                Ok(_) => (Color::Cyan, Modifier::BOLD).into(),
+                Err(_) => row_style(row == self.selected, hovered),
             };
+            Span::styled(ch.to_string(), style)
+        });
+        let mut spans: Vec<Span> = letters.collect();
 
-            let rpc_block = Block::default()
-                .borders(Borders::ALL)
-                .title(title_left)
-                .title(title_right);
-            let inner = rpc_block.inner(chunks[0]);
-            f.render_widget(List::new(rows).block(rpc_block), chunks[0]);
-
-            let showing_suggestions = self.picker.is_none()
-                && self.route_picker.is_none()
-                && self.current_zone() != Zone::Arg
-                && registry.is_some();
-            if showing_suggestions {
-                let visible_rows = self.visible_rows(footer_height);
-                let start = self.effective_scroll(visible_rows);
-                self.zones.list = inner;
-                self.zones.list_kind = ListKind::Suggestions;
-                self.zones.list_start = start;
-                if self.suggestions.len() > visible_rows {
-                    let mut sb_state =
-                        ScrollbarState::new(self.suggestions.len() - visible_rows + 1)
-                            .viewport_content_length(visible_rows)
-                            .position(start);
-                    f.render_stateful_widget(
-                        Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                            .begin_symbol(None)
-                            .end_symbol(None)
-                            .thumb_style(Style::default().fg(Color::DarkGray))
-                            .track_style(Style::default().fg(Color::DarkGray)),
-                        chunks[0].inner(Margin {
-                            vertical: 1,
-                            horizontal: 0,
-                        }),
-                        &mut sb_state,
-                    );
-                }
-            } else if let Some(rp) = &self.route_picker {
-                let visible_rows = self.visible_rows(footer_height);
-                let start = rp.scroll.min(rp.routes.len().saturating_sub(visible_rows));
-                self.zones.list = inner;
-                self.zones.list_kind = ListKind::RoutePicker;
-                self.zones.list_start = start;
-            }
+        // DarkGray fg would vanish on the DarkGray hover tint.
+        let (style, tint) = match hovered {
+            true => (Modifier::DIM.into(), Style::new().bg(Color::DarkGray)),
+            false => (Style::from((Color::DarkGray, Modifier::DIM)), Style::new()),
+        };
+        let signature = rpc_signature(rpc.registry(), name);
+        if !signature.is_empty() {
+            spans.extend([Span::raw("  "), Span::styled(signature, style)]);
         }
+        let desc = rpc.registry().and_then(|registry| registry.find(name));
+        let value = rpc.settings().and_then(|settings| settings.get(name));
+        let value = (desc.zip(value))
+            .and_then(|(desc, value)| desc.meta.text_type().decode(value).ok())
+            .map(|value| Span::styled(format!("  = {}", value.to_text()), style));
+        spans.extend(value);
+        Line::from(spans).style(tint)
+    }
 
-        if footer_height > 1 {
-            if let Some((msg, color)) = &self.last_rpc_result {
-                let line = if self.in_flight {
-                    Line::from(vec![
-                        Span::styled(spinner_frame(blink), Style::default().fg(*color)),
-                        Span::raw(" "),
-                        Span::styled(
-                            msg.clone(),
-                            Style::default().fg(*color).add_modifier(Modifier::BOLD),
-                        ),
-                    ])
-                } else {
-                    Line::from(Span::styled(
-                        msg.clone(),
-                        Style::default().fg(*color).add_modifier(Modifier::BOLD),
-                    ))
-                };
-                f.render_widget(Paragraph::new(line), chunks[1]);
-            }
-        }
-
-        let user_input = self.input_state.value();
-        let cursor_idx = self.input_state.position().min(user_input.len());
-        let zone = self.current_zone();
-        let picking_route = self.route_picker.is_some();
+    /// Draws the input line, below its title when `area` has room for one.
+    fn render_input(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        route: DeviceRoute,
+        registry: Option<&RpcRegistry>,
+        blink: bool,
+    ) {
+        let input = self.input.value();
+        let picked = match &self.mode {
+            Mode::Routes {
+                routes, selected, ..
+            } => Some(routes[*selected]),
+            _ => None,
+        };
+        let route_style: Style = match self.hover {
+            _ if picked.is_some() => (Color::Cyan, Modifier::BOLD).into(),
+            Some(Spot::Route) => (Color::Blue, Modifier::BOLD).into(),
+            _ => Color::Blue.into(),
+        };
+        let route = format!("[{}] ", picked.unwrap_or(route));
+        let route_width = route.len() as u16;
+        let mut spans = vec![Span::styled(route, route_style)];
 
         // The first space acts as the rpc/arg boundary; render it as a visible
         // separator. Each token is then styled by its parsed role so the colors
-        // match exactly what `submit_command` will send.
-        let split_at = user_input.find(' ');
-        let name_style = Style::default();
-        let arg_style = Style::default().fg(Color::Green);
-        let flag_style = Style::default()
-            .fg(Color::Magenta)
-            .add_modifier(Modifier::DIM);
-        let flagval_style = Style::default().fg(Color::Magenta);
-        let sep_style = Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD);
-
-        let roles = parse_palette_line(user_input).roles;
-        let role_at = |idx: usize| {
-            roles
-                .iter()
-                .find(|(r, _)| r.contains(&idx))
-                .map(|(_, t)| *t)
-        };
-
-        let mut spans: Vec<Span> = Vec::new();
-        let display_route = self
-            .route_picker
-            .as_ref()
-            .and_then(|picker| picker.routes.get(picker.selected))
-            .unwrap_or(route);
-        let route_style = if picking_route {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if self.hover_route {
-            Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Blue)
-        };
-        let route_text = format!("[{}] ", display_route);
-        let route_width = route_text.chars().count() as u16;
-        spans.push(Span::styled(route_text, route_style));
-
-        // Cursor is REVERSED on, plain off — so it actually blinks.
-        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
-
-        for (i, ch) in user_input.char_indices() {
-            let is_cursor = i == cursor_idx;
-            let is_sep = Some(i) == split_at && ch == ' ';
-            let (text, base) = if is_sep {
-                ("│".to_string(), sep_style)
-            } else {
-                let s = match role_at(i) {
-                    Some(TokRole::Arg) => arg_style,
-                    Some(TokRole::Flag) => flag_style,
-                    Some(TokRole::FlagVal) => flagval_style,
-                    Some(TokRole::Method) | None => name_style,
-                };
-                (ch.to_string(), s)
+        // match exactly what `submit` will send.
+        let boundary = input.find(' ');
+        let styles = parse_palette_line(input).styles;
+        let cursor = self.input.position().min(input.len());
+        for (i, ch) in input.char_indices().chain([(input.len(), ' ')]) {
+            let token = styles.iter().find(|(range, _)| range.contains(&i));
+            let (ch, mut style) = match token {
+                _ if boundary == Some(i) => ('│', (Color::DarkGray, Modifier::BOLD).into()),
+                Some((_, style)) => (ch, *style),
+                None => (ch, Style::new()),
             };
-            let style = if is_cursor && blink && !picking_route {
-                base.patch(cursor_style)
-            } else {
-                base
-            };
-            spans.push(Span::styled(text, style));
-        }
-        if cursor_idx >= user_input.len() && !picking_route {
-            let style = if blink {
-                cursor_style
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(" ", style));
-        }
-
-        let title_left = match zone {
-            Zone::Arg => {
-                let sig = registry
-                    .and_then(|r| r.find(self.rpc_name_part()))
-                    .map(rpc_signature)
-                    .filter(|s| !s.is_empty());
-                match sig {
-                    Some(s) => format!(" Argument {} ", s),
-                    None => " Argument ".to_string(),
-                }
+            // Cursor is REVERSED on, plain off — so it actually blinks.
+            if i == cursor && blink && picked.is_none() {
+                style = style.add_modifier(Modifier::REVERSED);
             }
-            _ if picking_route => " Route ".to_string(),
-            _ => " RPC ".to_string(),
-        };
-
-        let block = if footer_height < 3 {
-            Block::default()
-        } else {
-            Block::default()
-                .borders(Borders::TOP)
-                .title(Line::from(title_left).left_aligned())
-                .title(if self.hover_close {
-                    Line::from(CLOSE_HINT).bold().right_aligned()
-                } else {
-                    Line::from(CLOSE_HINT).right_aligned()
-                })
-        };
-
-        let input_inner = block.inner(chunks[2]);
-        if input_inner.width > 0 && input_inner.height > 0 {
-            self.zones.route = Rect {
-                x: input_inner.x,
-                y: input_inner.y,
-                width: route_width.min(input_inner.width),
-                height: 1,
-            };
-        }
-        if footer_height >= 3 {
-            let hint_width = CLOSE_HINT.chars().count() as u16;
-            let x = chunks[2]
-                .right()
-                .saturating_sub(hint_width)
-                .max(chunks[2].left());
-            self.zones.close = Rect {
-                x,
-                y: chunks[2].y,
-                width: hint_width.min(chunks[2].width),
-                height: 1,
-            };
-        }
-
-        f.render_widget(Paragraph::new(Line::from(spans)).block(block), chunks[2]);
-    }
-
-    /// Renders one suggestion row with fuzzy-match highlights and, when
-    /// known, the registry's permission and type signature and the setting's
-    /// value trailing in dim.
-    fn render_suggestion_line<'a>(
-        &self,
-        sugg: &'a Suggestion,
-        registry: Option<&RpcRegistry>,
-        settings: Option<&Settings>,
-        is_selected: bool,
-        is_hovered: bool,
-    ) -> Line<'a> {
-        let base_style = if is_selected {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else if is_hovered {
-            Style::default()
-        } else {
-            Style::default().add_modifier(Modifier::DIM)
-        };
-        let hl_style = Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD);
-
-        let mut spans: Vec<Span> = Vec::new();
-        for (i, ch) in sugg.name.chars().enumerate() {
-            let matched = sugg.positions.binary_search(&(i as u32)).is_ok();
-            let style = if matched { hl_style } else { base_style };
             spans.push(Span::styled(ch.to_string(), style));
         }
 
-        if let Some(desc) = registry.and_then(|r| r.find(&sugg.name)) {
-            // DarkGray fg would vanish on the DarkGray hover tint.
-            let sig_style = if is_hovered {
-                Style::default().add_modifier(Modifier::DIM)
-            } else {
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::DIM)
+        let mut block = Block::new();
+        if area.height > 1 {
+            let title = match self.current_zone() {
+                Zone::Arg => match rpc_signature(registry, self.rpc_name_part()) {
+                    signature if signature.is_empty() => " Argument ".to_string(),
+                    signature => format!(" Argument {signature} "),
+                },
+                _ if picked.is_some() => " Route ".to_string(),
+                _ => " RPC ".to_string(),
             };
-            let sig = rpc_signature(desc);
-            if !sig.is_empty() {
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(sig, sig_style));
-            }
-            let value = settings
-                .and_then(|settings| settings.get(&sugg.name))
-                .and_then(|value| desc.meta.text_type().decode(value).ok());
-            if let Some(value) = value {
-                spans.push(Span::styled(format!("  = {}", value.to_text()), sig_style));
-            }
+            let close = match self.hover {
+                Some(Spot::Close) => Modifier::BOLD,
+                _ => Modifier::empty(),
+            };
+            block = block
+                .borders(Borders::TOP)
+                .title(title)
+                .title(Line::styled(CLOSE_HINT, close).right_aligned());
+            let width = area.width.min(CLOSE_HINT.len() as u16);
+            self.zones.close = Rect::new(area.right() - width, area.y, width, 1);
         }
-
-        if is_hovered {
-            Line::from(spans).bg(Color::DarkGray)
-        } else {
-            Line::from(spans)
-        }
+        let inner = block.inner(area);
+        self.zones.route = Rect {
+            width: inner.width.min(route_width),
+            height: inner.height.min(1),
+            ..inner
+        };
+        f.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
     }
 
-    fn visible_rows(&self, footer_height: u16) -> usize {
-        min(RPCLIST_MAX_LEN, footer_height.saturating_sub(5) as usize)
-    }
-
-    /// Returns the stored offset clamped to the content. The view does not
-    /// follow the selection.
-    // Following the selection would snap the view back mid wheel-peek.
-    fn effective_scroll(&self, visible_rows: usize) -> usize {
-        if visible_rows == 0 || self.suggestions.len() <= visible_rows {
-            return 0;
-        }
-        self.scroll.min(self.suggestions.len() - visible_rows)
-    }
-
-    fn ensure_selection_visible(&mut self, footer_height: u16) {
-        let Some(selected) = self.selected else {
-            self.scroll = 0;
+    /// Moves the selection as `key` says and scrolls to it. A step past
+    /// either end goes to the other.
+    fn move_selection(&mut self, key: KeyCode) {
+        let (rows, len) = (self.zones.list_rows, self.suggestions.len());
+        let Some(last) = len.checked_sub(1) else {
             return;
         };
-        let visible_rows = self.visible_rows(footer_height);
-        self.scroll = follow_scroll(
-            self.scroll,
-            selected,
-            visible_rows,
-            self.suggestions.len(),
-            NAV_MARGIN,
-        );
-    }
-
-    fn select_next(&mut self, footer_height: u16) {
-        if self.suggestions.is_empty() {
-            return;
-        }
-        let next = match self.selected {
-            Some(idx) => (idx + 1) % self.suggestions.len(),
-            None => 0,
+        self.selected = match key {
+            KeyCode::Up => self.selected.checked_sub(1).unwrap_or(last),
+            KeyCode::Down => (self.selected + 1) % len,
+            KeyCode::PageUp => self.selected.saturating_sub(rows.max(1)),
+            _ => (self.selected + rows.max(1)).min(last),
         };
-        self.selected = Some(next);
-        self.ensure_selection_visible(footer_height);
+        self.scroll = follow_scroll(self.scroll, self.selected, rows, len, NAV_MARGIN);
     }
 
-    fn select_prev(&mut self, footer_height: u16) {
-        if self.suggestions.is_empty() {
-            return;
-        }
-        let next = match self.selected {
-            Some(0) | None => self.suggestions.len() - 1,
-            Some(idx) => idx - 1,
-        };
-        self.selected = Some(next);
-        self.ensure_selection_visible(footer_height);
-    }
-
-    fn select_page(&mut self, footer_height: u16, forward: bool) {
-        if self.suggestions.is_empty() {
-            return;
-        }
-        let page = self.visible_rows(footer_height).max(1);
-        let last = self.suggestions.len() - 1;
-        let cur = self.selected.unwrap_or(0);
-        let next = if forward {
-            (cur + page).min(last)
-        } else {
-            cur.saturating_sub(page)
-        };
-        self.selected = Some(next);
-        self.ensure_selection_visible(footer_height);
-    }
-
+    /// Lists the RPCs of `registry` that match the input, the best first, and
+    /// keeps the one selected if it is still among them.
     pub fn update_suggestions(&mut self, registry: Option<&RpcRegistry>) {
         let query = self.rpc_name_part().to_string();
-        let prev_name = self
-            .selected
-            .and_then(|i| self.suggestions.get(i))
-            .map(|s| s.name.clone());
-        let Some(registry) = registry else {
-            self.suggestions = Vec::new();
-            self.selected = None;
-            self.scroll = 0;
-            return;
-        };
-
-        let names = registry.names();
-        self.suggestions = if query.is_empty() {
-            let mut all: Vec<Suggestion> = names
-                .iter()
-                .map(|n| Suggestion {
-                    name: n.clone(),
-                    positions: Vec::new(),
-                })
-                .collect();
-            all.sort_by(|a, b| a.name.cmp(&b.name));
-            all
-        } else {
-            let mut needle_buf = Vec::new();
-            let needle = Utf32Str::new(&query, &mut needle_buf);
-            let mut scored: Vec<(u16, Suggestion)> = Vec::new();
-            for name in &names {
-                let mut haystack_buf = Vec::new();
-                let haystack = Utf32Str::new(name, &mut haystack_buf);
-                let mut positions = Vec::new();
-                if let Some(score) = self.matcher.fuzzy_indices(haystack, needle, &mut positions) {
-                    scored.push((
-                        score,
-                        Suggestion {
-                            name: name.clone(),
-                            positions,
-                        },
-                    ));
-                }
+        let mut buf = Vec::new();
+        let query = Utf32Str::new(&query, &mut buf);
+        let mut scored: Vec<(u16, Suggestion)> = Vec::new();
+        for name in registry.map(RpcRegistry::names).unwrap_or_default() {
+            let (mut buf, mut positions) = (Vec::new(), Vec::new());
+            let text = Utf32Str::new(&name, &mut buf);
+            if let Some(score) = self.matcher.fuzzy_indices(text, query, &mut positions) {
+                scored.push((score, Suggestion { name, positions }));
             }
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-            scored.into_iter().map(|(_, s)| s).collect()
-        };
-        self.selected = prev_name
-            .and_then(|n| self.suggestions.iter().position(|s| s.name == n))
-            .or_else(|| (!self.suggestions.is_empty()).then_some(0));
-        // Reveal a preserved-by-name selection deep in the refiltered list.
-        self.scroll = match self.selected {
-            Some(sel) => follow_scroll(
-                0,
-                sel,
-                self.zones.visible_rows,
-                self.suggestions.len(),
-                NAV_MARGIN,
-            ),
-            None => 0,
-        };
-    }
-
-    fn commit_to_arg(&mut self, registry: Option<&RpcRegistry>) {
-        let existing = self.input_state.value().to_string();
-        let name = self
-            .selected
-            .and_then(|i| self.suggestions.get(i))
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| existing.trim().to_string());
-        if name.is_empty() {
-            return;
         }
-        self.undo_stack.push(UndoEntry {
-            input: existing,
-            accepted_name: name.clone(),
-        });
-        let new_val = format!("{} ", name);
-        self.input_state = TextState::new().with_value(new_val);
-        self.input_state.focus();
-        self.input_state.move_end();
-        self.update_suggestions(registry);
+        // Stable, so equal scores stay in the order of their names.
+        scored.sort_by_key(|(score, _)| Reverse(*score));
+        let listed: Vec<Suggestion> = scored.into_iter().map(|(_, listed)| listed).collect();
+        let before = std::mem::replace(&mut self.suggestions, listed);
+        let selected = before.get(self.selected);
+        self.selected = selected
+            .and_then(|held| self.position(&held.name))
+            .unwrap_or(0);
+        // Reveal a preserved-by-name selection deep in the refiltered list.
+        let (rows, len) = (self.zones.list_rows, self.suggestions.len());
+        self.scroll = follow_scroll(0, self.selected, rows, len, NAV_MARGIN);
     }
 
-    /// Returns `true` if there is non-whitespace text after the first space.
-    fn has_arg_content(&self) -> bool {
-        self.input_state
-            .value()
-            .split_once(' ')
-            .map(|(_, arg)| !arg.trim().is_empty())
-            .unwrap_or(false)
+    fn position(&self, name: &str) -> Option<usize> {
+        self.suggestions.iter().position(|s| s.name == name)
     }
 
-    fn clear_arg(&mut self, registry: Option<&RpcRegistry>) {
-        let input = self.input_state.value();
-        if let Some(sp) = input.find(' ') {
-            let kept = input[..sp].to_string();
-            self.input_state = TextState::new().with_value(kept);
-            self.input_state.focus();
-            self.input_state.move_end();
-            self.update_suggestions(registry);
+    /// Accepts the suggestion selected, or the input when there is none, and
+    /// goes on to the argument.
+    fn commit_to_arg(&mut self, registry: Option<&RpcRegistry>) {
+        let input = self.input.value().to_string();
+        let selected = self.suggestions.get(self.selected);
+        let name = selected.map_or(input.trim(), |s| &s.name).to_string();
+        if !name.is_empty() {
+            self.undo_stack.push((input, name.clone()));
+            self.set_input(name + " ", registry);
         }
     }
 
     /// Restores the input from before the last accept and re-selects the
     /// suggestion that was accepted. Returns `true` if something was popped.
     fn pop_undo(&mut self, registry: Option<&RpcRegistry>) -> bool {
-        let Some(entry) = self.undo_stack.pop() else {
+        let Some((input, accepted)) = self.undo_stack.pop() else {
             return false;
         };
-        self.input_state = TextState::new().with_value(entry.input);
-        self.input_state.focus();
-        self.input_state.move_end();
-        self.update_suggestions(registry);
-        if let Some(idx) = self
-            .suggestions
-            .iter()
-            .position(|s| s.name == entry.accepted_name)
-        {
-            self.selected = Some(idx);
-        }
+        self.set_input(input, registry);
+        self.selected = self.position(&accepted).unwrap_or(self.selected);
         true
     }
 
-    fn submit_command(
+    /// Asks for the call `line` says, notes that it was sent and adds the
+    /// line to the history. A line that is no call only shows why.
+    fn submit(
         &mut self,
-        route: &DeviceRoute,
+        line: String,
         registry: Option<&RpcRegistry>,
-    ) -> Option<RpcReq> {
-        let line = self.input_state.value().to_string();
-        if line.trim().is_empty() {
-            return None;
-        }
-
+        route: DeviceRoute,
+    ) -> PaletteEvent {
         let parsed = parse_palette_line(&line);
         if let Some(bad) = parsed.bad_type {
-            self.last_rpc_result = Some((format!("bad type: {}", bad), Color::Red));
-            return None;
+            self.last_rpc_result = Some((format!("bad type: {bad}"), Color::Red));
+            return PaletteEvent::Consumed;
         }
-        let method = parsed.method?;
+        let Some(method) = parsed.method else {
+            return PaletteEvent::Consumed;
+        };
+        let desc = registry.and_then(|registry| registry.find(method));
         let req = RpcReq {
-            route: *route,
-            meta: None,
-            method,
-            arg: parsed.arg,
+            route,
+            meta: desc.map(|desc| desc.meta.bits()),
+            method: method.to_string(),
+            arg: (!parsed.args.is_empty()).then(|| parsed.args.join(" ")),
             req_type: parsed.req_type,
             rep_type: parsed.rep_type,
         };
-        Some(self.dispatch(registry, req, line))
-    }
-
-    /// Finishes a submit from Enter or a double-click. Fills in the registry
-    /// metadata, records the status, pushes the history, and returns the
-    /// request.
-    fn dispatch(
-        &mut self,
-        registry: Option<&RpcRegistry>,
-        mut req: RpcReq,
-        history_line: String,
-    ) -> RpcReq {
-        self.last_rpc_command = req.method.clone();
-        req.meta = registry
-            .and_then(|r| r.find(&req.method))
-            .map(|d| d.meta.bits());
-        self.last_rpc_result = Some((format!("Sent to {}", req.route), Color::Yellow));
+        self.last_rpc_result = Some((format!("Sent to {route}"), Color::Yellow));
         self.in_flight = true;
-
-        if self.history.last() != Some(&history_line) {
-            self.history.push(history_line);
+        if self.history.last() != Some(&line) {
+            self.history.push(line);
         }
-        req
-    }
-
-    fn clear_input(&mut self, registry: Option<&RpcRegistry>) {
-        self.input_state = TextState::default();
-        self.input_state.focus();
-        self.undo_stack.clear();
-        self.update_suggestions(registry);
+        PaletteEvent::Submit(req)
     }
 }
 
-/// Returns the title of the suggestion list beside the keys it takes, led by
-/// `status` when there is one.
-fn suggestions_title(status: &str) -> String {
-    if status.is_empty() {
-        " ↑ | ↓ | ^R ".to_string()
-    } else {
-        format!(" {} | ↑ | ↓ | ^R ", status)
+/// Returns the lines of `history` that contain `query`, newest first.
+fn matching<'a>(history: &'a [String], query: &str) -> Vec<&'a str> {
+    let lines = history.iter().rev().map(String::as_str);
+    lines.filter(|line| line.contains(query)).collect()
+}
+
+fn row_style(selected: bool, hovered: bool) -> Style {
+    match (selected, hovered) {
+        (true, true) => Style::from(Modifier::BOLD).bg(Color::DarkGray),
+        (true, false) => Modifier::BOLD.into(),
+        (false, true) => Style::new().bg(Color::DarkGray),
+        (false, false) => Modifier::DIM.into(),
     }
 }
 
-fn hit(rect: Rect, mouse: MouseEvent) -> bool {
-    rect.contains(Position::new(mouse.column, mouse.row))
-}
-
-fn spinner_frame(blink: bool) -> &'static str {
-    if blink {
-        "◐"
-    } else {
-        "◑"
-    }
-}
-
-fn rpc_signature(desc: &RpcDescriptor) -> String {
-    if desc.meta.is_unknown() {
+/// Returns the permission and type of the RPC `name`, or an empty string if
+/// they are not known.
+fn rpc_signature(registry: Option<&RpcRegistry>, name: &str) -> String {
+    let desc = registry.and_then(|registry| registry.find(name));
+    let Some(meta) = desc.map(|desc| desc.meta).filter(|meta| !meta.is_unknown()) else {
         return String::new();
-    }
-    let t = desc.meta.type_str();
-    let perm = desc.meta.perm_str();
-    if t.is_empty() {
-        format!("[{}]", perm)
-    } else {
-        format!("[{} {}]", perm, t)
+    };
+    match (meta.perm_str(), meta.type_str()) {
+        (perm, kind) if kind.is_empty() => format!("[{perm}]"),
+        (perm, kind) => format!("[{perm} {kind}]"),
     }
 }

@@ -97,9 +97,8 @@ impl RpcConsole {
 
     /// Opens the palette on its target.
     pub fn open(&mut self, default: DeviceRoute) {
-        let target = self.target(default);
-        self.palette.enter(registry(&self.routes, target));
         self.open = true;
+        self.refresh(default);
     }
 
     /// Closes the palette. The route picked stays picked.
@@ -164,13 +163,8 @@ impl RpcConsole {
     /// its route picker offers.
     pub fn handle_key(&mut self, key: KeyEvent, default: DeviceRoute, routes: &[DeviceRoute]) {
         let target = self.target(default);
-        let event = self.palette.handle_key(
-            key,
-            registry(&self.routes, target),
-            &target,
-            routes,
-            self.area.height,
-        );
+        let registry = registry(&self.routes, target);
+        let event = self.palette.handle_key(key, registry, target, routes);
         self.apply(event);
     }
 
@@ -191,13 +185,8 @@ impl RpcConsole {
             return false;
         }
         let target = self.target(default);
-        let event = self.palette.handle_mouse(
-            mouse,
-            registry(&self.routes, target),
-            &target,
-            routes,
-            self.area.height,
-        );
+        let registry = registry(&self.routes, target);
+        let event = self.palette.handle_mouse(mouse, registry, target, routes);
         self.apply(event);
         true
     }
@@ -219,7 +208,7 @@ impl RpcConsole {
         };
         let rpc = self.routes.get(&target).unwrap_or(&unheard);
         let blink = (self.started.elapsed().as_millis() / 500).is_multiple_of(2);
-        self.palette.render(f, area, &target, rpc, blink);
+        self.palette.render(f, area, target, rpc, blink);
     }
 
     /// Returns the channel each reply arrives on.

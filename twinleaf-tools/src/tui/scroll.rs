@@ -1,5 +1,12 @@
-//! Scroll math that list views share, in [`follow_scroll`] and
-//! [`wheel_scroll`].
+//! What list views share, the scroll math in [`follow_scroll`] and
+//! [`wheel_scroll`], and the bar that [`render_scrollbar`] draws.
+
+use ratatui::{
+    layout::Rect,
+    style::Color,
+    widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState},
+    Frame,
+};
 
 /// Lines of context kept visible past the selection during keyboard
 /// navigation (vim `scrolloff`). Mouse paths pass 0.
@@ -40,4 +47,21 @@ pub fn wheel_scroll(scroll: usize, down: bool, view_h: usize, total: usize) -> u
     } else {
         scroll.min(max).saturating_sub(1)
     }
+}
+
+/// Draws the scrollbar of a list at the right edge of `area`, unless all
+/// `total` rows fit in the `view_h` in view.
+pub fn render_scrollbar(f: &mut Frame, area: Rect, scroll: usize, view_h: usize, total: usize) {
+    if total <= view_h {
+        return;
+    }
+    let mut state = ScrollbarState::new(total - view_h + 1)
+        .viewport_content_length(view_h)
+        .position(scroll);
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .thumb_style(Color::DarkGray)
+        .track_style(Color::DarkGray);
+    f.render_stateful_widget(scrollbar, area, &mut state);
 }

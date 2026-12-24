@@ -1,29 +1,30 @@
 //! The `tio health` subcommand, a live table of timing and rate diagnostics
 //! for each stream, by device route. [`run_health`] runs it.
 
-use crate::tui::{self, RpcConsole, Screen};
+use crate::tui::{self, scroll::render_scrollbar, RpcConsole, Screen};
 use crate::HealthCli;
-use chrono::{DateTime, Local};
+use chrono::Local;
 use ratatui::{
-    crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
-    layout::{Constraint, Direction, Layout, Margin, Position, Rect},
+    crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
+    layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
-        Table, TableState,
-    },
+    widgets::{Block, Cell, Paragraph, Row, Table, TableState},
     DefaultTerminal, Frame,
 };
 use std::{
-    collections::{hash_map::Entry, BTreeMap, HashMap, VecDeque},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use twinleaf::{
     data::{Boundary, BoundaryClass, Change, Lost, SampleBatch, StreamKey, StreamMetadataSnapshot},
     device::{MetadataState, Presence, RecvError},
-    Connection, DeviceRoute, SampleNumber, StreamId,
+    proto::data::FilterType,
+    Connection, DeviceRoute, SampleNumber,
 };
 
 #[derive(Default)]
@@ -34,233 +35,176 @@ struct DeviceState {
     lost: bool,
 }
 
-impl DeviceState {
-    fn heartbeat_char(&self) -> char {
-        match self.alive {
-            true => '♥',
-            false => '♡',
-        }
-    }
-}
-
-struct TimeWindow {
-    buf: Vec<f64>,
-    cap: usize,
-    idx: usize,
-    filled: bool,
-}
-
-/// The sample rate a jitter window is sized for.
-const JITTER_WINDOW_HZ: f64 = 100.0;
-
-impl TimeWindow {
-    fn new(seconds: u64) -> Self {
-        let cap = ((seconds as f64 * JITTER_WINDOW_HZ).round() as usize).max(16);
-        Self {
-            buf: vec![0.0; cap],
-            cap,
-            idx: 0,
-            filled: false,
-        }
-    }
-
-    fn push(&mut self, v: f64) {
-        self.buf[self.idx] = v;
-        self.idx = (self.idx + 1) % self.cap;
-        if self.idx == 0 {
-            self.filled = true;
-        }
-    }
-
-    fn std_ms(&self) -> f64 {
-        let n = if self.filled { self.cap } else { self.idx };
-        if n == 0 {
-            return 0.0;
-        }
-        let mean: f64 = self.buf[..n].iter().sum::<f64>() / (n as f64);
-        let var: f64 = self.buf[..n]
-            .iter()
-            .map(|x| (x - mean).powi(2))
-            .sum::<f64>()
-            / (n as f64);
-        var.sqrt()
-    }
-}
-
+/// A line fitted to points as they come. The first point has an x of 0.
+#[derive(Default)]
 struct OnlineSlope {
     n: u64,
+    /// The latest x.
+    x: f64,
+    /// The first y, which the sums count from.
+    y0: f64,
     sum_x: f64,
     sum_y: f64,
     sum_xx: f64,
     sum_xy: f64,
-    x0: f64,
-    y0: f64,
-}
-
-impl Default for OnlineSlope {
-    fn default() -> Self {
-        Self {
-            n: 0,
-            sum_x: 0.0,
-            sum_y: 0.0,
-            sum_xx: 0.0,
-            sum_xy: 0.0,
-            x0: 0.0,
-            y0: 0.0,
-        }
-    }
 }
 
 impl OnlineSlope {
     fn push(&mut self, x: f64, y: f64) {
         if self.n == 0 {
-            self.x0 = x;
             self.y0 = y;
         }
-        let dx = x - self.x0;
         let dy = y - self.y0;
         self.n += 1;
-        self.sum_x += dx;
+        self.x = x;
+        self.sum_x += x;
         self.sum_y += dy;
-        self.sum_xx += dx * dx;
-        self.sum_xy += dx * dy;
+        self.sum_xx += x * x;
+        self.sum_xy += x * dy;
     }
 
     fn slope(&self) -> Option<f64> {
-        if self.n < 2 {
-            return None;
-        }
-        let denom = self.n as f64 * self.sum_xx - self.sum_x * self.sum_x;
-        if denom.abs() < f64::EPSILON {
-            return None;
-        }
-        Some((self.n as f64 * self.sum_xy - self.sum_x * self.sum_y) / denom)
-    }
-
-    fn reset(&mut self) {
-        *self = Self::default();
+        let n = self.n as f64;
+        let denom = n * self.sum_xx - self.sum_x * self.sum_x;
+        (denom.abs() >= f64::EPSILON).then(|| (n * self.sum_xy - self.sum_x * self.sum_y) / denom)
     }
 }
 
+/// The sample rate the jitter window is sized for.
+const JITTER_WINDOW_HZ: u64 = 100;
 const MIN_DRIFT_SAMPLES: u64 = 50;
 const RECENT_BOUNDARIES_CAP: usize = 20;
 
+/// How the samples of a stream came in since it last started over.
 #[derive(Default)]
+struct Timing {
+    /// When the first sample came.
+    start: Option<Instant>,
+    /// The number of the latest sample, its device time and when it came.
+    last: Option<(SampleNumber, f64, Instant)>,
+    /// The device's time over the host's.
+    clock: OnlineSlope,
+    /// The samples received over the host's time.
+    count: OnlineSlope,
+    /// How much longer the step to each of the latest samples took on the
+    /// device's clock than on the host's, in milliseconds.
+    jitter: VecDeque<f64>,
+}
+
+impl Timing {
+    fn on_sample(&mut self, number: SampleNumber, t_data: f64, now: Instant, window_s: u64) {
+        if let Some((_, t_last, came)) = self.last {
+            let host = now.duration_since(came).as_secs_f64();
+            self.jitter.push_back((t_data - t_last - host) * 1000.0);
+            if self.jitter.len() as u64 > window_s.saturating_mul(JITTER_WINDOW_HZ) {
+                self.jitter.pop_front();
+            }
+        }
+        self.last = Some((number, t_data, now));
+        let start = *self.start.get_or_insert(now);
+        let host = now.duration_since(start).as_secs_f64();
+        self.clock.push(host, t_data);
+        self.count.push(host, self.count.n as f64);
+    }
+
+    /// Returns how far the device's clock drifted from the host's, in
+    /// seconds and in parts per million, or zeros while the samples are few.
+    fn drift(&self) -> (f64, f64) {
+        match self.clock.slope() {
+            Some(slope) if self.clock.n >= MIN_DRIFT_SAMPLES => {
+                ((slope - 1.0) * self.clock.x, (slope - 1.0) * 1e6)
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// Returns the samples received per second, or 0 while that is unknown.
+    fn rate(&self) -> f64 {
+        self.count.slope().unwrap_or(0.0)
+    }
+
+    /// Returns the standard deviation of the jitter in milliseconds.
+    fn jitter_ms(&self) -> f64 {
+        if self.jitter.is_empty() {
+            return 0.0;
+        }
+        let n = self.jitter.len() as f64;
+        let mean = self.jitter.iter().sum::<f64>() / n;
+        let squares = self.jitter.iter().map(|ms| (ms - mean).powi(2));
+        (squares.sum::<f64>() / n).sqrt()
+    }
+}
+
 struct StreamStats {
-    host_epoch: Option<Instant>,
-
-    drift_slope: OnlineSlope,
-    drift_s: f64,
-    ppm: f64,
-
-    last_host: Option<Instant>,
-    last_data: Option<f64>,
-    jitter_ms: f64,
-    jitter_window: Option<TimeWindow>,
-
-    last_n: Option<SampleNumber>,
+    /// The metadata as of the latest boundary.
+    metadata: StreamMetadataSnapshot,
+    timing: Timing,
     lost: Lost,
-
-    rate_slope: OnlineSlope,
-    received_count: u64,
-    rate_smps: f64,
-
-    name: String,
+    /// When a sample with a new number last came.
     last_seen: Option<Instant>,
-
-    // Last-known metadata; deliberately survives the reset methods.
-    metadata: Option<StreamMetadataSnapshot>,
-    recent_boundaries: VecDeque<(SystemTime, Boundary)>,
+    /// The latest boundaries, newest first.
+    boundaries: VecDeque<LoggedEvent>,
 }
 
 impl StreamStats {
-    fn on_sample(
-        &mut self,
-        sample_n: SampleNumber,
-        t_data: f64,
-        now: Instant,
-        jitter_window_s: u64,
-    ) {
-        if self.host_epoch.is_none() {
-            self.host_epoch = Some(now);
-        }
-        let host_time = now.duration_since(self.host_epoch.unwrap()).as_secs_f64();
-
-        // Jitter (unchanged)
-        if self.jitter_window.is_none() {
-            self.jitter_window = Some(TimeWindow::new(jitter_window_s));
-        }
-        if let (Some(lh), Some(ld)) = (self.last_host, self.last_data) {
-            let dh = now.duration_since(lh).as_secs_f64();
-            let dd = t_data - ld;
-            if let Some(w) = &mut self.jitter_window {
-                w.push((dd - dh) * 1000.0);
-                self.jitter_ms = w.std_ms();
+    /// Takes the boundary ahead of a batch. Returns what to log of it.
+    fn on_boundary(&mut self, boundary: &Boundary) -> Vec<(String, Severity)> {
+        let severity = boundary_severity(boundary.class());
+        let event = LoggedEvent::now(&format!("{boundary:?}"), severity);
+        self.boundaries.push_front(event);
+        self.boundaries.truncate(RECENT_BOUNDARIES_CAP);
+        let mut log = Vec::new();
+        if let Some(change) = &boundary.change {
+            // The pause between two acquisitions is no part of the timing or
+            // the rate of either.
+            let (starts_over, text) = match change {
+                Change::Initial => (false, "STREAM STARTED".to_string()),
+                Change::SessionChanged { old, new } => (true, format!("SESSION: {old} → {new}")),
+                Change::TimeBackward { gap_seconds } => {
+                    (false, format!("TIME BACKWARD: {gap_seconds:.3}s"))
+                }
+                Change::RateChanged { old_rate, new_rate } => {
+                    (true, format!("RATE: {old_rate:.1} → {new_rate:.1} Hz"))
+                }
+                Change::TimeRefSessionChanged { old, new } => {
+                    (true, format!("TIME REF: {old} → {new}"))
+                }
+                Change::Restarted { old_id, new_id } => {
+                    (true, format!("RESTARTED: segment {old_id} → {new_id}"))
+                }
+                Change::SegmentRollover { old_id, new_id } => {
+                    (false, format!("SEGMENT: {old_id} → {new_id}"))
+                }
+                _ => (false, format!("BOUNDARY: {change:?}")),
+            };
+            if starts_over {
+                self.timing = Timing::default();
             }
-        }
-        self.last_host = Some(now);
-        self.last_data = Some(t_data);
-
-        // Drift / PPM via incremental OLS
-        self.drift_slope.push(host_time, t_data);
-        if self.drift_slope.n >= MIN_DRIFT_SAMPLES {
-            if let Some(beta) = self.drift_slope.slope() {
-                let host_elapsed = host_time - self.drift_slope.x0;
-                self.drift_s = (beta - 1.0) * host_elapsed;
-                self.ppm = (beta - 1.0) * 1e6;
+            if matches!(change, Change::SessionChanged { .. }) {
+                self.lost = Lost::default();
             }
+            log.push((text, boundary_severity(change.class())));
         }
-
-        // Rate via incremental OLS
-        self.received_count += 1;
-        self.rate_slope.push(host_time, self.received_count as f64);
-        if let Some(slope) = self.rate_slope.slope() {
-            self.rate_smps = slope;
+        if let Some(loss) = &boundary.loss {
+            self.lost.add(loss);
+            let mut text = format!("DROPPED: {} samples", loss.samples);
+            if loss.dropped_batches > 0 {
+                text += &format!(", {} batches skipped while behind", loss.dropped_batches);
+            }
+            log.push((text, boundary_severity(BoundaryClass::DataLoss)));
         }
-
-        self.last_n = Some(sample_n);
+        log
     }
 
-    fn reset_timing(&mut self) {
-        self.drift_slope.reset();
-        self.drift_s = 0.0;
-        self.ppm = 0.0;
-        self.last_host = None;
-        self.last_data = None;
-        self.jitter_ms = 0.0;
-        self.jitter_window = None;
-        self.last_n = None;
-    }
-
-    /// Starts the rate fit over.
-    fn reset_rate(&mut self) {
-        self.rate_slope.reset();
-        self.received_count = 0;
-        self.rate_smps = 0.0;
-        self.host_epoch = None;
-    }
-
-    fn reset_all(&mut self) {
-        self.reset_timing();
-        self.reset_rate();
-        self.lost = Lost::default();
-    }
-
-    // floor of stale_dur
-    fn stale_threshold(&self, floor: Duration) -> Duration {
-        if self.rate_slope.n >= 2 && self.rate_smps > 0.0 {
-            let period = Duration::from_secs_f64(2.0 / self.rate_smps);
-            std::cmp::max(floor, period)
-        } else {
-            floor
-        }
-    }
-
+    /// Returns `true` if no new sample came for longer than `floor` and than
+    /// two samples take.
     fn is_stale(&self, now: Instant, floor: Duration) -> bool {
-        let threshold = self.stale_threshold(floor);
-        self.last_seen
-            .map(|t| now.duration_since(t) > threshold)
-            .unwrap_or(true)
+        let rate = self.timing.rate();
+        let quiet = match rate > 0.0 {
+            true => floor.max(Duration::from_secs_f64(2.0 / rate)),
+            false => floor,
+        };
+        (self.last_seen).is_none_or(|seen| now.duration_since(seen) > quiet)
     }
 }
 
@@ -272,29 +216,34 @@ enum Severity {
     Error,
 }
 
-impl Severity {
-    fn color(self) -> Color {
-        match self {
-            Severity::Info => Color::Green,
-            Severity::Warning => Color::Yellow,
-            Severity::Error => Color::Red,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct LoggedEvent {
-    timestamp: SystemTime,
-    event: String,
-    severity: Severity,
-}
-
 /// Returns how much a boundary matters, by the class the library gives it.
 fn boundary_severity(class: BoundaryClass) -> Severity {
     match class {
         BoundaryClass::Startup | BoundaryClass::Seamless => Severity::Info,
         BoundaryClass::Reconfig => Severity::Warning,
         BoundaryClass::DataLoss | BoundaryClass::Anomaly => Severity::Error,
+    }
+}
+
+/// An event, its text led by the time it was logged.
+struct LoggedEvent {
+    text: String,
+    severity: Severity,
+}
+
+impl LoggedEvent {
+    fn now(text: &str, severity: Severity) -> LoggedEvent {
+        let text = format!("[{}] {text}", Local::now().format("%H:%M:%S%.3f"));
+        LoggedEvent { text, severity }
+    }
+
+    fn line(&self) -> Line<'_> {
+        let color = match self.severity {
+            Severity::Info => Color::Green,
+            Severity::Warning => Color::Yellow,
+            Severity::Error => Color::Red,
+        };
+        Line::styled(&*self.text, color)
     }
 }
 
@@ -305,167 +254,99 @@ enum Focus {
     Events,
 }
 
-enum Action {
-    Quit,
-    ToggleHeartbeat,
-    TogglePpm,
-    ToggleSampleTime,
-    ToggleAge,
-    ToggleEventLog,
-    CycleFocus,
-    // Event log
-    EventScrollUp,
-    EventScrollDown,
-    EventPageUp,
-    EventPageDown,
-    EventHome,
-    EventEnd,
-    // Main stream table
-    TableUp,
-    TableDown,
-    TablePageUp,
-    TablePageDown,
-    TableHome,
-    TableEnd,
-    TableScrollUp,
-    TableScrollDown,
-    SelectRow(usize),
-    ClearSelection,
-    // Detail pane (boundary history)
-    DetailScrollUp,
-    DetailScrollDown,
-    OpenConsole,
-    ResetStats,
-    ClearLog,
+/// Returns where a scroll key takes a list from row `at`, with `page` rows in
+/// view and `last` the row it stops at.
+fn scrolled(key: KeyCode, at: usize, page: usize, last: usize) -> usize {
+    match key {
+        KeyCode::Up => at.saturating_sub(1),
+        KeyCode::Down => (at + 1).min(last),
+        KeyCode::PageUp => at.saturating_sub(page),
+        KeyCode::PageDown => (at + page).min(last),
+        KeyCode::Home => 0,
+        _ => last,
+    }
 }
 
-struct HealthState {
+/// The health table with the streams it shows, as the screen loop drives it.
+struct Health {
     /// The options `tio health` was run with.
     cli: HealthCli,
-    stats: BTreeMap<StreamKey, StreamStats>,
-    device_states: HashMap<DeviceRoute, DeviceState>,
-    event_log: VecDeque<LoggedEvent>,
-    event_scroll_offset: usize,
-    show_event_log: bool,
-    focus: Focus,
-    focus_user_set: bool,
-    table_scroll: usize,
-    table_total_rows: usize,
-    table_view_rows: usize,
-    table_area: Rect,
-    table_state: TableState,
-    table_keys: Vec<StreamKey>,
-    selected: Option<StreamKey>,
-    detail_scroll: usize,
+    console: RpcConsole,
+    started: Instant,
+    devices: HashMap<DeviceRoute, DeviceState>,
+    streams: BTreeMap<StreamKey, StreamStats>,
+    /// The event log, newest first.
+    events: VecDeque<LoggedEvent>,
+
     show_heartbeat: bool,
     show_ppm: bool,
     show_sample_time: bool,
     show_age: bool,
-    console: RpcConsole,
-    session_start: Instant,
-    events_area: Rect,
+    show_event_log: bool,
+    focus: Focus,
+    focus_user_set: bool,
+    /// The stream whose detail pane takes the place of the event log.
+    selected: Option<StreamKey>,
+    table_scroll: usize,
+    event_scroll: usize,
+    detail_scroll: usize,
+
+    /// Where the table was drawn last, the streams of its rows, and the first
+    /// row in view.
+    table_area: Rect,
+    table_keys: Vec<StreamKey>,
+    table_top: usize,
+    /// Where the event log or the detail pane was drawn last.
+    lower_area: Rect,
 }
 
-impl HealthState {
+impl Health {
     fn new(cli: HealthCli, console: RpcConsole) -> Self {
         Self {
             cli,
-            stats: BTreeMap::new(),
-            device_states: HashMap::new(),
-            event_log: VecDeque::new(),
-            event_scroll_offset: 0,
-            show_event_log: true,
-            focus: Focus::Table,
-            focus_user_set: false,
-            table_scroll: 0,
-            table_total_rows: 0,
-            table_view_rows: 0,
-            table_area: Rect::default(),
-            table_state: TableState::default(),
-            table_keys: Vec::new(),
-            selected: None,
-            detail_scroll: 0,
+            console,
+            started: Instant::now(),
+            devices: HashMap::new(),
+            streams: BTreeMap::new(),
+            events: VecDeque::new(),
             show_heartbeat: false,
             show_ppm: true,
             show_sample_time: true,
             show_age: false,
-            console,
-            session_start: Instant::now(),
-            events_area: Rect::default(),
+            show_event_log: true,
+            focus: Focus::Table,
+            focus_user_set: false,
+            selected: None,
+            table_scroll: 0,
+            event_scroll: 0,
+            detail_scroll: 0,
+            table_area: Rect::default(),
+            table_keys: Vec::new(),
+            table_top: 0,
+            lower_area: Rect::default(),
         }
     }
 
+    /// Returns the routes the RPC palette offers.
     fn available_routes(&self) -> Vec<DeviceRoute> {
-        let mut routes: Vec<DeviceRoute> = self.device_states.keys().cloned().collect();
-        if !routes.contains(&self.cli.tio.route) {
-            routes.push(self.cli.tio.route);
-        }
-        routes.sort();
-        routes
+        let mut routes: BTreeSet<DeviceRoute> = self.devices.keys().copied().collect();
+        routes.insert(self.cli.tio.route);
+        routes.into_iter().collect()
     }
 
-    fn log_event(&mut self, msg: String, severity: Severity) {
-        self.event_log.push_front(LoggedEvent {
-            timestamp: SystemTime::now(),
-            event: msg,
-            severity,
-        });
-        if self.event_log.len() > self.cli.event_log_size as usize {
-            self.event_log.pop_back();
-        }
+    fn log_event(&mut self, text: &str, severity: Severity) {
+        self.events.push_front(LoggedEvent::now(text, severity));
+        self.events.truncate(self.cli.event_log_size as usize);
         // A scrolled-back view stays anchored as new events push in at the front.
-        if self.event_scroll_offset > 0 {
-            self.event_scroll_offset += 1;
+        if self.event_scroll > 0 {
+            self.event_scroll += 1;
         }
-    }
-
-    fn table_scroll_max(&self) -> usize {
-        self.table_total_rows.saturating_sub(self.table_view_rows)
-    }
-
-    fn table_select(&mut self, index: usize) {
-        let Some(key) = self.table_keys.get(index).cloned() else {
-            return;
-        };
-        if self.selected.as_ref() != Some(&key) {
-            self.detail_scroll = 0;
-        }
-        // Follow the selected stream: point the RPC palette at its device.
-        self.console.pick(key.route);
-        self.selected = Some(key);
-        self.table_state.select(Some(index));
-    }
-
-    fn table_cursor_up(&mut self, step: usize) {
-        match self.table_state.selected() {
-            Some(i) => self.table_select(i.saturating_sub(step)),
-            None => {
-                let last_visible = (self.table_scroll + self.table_view_rows.max(1) - 1)
-                    .min(self.table_keys.len().saturating_sub(1));
-                self.table_select(last_visible);
-            }
-        }
-    }
-
-    fn table_cursor_down(&mut self, step: usize) {
-        let last = self.table_keys.len().saturating_sub(1);
-        match self.table_state.selected() {
-            Some(i) => self.table_select((i + step).min(last)),
-            None => self.table_select(self.table_scroll.min(last)),
-        }
-    }
-
-    fn clear_selection(&mut self) {
-        self.selected = None;
-        self.detail_scroll = 0;
-        // select(None) would also reset the offset and yank the viewport.
-        *self.table_state.selected_mut() = None;
     }
 
     /// Returns `true` if the event log panel is on screen, which it is when
     /// enabled, non-empty, and not replaced by the detail pane.
     fn events_visible(&self) -> bool {
-        self.show_event_log && !self.event_log.is_empty() && self.selected.is_none()
+        self.show_event_log && !self.events.is_empty() && self.selected.is_none()
     }
 
     /// Returns the events the log shows. `--warnings-only` limits them to
@@ -475,250 +356,89 @@ impl HealthState {
             true => Severity::Warning,
             false => Severity::Info,
         };
-        self.event_log.iter().filter(move |e| e.severity >= least)
+        self.events.iter().filter(move |e| e.severity >= least)
     }
 
-    fn handle_batch(&mut self, batch: SampleBatch, now: Instant) {
-        let route = batch.route();
-        let sid = batch.stream_key().stream_id;
-
-        if let Some(filter) = &self.cli.streams {
-            if !filter.contains(&sid.value()) {
-                return;
-            }
-        }
-
-        let key = StreamKey::new(route, sid);
-        let st = self.stats.entry(key).or_insert_with(|| StreamStats {
-            name: batch.schema().stream().name().to_string(),
-            ..Default::default()
-        });
-
-        st.name = batch.schema().stream().name().to_string();
-        if st.metadata.is_none() || batch.boundary().is_some() {
-            st.metadata = Some(batch.metadata().clone());
-        }
-
-        if let Some(boundary) = batch.boundary() {
-            self.handle_boundary(boundary, &route, batch.schema().stream().name(), sid);
-        }
-
-        let st = self.stats.get_mut(&StreamKey::new(route, sid)).unwrap();
-        for row in batch.iter() {
-            if st.last_n.map(|n| row.sample_number() != n).unwrap_or(true) {
-                st.last_seen = Some(now);
-            }
-            st.on_sample(
-                row.sample_number(),
-                row.timestamp_end(),
-                now,
-                self.cli.jitter_window,
-            );
-        }
+    /// Returns how many rows of the table are in view, below its header.
+    fn table_view(&self) -> usize {
+        self.table_area.height.saturating_sub(1).into()
     }
 
-    fn handle_boundary(
-        &mut self,
-        boundary: &Boundary,
-        route: &DeviceRoute,
-        stream_name: &str,
-        stream_id: StreamId,
-    ) {
-        let key = StreamKey::new(*route, stream_id);
-        if let Some(st) = self.stats.get_mut(&key) {
-            st.recent_boundaries
-                .push_front((SystemTime::now(), boundary.clone()));
-            if st.recent_boundaries.len() > RECENT_BOUNDARIES_CAP {
-                st.recent_boundaries.pop_back();
-            }
+    /// Returns the row of the table the selected stream is in.
+    fn selected_row(&self) -> Option<usize> {
+        let selected = self.selected?;
+        self.table_keys.iter().position(|&key| key == selected)
+    }
+
+    fn select(&mut self, key: StreamKey) {
+        if self.selected != Some(key) {
+            self.detail_scroll = 0;
         }
-        if let Some(change) = &boundary.change {
-            self.handle_change(change, &key, stream_name);
-        }
-        if let Some(loss) = &boundary.loss {
-            let behind = match loss.dropped_batches {
-                0 => String::new(),
-                batches => format!(", {batches} batches skipped while behind"),
-            };
-            self.log_event(
-                format!(
-                    "[{}/{}] DROPPED: {} samples{}",
-                    route, stream_name, loss.samples, behind
-                ),
-                boundary_severity(BoundaryClass::DataLoss),
-            );
-            if let Some(st) = self.stats.get_mut(&key) {
-                st.lost.add(loss);
-            }
+        self.selected = Some(key);
+        // Follow the selected stream: point the RPC palette at its device.
+        self.console.pick(key.route);
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.detail_scroll = 0;
+    }
+
+    /// Moves the selection in the table. With none, a step up selects the
+    /// last row in view and a step down the first.
+    fn move_selection(&mut self, key: KeyCode) {
+        let last = self.table_keys.len().saturating_sub(1);
+        let page = self.table_view().max(1);
+        let row = match (self.selected_row(), key) {
+            (None, KeyCode::Up | KeyCode::PageUp) => (self.table_top + page - 1).min(last),
+            (None, KeyCode::Down | KeyCode::PageDown) => self.table_top.min(last),
+            (row, _) => scrolled(key, row.unwrap_or(0), page, last),
+        };
+        if let Some(&key) = self.table_keys.get(row) {
+            self.select(key);
         }
     }
 
-    fn handle_change(&mut self, change: &Change, key: &StreamKey, stream_name: &str) {
-        let (route, key) = (key.route, *key);
-        let severity = boundary_severity(change.class());
-        match change {
-            Change::Initial => {
-                self.log_event(
-                    format!("[{}/{}] STREAM STARTED", route, stream_name),
-                    severity,
-                );
-            }
-            Change::SessionChanged { old, new } => {
-                self.log_event(
-                    format!("[{}/{}] SESSION: {} → {}", route, stream_name, old, new),
-                    severity,
-                );
-                if let Some(st) = self.stats.get_mut(&key) {
-                    st.reset_all();
+    fn scroll_events(&mut self, key: KeyCode) {
+        let page = usize::from(self.cli.event_display_lines);
+        let last = self.shown_events().count().saturating_sub(page);
+        self.event_scroll = scrolled(key, self.event_scroll, page, last);
+    }
+
+    /// Takes a key press. Returns `true` to quit.
+    fn on_key(&mut self, key: KeyEvent) -> bool {
+        if self.console.is_open() {
+            let routes = self.available_routes();
+            (self.console).handle_key(key, self.cli.tio.route, &routes);
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => return true,
+            KeyCode::Char(':') => self.console.open(self.cli.tio.route),
+            KeyCode::Char('h') => self.show_heartbeat = !self.show_heartbeat,
+            KeyCode::Char('p') => self.show_ppm = !self.show_ppm,
+            KeyCode::Char('s') => self.show_sample_time = !self.show_sample_time,
+            KeyCode::Char('a') => self.show_age = !self.show_age,
+            KeyCode::Char('r') => {
+                for st in self.streams.values_mut() {
+                    st.timing = Timing::default();
+                    st.lost = Lost::default();
                 }
             }
-            Change::TimeBackward { gap_seconds } => {
-                self.log_event(
-                    format!(
-                        "[{}/{}] TIME BACKWARD: {:.3}s",
-                        route, stream_name, gap_seconds
-                    ),
-                    severity,
-                );
+            KeyCode::Char('c') => {
+                self.events.clear();
+                self.event_scroll = 0;
             }
-            Change::RateChanged { old_rate, new_rate } => {
-                self.log_event(
-                    format!(
-                        "[{}/{}] RATE: {:.1} → {:.1} Hz",
-                        route, stream_name, old_rate, new_rate
-                    ),
-                    severity,
-                );
-                if let Some(st) = self.stats.get_mut(&key) {
-                    st.reset_timing();
-                    st.reset_rate();
-                }
-            }
-            Change::TimeRefSessionChanged { old, new } => {
-                self.log_event(
-                    format!("[{}/{}] TIME REF: {} → {}", route, stream_name, old, new),
-                    severity,
-                );
-                if let Some(st) = self.stats.get_mut(&key) {
-                    st.reset_timing();
-                    st.reset_rate();
-                }
-            }
-            Change::Restarted { old_id, new_id } => {
-                self.log_event(
-                    format!(
-                        "[{}/{}] RESTARTED: segment {} → {}",
-                        route, stream_name, old_id, new_id
-                    ),
-                    severity,
-                );
-                // The pause between the acquisitions is no part of either's
-                // timing or rate.
-                if let Some(st) = self.stats.get_mut(&key) {
-                    st.reset_timing();
-                    st.reset_rate();
-                }
-            }
-            Change::SegmentRollover { old_id, new_id } => {
-                self.log_event(
-                    format!(
-                        "[{}/{}] SEGMENT: {} → {}",
-                        route, stream_name, old_id, new_id
-                    ),
-                    severity,
-                );
-            }
-            _ => {
-                self.log_event(
-                    format!("[{}/{}] BOUNDARY: {:?}", route, stream_name, change),
-                    severity,
-                );
-            }
-        }
-    }
-
-    fn handle_routes(&mut self, routes: &[DeviceRoute]) {
-        for &route in routes {
-            if let Entry::Vacant(state) = self.device_states.entry(route) {
-                state.insert(DeviceState::default());
-                self.log_event(format!("[{}] ROUTE DISCOVERED", route), Severity::Info);
-            }
-        }
-    }
-
-    fn handle_presence(&mut self, route: DeviceRoute, presence: Presence) {
-        let state = self.device_states.entry(route).or_default();
-        state.alive = matches!(presence, Presence::Alive { .. });
-        match presence {
-            Presence::Lost { .. } if !state.lost => {
-                state.lost = true;
-                self.log_event(format!("[{}] LOST", route), Severity::Warning);
-                for (key, st) in &mut self.stats {
-                    if key.route == route {
-                        st.reset_timing();
-                        st.reset_rate();
-                    }
-                }
-            }
-            Presence::Alive { .. } => {
-                let back = std::mem::take(&mut state.lost);
-                if back {
-                    self.log_event(format!("[{}] BACK", route), Severity::Info);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_metadata(&mut self, route: DeviceRoute, metadata: MetadataState) {
-        match metadata {
-            MetadataState::Ready(snapshot) => self.log_event(
-                format!("[{}] METADATA: {}", route, snapshot.device().name()),
-                Severity::Info,
-            ),
-            MetadataState::Unsupported => {
-                self.log_event(format!("[{}] NO METADATA SUPPORT", route), Severity::Error)
-            }
-            _ => {}
-        }
-    }
-
-    fn tick(&mut self, now: Instant) {
-        for st in self.stats.values_mut() {
-            if st.is_stale(now, self.cli.stale_dur()) && st.rate_slope.n >= 2 {
-                st.reset_timing();
-                st.reset_rate();
-            }
-        }
-
-        // Default focus to the event log whenever it's on screen, until the
-        // user takes over with Tab. Fall back to the table when it's not.
-        if self.events_visible() {
-            if !self.focus_user_set {
-                self.focus = Focus::Events;
-            }
-        } else if self.focus == Focus::Events {
-            self.focus = Focus::Table;
-        }
-    }
-
-    fn update(&mut self, action: Action) -> bool {
-        let total = self.shown_events().count();
-        let display_count = usize::from(self.cli.event_display_lines);
-        match action {
-            Action::Quit => return true,
-            Action::ToggleHeartbeat => self.show_heartbeat = !self.show_heartbeat,
-            Action::TogglePpm => self.show_ppm = !self.show_ppm,
-            Action::ToggleSampleTime => self.show_sample_time = !self.show_sample_time,
-            Action::ToggleAge => self.show_age = !self.show_age,
-            Action::ToggleEventLog => {
+            KeyCode::Char('l') => {
                 self.show_event_log = !self.show_event_log;
                 // Don't leave focus stranded on a hidden panel.
                 if !self.events_visible() {
                     self.focus = Focus::Table;
                 }
             }
-            Action::CycleFocus => {
+            KeyCode::Esc => self.clear_selection(),
+            KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Focus::Table if self.events_visible() => Focus::Events,
                     _ => Focus::Table,
@@ -726,883 +446,410 @@ impl HealthState {
                 // Once the user picks a panel, stop auto-following the log.
                 self.focus_user_set = true;
             }
-            Action::EventScrollUp => {
-                self.event_scroll_offset = self.event_scroll_offset.saturating_sub(1);
-            }
-            Action::EventScrollDown => {
-                self.event_scroll_offset =
-                    (self.event_scroll_offset + 1).min(total.saturating_sub(display_count));
-            }
-            Action::EventPageUp => {
-                self.event_scroll_offset = self.event_scroll_offset.saturating_sub(display_count);
-            }
-            Action::EventPageDown => {
-                self.event_scroll_offset = (self.event_scroll_offset + display_count)
-                    .min(total.saturating_sub(display_count));
-            }
-            Action::EventHome => {
-                self.event_scroll_offset = 0;
-            }
-            Action::EventEnd => {
-                self.event_scroll_offset = total.saturating_sub(display_count);
-            }
-            Action::TableUp => self.table_cursor_up(1),
-            Action::TableDown => self.table_cursor_down(1),
-            Action::TablePageUp => self.table_cursor_up(self.table_view_rows.max(1)),
-            Action::TablePageDown => self.table_cursor_down(self.table_view_rows.max(1)),
-            Action::TableHome => self.table_select(0),
-            Action::TableEnd => self.table_select(self.table_keys.len().saturating_sub(1)),
-            Action::TableScrollUp => {
-                *self.table_state.offset_mut() = self.table_state.offset().saturating_sub(1);
-            }
-            Action::TableScrollDown => {
-                *self.table_state.offset_mut() =
-                    (self.table_state.offset() + 1).min(self.table_scroll_max());
-            }
-            Action::SelectRow(index) => self.table_select(index),
-            Action::ClearSelection => self.clear_selection(),
-            Action::DetailScrollUp => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(1);
-            }
-            Action::DetailScrollDown => {
-                self.detail_scroll = self.detail_scroll.saturating_add(1);
-            }
-            Action::OpenConsole => self.console.open(self.cli.tio.route),
-            Action::ResetStats => {
-                for st in self.stats.values_mut() {
-                    st.reset_all();
-                }
-            }
-            Action::ClearLog => {
-                self.event_log.clear();
-                self.event_scroll_offset = 0;
-            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => match self.focus {
+                Focus::Table => self.move_selection(key.code),
+                Focus::Events => self.scroll_events(key.code),
+            },
+            _ => {}
         }
         false
     }
-}
 
-struct DisplayRow {
-    key: StreamKey,
-    route: String,
-    stream_id: StreamId,
-    name: String,
-    rate_smps: f64,
-    drift_s: f64,
-    ppm: f64,
-    jitter_ms: f64,
-    samples_dropped: u64,
-    last_n: Option<SampleNumber>,
-    last_data: Option<f64>,
-    elapsed_time: Option<f64>,
-    age_s: Option<f64>,
-    status: &'static str,
-    color: Color,
-}
-
-impl DisplayRow {
-    fn from_stats(
-        key: StreamKey,
-        st: &StreamStats,
-        now: Instant,
-        stale_dur: Duration,
-        ppm_warn: f64,
-        ppm_err: f64,
-    ) -> Self {
-        let stale = st.is_stale(now, stale_dur);
-        let (color, status) = if stale {
-            (Color::DarkGray, "STALLED")
-        } else if st.ppm.abs() >= ppm_err {
-            (Color::Red, "ERROR")
-        } else if st.ppm.abs() >= ppm_warn {
-            (Color::Yellow, "WARN")
-        } else {
-            (Color::Green, "OK")
+    /// Takes a mouse event. The open RPC palette claims those over it, and
+    /// the wheel scrolls whichever panel the pointer is over.
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        let routes = self.available_routes();
+        if (self.console).handle_mouse(mouse, self.cli.tio.route, &routes) {
+            return;
+        }
+        let at = Position::new(mouse.column, mouse.row);
+        let over_lower = self.lower_area.contains(at);
+        let over_table = self.table_area.contains(at);
+        let key = match mouse.kind {
+            MouseEventKind::ScrollUp => KeyCode::Up,
+            MouseEventKind::ScrollDown => KeyCode::Down,
+            MouseEventKind::Down(MouseButton::Left) if over_table => {
+                // A click on the selected row, or on none, clears the
+                // selection.
+                let row = usize::from(at.y - self.table_area.y).checked_sub(1);
+                let key = row.and_then(|row| self.table_keys.get(row + self.table_scroll));
+                return match key {
+                    Some(&key) if self.selected != Some(key) => self.select(key),
+                    _ => self.clear_selection(),
+                };
+            }
+            _ => return,
         };
-
-        let elapsed_time = st
-            .host_epoch
-            .map(|epoch| now.duration_since(epoch).as_secs_f64());
-
-        let age_s = st.last_seen.map(|t| now.duration_since(t).as_secs_f64());
-
-        DisplayRow {
-            route: key.route.to_string(),
-            stream_id: key.stream_id,
-            key,
-            name: st.name.clone(),
-            rate_smps: st.rate_smps,
-            drift_s: st.drift_s,
-            ppm: st.ppm,
-            jitter_ms: st.jitter_ms,
-            samples_dropped: st.lost.total(),
-            last_n: st.last_n,
-            last_data: st.last_data,
-            elapsed_time,
-            age_s,
-            status,
-            color,
+        if over_lower && self.selected.is_some() {
+            self.detail_scroll = scrolled(key, self.detail_scroll, 1, usize::MAX);
+        } else if over_lower && self.events_visible() {
+            self.scroll_events(key);
+        } else if over_table {
+            let last = self.table_keys.len().saturating_sub(self.table_view());
+            self.table_scroll = scrolled(key, self.table_scroll, 1, last);
         }
     }
 
-    fn to_table_row(
-        &self,
-        route_cell: &str,
-        show_ppm: bool,
-        show_sample_time: bool,
-        show_age: bool,
-    ) -> Row<'static> {
-        let style = Style::default().fg(self.color);
-        let drift_cell = if show_ppm {
-            Cell::from(format!("{:.2}", self.ppm))
-        } else {
-            Cell::from(format!("{:.4}", self.drift_s))
-        };
-        let time_cell = if show_sample_time {
-            Cell::from(format!("{:.3}", self.last_data.unwrap_or(0.0)))
-        } else {
-            Cell::from(format!("{:.1}", self.elapsed_time.unwrap_or(0.0)))
-        };
-        let last_n_cell = if show_age {
-            match self.age_s {
-                Some(age) => Cell::from(format!("{:.3}", age)),
-                None => Cell::from("-"),
-            }
-        } else {
-            Cell::from(format!("{}", self.last_n.unwrap_or(SampleNumber::new(0))))
-        };
-        Row::new(vec![
-            Cell::from(route_cell.to_string()).style(style),
-            Cell::from(format!("{}", self.stream_id)).style(style),
-            Cell::from(self.name.clone()).style(style),
-            Cell::from(format!("{:.1}", self.rate_smps)).style(style),
-            drift_cell.style(style),
-            Cell::from(format!("{:.2}", self.jitter_ms)).style(style),
-            Cell::from(format!("{}", self.samples_dropped)).style(style),
-            last_n_cell.style(style),
-            time_cell.style(style),
-            Cell::from(self.status).style(style),
-        ])
-    }
-}
-
-fn draw_detail_pane(
-    f: &mut Frame,
-    area: Rect,
-    key: &StreamKey,
-    st: &StreamStats,
-    detail_scroll: &mut usize,
-) {
-    // Each column is at least its floor wide (steady layout across typical
-    // devices) and grows to fit long content plus a two-space gap.
-    const NAME_FLOOR: usize = 9;
-    const PAIR_FLOORS: [usize; 4] = [17, 20, 14, 20];
-
-    /// Flows cells after a label and an optional bold name column. Each cell
-    /// is a tuple of spans, natural width and grid width. A cell pads out to
-    /// its grid width while the line has room, and wraps whole to a
-    /// continuation line, indented past the label, when it does not. A row
-    /// with no name and no cells renders `-`.
-    fn flow(
-        label: &str,
-        name: (Option<&str>, usize),
-        cells: Vec<(Vec<Span<'static>>, usize, usize)>,
-        inner_w: usize,
-    ) -> Vec<Line<'static>> {
-        let mut spans = vec![Span::styled(
-            format!("{:<9}", label),
-            Style::default().fg(Color::Cyan),
-        )];
-        let mut x = 9;
-        let (name_text, name_w) = name;
-        if name_w > 0 {
-            match name_text {
-                Some(n) => spans.push(Span::styled(
-                    format!("{:<name_w$}", n),
-                    Style::default().add_modifier(Modifier::BOLD),
-                )),
-                None => spans.push(Span::raw(" ".repeat(name_w))),
-            }
-            x += name_w;
-        }
-        if name_text.is_none() && cells.is_empty() {
-            spans.push(Span::raw("-"));
-        }
-        let mut lines = Vec::new();
-        for (cell, nat, grid_w) in cells {
-            if x + nat > inner_w && x > 9 {
-                lines.push(Line::from(std::mem::take(&mut spans)));
-                spans.push(Span::raw(" ".repeat(9)));
-                x = 9;
-            }
-            spans.extend(cell);
-            if grid_w > nat && x + grid_w <= inner_w {
-                spans.push(Span::raw(" ".repeat(grid_w - nat)));
-                x += grid_w;
-            } else if grid_w > 0 {
-                spans.push(Span::raw("  "));
-                x += nat + 2;
-            } else {
-                x += nat;
+    fn render(&mut self, f: &mut Frame) {
+        let now = Instant::now();
+        for st in self.streams.values_mut() {
+            if st.timing.count.n >= 2 && st.is_stale(now, self.cli.stale_dur()) {
+                st.timing = Timing::default();
             }
         }
-        lines.push(Line::from(spans));
-        lines
-    }
-
-    fn kv_cells(
-        pairs: &[(&str, String)],
-        widths: &[usize],
-    ) -> Vec<(Vec<Span<'static>>, usize, usize)> {
-        pairs
-            .iter()
-            .enumerate()
-            .map(|(i, (subkey, value))| {
-                (
-                    vec![
-                        Span::styled(format!("{} ", subkey), Style::default().fg(Color::Cyan)),
-                        Span::raw(value.clone()),
-                    ],
-                    subkey.len() + 1 + value.len(),
-                    widths.get(i).copied().unwrap_or(0),
-                )
-            })
-            .collect()
-    }
-
-    fn column_cells<'a>(
-        schema: impl ExactSizeIterator<Item = twinleaf::proto::data::ColumnView<'a>>,
-    ) -> Vec<(Vec<Span<'static>>, usize, usize)> {
-        let len = schema.len();
-        schema
-            .enumerate()
-            .map(|(i, column)| {
-                let mut spans = vec![Span::raw(column.name().to_string())];
-                let mut nat = column.name().len();
-                if !column.units().is_empty() {
-                    spans.push(Span::styled(
-                        format!(" ({})", column.units()),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                    nat += column.units().len() + 3;
-                }
-                if i + 1 < len {
-                    spans.push(Span::raw(", "));
-                    nat += 2;
-                }
-                (spans, nat, 0)
-            })
-            .collect()
-    }
-
-    let device_row = st.metadata.as_ref().map(|metadata| {
-        let device = metadata.device();
-        (
-            device.name().to_string(),
-            vec![
-                ("serial", device.serial().to_string()),
-                ("session", format!("{:#010x}", device.session().value())),
-                ("firmware", device.firmware().to_string()),
-            ],
-        )
-    });
-    let stream_row = st.metadata.as_ref().map(|metadata| {
-        let stream = metadata.schema().stream();
-        (
-            stream.name().to_string(),
-            vec![
-                ("columns", stream.n_columns().to_string()),
-                ("segments", stream.n_segments().to_string()),
-            ],
-        )
-    });
-    let segment_row = st.metadata.as_ref().map(|metadata| {
-        let segment = metadata.segment();
-        let mut pairs = vec![
-            ("id", segment.segment_id().to_string()),
-            ("rate", format!("{} Hz", segment.sampling_rate())),
-            ("decimation", segment.decimation().to_string()),
-            ("epoch", segment.epoch().to_string()),
-        ];
-        if segment.filter_type() != twinleaf::proto::data::FilterType::NONE {
-            pairs.push((
-                "filter",
-                format!("{} @ {} Hz", segment.filter_type(), segment.filter_cutoff()),
-            ));
+        // Default focus to the event log whenever it's on screen, until the
+        // user takes over with Tab. Fall back to the table when it's not.
+        if !self.events_visible() {
+            self.focus = Focus::Table;
+        } else if !self.focus_user_set {
+            self.focus = Focus::Events;
         }
-        pairs
-    });
 
-    let name_w = [&device_row, &stream_row]
-        .into_iter()
-        .flatten()
-        .fold(NAME_FLOOR, |w, (name, _)| w.max(name.len() + 2));
-    let mut widths = PAIR_FLOORS.to_vec();
-    for pairs in [
-        device_row.as_ref().map(|(_, p)| p),
-        stream_row.as_ref().map(|(_, p)| p),
-        segment_row.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        // A row's last cell renders at natural width, so it doesn't get a
-        // vote on its column's width.
-        for (i, (subkey, value)) in pairs.iter().enumerate().rev().skip(1) {
-            if i >= widths.len() {
-                widths.push(0);
-            }
-            widths[i] = widths[i].max(subkey.len() + 1 + value.len() + 2);
-        }
-    }
-
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let mut meta_lines: Vec<Line> = Vec::new();
-    match &device_row {
-        Some((name, pairs)) => meta_lines.extend(flow(
-            "device",
-            (Some(name), name_w),
-            kv_cells(pairs, &widths),
-            inner_w,
-        )),
-        None => meta_lines.extend(flow("device", (None, 0), Vec::new(), inner_w)),
-    }
-    match &stream_row {
-        Some((name, pairs)) => meta_lines.extend(flow(
-            "stream",
-            (Some(name), name_w),
-            kv_cells(pairs, &widths),
-            inner_w,
-        )),
-        None => meta_lines.extend(flow("stream", (None, 0), Vec::new(), inner_w)),
-    }
-    match &segment_row {
-        Some(pairs) => meta_lines.extend(flow(
-            "segment",
-            (None, name_w),
-            kv_cells(pairs, &widths),
-            inner_w,
-        )),
-        None => meta_lines.extend(flow("segment", (None, 0), Vec::new(), inner_w)),
-    }
-    meta_lines.extend(flow(
-        "columns",
-        (None, 0),
-        st.metadata.as_ref().map_or_else(Vec::new, |metadata| {
-            column_cells(metadata.schema().columns())
-        }),
-        inner_w,
-    ));
-    meta_lines.push(Line::default());
-
-    let visible_lines = (area.height.saturating_sub(2) as usize).saturating_sub(meta_lines.len());
-    let total = st.recent_boundaries.len();
-    let max_scroll = total.saturating_sub(visible_lines);
-    *detail_scroll = (*detail_scroll).min(max_scroll);
-    let offset = *detail_scroll;
-    let end = (offset + visible_lines).min(total);
-
-    let mut lines = meta_lines;
-    for (ts, reason) in st.recent_boundaries.iter().skip(offset).take(visible_lines) {
-        let dt: DateTime<Local> = (*ts).into();
-        let color = boundary_severity(reason.class()).color();
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("[{}] ", dt.format("%H:%M:%S%.3f")),
-                Style::default().fg(color),
-            ),
-            Span::styled(format!("{:?}", reason), Style::default().fg(color)),
-        ]));
-    }
-
-    let title = if total > visible_lines {
-        format!(
-            " {}/{} (sid {}) [{}-{}/{}] ",
-            key.route,
-            st.name,
-            key.stream_id,
-            offset + 1,
-            end,
-            total
-        )
-    } else {
-        format!(" {}/{} (sid {}) ", key.route, st.name, key.stream_id)
-    };
-
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(
-                    title,
-                    Style::default().add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        ),
-        area,
-    );
-
-    if total > visible_lines {
-        let mut sb_state = ScrollbarState::new(total - visible_lines + 1)
-            .viewport_content_length(visible_lines)
-            .position(offset);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .thumb_style(Style::default().fg(Color::DarkGray))
-                .track_style(Style::default().fg(Color::DarkGray)),
-            area.inner(Margin {
-                vertical: 1,
-                horizontal: 0,
-            }),
-            &mut sb_state,
-        );
-    }
-}
-
-fn draw_ui(terminal: &mut DefaultTerminal, app: &mut HealthState) -> io::Result<()> {
-    let now = Instant::now();
-
-    let cli = &app.cli;
-    let mut rows: Vec<DisplayRow> = app
-        .stats
-        .iter()
-        .map(|(key, st)| {
-            DisplayRow::from_stats(*key, st, now, cli.stale_dur(), cli.ppm_warn, cli.ppm_err)
-        })
-        .collect();
-
-    rows.sort_by(|a, b| a.route.cmp(&b.route).then(a.stream_id.cmp(&b.stream_id)));
-
-    app.table_keys = rows.iter().map(|r| r.key).collect();
-    let selected_idx = app
-        .selected
-        .as_ref()
-        .and_then(|sel| app.table_keys.iter().position(|k| k == sel));
-    if selected_idx.is_none() {
-        app.selected = None;
-    }
-    // selected_mut() rather than select(): select(None) would reset the offset.
-    *app.table_state.selected_mut() = selected_idx;
-    let detail_active = selected_idx.is_some();
-
-    let route_cells: Vec<String> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let is_first = i == 0 || rows[i - 1].route != r.route;
-            let is_last = i + 1 == rows.len() || rows[i + 1].route != r.route;
-            if is_first {
-                r.route.clone()
-            } else if is_last {
-                "└─".to_string()
-            } else {
-                "├─".to_string()
-            }
-        })
-        .collect();
-
-    let mut heartbeat_entries: Vec<_> = app
-        .device_states
-        .iter()
-        .map(|(route, state)| (route.to_string(), state.heartbeat_char()))
-        .collect();
-    heartbeat_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let heartbeat_display: String = heartbeat_entries
-        .iter()
-        .map(|(route, ch)| format!("{}: {}", route, ch))
-        .collect::<Vec<_>>()
-        .join("  ");
-
-    let show_heartbeat = app.show_heartbeat;
-    let show_event_log = app.show_event_log;
-    let focus = app.focus;
-    let show_ppm = app.show_ppm;
-    let show_sample_time = app.show_sample_time;
-    let show_age = app.show_age;
-    let event_scroll_offset = app.event_scroll_offset;
-    let event_display_lines = app.cli.event_display_lines;
-    let quiet = app.cli.quiet;
-
-    let in_command = app.console.is_open();
-    let console_height = app.console.height();
-    let session_str = indicatif::FormattedDuration(app.session_start.elapsed()).to_string();
-    let latest_log = crate::logging::latest();
-
-    terminal.draw(|f| {
-        let size = f.area();
+        let in_command = self.console.is_open();
+        let latest_log = crate::logging::latest();
+        let lines = self.cli.event_display_lines;
         // The detail pane needs at least 8 inner lines for the metadata block.
-        let event_block_height = if detail_active {
-            (event_display_lines + 2).max(10)
-        } else if app.event_log.is_empty() || !show_event_log {
-            0
-        } else {
-            event_display_lines + 2
+        let lower = match self.selected {
+            Some(_) => (lines + 2).max(10),
+            None if self.events_visible() => lines + 2,
+            None => 0,
         };
-        let footer_height = if in_command {
-            console_height
-        } else if quiet {
-            0
-        } else {
-            1
+        let footer = match in_command {
+            true => self.console.height(),
+            false => u16::from(!self.cli.quiet),
         };
-        let heartbeat_height = if show_heartbeat { 1 } else { 0 };
-        let log_height = if latest_log.is_some() { 1 } else { 0 };
+        let [header, heartbeat, table, lower, log, footer] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(self.show_heartbeat.into()),
+            Constraint::Min(10),
+            Constraint::Length(lower),
+            Constraint::Length(latest_log.is_some().into()),
+            Constraint::Length(footer),
+        ])
+        .areas(f.area());
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Length(heartbeat_height),
-                Constraint::Min(10),
-                Constraint::Length(event_block_height),
-                Constraint::Length(log_height),
-                Constraint::Length(footer_height),
-            ])
-            .split(size);
-
-        app.events_area = chunks[3];
-
-        // Header
-        let header_text = format!(
+        let title = format!(
             "tio health ({}) — jitter={}s  warn/err={}/{}ppm  fps={}  stale={}ms",
-            session_str,
-            app.cli.jitter_window,
-            app.cli.ppm_warn,
-            app.cli.ppm_err,
-            app.cli.fps,
-            app.cli.stale_ms
+            indicatif::FormattedDuration(self.started.elapsed()),
+            self.cli.jitter_window,
+            self.cli.ppm_warn,
+            self.cli.ppm_err,
+            self.cli.fps,
+            self.cli.stale_ms
         );
-        f.render_widget(
-            Paragraph::new(header_text).style(Style::default().add_modifier(Modifier::BOLD)),
-            chunks[0],
-        );
+        f.render_widget(Paragraph::new(title).style(Modifier::BOLD), header);
 
-        // Heartbeat (conditional)
-        if show_heartbeat {
-            f.render_widget(
-                Paragraph::new(heartbeat_display.clone()).style(Style::default().fg(Color::Cyan)),
-                chunks[1],
-            );
-        }
-
-        // Table
-        let drift_header = if show_ppm { "ppm" } else { "drift(s)" };
-        let time_header = if show_sample_time {
-            "sample_time"
-        } else {
-            "elapsed(s)"
-        };
-        let last_n_header = if show_age { "age(s)" } else { "last_n" };
-
-        let header_cells = [
-            "route",
-            "sid",
-            "stream",
-            "smps/s",
-            drift_header,
-            "jitter(ms)",
-            "dropped",
-            last_n_header,
-            time_header,
-            "status",
-        ];
-        let header_style = if focus == Focus::Table {
-            Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD)
-        };
-        let header_cells = header_cells
-            .into_iter()
-            .map(|h| Cell::from(h).style(header_style));
-
-        let widths = [
-            Constraint::Length(10),
-            Constraint::Length(4),
-            Constraint::Length(20),
-            Constraint::Length(9),
-            Constraint::Length(9),
-            Constraint::Length(11),
-            Constraint::Length(8),
-            Constraint::Length(10),
-            Constraint::Length(12),
-            Constraint::Length(8),
-        ];
-
-        // Stream table geometry: one header row, the rest is body viewport.
-        let table_full = chunks[2];
-        app.table_area = table_full;
-        app.table_total_rows = rows.len();
-        let view_rows = table_full.height.saturating_sub(1) as usize;
-        app.table_view_rows = view_rows;
-
-        // Clamp the scroll offset in case rows shrank since the last frame.
-        let max_scroll = app.table_total_rows.saturating_sub(view_rows);
-        *app.table_state.offset_mut() = app.table_state.offset().min(max_scroll);
-        let needs_scroll = app.table_total_rows > view_rows;
-
-        // Reserve the last column for the scrollbar when scrolling is possible.
-        let table_area = if needs_scroll {
-            Rect {
-                width: table_full.width.saturating_sub(1),
-                ..table_full
-            }
-        } else {
-            table_full
-        };
-
-        let table = Table::new(
-            rows.iter()
-                .zip(route_cells.iter())
-                .map(|(r, rc)| r.to_table_row(rc, show_ppm, show_sample_time, show_age))
-                .collect::<Vec<_>>(),
-            widths,
-        )
-        .header(Row::new(header_cells).height(1))
-        .column_spacing(2)
-        .row_highlight_style(Style::default().bg(Color::Indexed(238)));
-
-        f.render_stateful_widget(table, table_area, &mut app.table_state);
-        app.table_scroll = app.table_state.offset();
-
-        if needs_scroll {
-            // Track spans the body rows only (skip the header row).
-            let sb_area = Rect {
-                x: table_full.x,
-                y: table_full.y + 1,
-                width: table_full.width,
-                height: table_full.height.saturating_sub(1),
-            };
-            let mut sb_state = ScrollbarState::new(app.table_total_rows - view_rows + 1)
-                .viewport_content_length(view_rows)
-                .position(app.table_scroll);
-            f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .begin_symbol(None)
-                    .end_symbol(None)
-                    .thumb_style(Style::default().fg(Color::DarkGray))
-                    .track_style(Style::default().fg(Color::DarkGray)),
-                sb_area,
-                &mut sb_state,
-            );
-        }
-
-        // Bottom slot: detail pane for the selected stream, event log otherwise
-        if detail_active {
-            if let Some(key) = &app.selected {
-                if let Some(st) = app.stats.get(key) {
-                    draw_detail_pane(f, chunks[3], key, st, &mut app.detail_scroll);
-                }
-            }
-        } else if show_event_log && !app.event_log.is_empty() {
-            let events_to_show: Vec<&LoggedEvent> = app.shown_events().collect();
-
-            let total = events_to_show.len();
-            let display_count = event_display_lines as usize;
-            let start = event_scroll_offset.min(total.saturating_sub(display_count));
-            let end = (start + display_count).min(total);
-
-            let visible: Vec<Line> = events_to_show[start..end]
-                .iter()
-                .map(|e| {
-                    let dt: DateTime<Local> = e.timestamp.into();
-                    let color = e.severity.color();
-                    Line::from(vec![
-                        Span::styled(
-                            format!("[{}] ", dt.format("%H:%M:%S%.3f")),
-                            Style::default().fg(color),
-                        ),
-                        Span::styled(e.event.clone(), Style::default().fg(color)),
-                    ])
-                })
+        if self.show_heartbeat {
+            let heart = |state: &DeviceState| if state.alive { '♥' } else { '♡' };
+            let mut beats: Vec<(String, char)> = (self.devices.iter())
+                .map(|(route, state)| (route.to_string(), heart(state)))
                 .collect();
-
-            let title = if total > display_count {
-                format!(" Events [{}-{}/{}] (↑/↓) ", start + 1, end, total)
-            } else {
-                " Events ".to_string()
-            };
-            let (title_style, border_color) = if focus == Focus::Events {
-                (
-                    Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan),
-                    Color::Cyan,
-                )
-            } else {
-                (
-                    Style::default().add_modifier(Modifier::BOLD),
-                    Color::DarkGray,
-                )
-            };
-
-            f.render_widget(
-                Paragraph::new(visible).block(
-                    Block::default()
-                        .title(Span::styled(title, title_style))
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(border_color)),
-                ),
-                chunks[3],
-            );
-
-            if total > display_count {
-                let mut sb_state = ScrollbarState::new(total - display_count + 1)
-                    .viewport_content_length(display_count)
-                    .position(start);
-                f.render_stateful_widget(
-                    Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                        .begin_symbol(None)
-                        .end_symbol(None)
-                        .thumb_style(Style::default().fg(Color::DarkGray))
-                        .track_style(Style::default().fg(Color::DarkGray)),
-                    chunks[3].inner(Margin {
-                        vertical: 1,
-                        horizontal: 0,
-                    }),
-                    &mut sb_state,
-                );
-            }
+            beats.sort();
+            let beats = beats
+                .iter()
+                .map(|(route, heart)| format!("{route}: {heart}"));
+            let beats = beats.collect::<Vec<_>>().join("  ");
+            f.render_widget(Paragraph::new(beats).style(Color::Cyan), heartbeat);
         }
 
-        // Footer: RPC palette when in Command mode, keybind hints otherwise
+        self.render_table(f, table, now);
+        self.render_lower(f, lower);
+
         if in_command {
-            app.console.render(f, chunks[5], app.cli.tio.route);
-        } else if !quiet {
-            let heartbeat_hint = if show_heartbeat {
-                "h:hide heartbeat"
-            } else {
-                "h:show heartbeat"
-            };
-            let drift_hint = if show_ppm { "p:drift" } else { "p:ppm" };
-            let time_hint = if show_sample_time {
-                "s:elapsed"
-            } else {
-                "s:sample"
-            };
-            let age_hint = if show_age { "a:last_n" } else { "a:age" };
-            let log_hint = if show_event_log {
-                "l:hide log"
-            } else {
-                "l:show log"
-            };
-            let esc_hint = if detail_active { "  Esc:back" } else { "" };
-            f.render_widget(
-                Paragraph::new(format!(
-                    "q to quit  |  : RPC  |  {}  {}  {}  {}  |  r:reset  c:clear  {}  |  Tab:focus  ↑/↓ scroll{}",
-                    heartbeat_hint, drift_hint, time_hint, age_hint, log_hint, esc_hint
-                ))
-                .style(Style::default().fg(Color::Gray)),
-                chunks[5],
+            self.console.render(f, footer, self.cli.tio.route);
+        } else if !self.cli.quiet {
+            let [heartbeat, drift, time, age, log, back] = [
+                (self.show_heartbeat, "hide", "show"),
+                (self.show_ppm, "drift", "ppm"),
+                (self.show_sample_time, "elapsed", "sample"),
+                (self.show_age, "last_n", "age"),
+                (self.show_event_log, "hide", "show"),
+                (self.selected.is_some(), "  Esc:back", ""),
+            ]
+            .map(|(on, then, or)| if on { then } else { or });
+            let help = format!(
+                "q to quit  |  : RPC  |  h:{heartbeat} heartbeat  p:{drift}  s:{time}  a:{age}  \
+                 |  r:reset  c:clear  l:{log} log  |  Tab:focus  ↑/↓ scroll{back}"
             );
+            f.render_widget(Paragraph::new(help).style(Color::Gray), footer);
         }
 
         // The latest log record, which would corrupt the screen on stderr.
-        if let Some((level, line)) = &latest_log {
+        if let Some((level, line)) = latest_log {
             let color = match level {
                 log::Level::Error => Color::Red,
                 log::Level::Warn => Color::Yellow,
                 _ => Color::Gray,
             };
-            f.render_widget(
-                Paragraph::new(line.as_str()).style(Style::default().fg(color)),
-                chunks[4],
-            );
+            f.render_widget(Paragraph::new(line).style(color), log);
         }
-    })?;
-    Ok(())
-}
+    }
 
-fn get_action(ev: Event, app: &mut HealthState) -> Option<Action> {
-    if let Event::Mouse(m) = ev {
-        // The open RPC palette claims mouse events over it.
-        let routes = app.available_routes();
-        if app.console.handle_mouse(m, app.cli.tio.route, &routes) {
-            return None;
+    /// Returns the style of the title of `panel`, coloured while the scroll
+    /// keys drive the panel.
+    fn title_style(&self, panel: Focus) -> Style {
+        let style = Style::from(Modifier::BOLD);
+        match self.focus == panel {
+            true => style.fg(Color::Cyan),
+            false => style,
         }
-        // Scroll whichever panel the cursor is over (works in any mode; footer wins above).
-        let over_events =
-            app.events_visible() && app.events_area.contains(Position::new(m.column, m.row));
-        let over_detail =
-            app.selected.is_some() && app.events_area.contains(Position::new(m.column, m.row));
-        let over_table = app.table_area.contains(Position::new(m.column, m.row));
-        return match m.kind {
-            MouseEventKind::ScrollDown if over_detail => Some(Action::DetailScrollDown),
-            MouseEventKind::ScrollUp if over_detail => Some(Action::DetailScrollUp),
-            MouseEventKind::ScrollDown if over_events => Some(Action::EventScrollDown),
-            MouseEventKind::ScrollUp if over_events => Some(Action::EventScrollUp),
-            MouseEventKind::ScrollDown if over_table => Some(Action::TableScrollDown),
-            MouseEventKind::ScrollUp if over_table => Some(Action::TableScrollUp),
-            MouseEventKind::Down(MouseButton::Left) if over_table => {
-                match ((m.row - app.table_area.y) as usize)
-                    .checked_sub(1)
-                    .map(|r| r + app.table_state.offset())
-                {
-                    Some(idx) if idx < app.table_keys.len() => {
-                        if app.table_state.selected() == Some(idx) {
-                            Some(Action::ClearSelection)
-                        } else {
-                            Some(Action::SelectRow(idx))
-                        }
-                    }
-                    _ => Some(Action::ClearSelection),
-                }
+    }
+
+    /// Draws the streams by device, below a header row.
+    fn render_table(&mut self, f: &mut Frame, area: Rect, now: Instant) {
+        self.table_area = area;
+        self.table_keys = self.streams.keys().copied().collect();
+        (self.table_keys).sort_by_cached_key(|key| (key.route.to_string(), key.stream_id));
+        let mut rows = Vec::new();
+        for streams in self.table_keys.chunk_by(|a, b| a.route == b.route) {
+            for (i, key) in streams.iter().enumerate() {
+                let route = match i {
+                    0 => key.route.to_string(),
+                    _ if i + 1 == streams.len() => "└─".to_string(),
+                    _ => "├─".to_string(),
+                };
+                rows.push(self.table_row(key, route, now));
             }
-            _ => None,
+        }
+
+        let [drift, last_n, time] = [
+            (self.show_ppm, "ppm", "drift(s)"),
+            (self.show_age, "age(s)", "last_n"),
+            (self.show_sample_time, "sample_time", "elapsed(s)"),
+        ]
+        .map(|(on, then, or)| if on { then } else { or });
+        let columns: [(&str, u16); 10] = [
+            ("route", 10),
+            ("sid", 4),
+            ("stream", 20),
+            ("smps/s", 9),
+            (drift, 9),
+            ("jitter(ms)", 11),
+            ("dropped", 8),
+            (last_n, 10),
+            (time, 12),
+            ("status", 8),
+        ];
+        let style = self.title_style(Focus::Table);
+
+        // The last column is the scrollbar's when the rows do not all fit.
+        let (view, total) = (self.table_view(), rows.len());
+        let width = area.width.saturating_sub((total > view).into());
+        let table = Table::new(rows, columns.map(|(_, width)| width))
+            .header(Row::new(
+                columns.map(|(title, _)| Cell::from(title).style(style)),
+            ))
+            .column_spacing(2)
+            .row_highlight_style(Style::new().bg(Color::Indexed(238)));
+        let mut state = TableState::new()
+            .with_offset(self.table_scroll.min(total.saturating_sub(view)))
+            .with_selected(self.selected_row());
+        f.render_stateful_widget(table, Rect { width, ..area }, &mut state);
+        self.table_scroll = state.offset();
+        self.table_top = state.offset();
+        let body = Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(1),
+            ..area
         };
+        render_scrollbar(f, body, self.table_top, view, total);
     }
-    let Event::Key(k) = ev else { return None };
-    if k.kind != KeyEventKind::Press {
-        return None;
+
+    /// Returns the row of the stream at `key`, with `route` in its first
+    /// column.
+    fn table_row(&self, key: &StreamKey, route: String, now: Instant) -> Row<'static> {
+        let st = &self.streams[key];
+        let (drift_s, ppm) = st.timing.drift();
+        let (status, color) = if st.is_stale(now, self.cli.stale_dur()) {
+            ("STALLED", Color::DarkGray)
+        } else if ppm.abs() >= self.cli.ppm_err {
+            ("ERROR", Color::Red)
+        } else if ppm.abs() >= self.cli.ppm_warn {
+            ("WARN", Color::Yellow)
+        } else {
+            ("OK", Color::Green)
+        };
+        let since = |then: Instant| now.duration_since(then).as_secs_f64();
+        let last = st.timing.last.map(|(last_n, t_data, _)| (last_n, t_data));
+        let (last_n, t_data) = last.unwrap_or((SampleNumber::new(0), 0.0));
+        let cells = [
+            route,
+            key.stream_id.to_string(),
+            st.metadata.schema().stream().name().to_string(),
+            format!("{:.1}", st.timing.rate()),
+            match self.show_ppm {
+                true => format!("{ppm:.2}"),
+                false => format!("{drift_s:.4}"),
+            },
+            format!("{:.2}", st.timing.jitter_ms()),
+            st.lost.total().to_string(),
+            match (self.show_age, st.last_seen) {
+                (true, Some(seen)) => format!("{:.3}", since(seen)),
+                (true, None) => "-".to_string(),
+                (false, _) => last_n.to_string(),
+            },
+            match self.show_sample_time {
+                true => format!("{t_data:.3}"),
+                false => format!("{:.1}", st.timing.start.map_or(0.0, since)),
+            },
+            status.to_string(),
+        ];
+        Row::new(cells.map(|text| Cell::from(text).style(color)))
     }
-    if app.console.is_open() {
-        let routes = app.available_routes();
-        app.console.handle_key(k, app.cli.tio.route, &routes);
-        return None;
-    }
-    if k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL {
-        return Some(Action::Quit);
-    }
-    match k.code {
-        KeyCode::Char(':') => Some(Action::OpenConsole),
-        KeyCode::Char('q') => Some(Action::Quit),
-        KeyCode::Char('h') => Some(Action::ToggleHeartbeat),
-        KeyCode::Char('p') => Some(Action::TogglePpm),
-        KeyCode::Char('s') => Some(Action::ToggleSampleTime),
-        KeyCode::Char('a') => Some(Action::ToggleAge),
-        KeyCode::Char('r') => Some(Action::ResetStats),
-        KeyCode::Char('c') => Some(Action::ClearLog),
-        KeyCode::Char('l') => Some(Action::ToggleEventLog),
-        KeyCode::Esc => Some(Action::ClearSelection),
-        KeyCode::Tab | KeyCode::BackTab => Some(Action::CycleFocus),
-        KeyCode::Up => Some(match app.focus {
-            Focus::Table => Action::TableUp,
-            Focus::Events => Action::EventScrollUp,
-        }),
-        KeyCode::Down => Some(match app.focus {
-            Focus::Table => Action::TableDown,
-            Focus::Events => Action::EventScrollDown,
-        }),
-        KeyCode::PageUp => Some(match app.focus {
-            Focus::Table => Action::TablePageUp,
-            Focus::Events => Action::EventPageUp,
-        }),
-        KeyCode::PageDown => Some(match app.focus {
-            Focus::Table => Action::TablePageDown,
-            Focus::Events => Action::EventPageDown,
-        }),
-        KeyCode::Home => Some(match app.focus {
-            Focus::Table => Action::TableHome,
-            Focus::Events => Action::EventHome,
-        }),
-        KeyCode::End => Some(match app.focus {
-            Focus::Table => Action::TableEnd,
-            Focus::Events => Action::EventEnd,
-        }),
-        _ => None,
+
+    /// Draws the detail pane of the selected stream, or else the event log.
+    fn render_lower(&mut self, f: &mut Frame, area: Rect) {
+        self.lower_area = area;
+        let mut lines = Vec::new();
+        let mut view = usize::from(self.cli.event_display_lines);
+        let (mut title, hint, events, scroll): (String, &str, Vec<&LoggedEvent>, usize);
+        if let Some(key) = &self.selected {
+            let st = &self.streams[key];
+            lines = detail_lines(&st.metadata, area.width.saturating_sub(2).into());
+            view = usize::from(area.height).saturating_sub(2 + lines.len());
+            events = st.boundaries.iter().collect();
+            self.detail_scroll = (self.detail_scroll).min(events.len().saturating_sub(view));
+            let name = st.metadata.schema().stream().name();
+            title = format!(" {}/{name} (sid {})", key.route, key.stream_id);
+            (hint, scroll) = ("", self.detail_scroll);
+        } else if self.events_visible() {
+            events = self.shown_events().collect();
+            (title, hint, scroll) = (" Events".to_string(), " (↑/↓)", self.event_scroll);
+        } else {
+            return;
+        }
+
+        let total = events.len();
+        let start = scroll.min(total.saturating_sub(view));
+        let end = (start + view).min(total);
+        lines.extend(events[start..end].iter().map(|event| event.line()));
+        if total > view {
+            title += &format!(" [{}-{end}/{total}]{hint}", start + 1);
+        }
+        title.push(' ');
+        let border = match self.focus {
+            Focus::Table => Color::DarkGray,
+            Focus::Events => Color::Cyan,
+        };
+        let block = Block::bordered()
+            .title(Span::styled(title, self.title_style(Focus::Events)))
+            .border_style(border);
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        render_scrollbar(f, area.inner(Margin::new(0, 1)), start, view, total);
     }
 }
 
-impl Screen for HealthState {
+/// Returns the lines that describe a stream, its device, its segment and its
+/// columns, with a blank line after them.
+fn detail_lines(metadata: &StreamMetadataSnapshot, width: usize) -> Vec<Line<'static>> {
+    let (device, stream) = (metadata.device(), metadata.schema().stream());
+    let segment = metadata.segment();
+    let device_fields = vec![
+        ("serial", device.serial().to_string()),
+        ("session", format!("{:#010x}", device.session().value())),
+        ("firmware", device.firmware().to_string()),
+    ];
+    let stream_fields = vec![
+        ("columns", stream.n_columns().to_string()),
+        ("segments", stream.n_segments().to_string()),
+    ];
+    let mut segment_fields = vec![
+        ("id", segment.segment_id().to_string()),
+        ("rate", format!("{} Hz", segment.sampling_rate())),
+        ("decimation", segment.decimation().to_string()),
+        ("epoch", segment.epoch().to_string()),
+    ];
+    if segment.filter_type() != FilterType::NONE {
+        let filter = format!("{} @ {} Hz", segment.filter_type(), segment.filter_cutoff());
+        segment_fields.push(("filter", filter));
+    }
+    let rows = [
+        ("device", Some(device.name()), device_fields),
+        ("stream", Some(stream.name()), stream_fields),
+        ("segment", None, segment_fields),
+    ];
+
+    // The fields of the rows line up. Each column is at least its floor wide
+    // (steady layout across typical devices) and grows to fit long content
+    // plus a two-space gap. A row's last field renders at natural width, so
+    // it doesn't get a vote on its column's width.
+    let mut name_w = 9;
+    let mut widths = [17, 20, 14, 20, 0];
+    for (_, name, fields) in &rows {
+        name_w = name_w.max(name.map_or(0, |name| name.len() + 2));
+        for (i, (key, value)) in fields.iter().enumerate().rev().skip(1) {
+            widths[i] = widths[i].max(key.len() + value.len() + 3);
+        }
+    }
+
+    let mut lines = Vec::new();
+    for (label, name, fields) in rows {
+        let style = name.map_or(Style::new(), |_| Modifier::BOLD.into());
+        let name = Span::styled(format!("{:<name_w$}", name.unwrap_or("")), style);
+        let cells = fields.into_iter().zip(widths).map(|((key, value), width)| {
+            let key = Span::styled(format!("{key} "), Color::Cyan);
+            (vec![key, Span::raw(value)], width)
+        });
+        flow(&mut lines, width, label, name, cells.collect());
+    }
+    let columns = metadata.schema().columns().map(|column| {
+        let units = match column.units() {
+            "" => String::new(),
+            units => format!(" ({units})"),
+        };
+        let name = Span::raw(column.name().to_string());
+        let units = Span::styled(units, Color::DarkGray);
+        (vec![name, units, Span::raw(", ")], 0)
+    });
+    let mut columns: Vec<_> = columns.collect();
+    let none = Span::raw(if columns.is_empty() { "-" } else { "" });
+    if let Some((last, _)) = columns.last_mut() {
+        last.pop();
+    }
+    flow(&mut lines, width, "columns", none, columns);
+    lines.push(Line::default());
+    lines
+}
+
+/// Adds a row of the detail pane to `lines`, `label` and `name` and then
+/// `cells`. Each cell comes with the width of its column, or 0 for no column
+/// and no gap after it. A cell pads out to its column while the line has
+/// room, and wraps whole to a continuation line, indented past the label,
+/// when it does not fit in `width`.
+fn flow(
+    lines: &mut Vec<Line<'static>>,
+    width: usize,
+    label: &str,
+    name: Span<'static>,
+    cells: Vec<(Vec<Span<'static>>, usize)>,
+) {
+    let mut x = 9 + name.content.chars().count();
+    let mut spans = vec![Span::styled(format!("{label:<9}"), Color::Cyan), name];
+    for (cell, column) in cells {
+        let natural: usize = cell.iter().map(|span| span.content.len()).sum();
+        if x + natural > width && x > 9 {
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            spans.push(Span::raw(" ".repeat(9)));
+            x = 9;
+        }
+        let gap = match column {
+            0 => 0,
+            _ if column > natural && x + column <= width => column - natural,
+            _ => 2,
+        };
+        spans.extend(cell);
+        spans.push(Span::raw(" ".repeat(gap)));
+        x += natural + gap;
+    }
+    lines.push(Line::from(spans));
+}
+
+impl Screen for Health {
     fn console(&mut self) -> &mut RpcConsole {
         &mut self.console
     }
@@ -1612,32 +859,95 @@ impl Screen for HealthState {
     }
 
     fn on_batch(&mut self, batch: SampleBatch) {
-        self.handle_batch(batch, Instant::now());
+        let (now, key) = (Instant::now(), batch.stream_key());
+        let wanted = self.cli.streams.as_ref();
+        if wanted.is_some_and(|ids| !ids.contains(&key.stream_id.value())) {
+            return;
+        }
+        let st = self.streams.entry(key).or_insert_with(|| StreamStats {
+            metadata: batch.metadata().clone(),
+            timing: Timing::default(),
+            lost: Lost::default(),
+            last_seen: None,
+            boundaries: VecDeque::new(),
+        });
+        let mut log = Vec::new();
+        if let Some(boundary) = batch.boundary() {
+            st.metadata = batch.metadata().clone();
+            log = st.on_boundary(boundary);
+        }
+        for row in batch.iter() {
+            let number = row.sample_number();
+            if st.timing.last.is_none_or(|(last, ..)| last != number) {
+                st.last_seen = Some(now);
+            }
+            (st.timing).on_sample(number, row.timestamp_end(), now, self.cli.jitter_window);
+        }
+        for (text, severity) in log {
+            let name = batch.schema().stream().name();
+            self.log_event(&format!("[{}/{name}] {text}", key.route), severity);
+        }
     }
 
     fn on_routes(&mut self, routes: &[DeviceRoute]) {
-        self.handle_routes(routes);
+        for &route in routes {
+            if let Entry::Vacant(state) = self.devices.entry(route) {
+                state.insert(DeviceState::default());
+                self.log_event(&format!("[{route}] ROUTE DISCOVERED"), Severity::Info);
+            }
+        }
     }
 
     fn on_presence(&mut self, route: DeviceRoute, presence: Presence) {
-        self.handle_presence(route, presence);
+        let state = self.devices.entry(route).or_default();
+        state.alive = matches!(presence, Presence::Alive { .. });
+        match presence {
+            Presence::Lost { .. } if !state.lost => {
+                state.lost = true;
+                self.log_event(&format!("[{route}] LOST"), Severity::Warning);
+                for (key, st) in &mut self.streams {
+                    if key.route == route {
+                        st.timing = Timing::default();
+                    }
+                }
+            }
+            Presence::Alive { .. } if state.lost => {
+                state.lost = false;
+                self.log_event(&format!("[{route}] BACK"), Severity::Info);
+            }
+            _ => {}
+        }
     }
 
     fn on_metadata(&mut self, route: DeviceRoute, metadata: MetadataState) {
-        self.handle_metadata(route, metadata);
+        match metadata {
+            MetadataState::Ready(snapshot) => {
+                let text = format!("[{route}] METADATA: {}", snapshot.device().name());
+                self.log_event(&text, Severity::Info);
+            }
+            MetadataState::Unsupported => {
+                self.log_event(&format!("[{route}] NO METADATA SUPPORT"), Severity::Error);
+            }
+            _ => {}
+        }
     }
 
     fn on_lagged(&mut self, error: RecvError) {
-        self.log_event(error.to_string(), Severity::Error);
+        self.log_event(&error.to_string(), Severity::Error);
     }
 
     fn on_input(&mut self, event: Event) -> bool {
-        get_action(event, self).is_some_and(|action| self.update(action))
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => return self.on_key(key),
+            Event::Mouse(mouse) => self.on_mouse(mouse),
+            _ => {}
+        }
+        false
     }
 
     fn draw(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
-        self.tick(Instant::now());
-        draw_ui(terminal, self)
+        terminal.draw(|f| self.render(f))?;
+        Ok(())
     }
 }
 
@@ -1646,6 +956,6 @@ pub fn run_health(cli: HealthCli) -> eyre::Result<()> {
     // One connection: the library pumps samples, cloned trees call.
     let tree = connection.tree(cli.tio.route);
     let fps = cli.fps;
-    let mut app = HealthState::new(cli, RpcConsole::new(tree.clone()));
-    tui::run(&tree, fps, &mut app)
+    let mut health = Health::new(cli, RpcConsole::new(tree.clone()));
+    tui::run(&tree, fps, &mut health)
 }
