@@ -165,7 +165,7 @@
         {#if upgrade.state === 'queued'}
           <p class="export-note">Waiting for another device's upgrade: the hub upgrades one at a time.</p>
         {:else if upgrade.state === 'done'}
-          <p class="export-note done" role="status">{upgrade.installed ? `${deviceText(device)} now reports ${versionText(upgrade.installed)}.` : `Installed ${upgrade.target}. The device has not answered since it restarted.`}</p>
+          <p class="export-note done" role="status">{upgrade.installed ? `${deviceText(device)} now reports ${versionText(upgrade.installed)}.` : 'The upgrade was sent. The device has not said what it runs yet, which shows here once it does.'}</p>
         {:else if upgrade.state === 'failed'}
           <p class="export-note bad" role="alert">{failureText(upgrade)}</p>
         {:else}
@@ -180,7 +180,7 @@
             <span class="route">{d.route}</span>
             <span class="name">{d.name ?? '…'}</span>
             <span class="fact">{d.fw?.installed ? versionText(d.fw.installed) : '…'}</span>
-            <span class="set-value">{#if d.upgrade?.state === 'done'}Done{:else if state?.kind === 'progress'}{state.text}{#if state.percent !== null} <span class="fit" data-room="100%"><span>{state.percent}%</span></span>{/if}{:else}{state?.text ?? ''}{/if}</span>
+            <span class="set-value">{#if d.upgrade?.state === 'done'}{d.upgrade.installed ? 'Done' : 'Sent'}{:else if state?.kind === 'progress'}{state.text}{#if state.percent !== null} <span class="fit" data-room="100%"><span>{state.percent}%</span></span>{/if}{:else}{state?.text ?? ''}{/if}</span>
           </div>
         {:else}
           <p class="export-note">No device has a newer release published.</p>

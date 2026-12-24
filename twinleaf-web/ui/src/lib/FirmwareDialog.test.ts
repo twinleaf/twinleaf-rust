@@ -244,6 +244,9 @@ describe('an upgrade', () => {
     expect([said('/1'), button('Upgrade all (2)'), text(inside('.foot')[0]), named(footer())], 'none is left to offer').toEqual(['Waiting', undefined, 'Closing stops nothing.', ['Close']]);
     await w.wait(10_000);
     expect(rows()).toEqual(['/0 | VMR | 2026-07-01 5d1494 | Done', '/1 | OMG | 2026-05-02 77b0c3 | Done']);
+    w.hub.text(message('upgrade-done-no-build', { route: '/1' }));
+    await settle();
+    expect(rows()[1], 'one not seen back is not said to be done').toBe('/1 | OMG | 2026-05-02 77b0c3 | Sent');
     await w.press(footer()[0]);
     expect(w.fw.posted.slice(3), 'closing clears those done').toEqual(['/0', '/1'].map((route) => ask('cancel', { route })));
     expect([said('/0'), said('/1')]).toEqual(['2026-07-01 | Up to date', '2026-05-02 | Up to date']);
