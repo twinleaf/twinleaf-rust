@@ -18,15 +18,15 @@
 // it moves as a draft over the plots it acts on, and writes once, when it
 // ends.
 
-import { counted } from './menus.ts';
-import { drawnKind } from './constants.ts';
-import type { Kind } from './constants.ts';
-import type { History } from './history.svelte.ts';
-import type { Plot } from './tabs.ts';
-import type { Workspace } from './workspace.svelte.ts';
+import { counted } from "./menus.ts";
+import { drawnKind } from "./constants.ts";
+import type { Kind } from "./constants.ts";
+import type { History } from "./history.svelte.ts";
+import type { Plot } from "./tabs.ts";
+import type { Workspace } from "./workspace.svelte.ts";
 
 /** Cursor 1, `a`, or cursor 2, `b`. */
-export type CursorName = 'a' | 'b';
+export type CursorName = "a" | "b";
 /** Cursors 1 and 2 of one axis, each null when not placed. */
 export type Pair = Readonly<Record<CursorName, number | null>>;
 
@@ -43,23 +43,33 @@ export interface Cursors {
 
 const NONE = Object.freeze<Pair>({ a: null, b: null });
 /** The field of X1 and X2 on a plot of each kind. */
-const X_FIELDS = { time: 'x', spectrum: 'f', capture: 'c' } as const;
+const X_FIELDS = { time: "x", spectrum: "f", capture: "c" } as const;
 const KINDS = Object.keys(X_FIELDS) as Kind[];
-const xField = (kind: Kind | undefined) => X_FIELDS[kind!] ?? 'x';
+const xField = (kind: Kind | undefined) => X_FIELDS[kind!] ?? "x";
 const some = (pair: Pair) => pair.a !== null || pair.b !== null;
 
 /** X1 and X2 of `cursors` on a plot of `kind`. */
-export const xOf = (cursors: Cursors | undefined, kind: Kind | undefined): Pair => cursors?.[xField(kind)] ?? NONE;
+export const xOf = (
+  cursors: Cursors | undefined,
+  kind: Kind | undefined,
+): Pair => cursors?.[xField(kind)] ?? NONE;
 /** Y1 and Y2 of `cursors` on y axis `key` of a plot of `kind`. */
-export const yOf = (cursors: Cursors | undefined, kind: Kind, key: string): Pair => cursors?.y?.[kind]?.[key] ?? NONE;
+export const yOf = (
+  cursors: Cursors | undefined,
+  kind: Kind,
+  key: string,
+): Pair => cursors?.y?.[kind]?.[key] ?? NONE;
 
 /** `cursors` with every part that has nothing placed left out, or undefined when that is all of it. */
 function tidy(cursors: Cursors): Cursors | undefined {
   const out: { -readonly [Part in keyof Cursors]: Cursors[Part] } = {};
-  for (const f of Object.values(X_FIELDS)) if (cursors[f] && some(cursors[f])) out[f] = cursors[f];
+  for (const f of Object.values(X_FIELDS))
+    if (cursors[f] && some(cursors[f])) out[f] = cursors[f];
   const y: Partial<Record<Kind, Record<string, Pair>>> = {};
   for (const kind of KINDS) {
-    const axes = Object.entries(cursors.y?.[kind] ?? {}).filter(([, pair]) => some(pair));
+    const axes = Object.entries(cursors.y?.[kind] ?? {}).filter(([, pair]) =>
+      some(pair),
+    );
     if (axes.length) y[kind] = Object.fromEntries(axes);
   }
   if (Object.keys(y).length) out.y = y;
@@ -67,39 +77,93 @@ function tidy(cursors: Cursors): Cursors | undefined {
 }
 
 /** `cursors` with X cursor `name` of a plot of `kind` at `value`, or removed with null. */
-export const withX = (cursors: Cursors | undefined, kind: Kind, name: CursorName, value: number | null) => tidy({ ...cursors, [xField(kind)]: { ...xOf(cursors, kind), [name]: value } });
+export const withX = (
+  cursors: Cursors | undefined,
+  kind: Kind,
+  name: CursorName,
+  value: number | null,
+) =>
+  tidy({
+    ...cursors,
+    [xField(kind)]: { ...xOf(cursors, kind), [name]: value },
+  });
 /** `cursors` with Y cursor `name` of y axis `key` of a plot of `kind` at `value`, or removed with null. */
-export const withY = (cursors: Cursors | undefined, kind: Kind, key: string, name: CursorName, value: number | null) =>
-  tidy({ ...cursors, y: { ...cursors?.y, [kind]: { ...cursors?.y?.[kind], [key]: { ...yOf(cursors, kind, key), [name]: value } } } });
+export const withY = (
+  cursors: Cursors | undefined,
+  kind: Kind,
+  key: string,
+  name: CursorName,
+  value: number | null,
+) =>
+  tidy({
+    ...cursors,
+    y: {
+      ...cursors?.y,
+      [kind]: {
+        ...cursors?.y?.[kind],
+        [key]: { ...yOf(cursors, kind, key), [name]: value },
+      },
+    },
+  });
 /** `cursors` without X1 and X2 of a plot of `kind`. */
-export const withoutX = (cursors: Cursors | undefined, kind: Kind) => tidy({ ...cursors, [xField(kind)]: undefined });
+export const withoutX = (cursors: Cursors | undefined, kind: Kind) =>
+  tidy({ ...cursors, [xField(kind)]: undefined });
 /** Whether `cursors` hold a time X cursor: one of a time plot's, or kept by a spectrum for when it is one again. */
-export const hasTimeX = (cursors: Cursors | undefined) => some(xOf(cursors, 'time'));
+export const hasTimeX = (cursors: Cursors | undefined) =>
+  some(xOf(cursors, "time"));
 /** `plot` with the time X cursors plot `of` has, or none: `plot` itself where it has just those. */
 export function withTimeX(plot: Plot, of?: Plot): Plot {
-  const was = xOf(plot.cursors, 'time'), x = xOf(of?.cursors, 'time');
-  return x.a === was.a && x.b === was.b ? plot : { ...plot, cursors: tidy({ ...plot.cursors, x }) };
+  const was = xOf(plot.cursors, "time"),
+    x = xOf(of?.cursors, "time");
+  return x.a === was.a && x.b === was.b
+    ? plot
+    : { ...plot, cursors: tidy({ ...plot.cursors, x }) };
 }
 /** `cursors` without the Y cursors of y axis `key` of a plot of `kind`, or with no key, of its every y axis. */
-export function withoutY(cursors: Cursors | undefined, kind: Kind, key?: string) {
+export function withoutY(
+  cursors: Cursors | undefined,
+  kind: Kind,
+  key?: string,
+) {
   const { [key!]: _, ...rest } = cursors?.y?.[kind] ?? {};
-  return tidy({ ...cursors, y: { ...cursors?.y, [kind]: key === undefined ? undefined : rest } });
+  return tidy({
+    ...cursors,
+    y: { ...cursors?.y, [kind]: key === undefined ? undefined : rest },
+  });
 }
 /** How many of `cursors` a plot of `kind` has placed: its X1 and X2, and Y1 and Y2 of each y axis of either kind. */
 export function placedIn(cursors: Cursors | undefined, kind: Kind) {
-  const count = (pair: Pair) => ((pair.a !== null) as unknown as number) + ((pair.b !== null) as unknown as number);
-  return count(xOf(cursors, kind)) + KINDS.flatMap((k) => Object.values(cursors?.y?.[k] ?? {})).reduce((n, pair) => n + count(pair), 0);
+  const count = (pair: Pair) =>
+    ((pair.a !== null) as unknown as number) +
+    ((pair.b !== null) as unknown as number);
+  return (
+    count(xOf(cursors, kind)) +
+    KINDS.flatMap((k) => Object.values(cursors?.y?.[k] ?? {})).reduce(
+      (n, pair) => n + count(pair),
+      0,
+    )
+  );
 }
 
 /** The cursors saved or imported JSON `v` describes: what of it holds together, or undefined for none. */
 export function cursorsFromJson(v: unknown): Cursors | undefined {
-  const object = (o: unknown): o is { [field: string]: unknown; y?: Record<string, unknown> } => !!o && typeof o === 'object' && !Array.isArray(o);
+  const object = (
+    o: unknown,
+  ): o is { [field: string]: unknown; y?: Record<string, unknown> } =>
+    !!o && typeof o === "object" && !Array.isArray(o);
   if (!object(v)) return undefined;
-  const at = (n: unknown) => (typeof n === 'number' && isFinite(n) ? n : null);
+  const at = (n: unknown) => (typeof n === "number" && isFinite(n) ? n : null);
   const pair = (p: unknown) => (object(p) ? { a: at(p.a), b: at(p.b) } : NONE);
   const y: Partial<Record<Kind, Record<string, Pair>>> = {};
-  for (const kind of KINDS) if (object(v.y?.[kind])) y[kind] = Object.fromEntries(Object.entries(v.y[kind]).map(([key, p]) => [key, pair(p)]));
-  return tidy({ ...Object.fromEntries(Object.values(X_FIELDS).map((f) => [f, pair(v[f])])), y });
+  for (const kind of KINDS)
+    if (object(v.y?.[kind]))
+      y[kind] = Object.fromEntries(
+        Object.entries(v.y[kind]).map(([key, p]) => [key, pair(p)]),
+      );
+  return tidy({
+    ...Object.fromEntries(Object.values(X_FIELDS).map((f) => [f, pair(v[f])])),
+    y,
+  });
 }
 
 export class CursorEdits {
@@ -129,8 +193,14 @@ export class CursorEdits {
 
   /** The X cursor of plot `id` placed or moved last, where it is still placed; else the one placed, X1 first; else 'a'. */
   lastX(id: string): CursorName {
-    const plot = this.ws.plots[id], pair = xOf(this.get(id), plot && drawnKind(plot)), moved = this.#movedX.get(id);
-    return moved && pair[moved] !== null ? moved : pair.a === null && pair.b !== null ? 'b' : 'a';
+    const plot = this.ws.plots[id],
+      pair = xOf(this.get(id), plot && drawnKind(plot)),
+      moved = this.#movedX.get(id);
+    return moved && pair[moved] !== null
+      ? moved
+      : pair.a === null && pair.b !== null
+        ? "b"
+        : "a";
   }
 
   /** Shows `cursors` on plot `id` until the drag that moves them ends. */
@@ -156,21 +226,38 @@ export class CursorEdits {
    * Says whether it changed any.
    */
   set(what: string, byId: ReadonlyMap<string, Cursors | undefined>) {
-    const changed = [...byId].filter(([id, c]) => this.ws.plots[id] && JSON.stringify(c ?? null) !== JSON.stringify(this.ws.plots[id].cursors ?? null));
+    const changed = [...byId].filter(
+      ([id, c]) =>
+        this.ws.plots[id] &&
+        JSON.stringify(c ?? null) !==
+          JSON.stringify(this.ws.plots[id].cursors ?? null),
+    );
     if (!changed.length) return false;
     for (const [id, c] of changed) {
-      const kind = drawnKind(this.ws.plots[id]), was = xOf(this.ws.plots[id].cursors, kind), now = xOf(c, kind);
-      const moved = now.a !== null && now.a !== was.a ? 'a' : now.b !== null && now.b !== was.b ? 'b' : null;
+      const kind = drawnKind(this.ws.plots[id]),
+        was = xOf(this.ws.plots[id].cursors, kind),
+        now = xOf(c, kind);
+      const moved =
+        now.a !== null && now.a !== was.a
+          ? "a"
+          : now.b !== null && now.b !== was.b
+            ? "b"
+            : null;
       if (moved) this.#movedX.set(id, moved);
     }
-    this.history.group(changed.length > 1 ? `${what} (${counted(changed.length, 'plot')})` : what, () => {
-      for (const [id, c] of changed) this.ws.setPlot(id, { cursors: c });
-    });
+    this.history.group(
+      changed.length > 1
+        ? `${what} (${counted(changed.length, "plot")})`
+        : what,
+      () => {
+        for (const [id, c] of changed) this.ws.setPlot(id, { cursors: c });
+      },
+    );
     return true;
   }
 
   /** Removes every cursor of plots `ids`, as one step, and says whether any were placed. */
   clear(ids: readonly string[]) {
-    return this.set('Clear cursors', new Map(ids.map((id) => [id, undefined])));
+    return this.set("Clear cursors", new Map(ids.map((id) => [id, undefined])));
   }
 }

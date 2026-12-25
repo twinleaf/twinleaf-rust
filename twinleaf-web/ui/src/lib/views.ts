@@ -3,10 +3,10 @@
 // while an undo or a redo can bring it back, so the plot comes back as it
 // showed; it goes once none can.
 
-import { View } from './plot.ts';
-import type { Hub } from './hub.svelte.ts';
-import type { Trace } from './session.svelte.ts';
-import type { PausedView } from './tabs.ts';
+import { View } from "./plot.ts";
+import type { Hub } from "./hub.svelte.ts";
+import type { Trace } from "./session.svelte.ts";
+import type { PausedView } from "./tabs.ts";
 
 export class Views {
   map = new Map<string, View>(); // by plot id
@@ -26,7 +26,13 @@ export class Views {
 
   /** What the hub holds of plot `id`'s signals, as Session `held` gives it: what each View reads its plot's oldest time from. */
   held(id: string) {
-    return this.hub.session?.held(this.tracesOf(id)) ?? { oldest: null, dropped: false, history: null };
+    return (
+      this.hub.session?.held(this.tracesOf(id)) ?? {
+        oldest: null,
+        dropped: false,
+        history: null,
+      }
+    );
   }
 
   /** The view of plot `id`, made the first time it is asked for. */
@@ -68,7 +74,9 @@ export class Views {
    * `holds`). Those that do stay as they were loaded.
    */
   settle(perf: number) {
-    const gone = [...this.#loaded].filter((id) => this.map.has(id) && !this.map.get(id)!.holds(perf));
+    const gone = [...this.#loaded].filter(
+      (id) => this.map.has(id) && !this.map.get(id)!.holds(perf),
+    );
     this.#loaded.clear();
     return gone;
   }
@@ -80,12 +88,14 @@ export class Views {
 
   /** Drops the views of plots not in `ids`: History `held`'s plots, those the tabs or an undo or redo hold. */
   prune(ids: ReadonlySet<string>) {
-    for (const id of [...this.map.keys()]) if (!ids.has(id)) this.map.delete(id);
+    for (const id of [...this.map.keys()])
+      if (!ids.has(id)) this.map.delete(id);
   }
 
   /** Whether a view of a plot `readsHistory` says reads the hub's history is paused. */
   anyPaused(readsHistory: (id: string) => boolean) {
-    for (const [id, v] of this.map) if (!v.live && readsHistory(id)) return true;
+    for (const [id, v] of this.map)
+      if (!v.live && readsHistory(id)) return true;
     return false;
   }
 }

@@ -32,19 +32,19 @@
 // asked while another waits takes its place, as a no to the first. What
 // the questions say is words.ts's too.
 
-import { SvelteMap } from 'svelte/reactivity';
-import { asks, sameShown } from './properties.ts';
-import * as words from './words.ts';
-import type { DeviceResult, Left, Notice } from './words.ts';
-import type { Outcome } from './protocol.ts';
-import type { Device, Session } from './session.svelte.ts';
-import type { Hub } from './hub.svelte.ts';
-import type { Step } from './history.svelte.ts';
-import * as clock from './clock.ts';
+import { SvelteMap } from "svelte/reactivity";
+import { asks, sameShown } from "./properties.ts";
+import * as words from "./words.ts";
+import type { DeviceResult, Left, Notice } from "./words.ts";
+import type { Outcome } from "./protocol.ts";
+import type { Device, Session } from "./session.svelte.ts";
+import type { Hub } from "./hub.svelte.ts";
+import type { Step } from "./history.svelte.ts";
+import * as clock from "./clock.ts";
 
 /** What one device made of a call or a read of one row. */
 interface Answer {
-  state: Outcome['state'];
+  state: Outcome["state"];
   value?: unknown;
   error?: string;
 }
@@ -64,7 +64,7 @@ export type WriteNotice = Notice & { revert: boolean };
 export interface Present {
   open(): void;
   close(): void;
-  report(level: Notice['level'], text: string, detail: string[]): void;
+  report(level: Notice["level"], text: string, detail: string[]): void;
 }
 
 /** What one write changed on one device. */
@@ -83,7 +83,7 @@ interface Offer {
   rows: string[];
   toggle: boolean;
   entries: Entry[];
-  why: 'revert';
+  why: "revert";
   /** As `Done` has them. */
   edits: readonly Step[];
   held: boolean;
@@ -91,7 +91,7 @@ interface Offer {
 
 /** A write with no Revert or a run of actions, as Ctrl+Z holds for it. */
 interface Done {
-  why: 'unknown' | 'action';
+  why: "unknown" | "action";
   /** The steps undo could take back as it started. */
   edits: readonly Step[];
   /** Whether a Ctrl+Z took nothing back for it since. */
@@ -120,12 +120,13 @@ export const POINT_MS = 1500;
 
 const key = (route: string, name: string) => `${route}\u0000${name}`;
 /** Value `v` as a write sends it. */
-const asText = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v));
+const asText = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
 /** Whether a value is known: an old value that is not has no Revert. */
 const known = (v: unknown) => v !== undefined && v !== null;
 const unique = <T>(items: T[]) => [...new Set(items)];
 /** How many devices `devices` are, each counted once. */
-const countOf = (devices: { route: string }[]) => new Set(devices.map((d) => d.route)).size;
+const countOf = (devices: { route: string }[]) =>
+  new Set(devices.map((d) => d.route)).size;
 /** Whether a call of `name` with `text`, or a run for none, asks first: its entry on one of `devices` is marked so. */
 const marked = (name: string, text: string | undefined, devices: Device[]) =>
   devices.some((d) => {
@@ -143,10 +144,19 @@ const marked = (name: string, text: string | undefined, devices: Device[]) =>
  */
 class Cells {
   /** By key. `seen` is how many times the device's announced value had changed as the call was sent (Device `changes`). */
-  written = new SvelteMap<string, { pending: { id: number; text: string; seen: number }[]; settled: { value: unknown; seen: number } | null }>();
+  written = new SvelteMap<
+    string,
+    {
+      pending: { id: number; text: string; seen: number }[];
+      settled: { value: unknown; seen: number } | null;
+    }
+  >();
   reads = new SvelteMap<string, unknown>();
   /** By key, the outcome of call `id`, busy until it is answered. */
-  outcomes = new SvelteMap<string, { state: Outcome['state'] | 'busy'; error?: string; id: number }>();
+  outcomes = new SvelteMap<
+    string,
+    { state: Outcome["state"] | "busy"; error?: string; id: number }
+  >();
   #ids = 0;
   declare session: Session;
 
@@ -156,15 +166,20 @@ class Cells {
 
   /** The value shown for `name` on device `d`, or undefined when none is known. */
   valueOf(d: Device, name: string) {
-    const k = key(d.route, name), w = this.written.get(k), announced = d.values.get(name);
+    const k = key(d.route, name),
+      w = this.written.get(k),
+      announced = d.values.get(name);
     if (w?.pending.length) return w.pending.at(-1)!.text;
-    if (w?.settled && d.changes(name) === w.settled.seen) return w.settled.value;
+    if (w?.settled && d.changes(name) === w.settled.seen)
+      return w.settled.value;
     return announced !== undefined ? announced : this.reads.get(k);
   }
 
   /** The value shown for `name` on device `d` when no call of it waits for its answer; else undefined, as nobody knows it yet. */
   settled(d: Device, name: string) {
-    return this.written.get(key(d.route, name))?.pending.length ? undefined : this.valueOf(d, name);
+    return this.written.get(key(d.route, name))?.pending.length
+      ? undefined
+      : this.valueOf(d, name);
   }
 
   /**
@@ -175,34 +190,65 @@ class Cells {
    * no answer came, shows what the device announces; one that did not take
    * leaves the cell as it was.
    */
-  async call(hub: Pick<Hub, 'call'>, name: string, text: string, devices: Device[], writes: boolean) {
+  async call(
+    hub: Pick<Hub, "call">,
+    name: string,
+    text: string,
+    devices: Device[],
+    writes: boolean,
+  ) {
     const id = ++this.#ids;
     for (const d of devices) {
       const k = key(d.route, name);
-      this.outcomes.set(k, { state: 'busy', id });
+      this.outcomes.set(k, { state: "busy", id });
       if (writes) {
         const w = this.written.get(k) ?? { pending: [], settled: null };
-        this.written.set(k, { ...w, pending: [...w.pending, { id, text, seen: d.changes(name) }] });
+        this.written.set(k, {
+          ...w,
+          pending: [...w.pending, { id, text, seen: d.changes(name) }],
+        });
       }
     }
     let results: (Answer & { route: string })[];
     try {
-      results = (await hub.call(name, text, devices.map((d) => d.route))).results;
+      results = (
+        await hub.call(
+          name,
+          text,
+          devices.map((d) => d.route),
+        )
+      ).results;
     } catch (error) {
-      results = devices.map((d) => ({ state: 'unknown', route: d.route, error: (error as Error).message }));
+      results = devices.map((d) => ({
+        state: "unknown",
+        route: d.route,
+        error: (error as Error).message,
+      }));
     }
     for (const r of results) {
       const k = key(r.route, name);
       if (writes) {
         const w = this.written.get(k)!;
         const sent = w.pending.find((p) => p.id === id)!;
-        const settled = r.state === 'ok' ? { value: r.value ?? text, seen: sent.seen } : r.state === 'unknown' ? null : w.settled;
-        this.written.set(k, { pending: w.pending.filter((p) => p !== sent), settled });
-      } else if (r.state === 'ok' && known(r.value)) this.reads.set(k, r.value);
+        const settled =
+          r.state === "ok"
+            ? { value: r.value ?? text, seen: sent.seen }
+            : r.state === "unknown"
+              ? null
+              : w.settled;
+        this.written.set(k, {
+          pending: w.pending.filter((p) => p !== sent),
+          settled,
+        });
+      } else if (r.state === "ok" && known(r.value)) this.reads.set(k, r.value);
       // A cell shows the outcome of its newest call.
       if (this.outcomes.get(k)?.id !== id) continue;
       this.outcomes.set(k, { state: r.state, error: r.error, id });
-      if (r.state === 'ok') clock.after(OK_MS, () => this.outcomes.get(k)?.id === id && this.outcomes.delete(k));
+      if (r.state === "ok")
+        clock.after(
+          OK_MS,
+          () => this.outcomes.get(k)?.id === id && this.outcomes.delete(k),
+        );
     }
     return results.map((r) => ({ ...r, name }));
   }
@@ -301,7 +347,7 @@ export class DeviceWrites {
   /** The number of the write or Revert started last, whose notice shows. */
   #latest = 0;
   #notice: TimedNotice;
-  declare hub: Pick<Hub, 'session' | 'call' | 'read'>;
+  declare hub: Pick<Hub, "session" | "call" | "read">;
   declare present: Present;
   declare checked: (route: string) => boolean;
   declare edits: () => readonly Step[];
@@ -312,14 +358,24 @@ export class DeviceWrites {
    * the panels show the device at `route`, as Revert writes to no other.
    * `edits()` gives the steps undo can take back, History's `undos`.
    */
-  constructor(hub: Pick<Hub, 'session' | 'call' | 'read'>, present: Present, { checked = () => true, edits = () => [] }: { checked?: (route: string) => boolean; edits?: () => readonly Step[] } = {}) {
+  constructor(
+    hub: Pick<Hub, "session" | "call" | "read">,
+    present: Present,
+    {
+      checked = () => true,
+      edits = () => [],
+    }: {
+      checked?: (route: string) => boolean;
+      edits?: () => readonly Step[];
+    } = {},
+  ) {
     this.hub = hub;
     this.present = present;
     this.checked = checked;
     this.edits = edits;
     this.#notice = new TimedNotice(present, () => {
       this.#offer = null;
-      if (this.#done?.why === 'unknown') this.#done = null;
+      if (this.#done?.why === "unknown") this.#done = null;
     });
   }
 
@@ -350,7 +406,10 @@ export class DeviceWrites {
 
   /** Reads `name` from each of `devices` that shows no value of it, as announcements keep only some entries. */
   readMissing(name: string, devices: Device[]) {
-    this.read(name, devices.filter((d) => this.valueOf(d, name) === undefined));
+    this.read(
+      name,
+      devices.filter((d) => this.valueOf(d, name) === undefined),
+    );
   }
 
   /**
@@ -358,7 +417,10 @@ export class DeviceWrites {
    * its cell, and gives each device's answer: `state` ok, error, or unknown
    * when no answer came.
    */
-  read(name: string, devices: Device[]): Promise<(Answer & { device: Device })[]> {
+  read(
+    name: string,
+    devices: Device[],
+  ): Promise<(Answer & { device: Device })[]> {
     if (!devices.length) return Promise.resolve([]);
     const c = this.#now();
     return Promise.all(
@@ -366,10 +428,19 @@ export class DeviceWrites {
         this.hub.read(d.route, [name]).then(
           (reply) => {
             const got: Answer | undefined = reply.values[name];
-            if (got?.state === 'ok') c.reads.set(key(d.route, name), got.value);
-            return { device: d, state: got?.state ?? 'unknown', value: got?.value, error: got?.error ?? 'no value came back' };
+            if (got?.state === "ok") c.reads.set(key(d.route, name), got.value);
+            return {
+              device: d,
+              state: got?.state ?? "unknown",
+              value: got?.value,
+              error: got?.error ?? "no value came back",
+            };
           },
-          (error: Error) => ({ device: d, state: 'unknown' as const, error: error.message }),
+          (error: Error) => ({
+            device: d,
+            state: "unknown" as const,
+            error: error.message,
+          }),
         ),
       ),
     );
@@ -380,7 +451,10 @@ export class DeviceWrites {
    * yes to it (`answer`), and returns what `go` returns, or undefined for
    * a no. A question still waiting is answered no first.
    */
-  #ask<T>(question: Question | false | 0, go: () => T): T | Promise<T | undefined> {
+  #ask<T>(
+    question: Question | false | 0,
+    go: () => T,
+  ): T | Promise<T | undefined> {
     if (!question) return go();
     this.#answer?.(false);
     this.asking = question;
@@ -413,29 +487,87 @@ export class DeviceWrites {
    */
   write(edits: Edit[], text: string, toggle = false) {
     edits = edits.filter((e) => e.devices.length);
-    const asked = edits.filter((e) => marked(e.name, text, e.devices)).map((e) => e.name);
-    return this.#ask(asked.length && words.confirmAsk(asked, text, countOf(edits.flatMap((e) => e.devices))), () => this.#write(edits, text, toggle));
+    const asked = edits
+      .filter((e) => marked(e.name, text, e.devices))
+      .map((e) => e.name);
+    return this.#ask(
+      asked.length &&
+        words.confirmAsk(asked, text, countOf(edits.flatMap((e) => e.devices))),
+      () => this.#write(edits, text, toggle),
+    );
   }
 
   /** Writes `text` to `edits`, as `write` says, once asked. */
   async #write(edits: Edit[], text: string, toggle: boolean) {
     if (!edits.length) return;
-    const session = this.hub.session, cells = this.#now(), mine = this.#begin(), steps = this.edits();
-    const before = edits.flatMap((e) => e.devices.map((d) => ({ device: d, connections: d.connections, name: e.name, old: cells.settled(d, e.name) })));
-    const at = (r: Result) => before.find((b) => b.device.route === r.route && b.name === r.name)!;
-    const results = (await Promise.all(edits.map((e) => cells.call(this.hub, e.name, text, e.devices, true)))).flat().map((r) => ({ ...r, label: words.device(at(r).device) }));
+    const session = this.hub.session,
+      cells = this.#now(),
+      mine = this.#begin(),
+      steps = this.edits();
+    const before = edits.flatMap((e) =>
+      e.devices.map((d) => ({
+        device: d,
+        connections: d.connections,
+        name: e.name,
+        old: cells.settled(d, e.name),
+      })),
+    );
+    const at = (r: Result) =>
+      before.find((b) => b.device.route === r.route && b.name === r.name)!;
+    const results = (
+      await Promise.all(
+        edits.map((e) => cells.call(this.hub, e.name, text, e.devices, true)),
+      )
+    )
+      .flat()
+      .map((r) => ({ ...r, label: words.device(at(r).device) }));
     if (mine !== this.#latest) return;
-    const ok = results.filter((r) => r.state === 'ok');
-    const entries = ok.map((r) => ({ ...at(r), wrote: r.value ?? text })).filter((e) => known(e.old));
-    const unknownOld = unique(ok.filter((r) => !known(at(r).old)).map((r) => r.label));
+    const ok = results.filter((r) => r.state === "ok");
+    const entries = ok
+      .map((r) => ({ ...at(r), wrote: r.value ?? text }))
+      .filter((e) => known(e.old));
+    const unknownOld = unique(
+      ok.filter((r) => !known(at(r).old)).map((r) => r.label),
+    );
     const olds = unique(entries.map((e) => asText(e.old)));
-    const was = edits.length === 1 && entries.length === ok.length && olds.length === 1 ? entries[0].old : undefined;
+    const was =
+      edits.length === 1 && entries.length === ok.length && olds.length === 1
+        ? entries[0].old
+        : undefined;
     const rows = edits.map((e) => e.name);
     const current = session === this.hub.session;
-    this.#offer = entries.length && current ? { session, rows, toggle, entries, why: 'revert', edits: steps, held: false } : null;
+    this.#offer =
+      entries.length && current
+        ? {
+            session,
+            rows,
+            toggle,
+            entries,
+            why: "revert",
+            edits: steps,
+            held: false,
+          }
+        : null;
     const revert = !!this.#offer;
-    this.#done = ok.length && current && !revert ? { why: 'unknown', edits: steps, held: false, until: Infinity } : null;
-    this.#notice.show({ ...words.wrote({ rows, toggle, value: text, results, was, unknownOld, revert }), revert }, revert ? REVERT_MS : NOTICE_MS);
+    this.#done =
+      ok.length && current && !revert
+        ? { why: "unknown", edits: steps, held: false, until: Infinity }
+        : null;
+    this.#notice.show(
+      {
+        ...words.wrote({
+          rows,
+          toggle,
+          value: text,
+          results,
+          was,
+          unknownOld,
+          revert,
+        }),
+        revert,
+      },
+      revert ? REVERT_MS : NOTICE_MS,
+    );
   }
 
   /**
@@ -444,7 +576,8 @@ export class DeviceWrites {
    * old value was not known. Else null.
    */
   get undoHeld() {
-    if (this.#done?.held) return this.#done.why === 'unknown' ? words.UNDO_UNKNOWN : null;
+    if (this.#done?.held)
+      return this.#done.why === "unknown" ? words.UNDO_UNKNOWN : null;
     return this.canRevert && this.#offer!.held ? words.USE_REVERT : null;
   }
 
@@ -457,11 +590,14 @@ export class DeviceWrites {
   get revertOff() {
     const o = this.#offer;
     if (!o) return null;
-    if (o.session !== this.hub.session) return { label: null, why: 'reconnected' };
+    if (o.session !== this.hub.session)
+      return { label: null, why: "reconnected" };
     for (const e of o.entries) {
-      const d = e.device, label = words.device(d);
-      if (o.session.devices.get(d.route) !== d || d.presence !== 'alive') return { label, why: 'disconnected' };
-      if (d.connections !== e.connections) return { label, why: 'reconnected' };
+      const d = e.device,
+        label = words.device(d);
+      if (o.session.devices.get(d.route) !== d || d.presence !== "alive")
+        return { label, why: "disconnected" };
+      if (d.connections !== e.connections) return { label, why: "reconnected" };
     }
     return null;
   }
@@ -475,30 +611,42 @@ export class DeviceWrites {
    */
   revert() {
     if (!this.canRevert) return Promise.resolve();
-    const o = this.#offer!, plan = this.#plan(o);
+    const o = this.#offer!,
+      plan = this.#plan(o);
     const asked = plan.groups.filter((g) => marked(g.name, g.text, g.devices));
     if (!asked.length) return this.#revert(o, plan);
     const texts = unique(asked.map((g) => g.text));
     this.#notice.keep(true);
-    return this.#ask(words.confirmAsk(unique(asked.map((g) => g.name)), texts.length === 1 ? texts[0] : null, countOf(plan.back.map((e) => e.device))), () => this.#revert(o, plan)).finally(() => this.#notice.keep(false));
+    return this.#ask(
+      words.confirmAsk(
+        unique(asked.map((g) => g.name)),
+        texts.length === 1 ? texts[0] : null,
+        countOf(plan.back.map((e) => e.device)),
+      ),
+      () => this.#revert(o, plan),
+    ).finally(() => this.#notice.keep(false));
   }
 
   /** What Revert of offer `o` does now. */
   #plan(o: Offer): Plan {
-    const cells = this.#now(), back: Entry[] = [], left: Left[] = [];
+    const cells = this.#now(),
+      back: Entry[] = [],
+      left: Left[] = [];
     for (const e of o.entries) {
       const label = words.device(e.device);
-      if (!this.checked(e.device.route)) left.push({ label, name: e.name, why: 'unchecked' });
+      if (!this.checked(e.device.route))
+        left.push({ label, name: e.name, why: "unchecked" });
       else {
         const now = cells.valueOf(e.device, e.name);
         if (sameShown(now, e.wrote)) back.push(e);
-        else left.push({ label, name: e.name, now, why: 'changed' });
+        else left.push({ label, name: e.name, now, why: "changed" });
       }
     }
-    const groups = new Map<string, Plan['groups'][number]>();
+    const groups = new Map<string, Plan["groups"][number]>();
     for (const e of back) {
       const k = key(e.name, asText(e.old));
-      if (!groups.has(k)) groups.set(k, { name: e.name, text: asText(e.old), devices: [] });
+      if (!groups.has(k))
+        groups.set(k, { name: e.name, text: asText(e.old), devices: [] });
       groups.get(k)!.devices.push(e.device);
     }
     return { back, left, groups: [...groups.values()] };
@@ -507,15 +655,42 @@ export class DeviceWrites {
   /** Puts back offer `o` as `plan` says, the plan made as Revert was pressed: nothing once its Revert is no longer offered. */
   async #revert(o: Offer, { back, left, groups }: Plan) {
     if (this.#offer !== o || !this.canRevert) return;
-    const cells = this.#now(), mine = this.#begin();
+    const cells = this.#now(),
+      mine = this.#begin();
     // A call per row and old value, all at once.
-    const results = (await Promise.all(groups.map((g) => cells.call(this.hub, g.name, g.text, g.devices, true)))).flat().map((r) => ({ ...r, label: words.device(back.find((e) => e.device.route === r.route)!.device) }));
+    const results = (
+      await Promise.all(
+        groups.map((g) =>
+          cells.call(this.hub, g.name, g.text, g.devices, true),
+        ),
+      )
+    )
+      .flat()
+      .map((r) => ({
+        ...r,
+        label: words.device(
+          back.find((e) => e.device.route === r.route)!.device,
+        ),
+      }));
     if (mine !== this.#latest) return;
-    const put = unique(results.filter((r) => r.state === 'ok').map((r) => r.name));
-    const olds = unique(back.filter((e) => put.includes(e.name)).map((e) => asText(e.old)));
-    const old = put.length === 1 && olds.length === 1 ? back.find((e) => e.name === put[0])!.old : undefined;
+    const put = unique(
+      results.filter((r) => r.state === "ok").map((r) => r.name),
+    );
+    const olds = unique(
+      back.filter((e) => put.includes(e.name)).map((e) => asText(e.old)),
+    );
+    const old =
+      put.length === 1 && olds.length === 1
+        ? back.find((e) => e.name === put[0])!.old
+        : undefined;
     const rows = unique(o.entries.map((e) => e.name));
-    this.#notice.show({ ...words.reverted({ rows, toggle: o.toggle, results, old, left }), revert: false }, NOTICE_MS);
+    this.#notice.show(
+      {
+        ...words.reverted({ rows, toggle: o.toggle, results, old, left }),
+        revert: false,
+      },
+      NOTICE_MS,
+    );
   }
 
   /**
@@ -529,27 +704,46 @@ export class DeviceWrites {
     // The devices each runs on, as it is asked.
     const on = new Map(names.map((n) => [n, devicesOf(n)]));
     const reached = countOf([...on.values()].flat());
-    const question = names.length > 1 ? words.runAsk(names, reached) : names.some((n) => marked(n, undefined, on.get(n)!)) && words.confirmAsk(names, undefined, reached);
+    const question =
+      names.length > 1
+        ? words.runAsk(names, reached)
+        : names.some((n) => marked(n, undefined, on.get(n)!)) &&
+          words.confirmAsk(names, undefined, reached);
     return this.#ask(question, () => this.#run(names, (n) => on.get(n)!));
   }
 
   /** Runs actions `names`, as `run` says, once asked. */
   async #run(names: string[], devicesOf: (name: string) => Device[]) {
-    const cells = this.#now(), done: string[] = [], reached = new Set<string>(), steps = this.edits();
-    let failed: { name: string; results: (Result & DeviceResult)[] } | null = null;
+    const cells = this.#now(),
+      done: string[] = [],
+      reached = new Set<string>(),
+      steps = this.edits();
+    let failed: { name: string; results: (Result & DeviceResult)[] } | null =
+      null;
     for (const name of names) {
       const to = devicesOf(name);
       if (!to.length) continue;
       for (const d of to) reached.add(d.route);
-      const results = (await cells.call(this.hub, name, '', to, false)).map((r) => ({ ...r, label: words.device(to.find((d) => d.route === r.route)!) }));
-      if (!results.every((r) => r.state === 'ok')) {
+      const results = (await cells.call(this.hub, name, "", to, false)).map(
+        (r) => ({
+          ...r,
+          label: words.device(to.find((d) => d.route === r.route)!),
+        }),
+      );
+      if (!results.every((r) => r.state === "ok")) {
         failed = { name, results };
         break;
       }
       done.push(name);
     }
     if (!done.length && !failed) return;
-    if (done.length || failed!.results.some((r) => r.state === 'ok')) this.#done = { why: 'action', edits: steps, held: false, until: clock.now() + NOTICE_MS };
+    if (done.length || failed!.results.some((r) => r.state === "ok"))
+      this.#done = {
+        why: "action",
+        edits: steps,
+        held: false,
+        until: clock.now() + NOTICE_MS,
+      };
     const n = words.ran({ names, done, failed, devices: reached.size });
     this.present.report(n.level, n.text, n.detail);
   }
@@ -572,13 +766,17 @@ export class DeviceWrites {
    */
   undo<L>(step: Step | undefined, take: () => L) {
     const fits = (h: Done | Offer) => !step || h.edits.includes(step);
-    const d = this.#done, o = this.canRevert ? this.#offer : null;
-    const by = d && clock.now() < d.until && fits(d) ? d : o && fits(o) ? o : null;
+    const d = this.#done,
+      o = this.canRevert ? this.#offer : null;
+    const by =
+      d && clock.now() < d.until && fits(d) ? d : o && fits(o) ? o : null;
     if (d && d.held !== (by === d)) this.#done = { ...d, held: by === d };
-    if (this.#offer && this.#offer.held !== (!!by && by === o)) this.#offer = { ...this.#offer, held: !!by && by === o };
+    if (this.#offer && this.#offer.held !== (!!by && by === o))
+      this.#offer = { ...this.#offer, held: !!by && by === o };
     if (!by) return { label: take() };
-    if (by.why === 'action') this.present.report('warning', words.UNDO_ACTION, []);
-    if (by.why === 'revert') {
+    if (by.why === "action")
+      this.present.report("warning", words.UNDO_ACTION, []);
+    if (by.why === "revert") {
       this.pointed = true;
       clock.cancel(this.#pointing);
       this.#pointing = clock.after(POINT_MS, () => (this.pointed = false));

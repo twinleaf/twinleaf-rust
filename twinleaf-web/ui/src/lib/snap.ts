@@ -37,7 +37,12 @@
  * the `weight` sideways distance has in a point's cost, and the share of
  * its cost the target of the move before is taken at, `hold`.
  */
-export const SNAP = Object.freeze({ jump: 6, sideways: 100, weight: 0.5, hold: 0.7 });
+export const SNAP = Object.freeze({
+  jump: 6,
+  sideways: 100,
+  weight: 0.5,
+  hold: 0.7,
+});
 
 /** How far a feature stands out from the points about it: on a spectrum in dB of amplitude, on a time plot as a share of the y range shown. */
 export const STAND = { spectrumDb: 6, timeShare: 0.1 };
@@ -66,14 +71,20 @@ type Span = readonly [number, number];
 
 /** A target of a snap, at `v` in the cursor's units; `id` alike for one place from frame to frame, `line` whether it catches as a line. */
 export type Candidate = { v: number; id: string } & (
-  | { from: 'tick' | 'cursor' | 'data'; line: true; key?: undefined; point?: undefined }
+  | {
+      from: "tick" | "cursor" | "data";
+      line: true;
+      key?: undefined;
+      point?: undefined;
+    }
   /** A point of the signal `key`. */
-  | { from: 'data'; line: false; key: string; point: { x: number; y: number } }
+  | { from: "data"; line: false; key: string; point: { x: number; y: number } }
 );
 
 /** The first index of signal `s` whose x is at or past `x`. */
 function lowerBound(s: Signal, x: number) {
-  let lo = 0, hi = s.n;
+  let lo = 0,
+    hi = s.n;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (s.x(mid) < x) lo = mid + 1;
@@ -84,7 +95,8 @@ function lowerBound(s: Signal, x: number) {
 
 /** The first index of signal `s` whose x is past `x`. */
 function upperBound(s: Signal, x: number) {
-  let lo = 0, hi = s.n;
+  let lo = 0,
+    hi = s.n;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (s.x(mid) <= x) lo = mid + 1;
@@ -105,13 +117,22 @@ function nearestAt(s: Signal, x: number) {
  * `view`: its peaks, and with `troughs` its troughs, that stand out by
  * `stand` in `level(y)`.
  */
-export function features(s: Signal, view: Span, near: Span, { stand, troughs = true, level = (y) => y }: FeatureRule) {
+export function features(
+  s: Signal,
+  view: Span,
+  near: Span,
+  { stand, troughs = true, level = (y) => y }: FeatureRule,
+) {
   // The points in view, first to last; a feature has a neighbour each side among them.
-  const first = lowerBound(s, view[0]), last = upperBound(s, view[1]) - 1;
-  const lo = Math.max(first + 1, lowerBound(s, near[0])), hi = Math.min(last - 1, upperBound(s, near[1]) - 1);
+  const first = lowerBound(s, view[0]),
+    last = upperBound(s, view[1]) - 1;
+  const lo = Math.max(first + 1, lowerBound(s, near[0])),
+    hi = Math.min(last - 1, upperBound(s, near[1]) - 1);
   const out: number[] = [];
   for (let i = lo; i <= hi; i++) {
-    const y = level(s.y(i)), before = level(s.y(i - 1)), after = level(s.y(i + 1));
+    const y = level(s.y(i)),
+      before = level(s.y(i - 1)),
+      after = level(s.y(i + 1));
     for (const sign of troughs ? [1, -1] : [1]) {
       // A peak, or with sign -1 a trough, the first point of a flat top.
       if (!(sign * y > sign * before && sign * y >= sign * after)) continue;
@@ -122,7 +143,15 @@ export function features(s: Signal, view: Span, near: Span, { stand, troughs = t
 }
 
 /** Whether point `i` of `s` stands `stand` above (sign 1) or below (-1) the points each side of it in [first, last], before one past it. */
-function standsOut(s: Signal, i: number, first: number, last: number, sign: number, stand: number, level: (y: number) => number) {
+function standsOut(
+  s: Signal,
+  i: number,
+  first: number,
+  last: number,
+  sign: number,
+  stand: number,
+  level: (y: number) => number,
+) {
   const top = sign * level(s.y(i));
   for (const dir of [-1, 1]) {
     let reached = false;
@@ -137,7 +166,7 @@ function standsOut(s: Signal, i: number, first: number, last: number, sign: numb
 }
 
 interface SnapQuery {
-  axis: 'x' | 'y';
+  axis: "x" | "y";
   /** What the axis shows. */
   view: Span;
   ticks?: readonly number[];
@@ -157,30 +186,55 @@ interface SnapQuery {
  * The targets a cursor may snap to. A tick and a signal's point are points,
  * a tick at its mark on the axis; the other cursor and 0 are lines alone.
  */
-export function snapCandidates({ axis, view, ticks = [], other = null, signals = [], near = view, xs = [], xView = null }: SnapQuery) {
-  const inView = (v: number) => Number.isFinite(v) && v >= view[0] && v <= view[1];
+export function snapCandidates({
+  axis,
+  view,
+  ticks = [],
+  other = null,
+  signals = [],
+  near = view,
+  xs = [],
+  xView = null,
+}: SnapQuery) {
+  const inView = (v: number) =>
+    Number.isFinite(v) && v >= view[0] && v <= view[1];
   const out: Candidate[] = [];
-  for (const v of ticks) if (inView(v)) out.push({ v, from: 'tick', id: `tick ${v}`, line: true });
-  if (other !== null && inView(other)) out.push({ v: other, from: 'cursor', id: 'cursor', line: true });
-  const point = (s: Signal, i: number, v: number): Candidate => ({ v, from: 'data', id: `${s.key} ${s.x(i)}`, line: false, key: s.key, point: { x: s.x(i), y: s.y(i) } });
-  if (axis === 'x') {
-    for (const s of signals) for (const i of features(s, view, near, s)) out.push(point(s, i, s.x(i)));
+  for (const v of ticks)
+    if (inView(v)) out.push({ v, from: "tick", id: `tick ${v}`, line: true });
+  if (other !== null && inView(other))
+    out.push({ v: other, from: "cursor", id: "cursor", line: true });
+  const point = (s: Signal, i: number, v: number): Candidate => ({
+    v,
+    from: "data",
+    id: `${s.key} ${s.x(i)}`,
+    line: false,
+    key: s.key,
+    point: { x: s.x(i), y: s.y(i) },
+  });
+  if (axis === "x") {
+    for (const s of signals)
+      for (const i of features(s, view, near, s)) out.push(point(s, i, s.x(i)));
     return out.filter((c) => inView(c.v));
   }
   for (const s of signals) {
     for (const x of xs) {
-      const i = x === null || !xView || x < xView[0] || x > xView[1] ? -1 : nearestAt(s, x);
+      const i =
+        x === null || !xView || x < xView[0] || x > xView[1]
+          ? -1
+          : nearestAt(s, x);
       if (i >= 0) out.push(point(s, i, s.y(i)));
     }
     if (!xView) continue;
-    let least = -1, most = -1;
+    let least = -1,
+      most = -1;
     for (let i = lowerBound(s, xView[0]); i < s.n && s.x(i) <= xView[1]; i++) {
       if (least < 0 || s.y(i) < s.y(least)) least = i;
       if (most < 0 || s.y(i) > s.y(most)) most = i;
     }
-    if (least >= 0) out.push(point(s, least, s.y(least)), point(s, most, s.y(most)));
+    if (least >= 0)
+      out.push(point(s, least, s.y(least)), point(s, most, s.y(most)));
   }
-  out.push({ v: 0, from: 'data', id: 'zero', line: true });
+  out.push({ v: 0, from: "data", id: "zero", line: true });
   return out.filter((c) => inView(c.v));
 }
 
@@ -197,13 +251,21 @@ interface Placed {
  * pointer at `pointer`, by the rule above; or null for none, when the cursor
  * follows the pointer. `held` is the id of the target of the move before.
  */
-export function pickSnap<T extends Placed>(targets: readonly T[], pointer: { along: number; across: number }, held: string | null = null) {
-  let best: T | null = null, least = Infinity;
+export function pickSnap<T extends Placed>(
+  targets: readonly T[],
+  pointer: { along: number; across: number },
+  held: string | null = null,
+) {
+  let best: T | null = null,
+    least = Infinity;
   for (const t of targets) {
     if (t.across === null || t.across === undefined) continue;
-    const jump = Math.abs(t.along - pointer.along), side = Math.abs(t.across - pointer.across);
+    const jump = Math.abs(t.along - pointer.along),
+      side = Math.abs(t.across - pointer.across);
     if (!(jump <= SNAP.jump && side <= SNAP.sideways)) continue;
-    const cost = Math.hypot(jump, SNAP.weight * side) * (held !== null && t.id === held ? SNAP.hold : 1);
+    const cost =
+      Math.hypot(jump, SNAP.weight * side) *
+      (held !== null && t.id === held ? SNAP.hold : 1);
     if (cost < least) [best, least] = [t, cost];
   }
   if (best) return best;
@@ -219,15 +281,27 @@ export function pickSnap<T extends Placed>(targets: readonly T[], pointer: { alo
 // signals' merged in order of x, each x once.
 
 /** The x of the peaks of `signals` among their points in `view` with x in `near`, in order, each once. */
-export function peaks(signals: readonly SnapSignal[], view: Span, near: Span = view) {
-  const xs = signals.flatMap((s) => features(s, view, near, { ...s, troughs: false }).map((i) => s.x(i)));
+export function peaks(
+  signals: readonly SnapSignal[],
+  view: Span,
+  near: Span = view,
+) {
+  const xs = signals.flatMap((s) =>
+    features(s, view, near, { ...s, troughs: false }).map((i) => s.x(i)),
+  );
   return [...new Set(xs)].sort((a, b) => a - b);
 }
 
 /** Of `xs`, peaks in order, the one nearest `at` along the axis `to(x)` places them on, the lower at one distance, or null for none. */
-export function nearestPeak(xs: readonly number[], at: number, to = (v: number) => v) {
+export function nearestPeak(
+  xs: readonly number[],
+  at: number,
+  to = (v: number) => v,
+) {
   let best: number | null = null;
-  for (const x of xs) if (best === null || Math.abs(to(x) - to(at)) < Math.abs(to(best) - to(at))) best = x;
+  for (const x of xs)
+    if (best === null || Math.abs(to(x) - to(at)) < Math.abs(to(best) - to(at)))
+      best = x;
   return best;
 }
 
@@ -237,8 +311,14 @@ export function nearestPeak(xs: readonly number[], at: number, to = (v: number) 
  * past the last of them, the first past `at` of `held()`, the peaks of all
  * the points the plot holds, in order; or null where there is none.
  */
-export function stepPeak(inView: readonly number[], at: number, dir: 1 | -1, held: () => readonly number[] = () => []) {
+export function stepPeak(
+  inView: readonly number[],
+  at: number,
+  dir: 1 | -1,
+  held: () => readonly number[] = () => [],
+) {
   const past = (x: number) => dir * (x - at) > 0;
-  const next = (xs: readonly number[]) => (dir > 0 ? xs.find(past) : xs.findLast(past)) ?? null;
+  const next = (xs: readonly number[]) =>
+    (dir > 0 ? xs.find(past) : xs.findLast(past)) ?? null;
   return next(inView) ?? next(held());
 }

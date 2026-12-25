@@ -14,19 +14,29 @@
 // paused (`hold`), and the captures (`showCaptures`, `trigger`). Each is
 // sent when it differs from what the hub was last told (`post`).
 
-import { Session } from './session.svelte.ts';
-import { Losses } from './loss.svelte.ts';
-import { Log } from './log.svelte.ts';
-import { api, captureKey, captureMessage, checkMessage, decodeFrame, holdMessage, spectraMessage, upgradeAsk, upgradeMessage } from './protocol.ts';
-import type { ImageSource, Message, Refused } from './protocol.ts';
-import type { Capture, Trace } from './session.svelte.ts';
-import { WINDOW_LIMITS } from './window.ts';
-import * as clock from './clock.ts';
+import { Session } from "./session.svelte.ts";
+import { Losses } from "./loss.svelte.ts";
+import { Log } from "./log.svelte.ts";
+import {
+  api,
+  captureKey,
+  captureMessage,
+  checkMessage,
+  decodeFrame,
+  holdMessage,
+  spectraMessage,
+  upgradeAsk,
+  upgradeMessage,
+} from "./protocol.ts";
+import type { ImageSource, Message, Refused } from "./protocol.ts";
+import type { Capture, Trace } from "./session.svelte.ts";
+import { WINDOW_LIMITS } from "./window.ts";
+import * as clock from "./clock.ts";
 
 /** How long the page waits before it opens a socket that closed on its own. */
 const RECONNECT_MS = 1000;
 /** The messages after which what the hub takes of the page's capture asks may differ: a device listed, lost or back, its captures listed, a capture ended. */
-const CAPTURE_NEWS = ['routes', 'device', 'captures', 'capture'];
+const CAPTURE_NEWS = ["routes", "device", "captures", "capture"];
 /** The most bytes of a firmware image one binary frame carries. */
 const IMAGE_FRAME = 64 * 1024;
 
@@ -38,7 +48,7 @@ export class Hub {
   /** What the page lost of its data, and where, since it opened. */
   loss = new Losses(clock.wall());
   /** The hub's log, and the drawer that shows it. */
-  log = new Log(typeof localStorage === 'undefined' ? null : localStorage);
+  log = new Log(typeof localStorage === "undefined" ? null : localStorage);
   /** Bytes of binary frames received, for the page's rate readout. */
   bytes = 0;
   /** Whether the page holds a plot paused, for which the hub keeps a capture of its history. */
@@ -65,7 +75,7 @@ export class Hub {
 
   /** Applies one text message: a snapshot's `hub`, a snapshot's state, or a change. */
   text(msg: Message) {
-    if (msg.type === 'hub') {
+    if (msg.type === "hub") {
       this.session.clearAllWindows();
       this.session = new Session(msg.id);
       this.loss.snapshot(msg.id, msg.behind ?? 0, clock.now());
@@ -78,20 +88,23 @@ export class Hub {
       this.sendHold();
       return;
     }
-    if (msg.type === 'refused') return void this.onRefused?.(msg);
+    if (msg.type === "refused") return void this.onRefused?.(msg);
     if (msg.seq !== undefined && !this.next(msg.seq)) return this.resync();
-    if (msg.type === 'loss') return this.loss.apply(msg, msg.seq === undefined, clock.now());
-    if (msg.type === 'log') return this.log.take(msg, msg.seq === undefined);
+    if (msg.type === "loss")
+      return this.loss.apply(msg, msg.seq === undefined, clock.now());
+    if (msg.type === "log") return this.log.take(msg, msg.seq === undefined);
     this.session.text(msg);
-    if (msg.type === 'trace') this.sendSpectra();
+    if (msg.type === "trace") this.sendSpectra();
     // The hub drops every page's ask of a capture as it loses the device.
-    if (msg.type === 'capture' && msg.state === 'error' && msg.gone) this.asked.delete(captureKey(msg));
+    if (msg.type === "capture" && msg.state === "error" && msg.gone)
+      this.asked.delete(captureKey(msg));
     if (CAPTURE_NEWS.includes(msg.type)) this.sendCaptures();
   }
 
   /** Sends `message` to the hub, and says whether it went: nothing goes before the socket has reached one. */
   post(message: string | ArrayBuffer) {
-    if (this.ws?.readyState !== WebSocket.OPEN || this.session.id === null) return false;
+    if (this.ws?.readyState !== WebSocket.OPEN || this.session.id === null)
+      return false;
     this.ws.send(message);
     return true;
   }
@@ -129,9 +142,12 @@ export class Hub {
 
   /** Tells the hub which of its traces the page shows as spectra, when that changed. */
   sendSpectra() {
-    const ids = this.spectrumKeys.map((k) => (this.session.byKey.get(k) as Trace | undefined)?.meta.id).filter((id) => id !== undefined);
+    const ids = this.spectrumKeys
+      .map((k) => (this.session.byKey.get(k) as Trace | undefined)?.meta.id)
+      .filter((id) => id !== undefined);
     const message = spectraMessage([...new Set(ids)].sort((a, b) => a - b));
-    if (message !== this.sentSpectra && this.post(message)) this.sentSpectra = message;
+    if (message !== this.sentSpectra && this.post(message))
+      this.sentSpectra = message;
   }
 
   /**
@@ -148,7 +164,9 @@ export class Hub {
   /** The Capture of `key` while the hub takes an ask of it: one a device lists that is alive. */
   #asks(key: string) {
     const c = this.session.byKey.get(key) as Capture | undefined;
-    return c && this.session.devices.get(c.route)?.presence === 'alive' ? c : null;
+    return c && this.session.devices.get(c.route)?.presence === "alive"
+      ? c
+      : null;
   }
 
   /**
@@ -161,14 +179,21 @@ export class Hub {
    */
   sendCaptures() {
     for (const [key, ask] of this.asked) {
-      const c = this.#asks(key), want = this.captureWants.get(key);
+      const c = this.#asks(key),
+        want = this.captureWants.get(key);
       if (!c) this.asked.delete(key);
-      else if ((want === undefined || (want === null && ask.repeat !== null)) && this.post(captureMessage('stop', c.route, c.rpc))) this.asked.delete(key);
+      else if (
+        (want === undefined || (want === null && ask.repeat !== null)) &&
+        this.post(captureMessage("stop", c.route, c.rpc))
+      )
+        this.asked.delete(key);
     }
     for (const [key, delay] of this.captureWants) {
       const c = this.#asks(key);
-      if (!c || delay === null || this.asked.get(key)?.repeat === delay) continue;
-      if (this.post(captureMessage('repeat', c.route, c.rpc, delay))) this.asked.set(key, { repeat: delay });
+      if (!c || delay === null || this.asked.get(key)?.repeat === delay)
+        continue;
+      if (this.post(captureMessage("repeat", c.route, c.rpc, delay)))
+        this.asked.set(key, { repeat: delay });
     }
   }
 
@@ -176,7 +201,12 @@ export class Hub {
   trigger(keys: Iterable<string>) {
     for (const key of keys) {
       const c = this.captureWants.has(key) ? this.#asks(key) : null;
-      if (c && this.post(captureMessage('capture', c.route, c.rpc)) && !this.asked.has(key)) this.asked.set(key, { repeat: null });
+      if (
+        c &&
+        this.post(captureMessage("capture", c.route, c.rpc)) &&
+        !this.asked.has(key)
+      )
+        this.asked.set(key, { repeat: null });
     }
   }
 
@@ -190,20 +220,25 @@ export class Hub {
    * `upgradeMessage`), a file's `bytes` after it, in frames one after
    * another, so no other message comes between. Says whether it went.
    */
-  upgrade(route: string, source: ImageSource, bytes: ArrayBuffer | null = null) {
+  upgrade(
+    route: string,
+    source: ImageSource,
+    bytes: ArrayBuffer | null = null,
+  ) {
     if (!this.post(upgradeMessage(route, source))) return false;
-    for (let at = 0; bytes && at < bytes.byteLength; at += IMAGE_FRAME) this.post(bytes.slice(at, at + IMAGE_FRAME));
+    for (let at = 0; bytes && at < bytes.byteLength; at += IMAGE_FRAME)
+      this.post(bytes.slice(at, at + IMAGE_FRAME));
     return true;
   }
 
   /** Takes back the upgrade of the device at `route`, while nothing of it went to the device, or clears one that ended. */
   cancelUpgrade(route: string) {
-    return this.post(upgradeAsk('cancel', route));
+    return this.post(upgradeAsk("cancel", route));
   }
 
   /** Runs the failed upgrade of the device at `route` again, from the source it had. */
   retryUpgrade(route: string) {
-    return this.post(upgradeAsk('retry', route));
+    return this.post(upgradeAsk("retry", route));
   }
 
   /**
@@ -248,8 +283,11 @@ export class Hub {
   connect() {
     if (this.closed) return;
     const ws = new WebSocket(`ws://${location.host}/ws`);
-    ws.binaryType = 'arraybuffer';
-    ws.onmessage = (ev) => (typeof ev.data === 'string' ? this.text(JSON.parse(ev.data)) : this.binary(ev.data));
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = (ev) =>
+      typeof ev.data === "string"
+        ? this.text(JSON.parse(ev.data))
+        : this.binary(ev.data);
     ws.onclose = () => {
       this.connected = false;
       clock.after(RECONNECT_MS, () => this.connect());

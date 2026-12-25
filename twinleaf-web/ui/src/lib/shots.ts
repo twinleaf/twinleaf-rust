@@ -9,14 +9,14 @@
 // one before starts the mean again. A plot shows them along their x or, in
 // its Spectrum view, as their spectra (CAPTURE_VIEWS, `spectraShown`).
 
-import { value } from './copy.ts';
-import { ELEMENT_NAMES } from './protocol.ts';
-import type { CaptureFrame, Elements, ElementType } from './protocol.ts';
-import type { Capture } from './session.svelte.ts';
-import { unitOf } from './units.ts';
+import { value } from "./copy.ts";
+import { ELEMENT_NAMES } from "./protocol.ts";
+import type { CaptureFrame, Elements, ElementType } from "./protocol.ts";
+import type { Capture } from "./session.svelte.ts";
+import { unitOf } from "./units.ts";
 
-export type ShotMode = 'latest' | 'overlay' | 'average';
-export type CaptureView = 'time' | 'spectrum';
+export type ShotMode = "latest" | "overlay" | "average";
+export type CaptureView = "time" | "spectrum";
 
 /** An amplitude spectral density `a` at frequencies `f`. */
 export interface Spectrum {
@@ -57,7 +57,11 @@ export interface ShownSpectra {
 }
 
 /** How a plot shows a capture's shots, and their names. */
-export const SHOT_MODES: [ShotMode, string][] = [['latest', 'Latest'], ['overlay', 'Overlay'], ['average', 'Average']];
+export const SHOT_MODES: [ShotMode, string][] = [
+  ["latest", "Latest"],
+  ["overlay", "Overlay"],
+  ["average", "Average"],
+];
 /** How many shots an overlay or a mean may take. */
 export const SHOT_COUNTS = [4, 16, 64];
 /** How many it takes until set. */
@@ -68,9 +72,11 @@ export const SHOTS_KEPT = Math.max(...SHOT_COUNTS);
 const FAINT = [0.12, 0.5];
 
 /** The `mode` a plot's settings name, 'latest' for none of SHOT_MODES. */
-export const shotMode = (mode: unknown): ShotMode => (SHOT_MODES.some(([m]) => m === mode) ? (mode as ShotMode) : 'latest');
+export const shotMode = (mode: unknown): ShotMode =>
+  SHOT_MODES.some(([m]) => m === mode) ? (mode as ShotMode) : "latest";
 /** The count a plot's settings name, SHOT_COUNT for none of SHOT_COUNTS. */
-export const shotCount = (count: unknown) => (SHOT_COUNTS.includes(count as number) ? (count as number) : SHOT_COUNT);
+export const shotCount = (count: unknown) =>
+  SHOT_COUNTS.includes(count as number) ? (count as number) : SHOT_COUNT;
 
 /**
  * `elements`, a device's own, each times `calibration`, as 32-bit floats:
@@ -90,9 +96,22 @@ export function calibrated(elements: Elements, calibration: number) {
  * (`secondsPer`) and the hub made one; else null.
  */
 export function shotOf(frame: CaptureFrame, received: number): Shot {
-  const s = secondsPer(frame.xUnits), bins = frame.spectrum;
-  const spectrum = s && bins?.f.length ? { f: bins.f.map((f) => f / s), a: bins.a.map((a) => a * Math.sqrt(s)) } : null;
-  return { number: frame.number, n: frame.elements.length, x0: frame.x0, dx: frame.dx, y: calibrated(frame.elements, frame.calibration), type: frame.type, received, spectrum };
+  const s = secondsPer(frame.xUnits),
+    bins = frame.spectrum;
+  const spectrum =
+    s && bins?.f.length
+      ? { f: bins.f.map((f) => f / s), a: bins.a.map((a) => a * Math.sqrt(s)) }
+      : null;
+  return {
+    number: frame.number,
+    n: frame.elements.length,
+    x0: frame.x0,
+    dx: frame.dx,
+    y: calibrated(frame.elements, frame.calibration),
+    type: frame.type,
+    received,
+    spectrum,
+  };
 }
 
 /** Adds `shot` to `shots` as the newest, and drops the oldest past SHOTS_KEPT. */
@@ -102,12 +121,18 @@ export function keep(shots: Shot[], shot: Shot) {
 }
 
 /** Whether shots `a` and `b` are alike: as many values, at the same x. */
-export const alike = (a: Shot, b: Shot) => a.n === b.n && a.x0 === b.x0 && a.dx === b.dx;
+export const alike = (a: Shot, b: Shot) =>
+  a.n === b.n && a.x0 === b.x0 && a.dx === b.dx;
 
 /** The newest shots of `shots` that are alike, `count` at most, oldest first: the run that ends at the newest. */
 export function run(shots: Shot[], count: number) {
   let from = shots.length;
-  while (from > 0 && shots.length - from < count && alike(shots[from - 1], shots.at(-1)!)) from--;
+  while (
+    from > 0 &&
+    shots.length - from < count &&
+    alike(shots[from - 1], shots.at(-1)!)
+  )
+    from--;
   return shots.slice(from);
 }
 
@@ -129,17 +154,34 @@ export function mean(shots: Shot[]) {
  * 'overlay' draws beneath it, the shots before the newest, oldest first,
  * the older the fainter. In 'latest', `count` and `of` are 1.
  */
-export function shown(shots: Shot[], mode: ShotMode, count: number): Shown | null {
+export function shown(
+  shots: Shot[],
+  mode: ShotMode,
+  count: number,
+): Shown | null {
   const newest = shots.at(-1);
   if (!newest) return null;
-  if (mode === 'average') {
+  if (mode === "average") {
     const of = run(shots, count);
-    return { line: of.length > 1 ? { ...newest, y: mean(of) } : newest, under: [], count: of.length, of: count };
+    return {
+      line: of.length > 1 ? { ...newest, y: mean(of) } : newest,
+      under: [],
+      count: of.length,
+      of: count,
+    };
   }
-  if (mode !== 'overlay') return { line: newest, under: [], count: 1, of: 1 };
+  if (mode !== "overlay") return { line: newest, under: [], count: 1, of: 1 };
   const before = shots.slice(-count, -1);
-  const alpha = (i: number) => (before.length < 2 ? FAINT[1] : FAINT[0] + ((FAINT[1] - FAINT[0]) * i) / (before.length - 1));
-  return { line: newest, under: before.map((shot, i) => ({ shot, alpha: alpha(i) })), count: before.length + 1, of: count };
+  const alpha = (i: number) =>
+    before.length < 2
+      ? FAINT[1]
+      : FAINT[0] + ((FAINT[1] - FAINT[0]) * i) / (before.length - 1);
+  return {
+    line: newest,
+    under: before.map((shot, i) => ({ shot, alpha: alpha(i) })),
+    count: before.length + 1,
+    of: count,
+  };
 }
 
 /**
@@ -150,11 +192,18 @@ export function shown(shots: Shot[], mode: ShotMode, count: number): Shown | nul
  * the root of the mean of their squares, as a spectrum averages its
  * segments, and not the spectrum of their mean.
  */
-export function spectraShown(shots: Shot[], mode: ShotMode, count: number): ShownSpectra | null {
-  const s = shown(shots, mode, count), newest = shots.at(-1)?.spectrum;
+export function spectraShown(
+  shots: Shot[],
+  mode: ShotMode,
+  count: number,
+): ShownSpectra | null {
+  const s = shown(shots, mode, count),
+    newest = shots.at(-1)?.spectrum;
   if (!s || !newest) return null;
-  if (mode === 'average') {
-    const of = run(shots, count).filter((shot) => shot.spectrum?.a.length === newest.a.length);
+  if (mode === "average") {
+    const of = run(shots, count).filter(
+      (shot) => shot.spectrum?.a.length === newest.a.length,
+    );
     const a = new Float32Array(newest.a.length);
     for (let i = 0; i < a.length; i++) {
       let sum = 0;
@@ -163,17 +212,36 @@ export function spectraShown(shots: Shot[], mode: ShotMode, count: number): Show
     }
     return { line: { f: newest.f, a }, under: [], count: of.length, of: count };
   }
-  const under = s.under.filter((u) => u.shot.spectrum).map((u) => ({ shot: u.shot, f: u.shot.spectrum!.f, a: u.shot.spectrum!.a, alpha: u.alpha }));
+  const under = s.under
+    .filter((u) => u.shot.spectrum)
+    .map((u) => ({
+      shot: u.shot,
+      f: u.shot.spectrum!.f,
+      a: u.shot.spectrum!.a,
+      alpha: u.alpha,
+    }));
   return { line: newest, under, count: s.count, of: s.of };
 }
 
 /** How a capture plot shows its shots: along their x, or as their spectra. */
-export const CAPTURE_VIEWS: [CaptureView, string][] = [['time', 'Time'], ['spectrum', 'Spectrum']];
+export const CAPTURE_VIEWS: [CaptureView, string][] = [
+  ["time", "Time"],
+  ["spectrum", "Spectrum"],
+];
 /** The view a plot's settings name, 'time' for none of CAPTURE_VIEWS. */
-export const captureView = (view: unknown): CaptureView => (view === 'spectrum' ? 'spectrum' : 'time');
+export const captureView = (view: unknown): CaptureView =>
+  view === "spectrum" ? "spectrum" : "time";
 
 /** What a plot says of what `shown` gave it, beside the capture's state: "avg 5 of 16", "last 5 of 16", or nothing of one shot alone. */
-export const shownText = (mode: ShotMode, { count, of }: Pick<Shown, 'count' | 'of'>) => (mode === 'average' ? `avg ${count} of ${of}` : mode === 'overlay' ? `last ${count} of ${of}` : '');
+export const shownText = (
+  mode: ShotMode,
+  { count, of }: Pick<Shown, "count" | "of">,
+) =>
+  mode === "average"
+    ? `avg ${count} of ${of}`
+    : mode === "overlay"
+      ? `last ${count} of ${of}`
+      : "";
 
 /**
  * How many seconds one of x units `units` is, where they are seconds with
@@ -182,7 +250,7 @@ export const shownText = (mode: ShotMode, { count, of }: Pick<Shown, 'count' | '
  */
 export function secondsPer(units: string) {
   const u = unitOf(units);
-  return u && u.base === 's' && !u.per ? 10 ** u.e : null;
+  return u && u.base === "s" && !u.per ? 10 ** u.e : null;
 }
 
 /**
@@ -197,27 +265,66 @@ export function secondsPer(units: string) {
  * oldest first, as the plot draws them: the newest alone, each of an
  * overlay, or their mean, in the capture's units.
  */
-export function shotsCsv(capture: Pick<Capture, 'title' | 'rpc' | 'meta'>, shots: Shot[], mode: ShotMode, count: number, device?: string | null) {
+export function shotsCsv(
+  capture: Pick<Capture, "title" | "rpc" | "meta">,
+  shots: Shot[],
+  mode: ShotMode,
+  count: number,
+  device?: string | null,
+) {
   const s = shown(shots, mode, count);
   if (!s) return null;
-  const { title, rpc, meta } = capture, newest = s.line, seconds = secondsPer(meta.xUnits);
-  const took = mode === 'average' ? run(shots, count) : mode === 'overlay' ? [...s.under.map((u) => u.shot), newest] : [newest];
-  const columns = mode === 'average' ? [{ name: `${title} average of ${took.length}`, y: newest.y }] : took.map((shot) => ({ name: `${title} shot ${shot.number}`, y: shot.y }));
-  const shows = { latest: 'the newest shot', overlay: `the last ${took.length} shots of ${count}, overlaid`, average: `the average of the last ${took.length} shots alike of ${count}` }[mode];
-  const units = meta.units ? ` (${meta.units})` : '';
+  const { title, rpc, meta } = capture,
+    newest = s.line,
+    seconds = secondsPer(meta.xUnits);
+  const took =
+    mode === "average"
+      ? run(shots, count)
+      : mode === "overlay"
+        ? [...s.under.map((u) => u.shot), newest]
+        : [newest];
+  const columns =
+    mode === "average"
+      ? [{ name: `${title} average of ${took.length}`, y: newest.y }]
+      : took.map((shot) => ({
+          name: `${title} shot ${shot.number}`,
+          y: shot.y,
+        }));
+  const shows = {
+    latest: "the newest shot",
+    overlay: `the last ${took.length} shots of ${count}, overlaid`,
+    average: `the average of the last ${took.length} shots alike of ${count}`,
+  }[mode];
+  const units = meta.units ? ` (${meta.units})` : "";
   const head = [
-    `# ${title}, capture RPC ${rpc}${device ? ` of ${device}` : ''}`,
-    `# ${newest.n} samples of ${ELEMENT_NAMES[newest.type] ?? 'unknown type'}${meta.units ? `, in ${meta.units}` : ''}${seconds ? `, sample rate ${+(1 / (newest.dx * seconds)).toPrecision(6)} Hz` : ''}`,
+    `# ${title}, capture RPC ${rpc}${device ? ` of ${device}` : ""}`,
+    `# ${newest.n} samples of ${ELEMENT_NAMES[newest.type] ?? "unknown type"}${meta.units ? `, in ${meta.units}` : ""}${seconds ? `, sample rate ${+(1 / (newest.dx * seconds)).toPrecision(6)} Hz` : ""}`,
     `# shows ${shows}`,
-    ...took.map((shot) => `# shot ${shot.number} received ${new Date(shot.received).toISOString()}`),
-    [seconds ? 'time (s)' : `${meta.xName || 'x'}${meta.xUnits ? ` (${meta.xUnits})` : ''}`, ...columns.map((c) => `${c.name}${units}`)].map(field).join(','),
+    ...took.map(
+      (shot) =>
+        `# shot ${shot.number} received ${new Date(shot.received).toISOString()}`,
+    ),
+    [
+      seconds
+        ? "time (s)"
+        : `${meta.xName || "x"}${meta.xUnits ? ` (${meta.xUnits})` : ""}`,
+      ...columns.map((c) => `${c.name}${units}`),
+    ]
+      .map(field)
+      .join(","),
   ];
-  const rows = Array.from({ length: newest.n }, (_, i) => [value((newest.x0 + i * newest.dx) * (seconds ?? 1)), ...columns.map((c) => value(c.y[i]))].join(','));
-  return [...head, ...rows].join('\n') + '\n';
+  const rows = Array.from({ length: newest.n }, (_, i) =>
+    [
+      value((newest.x0 + i * newest.dx) * (seconds ?? 1)),
+      ...columns.map((c) => value(c.y[i])),
+    ].join(","),
+  );
+  return [...head, ...rows].join("\n") + "\n";
 }
 
 /** `text` as a CSV field: quoted where it holds a comma, a quote or a line break. */
-const field = (text: string) => (/[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text);
+const field = (text: string) =>
+  /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 
 const xs = new WeakMap<Shot, Float32Array>();
 /** The x of each value of `shot`, as 32-bit floats, made once a shot. */

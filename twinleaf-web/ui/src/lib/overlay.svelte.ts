@@ -17,19 +17,27 @@
 // Which layer a layer was opened from is Svelte's context: a root reads the
 // layer whose content it is inside, which the content says for what it holds.
 
-import { getContext, onDestroy, setContext, untrack } from 'svelte';
-import * as clock from './clock.ts';
+import { getContext, onDestroy, setContext, untrack } from "svelte";
+import * as clock from "./clock.ts";
 
-const ROOT = Symbol('overlay root');
-const INSIDE = Symbol('overlay inside');
+const ROOT = Symbol("overlay root");
+const INSIDE = Symbol("overlay inside");
 /** The parts of a layer's content that take Escape before it closes (`escapeFirst`), oldest first. */
-const ESCAPE = Symbol('overlay escape');
+const ESCAPE = Symbol("overlay escape");
 /** What a layer's content is, on the page. */
-const CONTENT = '[data-slot$=-content]';
+const CONTENT = "[data-slot$=-content]";
 
 /** The element focused last outside every layer. */
 let outside: HTMLElement | null = null;
-if (typeof document !== 'undefined') document.addEventListener('focusin', (e) => e.target instanceof Element && !e.target.closest(CONTENT) && (outside = e.target as HTMLElement), true);
+if (typeof document !== "undefined")
+  document.addEventListener(
+    "focusin",
+    (e) =>
+      e.target instanceof Element &&
+      !e.target.closest(CONTENT) &&
+      (outside = e.target as HTMLElement),
+    true,
+  );
 
 export interface Layer {
   /** The layer it was opened from, or null for the page. */
@@ -43,7 +51,8 @@ export interface Layer {
 
 /** Whether layer `layer` is `outer` or was opened from inside it. */
 function within(layer: Layer, outer: Layer) {
-  for (let l: Layer | null = layer; l; l = l.parent) if (l === outer) return true;
+  for (let l: Layer | null = layer; l; l = l.parent)
+    if (l === outer) return true;
   return false;
 }
 
@@ -71,7 +80,8 @@ export class Layers {
 
   /** Notes that `layer` has closed, and with it what was opened from inside it. */
   drop(layer: Layer) {
-    if (this.shown.some((l) => within(l, layer))) this.shown = this.shown.filter((l) => !within(l, layer));
+    if (this.shown.some((l) => within(l, layer)))
+      this.shown = this.shown.filter((l) => !within(l, layer));
   }
 
   /** Whether a tooltip inside layer `inside`, or on the page with null, is hidden now: some layer is open, and it is not the innermost. */
@@ -100,18 +110,34 @@ const FADE_MS = 400;
  */
 function freezeMenus(target: Element) {
   // A press in a menu or a submenu is no press outside.
-  if (target.closest?.('[data-slot$=-menu-content], [data-slot$=-menu-sub-content]')) return;
+  if (
+    target.closest?.(
+      "[data-slot$=-menu-content], [data-slot$=-menu-sub-content]",
+    )
+  )
+    return;
   for (const el of menus) {
     if (!el.isConnected) menus.delete(el);
-    else if (el.dataset.state === 'open' && el.dataset.frozen === undefined) fadeCopy(el);
+    else if (el.dataset.state === "open" && el.dataset.frozen === undefined)
+      fadeCopy(el);
   }
 }
-if (typeof window !== 'undefined') {
-  window.addEventListener('pointerdown', (e) => e.target instanceof Element && freezeMenus(e.target), true);
+if (typeof window !== "undefined") {
+  window.addEventListener(
+    "pointerdown",
+    (e) => e.target instanceof Element && freezeMenus(e.target),
+    true,
+  );
   // A right-click opens a menu, or moves the open menu of what it is on,
   // which closes nothing: a frame on, a menu still open is where it opens,
   // and shows there.
-  window.addEventListener('contextmenu', () => frozen.size && clock.frame(() => [...frozen.values()].forEach((opened) => opened())), true);
+  window.addEventListener(
+    "contextmenu",
+    () =>
+      frozen.size &&
+      clock.frame(() => [...frozen.values()].forEach((opened) => opened())),
+    true,
+  );
 }
 
 /** The menus hidden behind a fading copy, each with what shows it again if the press that hid it left it open. */
@@ -119,12 +145,18 @@ const frozen = new Map<HTMLElement, () => void>();
 
 function fadeCopy(el: HTMLElement) {
   const copy = el.cloneNode(true) as HTMLElement;
-  copy.removeAttribute('id');
+  copy.removeAttribute("id");
   copy.inert = true;
-  Object.assign(copy.style, { position: 'absolute', top: '0', left: '0', width: `${el.offsetWidth}px`, pointerEvents: 'none' });
-  copy.dataset.state = 'closed';
+  Object.assign(copy.style, {
+    position: "absolute",
+    top: "0",
+    left: "0",
+    width: `${el.offsetWidth}px`,
+    pointerEvents: "none",
+  });
+  copy.dataset.state = "closed";
   // Hidden by an attribute of its own (plot.css): the menu's style is its library's to write.
-  el.dataset.frozen = '';
+  el.dataset.frozen = "";
   el.after(copy);
   let closed = false;
   /** Shows the menu again, its copy gone. */
@@ -136,18 +168,18 @@ function fadeCopy(el: HTMLElement) {
     delete el.dataset.frozen;
   };
   /** Whether the press left the menu open: it has not closed since. */
-  const stayed = () => !closed && el.dataset.state === 'open';
+  const stayed = () => !closed && el.dataset.state === "open";
   // A menu that closes stays hidden until it has left the page, or opens again before then.
   const watch = new MutationObserver(() => {
-    const again = closed && el.dataset.state === 'open';
-    if (el.dataset.state === 'closed') closed = true;
+    const again = closed && el.dataset.state === "open";
+    if (el.dataset.state === "closed") closed = true;
     if (!el.isConnected || again) show();
   });
-  watch.observe(el, { attributes: true, attributeFilter: ['data-state'] });
+  watch.observe(el, { attributes: true, attributeFilter: ["data-state"] });
   watch.observe(el.parentNode!, { childList: true });
   // The copy goes when its fade ends, and a menu the press left open shows again.
   const faded = () => (stayed() ? show() : copy.remove());
-  copy.addEventListener('animationend', faded, { once: true });
+  copy.addEventListener("animationend", faded, { once: true });
   const timer = clock.after(FADE_MS, faded);
   frozen.set(el, () => (stayed() || !el.isConnected) && show());
 }
@@ -157,10 +189,16 @@ function fadeCopy(el: HTMLElement) {
  * returns `shown(open)`, which it calls with whether it is open.
  */
 export function overlayRoot(close: () => void) {
-  const layer: Layer = { parent: getContext<Layer | null | undefined>(INSIDE) ?? null, close, keepFocus: false, returnTo: null };
+  const layer: Layer = {
+    parent: getContext<Layer | null | undefined>(INSIDE) ?? null,
+    close,
+    keepFocus: false,
+    returnTo: null,
+  };
   setContext(ROOT, layer);
   onDestroy(() => untrack(() => layers.drop(layer)));
-  return (open: boolean) => untrack(() => (open ? layers.raise(layer, outside) : layers.drop(layer)));
+  return (open: boolean) =>
+    untrack(() => (open ? layers.raise(layer, outside) : layers.drop(layer)));
 }
 
 /**
@@ -193,7 +231,8 @@ export function overlayContent() {
       if (!layer) return;
       const to = layer.returnTo;
       if (layer.keepFocus || to?.isConnected) e.preventDefault();
-      if (!layer.keepFocus && to?.isConnected) to.focus({ preventScroll: true });
+      if (!layer.keepFocus && to?.isConnected)
+        to.focus({ preventScroll: true });
       layer.keepFocus = false;
       layer.returnTo = null;
     },

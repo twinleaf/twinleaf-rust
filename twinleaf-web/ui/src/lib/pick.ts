@@ -24,9 +24,16 @@ export interface Picked<Key> {
  * Ctrl or ⌘, it adds the row or drops it. A run leaves the anchor where it
  * was, and any other pick moves it to the row.
  */
-export function pickBy<Key>(order: readonly Key[], { picked, anchor }: Picked<Key>, key: Key, { shiftKey = false, ctrlKey = false, metaKey = false }: Mods = {}): Picked<Key> {
+export function pickBy<Key>(
+  order: readonly Key[],
+  { picked, anchor }: Picked<Key>,
+  key: Key,
+  { shiftKey = false, ctrlKey = false, metaKey = false }: Mods = {},
+): Picked<Key> {
   if (shiftKey && order.includes(anchor!) && order.includes(key)) {
-    const [a, b] = [order.indexOf(anchor!), order.indexOf(key)].sort((x, y) => x - y);
+    const [a, b] = [order.indexOf(anchor!), order.indexOf(key)].sort(
+      (x, y) => x - y,
+    );
     return { picked: order.slice(a, b + 1), anchor };
   }
   if (ctrlKey || metaKey) {

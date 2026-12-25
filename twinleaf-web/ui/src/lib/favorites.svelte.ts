@@ -2,19 +2,22 @@
 // panel. Kept in localStorage under KEY, so they hold from visit to visit
 // and across devices, as the same name is the same property on each.
 
-const KEY = 'tl-favorites';
+const KEY = "tl-favorites";
 
 export class Favorites {
   /** The starred names. */
   names = $state(new Set<string>());
   /** Where they are kept, as localStorage; none keeps them for this page alone. */
-  declare storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined;
+  declare storage: Pick<Storage, "getItem" | "setItem"> | null | undefined;
 
-  constructor(storage?: Pick<Storage, 'getItem' | 'setItem'> | null) {
+  constructor(storage?: Pick<Storage, "getItem" | "setItem"> | null) {
     this.storage = storage;
     try {
-      const kept: unknown = JSON.parse(storage?.getItem(KEY) ?? '[]');
-      if (Array.isArray(kept)) this.names = new Set(kept.filter((n): n is string => typeof n === 'string'));
+      const kept: unknown = JSON.parse(storage?.getItem(KEY) ?? "[]");
+      if (Array.isArray(kept))
+        this.names = new Set(
+          kept.filter((n): n is string => typeof n === "string"),
+        );
     } catch {
       // Unreadable favorites start empty.
     }
@@ -53,4 +56,6 @@ export class Favorites {
   }
 }
 
-export const favorites = new Favorites(typeof localStorage === 'undefined' ? null : localStorage);
+export const favorites = new Favorites(
+  typeof localStorage === "undefined" ? null : localStorage,
+);

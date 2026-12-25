@@ -25,29 +25,54 @@
 //   redo would select it.
 // Keyboard focus is the page's: the view never moves it.
 
-import { Selection } from './selection.svelte.ts';
-import { append, equal, plotIds, presets, removePlot, setRatio, splitBeside } from './layout.ts';
-import { ARRANGEMENTS, CAPTURE_DELAY } from './constants.ts';
-import { VIEW_FIELDS, defaultContent, emptyTab, newPlot, remapIds } from './tabs.ts';
-import type { Arrangement } from './constants.ts';
-import type { Dir, Tree } from './layout.ts';
-import type { PausedView, Plot, Tab } from './tabs.ts';
+import { Selection } from "./selection.svelte.ts";
+import {
+  append,
+  equal,
+  plotIds,
+  presets,
+  removePlot,
+  setRatio,
+  splitBeside,
+} from "./layout.ts";
+import { ARRANGEMENTS, CAPTURE_DELAY } from "./constants.ts";
+import {
+  VIEW_FIELDS,
+  defaultContent,
+  emptyTab,
+  newPlot,
+  remapIds,
+} from "./tabs.ts";
+import type { Arrangement } from "./constants.ts";
+import type { Dir, Tree } from "./layout.ts";
+import type { PausedView, Plot, Tab } from "./tabs.ts";
 
 /** `v` with every object in it frozen, in development; as it is otherwise. */
 function frozen<T>(v: T): T {
-  if (!import.meta.env?.DEV || v === null || typeof v !== 'object' || Object.isFrozen(v)) return v;
+  if (
+    !import.meta.env?.DEV ||
+    v === null ||
+    typeof v !== "object" ||
+    Object.isFrozen(v)
+  )
+    return v;
   for (const x of Object.values(v)) frozen(x);
   return Object.freeze(v);
 }
 
 /** Tab `t` with its plot `id` given the fields of `patch`. */
-const withPlot = (t: Tab, id: string, patch: Partial<Plot>) => ({ ...t, plots: { ...t.plots, [id]: { ...t.plots[id], ...patch } } });
+const withPlot = (t: Tab, id: string, patch: Partial<Plot>) => ({
+  ...t,
+  plots: { ...t.plots, [id]: { ...t.plots[id], ...patch } },
+});
 
 export class Workspace {
   #tabs = $state.raw<readonly Tab[]>([]);
   activeId = $state<string>(null!);
   /** The open tab. */
-  tab = $derived(this.#tabs.find((t) => t.id === this.activeId) ?? this.#tabs[0]);
+  tab = $derived(
+    this.#tabs.find((t) => t.id === this.activeId) ?? this.#tabs[0],
+  );
   /** The open tab's plots by id, and its layout: each changes only when it does, not with the rest of the tab. */
   plots = $derived(this.tab.plots);
   layout = $derived(this.tab.layout);
@@ -67,7 +92,11 @@ export class Workspace {
   loaded: Map<string, PausedView>;
 
   /** `initial` is what tabs.ts `loadTabs` returns, `views` or not. */
-  constructor(initial: { tabs: readonly Tab[]; activeId: string; views?: Map<string, PausedView> }) {
+  constructor(initial: {
+    tabs: readonly Tab[];
+    activeId: string;
+    views?: Map<string, PausedView>;
+  }) {
     this.#tabs = frozen(initial.tabs);
     this.activeId = initial.activeId;
     this.loaded = initial.views ?? new Map();
@@ -109,7 +138,8 @@ export class Workspace {
     const plots = this.tab?.plots ?? {};
     const kept = [...new Set(ids ?? [])].filter((id) => plots[id]);
     const now = this.#maximized ?? [];
-    if (kept.length !== now.length || kept.some((id, i) => id !== now[i])) this.#maximized = kept.length ? kept : null;
+    if (kept.length !== now.length || kept.some((id, i) => id !== now[i]))
+      this.#maximized = kept.length ? kept : null;
     this.selection.prune();
   }
 
@@ -154,17 +184,23 @@ export class Workspace {
   /** The plots of the open tab as they show, in layout order: only the maximized ones while some are. */
   shownIds() {
     const ids = plotIds(this.layout);
-    return this.#maximized ? ids.filter((id) => this.#maximized!.includes(id)) : ids;
+    return this.#maximized
+      ? ids.filter((id) => this.#maximized!.includes(id))
+      : ids;
   }
 
   /** Whether plot `id` is one the open tab shows: one of its plots, and while some are maximized, one of those. */
   shows(id: string | null | undefined) {
-    return id != null && !!this.plots?.[id] && (this.#maximized?.includes(id) ?? true);
+    return (
+      id != null &&
+      !!this.plots?.[id] &&
+      (this.#maximized?.includes(id) ?? true)
+    );
   }
 
   /** The time plots of the open tab. */
   timeIds() {
-    return plotIds(this.layout).filter((id) => this.plots[id]?.kind === 'time');
+    return plotIds(this.layout).filter((id) => this.plots[id]?.kind === "time");
   }
 
   /** The signal keys the open tab shows as spectra. */
@@ -172,7 +208,7 @@ export class Workspace {
     const keys = new Set<string>();
     for (const id of plotIds(this.layout)) {
       const p = this.plots[id];
-      if (p?.kind === 'spectrum') for (const i of p.items) keys.add(i.key);
+      if (p?.kind === "spectrum") for (const i of p.items) keys.add(i.key);
     }
     return [...keys];
   }
@@ -186,10 +222,14 @@ export class Workspace {
     const asks = new Map<string, number | null>();
     for (const id of plotIds(this.layout)) {
       const p = this.plots[id];
-      if (p?.kind !== 'capture') continue;
+      if (p?.kind !== "capture") continue;
       for (const i of p.items) {
-        const delay = p.auto ? (p.autoDelay ?? CAPTURE_DELAY) : null, had = asks.get(i.key) ?? null;
-        asks.set(i.key, delay === null ? had : had === null ? delay : Math.min(had, delay));
+        const delay = p.auto ? (p.autoDelay ?? CAPTURE_DELAY) : null,
+          had = asks.get(i.key) ?? null;
+        asks.set(
+          i.key,
+          delay === null ? had : had === null ? delay : Math.min(had, delay),
+        );
       }
     }
     return asks;
@@ -222,15 +262,20 @@ export class Workspace {
     const i = this.#tabs.findIndex((x) => x.id === t.id);
     if (i < 0) return;
     const rest = this.#tabs.filter((x) => x.id !== t.id);
-    this.#set(rest.length ? rest : [emptyTab('Layout 1')]);
-    if (this.activeId === t.id) this.selectTab(this.#tabs[Math.max(0, i - 1)].id);
+    this.#set(rest.length ? rest : [emptyTab("Layout 1")]);
+    if (this.activeId === t.id)
+      this.selectTab(this.#tabs[Math.max(0, i - 1)].id);
   }
 
   /** Puts the tabs in the order of `ids`, each tab's id once. */
   orderTabs(ids: readonly string[]) {
     const byId = new Map(this.#tabs.map((t) => [t.id, t]));
     const next = ids.map((id) => byId.get(id)).filter(Boolean) as Tab[];
-    if (next.length === this.#tabs.length && next.some((t, i) => t !== this.#tabs[i])) this.#set(next);
+    if (
+      next.length === this.#tabs.length &&
+      next.some((t, i) => t !== this.#tabs[i])
+    )
+      this.#set(next);
   }
 
   /** Names tab `id` `name`. */
@@ -248,7 +293,8 @@ export class Workspace {
   /** Moves plot `plotId` of the open tab to the end of tab `tabId`. */
   movePlotToTab(plotId: string, tabId: string) {
     const p = this.plots[plotId];
-    if (!p || tabId === this.tab.id || !this.#tabs.some((t) => t.id === tabId)) return;
+    if (!p || tabId === this.tab.id || !this.#tabs.some((t) => t.id === tabId))
+      return;
     const from = this.tab.id;
     this.#set(
       this.#tabs.map((t) => {
@@ -256,14 +302,25 @@ export class Workspace {
           const { [plotId]: _, ...plots } = t.plots;
           return { ...t, plots, layout: removePlot(t.layout, plotId) };
         }
-        return t.id === tabId ? { ...t, plots: { ...t.plots, [plotId]: p }, layout: append(t.layout, plotId) } : t;
+        return t.id === tabId
+          ? {
+              ...t,
+              plots: { ...t.plots, [plotId]: p },
+              layout: append(t.layout, plotId),
+            }
+          : t;
       }),
     );
   }
 
   /** Adds plot `p` to the open tab, beside plot `where` along `dir`, or else at the end, and focuses it. */
-  addPlot(p: Plot, where: string | null = null, dir: Dir = 'row') {
-    this.placePlot(p, where ? splitBeside(this.layout, where, p.id, dir) : append(this.layout, p.id));
+  addPlot(p: Plot, where: string | null = null, dir: Dir = "row") {
+    this.placePlot(
+      p,
+      where
+        ? splitBeside(this.layout, where, p.id, dir)
+        : append(this.layout, p.id),
+    );
   }
 
   /** Adds plot `p` to the open tab, the tab then laid out as `layout`, and makes it the plot clicked last; plots maximized show the rest again, so it shows. */
@@ -276,7 +333,8 @@ export class Workspace {
   /** Gives plot `id` of the open tab the fields of `patch`, as an edit; a patch that changes nothing is none. */
   setPlot(id: string, patch: Partial<Plot>) {
     const p = this.plots[id];
-    if (!p || Object.entries(patch).every(([k, v]) => p[k as keyof Plot] === v)) return;
+    if (!p || Object.entries(patch).every(([k, v]) => p[k as keyof Plot] === v))
+      return;
     this.#edit((t) => withPlot(t, id, patch));
   }
 
@@ -286,11 +344,18 @@ export class Workspace {
    * step holds it.
    */
   setView(id: string, patch: Partial<Plot>) {
-    if (import.meta.env?.DEV && !Object.keys(patch).every((k) => VIEW_FIELDS.has(k as keyof Plot))) throw new Error(`not what a view shows: ${Object.keys(patch)}`);
+    if (
+      import.meta.env?.DEV &&
+      !Object.keys(patch).every((k) => VIEW_FIELDS.has(k as keyof Plot))
+    )
+      throw new Error(`not what a view shows: ${Object.keys(patch)}`);
     const p = this.plots[id];
-    if (!p || Object.entries(patch).every(([k, v]) => p[k as keyof Plot] === v)) return;
+    if (!p || Object.entries(patch).every(([k, v]) => p[k as keyof Plot] === v))
+      return;
     const tab = this.tab.id;
-    this.#tabs = frozen(this.#tabs.map((t) => (t.id === tab ? withPlot(t, id, patch) : t)));
+    this.#tabs = frozen(
+      this.#tabs.map((t) => (t.id === tab ? withPlot(t, id, patch) : t)),
+    );
   }
 
   /** Lays the open tab out as `layout`. */
@@ -317,7 +382,10 @@ export class Workspace {
   arrangement(): Arrangement | null {
     const ids = plotIds(this.layout);
     if (!ids.length) return null;
-    const as = (name: Arrangement) => (name === 'quadrants' ? ids.length === 4 && equal(this.layout, presets.grid(ids)) : equal(this.layout, presets[name](ids)));
+    const as = (name: Arrangement) =>
+      name === "quadrants"
+        ? ids.length === 4 && equal(this.layout, presets.grid(ids))
+        : equal(this.layout, presets[name](ids));
     return ARRANGEMENTS.map(([name]) => name).find(as) ?? null;
   }
 
@@ -326,15 +394,20 @@ export class Workspace {
     let ids = plotIds(this.layout);
     const added: Record<string, Plot> = {};
 
-    if (name === 'quadrants') {
+    if (name === "quadrants") {
       while (ids.length < 4) {
-        const p = newPlot('time', 'overlay', []);
+        const p = newPlot("time", "overlay", []);
         added[p.id] = p;
         ids = [...ids, p.id];
       }
-      name = 'grid';
+      name = "grid";
     }
-    if (ids.length) this.#edit((t) => ({ ...t, plots: { ...t.plots, ...added }, layout: presets[name](ids) }));
+    if (ids.length)
+      this.#edit((t) => ({
+        ...t,
+        plots: { ...t.plots, ...added },
+        layout: presets[name](ids),
+      }));
     this.#fill(null);
   }
 

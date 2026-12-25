@@ -10,21 +10,22 @@
   //
   // `children(props)` draws the button with the trigger's props. A menu's
   // trigger takes them, and merges them with its own.
-  import type { Snippet } from 'svelte';
-  import * as Tooltip from '$lib/components/ui/tooltip/index.ts';
-  import { tooltipHidden } from './overlay.svelte.ts';
-  import { tips } from './Tips.svelte';
+  import type { Snippet } from "svelte";
+  import * as Tooltip from "$lib/components/ui/tooltip/index.ts";
+  import { tooltipHidden } from "./overlay.svelte.ts";
+  import { tips } from "./Tips.svelte";
 
   interface Props {
     text?: string;
     keys?: readonly string[];
     detail?: Snippet;
-    side?: 'top' | 'left';
+    side?: "top" | "left";
     children: Snippet<[Record<string, unknown>]>;
   }
 
-  let { text, keys = [], detail, side = 'top', children }: Props = $props();
-  const tether = tips(), hidden = tooltipHidden();
+  let { text, keys = [], detail, side = "top", children }: Props = $props();
+  const tether = tips(),
+    hidden = tooltipHidden();
 </script>
 
 <Tooltip.Trigger {tether} payload={{ text, keys, detail, side, hidden }}>

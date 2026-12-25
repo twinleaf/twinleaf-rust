@@ -8,21 +8,26 @@
 // the browser has no such window, the files are made and each downloads
 // as any file does.
 
-import * as clock from './clock.ts';
-import type { ExportRange } from './protocol.ts';
+import * as clock from "./clock.ts";
+import type { ExportRange } from "./protocol.ts";
 
 /** What the save windows of a browser that has them add to the DOM's types. */
 declare global {
   interface Window {
-    showSaveFilePicker(options: { suggestedName: string; types: { description: string; accept: Record<string, string[]> }[] }): Promise<FileSystemFileHandle>;
-    showDirectoryPicker(options: { mode: 'readwrite' }): Promise<FileSystemDirectoryHandle>;
+    showSaveFilePicker(options: {
+      suggestedName: string;
+      types: { description: string; accept: Record<string, string[]> }[];
+    }): Promise<FileSystemFileHandle>;
+    showDirectoryPicker(options: {
+      mode: "readwrite";
+    }): Promise<FileSystemDirectoryHandle>;
   }
   interface FileSystemFileHandle {
     remove?(): Promise<void>;
   }
 }
 
-export type Format = 'csv' | 'h5';
+export type Format = "csv" | "h5";
 
 export interface FileType {
   ext: string;
@@ -44,13 +49,13 @@ export type Where =
 
 /** What each data format is, for the save window. */
 export const FORMATS: Record<Format, FileType> = {
-  csv: { ext: 'csv', mime: 'text/csv', description: 'CSV table' },
-  h5: { ext: 'h5', mime: 'application/x-hdf5', description: 'HDF5 file' },
+  csv: { ext: "csv", mime: "text/csv", description: "CSV table" },
+  h5: { ext: "h5", mime: "application/x-hdf5", description: "HDF5 file" },
 };
 
 /** The stamp of an export made at `date`, as its file names have it: 20261108-140501. */
 export function exportStamp(date = new Date(clock.wall())) {
-  const two = (n: number) => String(n).padStart(2, '0');
+  const two = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}${two(date.getMonth() + 1)}${two(date.getDate())}-${two(date.getHours())}${two(date.getMinutes())}${two(date.getSeconds())}`;
 }
 
@@ -60,8 +65,12 @@ export function exportName(format: Format, date = new Date(clock.wall())) {
 }
 
 /** The URL the hub serves an export at: traces `ids` of hub `hub` within [t0, t1]. */
-export function exportUrl({ hub, ids, t0, t1 }: ExportRange, format: Format, name: string) {
-  return `/api/export?${new URLSearchParams({ hub, ids: ids.join(','), t0, t1, format, name } as unknown as Record<string, string>)}`;
+export function exportUrl(
+  { hub, ids, t0, t1 }: ExportRange,
+  format: Format,
+  name: string,
+) {
+  return `/api/export?${new URLSearchParams({ hub, ids: ids.join(","), t0, t1, format, name } as unknown as Record<string, string>)}`;
 }
 
 /**
@@ -69,10 +78,22 @@ export function exportUrl({ hub, ids, t0, t1 }: ExportRange, format: Format, nam
  * the hub whole, as a Blob. Says how many bytes have come as they do,
  * through `progress`; `signal` aborts it.
  */
-export async function fetchExport(request: ExportRange, format: Format, name: string, { signal, progress = () => {} }: { signal?: AbortSignal; progress?: (bytes: number) => void } = {}) {
+export async function fetchExport(
+  request: ExportRange,
+  format: Format,
+  name: string,
+  {
+    signal,
+    progress = () => {},
+  }: { signal?: AbortSignal; progress?: (bytes: number) => void } = {},
+) {
   const response = await fetch(exportUrl(request, format, name), { signal });
-  if (!response.ok) throw new Error((await response.json().catch(() => null))?.error ?? response.statusText);
-  const reader = response.body!.getReader(), chunks: Uint8Array<ArrayBuffer>[] = [];
+  if (!response.ok)
+    throw new Error(
+      (await response.json().catch(() => null))?.error ?? response.statusText,
+    );
+  const reader = response.body!.getReader(),
+    chunks: Uint8Array<ArrayBuffer>[] = [];
   let bytes = 0;
   for (;;) {
     const { done, value } = await reader.read();
@@ -85,7 +106,7 @@ export async function fetchExport(request: ExportRange, format: Format, name: st
 }
 
 /** `n` files, as a sentence counts them: 1 file, 2 files. */
-export const filesText = (n: number) => (n === 1 ? '1 file' : `${n} files`);
+export const filesText = (n: number) => (n === 1 ? "1 file" : `${n} files`);
 
 /**
  * Where `files` will go, asked before any is made; called within a press,
@@ -94,17 +115,33 @@ export const filesText = (n: number) => (n === 1 ? '1 file' : `${n} files`);
  * no such window, they download. Resolves to null when the window was
  * closed with nothing picked.
  */
-export async function askWhere(files: { name: string; type: FileType }[]): Promise<Where | null> {
+export async function askWhere(
+  files: { name: string; type: FileType }[],
+): Promise<Where | null> {
   const one = files.length === 1;
-  if (typeof (one ? window.showSaveFilePicker : window.showDirectoryPicker) !== 'function') return { download: true };
+  if (
+    typeof (one ? window.showSaveFilePicker : window.showDirectoryPicker) !==
+    "function"
+  )
+    return { download: true };
   try {
     if (one) {
       const [f] = files;
-      return { file: await window.showSaveFilePicker({ suggestedName: f.name, types: [{ description: f.type.description, accept: { [f.type.mime]: [`.${f.type.ext}`] } }] }) };
+      return {
+        file: await window.showSaveFilePicker({
+          suggestedName: f.name,
+          types: [
+            {
+              description: f.type.description,
+              accept: { [f.type.mime]: [`.${f.type.ext}`] },
+            },
+          ],
+        }),
+      };
     }
-    return { folder: await window.showDirectoryPicker({ mode: 'readwrite' }) };
+    return { folder: await window.showDirectoryPicker({ mode: "readwrite" }) };
   } catch (error) {
-    if ((error as Error).name === 'AbortError') return null;
+    if ((error as Error).name === "AbortError") return null;
     throw error;
   }
 }
@@ -120,7 +157,11 @@ export async function putFiles(where: Where, made: Made[]) {
     return [{ name: where.file.name, bytes: made[0].blob.size }];
   }
   for (const f of made) {
-    if (where.folder) await write(await where.folder.getFileHandle(f.name, { create: true }), f.blob);
+    if (where.folder)
+      await write(
+        await where.folder.getFileHandle(f.name, { create: true }),
+        f.blob,
+      );
     else download(f);
   }
   return made.map((f) => ({ name: f.name, bytes: f.blob.size }));
@@ -145,7 +186,7 @@ async function write(handle: FileSystemFileHandle, blob: Blob) {
 
 /** Has the browser download `f`, as any file does. */
 function download(f: Made) {
-  const a = document.createElement('a');
+  const a = document.createElement("a");
   a.href = URL.createObjectURL(f.blob);
   a.download = f.name;
   a.click();

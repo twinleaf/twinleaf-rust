@@ -10,13 +10,31 @@
 // capture's `label` and `status`, `devices`, `mounts`, `pps` and
 // `detailsDropped`.
 
-import { SvelteMap } from 'svelte/reactivity';
-import { api, captureKey } from './protocol.ts';
-import type { CaptureLabel, CaptureState, CatalogState, Frame, GroupInfo, Held, Installed, Message, MountInfo, Paused, Presence, RpcInfo, SourceKind, Step, TraceInfo, UpgradeState, WindowReply } from './protocol.ts';
-import { keep, shotOf } from './shots.ts';
-import type { Shot } from './shots.ts';
-import { colors } from './colors.svelte.ts';
-import * as clock from './clock.ts';
+import { SvelteMap } from "svelte/reactivity";
+import { api, captureKey } from "./protocol.ts";
+import type {
+  CaptureLabel,
+  CaptureState,
+  CatalogState,
+  Frame,
+  GroupInfo,
+  Held,
+  Installed,
+  Message,
+  MountInfo,
+  Paused,
+  Presence,
+  RpcInfo,
+  SourceKind,
+  Step,
+  TraceInfo,
+  UpgradeState,
+  WindowReply,
+} from "./protocol.ts";
+import { keep, shotOf } from "./shots.ts";
+import type { Shot } from "./shots.ts";
+import { colors } from "./colors.svelte.ts";
+import * as clock from "./clock.ts";
 
 /** The hub's raw history. */
 export interface Memory {
@@ -49,7 +67,7 @@ export interface Firmware {
 
 /** Where an upgrade of a device stands, its fields those of the states that have them. */
 export interface Upgrade {
-  state: Exclude<UpgradeState['state'], 'idle'>;
+  state: Exclude<UpgradeState["state"], "idle">;
   cancellable: boolean;
   source: SourceKind;
   target: string;
@@ -62,7 +80,7 @@ export interface Upgrade {
 
 /** Where a capture RPC stands. */
 export interface CaptureStatus {
-  state: CaptureState['state'];
+  state: CaptureState["state"];
   /** That of the last capture the hub read of it. */
   number: number;
   /** The seconds between captures while a page asks for them again and again, or null. */
@@ -76,7 +94,7 @@ export interface CaptureStatus {
 }
 
 /** A plot reads two layers of windows of the hub's history. */
-export type Layer = 'detail' | 'overview';
+export type Layer = "detail" | "overview";
 
 /** A window to read. */
 interface Ask {
@@ -124,21 +142,36 @@ const SAME_SPAN = 1 + 1e-9;
  * hub's last `memory` message, which it sends once a second while what it
  * holds changes.
  */
-export function dropping(memory: Pick<Memory, 'seconds' | 'bytes' | 'held'>, maxAge: number, budget: number) {
+export function dropping(
+  memory: Pick<Memory, "seconds" | "bytes" | "held">,
+  maxAge: number,
+  budget: number,
+) {
   const { seconds: live, bytes } = memory;
   const perSecond = live > 0 ? bytes / live : 0;
-  const kept = Math.min(live, maxAge, budget < bytes ? live * (budget / bytes) : live);
+  const kept = Math.min(
+    live,
+    maxAge,
+    budget < bytes ? live * (budget / bytes) : live,
+  );
   const held = memory.held;
-  if (!held || !(held.seconds > 0)) return { live: Math.max(0, live - kept), paused: 0 };
+  if (!held || !(held.seconds > 0))
+    return { live: Math.max(0, live - kept), paused: 0 };
   // Seconds back from the newest live row: the live history begins at
   // `live`, the paused copy's newest row is where it meets it.
   const beyond = perSecond > 0 ? held.bytes / perSecond : 0;
   const pause = live - Math.max(0, held.seconds - beyond);
   const from = pause + Math.min(held.seconds, maxAge);
   const alone = Math.max(0, from - Math.max(pause, kept));
-  const room = perSecond > 0 ? Math.max(0, budget - kept * perSecond) / perSecond : Infinity;
+  const room =
+    perSecond > 0
+      ? Math.max(0, budget - kept * perSecond) / perSecond
+      : Infinity;
   const heldKept = Math.min(held.seconds, maxAge) - Math.max(0, alone - room);
-  return { live: Math.max(0, live - kept), paused: Math.max(0, held.seconds - heldKept) };
+  return {
+    live: Math.max(0, live - kept),
+    paused: Math.max(0, held.seconds - heldKept),
+  };
 }
 
 /**
@@ -182,7 +215,8 @@ export class Points {
     const live = this.length;
     let cap = this.cap;
     while (live + more > cap * 0.75) cap *= 2;
-    const x = new Float64Array(cap), y = new Float32Array(cap);
+    const x = new Float64Array(cap),
+      y = new Float32Array(cap);
     x.set(this.x.subarray(this.start, this.end));
     y.set(this.y.subarray(this.start, this.end));
     this.shift += this.start;
@@ -201,14 +235,16 @@ export class Points {
       // A point earlier than the last one also lifts the pen, so a line
       // never runs backwards in time.
       const back = this.end > this.start && xs[i] < this.x[this.end - 1];
-      if (((i === 0 && breakFirst) || back) && this.end > this.start) this.breaks.push(this.absEnd);
+      if (((i === 0 && breakFirst) || back) && this.end > this.start)
+        this.breaks.push(this.absEnd);
       this.x[this.end] = xs[i];
       this.y[this.end] = ys[i];
       this.end++;
     }
     const keepFrom = this.x[this.end - 1] - this.keep;
     while (this.start < this.end && this.x[this.start] < keepFrom) this.start++;
-    while (this.breaks.length && this.breaks[0] <= this.absStart) this.breaks.shift();
+    while (this.breaks.length && this.breaks[0] <= this.absStart)
+      this.breaks.shift();
   }
 
   /** Drops every point; the next one starts a new line. */
@@ -219,7 +255,8 @@ export class Points {
 
   /** First absolute index whose x is >= t. */
   lowerBound(t: number) {
-    let lo = this.start, hi = this.end;
+    let lo = this.start,
+      hi = this.end;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
       if (this.x[mid] < t) lo = mid + 1;
@@ -237,7 +274,8 @@ export class Points {
 
   /** The y extent of absolute points [a0, a1). */
   extent(a0: number, a1: number) {
-    let lo = Infinity, hi = -Infinity;
+    let lo = Infinity,
+      hi = -Infinity;
     for (let i = a0 - this.shift, e = a1 - this.shift; i < e; i++) {
       const v = this.y[i];
       if (v < lo) lo = v;
@@ -257,7 +295,11 @@ export class Trace extends Points {
   declare key: string;
   declare levels: Points[];
   /** The newest. */
-  declare spectrum: { f: Float32Array; a: Float32Array; floor: number | null } | null;
+  declare spectrum: {
+    f: Float32Array;
+    a: Float32Array;
+    floor: number | null;
+  } | null;
   constructor(meta: TraceInfo) {
     super();
     this.meta = meta;
@@ -298,10 +340,10 @@ export class Detail {
   declare shift: number;
   declare start: number;
   declare end: number;
-  declare lowerBound: Points['lowerBound'];
-  declare xAt: Points['xAt'];
-  declare yAt: Points['yAt'];
-  declare extent: Points['extent'];
+  declare lowerBound: Points["lowerBound"];
+  declare xAt: Points["xAt"];
+  declare yAt: Points["yAt"];
+  declare extent: Points["extent"];
 
   constructor(trace: Trace, reply: WindowReply) {
     this.trace = trace;
@@ -352,13 +394,24 @@ export class Capture {
   /** What its metadata says a capture of it is of, or null while the device has not said. */
   label = $state.raw<CaptureLabel | null>(null);
   /** Where it stands, as the hub's `capture` says. */
-  status = $state.raw<CaptureStatus>({ state: 'idle', number: 0, repeat: null, since: 0 });
+  status = $state.raw<CaptureStatus>({
+    state: "idle",
+    number: 0,
+    repeat: null,
+    since: 0,
+  });
   /** Its shots, which only the session adds to. */
   shots: Shot[] = [];
   /** What a person reads it as: the name its metadata gives, or its RPC's, after its device's route as a signal key has it. */
-  title: string = $derived(`${(this as Capture).key.slice(0, (this as Capture).key.lastIndexOf('/') + 1)}${this.label?.name || (this as Capture).rpc}`);
+  title: string = $derived(
+    `${(this as Capture).key.slice(0, (this as Capture).key.lastIndexOf("/") + 1)}${this.label?.name || (this as Capture).rpc}`,
+  );
   /** Its units and those of its x axis, with the x axis's name, as a plot reads a signal's `meta`. */
-  meta = $derived({ units: this.label?.units ?? '', xName: this.label?.x_name ?? '', xUnits: this.label?.x_units ?? '' });
+  meta = $derived({
+    units: this.label?.units ?? "",
+    xName: this.label?.x_name ?? "",
+    xUnits: this.label?.x_units ?? "",
+  });
 
   constructor(route: string, rpc: string) {
     this.route = route;
@@ -378,7 +431,7 @@ export class Device {
   /** The serial the hub's `device` message gives, or null. */
   deviceSerial = $state<string | null>(null);
   firmware = $state<string | null>(null);
-  presence = $state<Presence>('connecting');
+  presence = $state<Presence>("connecting");
   /** The page time its presence turned lost, in ms, or null while it is not. */
   lostAt = $state<number | null>(null);
   /** How many times its presence turned alive: one more each time it reconnects. */
@@ -406,9 +459,11 @@ export class Device {
 
   /** Takes the values of a `settings` message, changing only those that differ. */
   announce(values: Record<string, unknown>) {
-    for (const name of [...this.values.keys()]) if (!(name in values)) this.#change(name, () => this.values.delete(name));
+    for (const name of [...this.values.keys()])
+      if (!(name in values)) this.#change(name, () => this.values.delete(name));
     for (const [name, value] of Object.entries(values)) {
-      if (!this.values.has(name) || !sameValue(this.values.get(name), value)) this.#change(name, () => this.values.set(name, value));
+      if (!this.values.has(name) || !sameValue(this.values.get(name), value))
+        this.#change(name, () => this.values.set(name, value));
     }
   }
 
@@ -424,7 +479,8 @@ export class Device {
 }
 
 /** Whether two values of a device are the same. */
-export const sameValue = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
+export const sameValue = (a: unknown, b: unknown) =>
+  a === b || JSON.stringify(a) === JSON.stringify(b);
 
 export class Session {
   /** The traces, sorted by signal key: what the signal lists show. */
@@ -471,7 +527,9 @@ export class Session {
   /** Lists the captures `keep(capture)` holds of those listed, and gives each listed a colour. */
   #listCaptures(keep: (capture: Capture) => boolean) {
     for (const c of this.captures) if (!keep(c)) this.byKey.delete(c.key);
-    this.captures = [...this.byKey.values()].filter((c) => c instanceof Capture).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    this.captures = [...this.byKey.values()]
+      .filter((c) => c instanceof Capture)
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     colors.give(this.captures.map((c) => c.key));
   }
 
@@ -492,10 +550,16 @@ export class Session {
     if (!this.arrivals.length) return;
     this.forgetArrivals(perfMs);
     const goal = Math.max(...this.arrivals.map((a) => a[1]));
-    const dt = this.tickedAt === null ? 0 : Math.max(0, perfMs - this.tickedAt) / 1000;
+    const dt =
+      this.tickedAt === null ? 0 : Math.max(0, perfMs - this.tickedAt) / 1000;
     this.tickedAt = perfMs;
-    if (this.offset === null || Math.abs(goal - this.offset) > CLOCK_SNAP) this.offset = goal;
-    else this.offset += Math.max(-CLOCK_SLEW * dt, Math.min(CLOCK_SLEW * dt, goal - this.offset));
+    if (this.offset === null || Math.abs(goal - this.offset) > CLOCK_SNAP)
+      this.offset = goal;
+    else
+      this.offset += Math.max(
+        -CLOCK_SLEW * dt,
+        Math.min(CLOCK_SLEW * dt, goal - this.offset),
+      );
   }
 
   /** The device at `route`, made the first time the routes list it. */
@@ -508,17 +572,20 @@ export class Session {
   /** Applies one text message other than `hub`. */
   text(msg: Message) {
     switch (msg.type) {
-      case 'trace': {
+      case "trace": {
         // A trace the hub sends again has new units, rate or epoch.
-        if (this.traces.has(msg.trace.id)) return void (this.traces.get(msg.trace.id)!.meta = msg.trace);
+        if (this.traces.has(msg.trace.id))
+          return void (this.traces.get(msg.trace.id)!.meta = msg.trace);
         const t = new Trace(msg.trace);
         this.traces.set(t.meta.id, t);
         this.byKey.set(t.key, t);
-        this.signals = [...this.traces.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        this.signals = [...this.traces.values()].sort((a, b) =>
+          a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
+        );
         colors.give(this.signals.map((s) => s.key));
         return;
       }
-      case 'clear':
+      case "clear":
         // The hub sends its history again: at a new decimation, or of a
         // device whose times started over. The newest point is then of the
         // copy that follows, and the clock moves to it (`tick`), at once
@@ -529,57 +596,110 @@ export class Session {
         this.clearAllWindows();
         this.detailsDropped++;
         return;
-      case 'config':
+      case "config":
         this.pps = msg.pps;
         this.levels = msg.levels ?? [];
         return;
-      case 'memory':
-        this.memory = { bytes: msg.bytes, budget: msg.budget, seconds: msg.seconds, maxAge: msg.max_age, rate: msg.rate, held: msg.held ?? null, oldest: msg.oldest ?? {}, paused: msg.paused ?? null };
-        for (const [id, t] of Object.entries(this.memory.oldest)) this.firstHeld[id] ??= t;
+      case "memory":
+        this.memory = {
+          bytes: msg.bytes,
+          budget: msg.budget,
+          seconds: msg.seconds,
+          maxAge: msg.max_age,
+          rate: msg.rate,
+          held: msg.held ?? null,
+          oldest: msg.oldest ?? {},
+          paused: msg.paused ?? null,
+        };
+        for (const [id, t] of Object.entries(this.memory.oldest))
+          this.firstHeld[id] ??= t;
         return;
-      case 'routes':
+      case "routes":
         this.mounts = msg.mounts;
-        for (const route of [...this.devices.keys()]) if (!msg.routes.includes(route)) this.devices.delete(route);
+        for (const route of [...this.devices.keys()])
+          if (!msg.routes.includes(route)) this.devices.delete(route);
         for (const route of msg.routes) this.device(route);
         this.#listCaptures((c) => msg.routes.includes(c.route));
         return;
-      case 'captures':
+      case "captures":
         for (const { rpc, label } of msg.captures) {
           const key = captureKey({ route: msg.route, rpc });
-          if (!this.byKey.has(key)) this.byKey.set(key, new Capture(msg.route, rpc));
+          if (!this.byKey.has(key))
+            this.byKey.set(key, new Capture(msg.route, rpc));
           (this.byKey.get(key) as Capture).label = label ?? null;
         }
-        this.#listCaptures((c) => c.route !== msg.route || msg.captures.some((listed) => listed.rpc === c.rpc));
+        this.#listCaptures(
+          (c) =>
+            c.route !== msg.route ||
+            msg.captures.some((listed) => listed.rpc === c.rpc),
+        );
         return;
-      case 'capture': {
+      case "capture": {
         const c = this.byKey.get(captureKey(msg)) as Capture | undefined;
-        if (c) c.status = { state: msg.state, number: msg.number, repeat: msg.repeat ?? null, read: msg.read, size: msg.size, error: msg.error, gone: msg.gone, since: clock.now() };
+        if (c)
+          c.status = {
+            state: msg.state,
+            number: msg.number,
+            repeat: msg.repeat ?? null,
+            read: msg.read,
+            size: msg.size,
+            error: msg.error,
+            gone: msg.gone,
+            since: clock.now(),
+          };
         return;
       }
       // The server sends a device's messages only while the routes list it.
-      case 'device': {
+      case "device": {
         const d = this.devices.get(msg.route);
         if (!d) return;
-        if (msg.presence === 'alive' && d.presence !== 'alive') d.connections++;
-        if (msg.presence !== 'lost') d.lostAt = null;
-        else if (d.presence !== 'lost') d.lostAt = clock.now();
-        return void Object.assign(d, { name: msg.name, deviceSerial: msg.serial, firmware: msg.firmware, presence: msg.presence });
+        if (msg.presence === "alive" && d.presence !== "alive") d.connections++;
+        if (msg.presence !== "lost") d.lostAt = null;
+        else if (d.presence !== "lost") d.lostAt = clock.now();
+        return void Object.assign(d, {
+          name: msg.name,
+          deviceSerial: msg.serial,
+          firmware: msg.firmware,
+          presence: msg.presence,
+        });
       }
-      case 'table': {
+      case "table": {
         const d = this.devices.get(msg.route);
-        if (d) d.table = msg.error ? { error: msg.error, rpcs: [], groups: [] } : { rpcs: msg.rpcs!, groups: msg.groups ?? [] };
+        if (d)
+          d.table = msg.error
+            ? { error: msg.error, rpcs: [], groups: [] }
+            : { rpcs: msg.rpcs!, groups: msg.groups ?? [] };
         return;
       }
-      case 'settings':
+      case "settings":
         return this.devices.get(msg.route)?.announce(msg.values);
-      case 'firmware': {
+      case "firmware": {
         const d = this.devices.get(msg.route);
-        if (d) d.fw = { installed: msg.installed ?? null, catalog: msg.catalog ?? { state: 'unchecked' }, imageLimit: msg.image_limit };
+        if (d)
+          d.fw = {
+            installed: msg.installed ?? null,
+            catalog: msg.catalog ?? { state: "unchecked" },
+            imageLimit: msg.image_limit,
+          };
         return;
       }
-      case 'upgrade': {
+      case "upgrade": {
         const d = this.devices.get(msg.route);
-        if (d) d.upgrade = msg.state === 'idle' ? null : { state: msg.state, cancellable: msg.cancellable, source: msg.source, target: msg.target, sent: msg.sent, size: msg.size, step: msg.step, error: msg.error, installed: msg.installed ?? null };
+        if (d)
+          d.upgrade =
+            msg.state === "idle"
+              ? null
+              : {
+                  state: msg.state,
+                  cancellable: msg.cancellable,
+                  source: msg.source,
+                  target: msg.target,
+                  sent: msg.sent,
+                  size: msg.size,
+                  step: msg.step,
+                  error: msg.error,
+                  installed: msg.installed ?? null,
+                };
         return;
       }
     }
@@ -593,12 +713,12 @@ export class Session {
    * device lists is dropped.
    */
   apply(frame: Frame, perfMs = clock.now()) {
-    if (frame.kind === 'capture') {
+    if (frame.kind === "capture") {
       const c = this.byKey.get(captureKey(frame)) as Capture | undefined;
       if (c) keep(c.shots, shotOf(frame, clock.wall()));
       return true;
     }
-    if (frame.kind === 'spectra') {
+    if (frame.kind === "spectra") {
       for (const { id, f, a, floor } of frame.spectra) {
         const t = this.traces.get(id);
         if (!t) return false;
@@ -623,7 +743,11 @@ export class Session {
 
   /** Drops the arrivals older than CLOCK_WINDOW_MS before `perfMs`, keeping the newest, also while no frame ticks. */
   forgetArrivals(perfMs: number) {
-    while (this.arrivals.length > 1 && this.arrivals[0][0] < perfMs - CLOCK_WINDOW_MS) this.arrivals.shift();
+    while (
+      this.arrivals.length > 1 &&
+      this.arrivals[0][0] < perfMs - CLOCK_WINDOW_MS
+    )
+      this.arrivals.shift();
   }
 
   // A paused plot draws from windows of the hub's history, in two layers:
@@ -645,7 +769,8 @@ export class Session {
    * while it has not said.
    */
   held(traces: Iterable<Trace>) {
-    let oldest: number | null = null, dropped = false;
+    let oldest: number | null = null,
+      dropped = false;
     for (const t of traces) {
       const at = this.memory?.oldest?.[t.meta.id];
       if (at === undefined) continue;
@@ -653,7 +778,10 @@ export class Session {
       if (at > this.firstHeld[t.meta.id]) dropped = true;
     }
     if (oldest === null) {
-      for (const t of traces) for (const l of t.levels) if (l.length) oldest = Math.min(oldest ?? Infinity, l.xAt(l.absStart));
+      for (const t of traces)
+        for (const l of t.levels)
+          if (l.length)
+            oldest = Math.min(oldest ?? Infinity, l.xAt(l.absStart));
     }
     return { oldest, dropped, history: this.memory?.maxAge || null };
   }
@@ -665,7 +793,9 @@ export class Session {
 
   /** Whether plot `plotId` has a window read in flight or still to send, of either layer. */
   reading(plotId: string) {
-    return Object.values(this.reads.get(plotId) ?? {}).some((r) => r.flying || r.waiting || r.sent);
+    return Object.values(this.reads.get(plotId) ?? {}).some(
+      (r) => r.flying || r.waiting || r.sent,
+    );
   }
 
   // Each layer of each plot reads one window at a time, and sends at most
@@ -685,12 +815,36 @@ export class Session {
    * `width` px wide, for plot `plotId`'s `layer`: read at once, or once the
    * layer's read in flight has landed or the frame has passed.
    */
-  fetchWindow(plotId: string, layer: Layer, traces: Trace[], x0: number, x1: number, pad: number, width: number) {
+  fetchWindow(
+    plotId: string,
+    layer: Layer,
+    traces: Trace[],
+    x0: number,
+    x1: number,
+    pad: number,
+    width: number,
+  ) {
     let reads = this.reads.get(plotId);
-    if (!reads) this.reads.set(plotId, (reads = { detail: { flying: null, waiting: null, sent: null }, overview: { flying: null, waiting: null, sent: null } }));
+    if (!reads)
+      this.reads.set(
+        plotId,
+        (reads = {
+          detail: { flying: null, waiting: null, sent: null },
+          overview: { flying: null, waiting: null, sent: null },
+        }),
+      );
     const read = reads[layer];
-    const ask = { traces, t0: x0 - pad, t1: x1 + pad, width }, flying = read.flying;
-    if (flying && !(flying.t0 <= x0 && flying.t1 >= x1 && flying.t1 - flying.t0 <= (ask.t1 - ask.t0) * SAME_SPAN)) this.#abort(read);
+    const ask = { traces, t0: x0 - pad, t1: x1 + pad, width },
+      flying = read.flying;
+    if (
+      flying &&
+      !(
+        flying.t0 <= x0 &&
+        flying.t1 >= x1 &&
+        flying.t1 - flying.t0 <= (ask.t1 - ask.t0) * SAME_SPAN
+      )
+    )
+      this.#abort(read);
     read.waiting = ask;
     this.#send(plotId, layer, read);
   }
@@ -704,16 +858,35 @@ export class Session {
       read.sent = null;
       this.#send(plotId, layer, read);
     });
-    const { traces, t0, t1, width } = ask, abort = new AbortController();
+    const { traces, t0, t1, width } = ask,
+      abort = new AbortController();
     const flying = (read.flying = { t0, t1, abort });
-    const one = (t: Trace) => api.window({ hub: this.id, id: t.meta.id, t0, t1, width, signal: abort.signal }).then((reply) => [t, reply] as const, () => null);
+    const one = (t: Trace) =>
+      api
+        .window({
+          hub: this.id,
+          id: t.meta.id,
+          t0,
+          t1,
+          width,
+          signal: abort.signal,
+        })
+        .then(
+          (reply) => [t, reply] as const,
+          () => null,
+        );
     Promise.all(traces.map(one)).then((replies) => {
       // Aborted, it is no longer the layer's read.
       if (read.flying !== flying) return;
       read.flying = null;
       let windows = this.windows.get(plotId);
-      if (!windows) this.windows.set(plotId, (windows = { detail: new Map(), overview: new Map() }));
-      for (const got of replies) if (got) windows[layer].set(got[0], new Detail(got[0], got[1]));
+      if (!windows)
+        this.windows.set(
+          plotId,
+          (windows = { detail: new Map(), overview: new Map() }),
+        );
+      for (const got of replies)
+        if (got) windows[layer].set(got[0], new Detail(got[0], got[1]));
       this.#send(plotId, layer, read);
     });
   }
@@ -728,12 +901,17 @@ export class Session {
   /** Drops the plot's windows, as its view streams again, with the reads on their way and still to send. */
   clearWindows(plotId: string) {
     this.windows.delete(plotId);
-    for (const read of Object.values(this.reads.get(plotId) ?? {})) this.#abort(read);
+    for (const read of Object.values(this.reads.get(plotId) ?? {}))
+      this.#abort(read);
     this.reads.delete(plotId);
   }
 
   /** Drops every plot's windows and reads, as the hub's history is replaced or the page leaves the hub. */
   clearAllWindows() {
-    for (const plotId of new Set([...this.windows.keys(), ...this.reads.keys()])) this.clearWindows(plotId);
+    for (const plotId of new Set([
+      ...this.windows.keys(),
+      ...this.reads.keys(),
+    ]))
+      this.clearWindows(plotId);
   }
 }

@@ -29,16 +29,16 @@
 // with the seconds the page fell behind, over the minute. So it is the
 // largest hole a plot of one stream shows, and never less than any.
 
-import { SvelteMap } from 'svelte/reactivity';
-import type { LossMessage } from './protocol.ts';
+import { SvelteMap } from "svelte/reactivity";
+import type { LossMessage } from "./protocol.ts";
 
 /** How long a loss stays in the status bar, in ms. */
 export const RECENT_MS = 60_000;
 /** The seconds of data one change the page fell behind stands for: the hub's flush. */
 const CHANGE_SECONDS = 0.016;
-export type Cause = 'link' | 'dropped' | 'skipped' | 'behind';
+export type Cause = "link" | "dropped" | "skipped" | "behind";
 /** The causes, in the order equal ones are listed. */
-export const CAUSES: Cause[] = ['link', 'dropped', 'skipped', 'behind'];
+export const CAUSES: Cause[] = ["link", "dropped", "skipped", "behind"];
 
 /** A device's counts: the drops of its link and their seconds, and the samples skipped and dropped. */
 export interface Counts {
@@ -110,7 +110,7 @@ export class Losses {
     this.#hub = id;
     if (!(behind > 0)) return;
     this.behind++;
-    this.#note(now, 'behind', 1, 0, behind * CHANGE_SECONDS);
+    this.#note(now, "behind", 1, 0, behind * CHANGE_SECONDS);
   }
 
   /**
@@ -120,16 +120,26 @@ export class Losses {
    */
   apply(msg: LossMessage, inSnapshot: boolean, now: number) {
     const before = this.#heard.get(msg.route);
-    const streams = Object.fromEntries(Object.entries(msg.streams).map(([name, s]) => [name, { rate: s.rate, skipped: s.skipped, dropped: s.proxy + s.hub }]));
-    this.#heard.set(msg.route, { drops: msg.link.times, seconds: msg.link.seconds, streams });
+    const streams = Object.fromEntries(
+      Object.entries(msg.streams).map(([name, s]) => [
+        name,
+        { rate: s.rate, skipped: s.skipped, dropped: s.proxy + s.hub },
+      ]),
+    );
+    this.#heard.set(msg.route, {
+      drops: msg.link.times,
+      seconds: msg.link.seconds,
+      streams,
+    });
     if (!before && inSnapshot && this.#fresh) return;
     const add = none();
     add.drops = Math.max(0, msg.link.times - (before?.drops ?? 0));
     add.seconds = Math.max(0, msg.link.seconds - (before?.seconds ?? 0));
-    if (add.drops || add.seconds) this.#note(now, 'link', add.drops, add.seconds, add.seconds, msg.route);
+    if (add.drops || add.seconds)
+      this.#note(now, "link", add.drops, add.seconds, add.seconds, msg.route);
     for (const [name, s] of Object.entries(streams)) {
       const was = before?.streams[name];
-      for (const kind of ['skipped', 'dropped'] as const) {
+      for (const kind of ["skipped", "dropped"] as const) {
         const n = Math.max(0, s[kind] - (was?.[kind] ?? 0));
         if (!n) continue;
         add[kind] += n;
@@ -138,15 +148,28 @@ export class Losses {
     }
     if (!add.drops && !add.seconds && !add.skipped && !add.dropped) return;
     const had = this.devices.get(msg.route) ?? none();
-    this.devices.set(msg.route, { drops: had.drops + add.drops, seconds: had.seconds + add.seconds, skipped: had.skipped + add.skipped, dropped: had.dropped + add.dropped });
+    this.devices.set(msg.route, {
+      drops: had.drops + add.drops,
+      seconds: had.seconds + add.seconds,
+      skipped: had.skipped + add.skipped,
+      dropped: had.dropped + add.dropped,
+    });
   }
 
   /** What the page counts lost since it opened, every device's together: each cause that lost anything, in CAUSES' order. */
   get totals(): Lost[] {
     const sum = none();
-    for (const d of this.devices.values()) for (const k of Object.keys(sum) as (keyof Counts)[]) sum[k] += d[k];
-    const all = { link: { n: sum.drops, seconds: sum.seconds }, dropped: { n: sum.dropped, seconds: 0 }, skipped: { n: sum.skipped, seconds: 0 }, behind: { n: this.behind, seconds: 0 } };
-    return CAUSES.filter((kind) => all[kind].n || all[kind].seconds).map((kind) => ({ kind, ...all[kind] }));
+    for (const d of this.devices.values())
+      for (const k of Object.keys(sum) as (keyof Counts)[]) sum[k] += d[k];
+    const all = {
+      link: { n: sum.drops, seconds: sum.seconds },
+      dropped: { n: sum.dropped, seconds: 0 },
+      skipped: { n: sum.skipped, seconds: 0 },
+      behind: { n: this.behind, seconds: 0 },
+    };
+    return CAUSES.filter((kind) => all[kind].n || all[kind].seconds).map(
+      (kind) => ({ kind, ...all[kind] }),
+    );
   }
 
   /** Notes page time `now`, and lets the losses older than RECENT_MS then leave `recent`. */
@@ -157,7 +180,15 @@ export class Losses {
     this.#list();
   }
 
-  #note(at: number, kind: Cause, n: number, seconds: number, time: number, route?: string, stream?: string) {
+  #note(
+    at: number,
+    kind: Cause,
+    n: number,
+    seconds: number,
+    time: number,
+    route?: string,
+    stream?: string,
+  ) {
     this.#events.push({ at, kind, n, seconds, time, route, stream });
     this.#list();
   }
@@ -167,20 +198,43 @@ export class Losses {
     const sums = new Map<Cause, Lost & { time: number }>();
     for (const e of this.#events) {
       const s = sums.get(e.kind) ?? { kind: e.kind, n: 0, seconds: 0, time: 0 };
-      sums.set(e.kind, { kind: e.kind, n: s.n + e.n, seconds: s.seconds + e.seconds, time: s.time + e.time });
+      sums.set(e.kind, {
+        kind: e.kind,
+        n: s.n + e.n,
+        seconds: s.seconds + e.seconds,
+        time: s.time + e.time,
+      });
     }
     this.recent = [...sums.values()]
-      .sort((a, b) => b.time - a.time || CAUSES.indexOf(a.kind) - CAUSES.indexOf(b.kind))
+      .sort(
+        (a, b) =>
+          b.time - a.time || CAUSES.indexOf(a.kind) - CAUSES.indexOf(b.kind),
+      )
       .map(({ kind, n, seconds }) => ({ kind, n, seconds }));
     // By device: the seconds its link was down, and those each of its streams lost in samples.
-    const devices = new Map<string | undefined, { link: number; streams: Map<string | undefined, number> }>();
+    const devices = new Map<
+      string | undefined,
+      { link: number; streams: Map<string | undefined, number> }
+    >();
     for (const e of this.#events) {
-      if (e.kind === 'behind') continue;
-      const d = devices.get(e.route) ?? devices.set(e.route, { link: 0, streams: new Map() }).get(e.route)!;
-      if (e.kind === 'link') d.link += e.time;
+      if (e.kind === "behind") continue;
+      const d =
+        devices.get(e.route) ??
+        devices.set(e.route, { link: 0, streams: new Map() }).get(e.route)!;
+      if (e.kind === "link") d.link += e.time;
       else d.streams.set(e.stream, (d.streams.get(e.stream) ?? 0) + e.time);
     }
-    const worst = Math.max(0, ...[...devices.values()].map((d) => d.link + Math.max(0, ...d.streams.values())));
-    this.missing = this.#events.length ? Math.min(1, (worst + (sums.get('behind')?.time ?? 0)) / (RECENT_MS / 1000)) : null;
+    const worst = Math.max(
+      0,
+      ...[...devices.values()].map(
+        (d) => d.link + Math.max(0, ...d.streams.values()),
+      ),
+    );
+    this.missing = this.#events.length
+      ? Math.min(
+          1,
+          (worst + (sums.get("behind")?.time ?? 0)) / (RECENT_MS / 1000),
+        )
+      : null;
   }
 }

@@ -16,20 +16,29 @@
 // they act on is the page's state, not the browser's focus.
 
 /** What keeps every key pressed in it: a field, and what is open over the page. */
-const TYPING = 'input, textarea, select, [contenteditable], [role=combobox][aria-expanded=true], [role=menu], [role=menuitem], [role=dialog], [data-slot=select-content]';
+const TYPING =
+  "input, textarea, select, [contenteditable], [role=combobox][aria-expanded=true], [role=menu], [role=menuitem], [role=dialog], [data-slot=select-content]";
 /** A list, which keeps every key pressed in it but Escape. */
-const LIST = '[role=listbox]';
+const LIST = "[role=listbox]";
 /** What keeps the keys that press it. */
-const PRESSABLE = 'button, a, [role=button], [role=tab], [role=radio], [role=checkbox], [role=switch], [role=slider]';
-const PRESS = ['Enter', ' '];
+const PRESSABLE =
+  "button, a, [role=button], [role=tab], [role=radio], [role=checkbox], [role=switch], [role=slider]";
+const PRESS = ["Enter", " "];
 
 /** Whether a key was pressed since the last pointer press, so focus arriving now came from the keyboard. */
 let keyboardLast = false;
 /** The elements the keyboard moved focus to, while they keep it. */
 const keyboardFocused = new WeakSet<EventTarget>();
-if (typeof window !== 'undefined') {
-  window.addEventListener('pointerdown', () => (keyboardLast = false), true);
-  window.addEventListener('focusin', (e) => (keyboardLast ? keyboardFocused.add(e.target!) : keyboardFocused.delete(e.target!)), true);
+if (typeof window !== "undefined") {
+  window.addEventListener("pointerdown", () => (keyboardLast = false), true);
+  window.addEventListener(
+    "focusin",
+    (e) =>
+      keyboardLast
+        ? keyboardFocused.add(e.target!)
+        : keyboardFocused.delete(e.target!),
+    true,
+  );
 }
 
 /** Notes a key pressed, as the key router does for each before anything acts on it. */
@@ -59,7 +68,7 @@ export function watchShift(fn: (held: boolean) => void) {
 export function keepsKey(e: KeyboardEvent, at: EventTarget | null = e.target) {
   if (!(at instanceof Element)) return false;
   if (at.closest(TYPING)) return true;
-  if (at.closest(LIST)) return e.key !== 'Escape';
+  if (at.closest(LIST)) return e.key !== "Escape";
   if (!PRESS.includes(e.key)) return false;
   const pressable = at.closest(PRESSABLE);
   return !!pressable && keyboardFocused.has(pressable);
@@ -71,7 +80,12 @@ export function keepsKey(e: KeyboardEvent, at: EventTarget | null = e.target) {
  * which neither the element nor the browser's own press may act on.
  */
 export function withheld(e: KeyboardEvent, at: EventTarget | null = e.target) {
-  return at instanceof Element && PRESS.includes(e.key) && !!at.closest(PRESSABLE) && !keepsKey(e, at);
+  return (
+    at instanceof Element &&
+    PRESS.includes(e.key) &&
+    !!at.closest(PRESSABLE) &&
+    !keepsKey(e, at)
+  );
 }
 
 /**
@@ -80,8 +94,13 @@ export function withheld(e: KeyboardEvent, at: EventTarget | null = e.target) {
  * that back and the field keeps the key; else the key goes on to the page,
  * which goes out a level (keyrouter.ts). Whether the field kept it.
  */
-export function escapeTyped(e: KeyboardEvent, typed: string, filled: string, restore: () => void) {
-  if (e.key !== 'Escape' || typed === filled) return false;
+export function escapeTyped(
+  e: KeyboardEvent,
+  typed: string,
+  filled: string,
+  restore: () => void,
+) {
+  if (e.key !== "Escape" || typed === filled) return false;
   e.preventDefault();
   restore();
   return true;

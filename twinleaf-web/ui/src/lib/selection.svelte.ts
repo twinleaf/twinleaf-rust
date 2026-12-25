@@ -35,10 +35,10 @@
 // puts back the plots selected and the property rows picked, never the
 // signals picked.
 
-import { SvelteSet } from 'svelte/reactivity';
-import * as clock from './clock.ts';
-import { pickBy } from './pick.ts';
-import type { Mods } from './pick.ts';
+import { SvelteSet } from "svelte/reactivity";
+import * as clock from "./clock.ts";
+import { pickBy } from "./pick.ts";
+import type { Mods } from "./pick.ts";
 
 /** What an undo step keeps of the selection. */
 export interface Snapshot {
@@ -51,11 +51,12 @@ export interface Snapshot {
 }
 
 /** What a press keeps the selection in. */
-export const KEEPS = '.leaf, [data-keeps-selection], [data-slot$=-content], [role=menu], [role=dialog], [role=listbox]';
+export const KEEPS =
+  ".leaf, [data-keeps-selection], [data-slot$=-content], [role=menu], [role=dialog], [role=listbox]";
 /** A table of property rows, a panel's action buttons, or the edit bar under them: a press in one picks rows or acts on those picked, so lets go of the plots only. */
-export const ROWS = '[role=grid], [data-rows]';
+export const ROWS = "[role=grid], [data-rows]";
 /** What a signal's row is named by, before its key: the Signals panel. */
-export const SIGNAL = 'signals:';
+export const SIGNAL = "signals:";
 /** How long a click on one of several selected plots waits before it narrows the selection to that plot, so a double-click acts on them all. */
 export const DOUBLE_CLICK_MS = 300;
 
@@ -79,11 +80,17 @@ export class Selection {
    */
   rowOrder = $state.raw<(() => readonly string[]) | null>(null);
   /** The rows the page shows, or null for every row. */
-  #shown = $derived(this.rowOrder ? new Set<string | null>(this.rowOrder()) : null);
+  #shown = $derived(
+    this.rowOrder ? new Set<string | null>(this.rowOrder()) : null,
+  );
   /** The rows picked that the page shows, in the order picked. */
-  #picked = $derived(this.#shown ? this.#picks.filter((k) => this.#shown!.has(k)) : this.#picks);
+  #picked = $derived(
+    this.#shown ? this.#picks.filter((k) => this.#shown!.has(k)) : this.#picks,
+  );
   #rows = $derived(new Set(this.#picked.filter((k) => !isSignal(k))));
-  #signals = $derived(new Set(this.#picked.filter(isSignal).map((k) => k.slice(SIGNAL.length))));
+  #signals = $derived(
+    new Set(this.#picked.filter(isSignal).map((k) => k.slice(SIGNAL.length))),
+  );
   /** The property rows picked that the page shows, in the order picked: what every act on the rows picked acts on. */
   get rows() {
     return this.#rows;
@@ -119,7 +126,13 @@ export class Selection {
 
   /** A press anywhere on the page, `e` its pointerdown, seen before anything under it. */
   press(e: MouseEvent) {
-    if (e.button !== 0 || e.shiftKey || !(e.target instanceof Element) || this.keeps(e.target)) return;
+    if (
+      e.button !== 0 ||
+      e.shiftKey ||
+      !(e.target instanceof Element) ||
+      this.keeps(e.target)
+    )
+      return;
     if (e.target.closest(ROWS)) this.#setPlots([], null);
     else this.clear();
   }
@@ -167,9 +180,14 @@ export class Selection {
       if (!next.delete(id)) next.add(id);
       return this.#setPlots([...next], id);
     }
-    if (!this.plots.has(id) || this.plots.size === 1) return this.#setPlots([id], id);
+    if (!this.plots.has(id) || this.plots.size === 1)
+      return this.#setPlots([id], id);
     this.point(id);
-    if (clicks === 1) this.#narrowing = clock.after(DOUBLE_CLICK_MS, () => this.exists(id) && this.#setPlots([id], id));
+    if (clicks === 1)
+      this.#narrowing = clock.after(
+        DOUBLE_CLICK_MS,
+        () => this.exists(id) && this.#setPlots([id], id),
+      );
   }
 
   /**
@@ -194,18 +212,36 @@ export class Selection {
    * to it once the double-click time has passed, and a second click stops
    * that.
    */
-  pickRow(key: string, { shiftKey = false, ctrlKey = false, metaKey = false }: Mods = {}, clicks = 0) {
+  pickRow(
+    key: string,
+    { shiftKey = false, ctrlKey = false, metaKey = false }: Mods = {},
+    clicks = 0,
+  ) {
     clock.cancel(this.#rowNarrowing);
     const like = (k: string) => isSignal(k) === isSignal(key);
     const order = (this.rowOrder?.() ?? []).filter(like);
     // A signal's click leaves the plots selected, the last signal dropped too.
     if (!isSignal(key)) this.#setPlots([], null);
     const plain = !shiftKey && !ctrlKey && !metaKey;
-    if (plain && clicks && isSignal(key) && this.#picked.length > 1 && this.#picked.includes(key)) {
-      if (clicks === 1) this.#rowNarrowing = clock.after(DOUBLE_CLICK_MS, () => this.#setRows([key]));
+    if (
+      plain &&
+      clicks &&
+      isSignal(key) &&
+      this.#picked.length > 1 &&
+      this.#picked.includes(key)
+    ) {
+      if (clicks === 1)
+        this.#rowNarrowing = clock.after(DOUBLE_CLICK_MS, () =>
+          this.#setRows([key]),
+        );
       this.#anchor = key;
     } else {
-      const next = pickBy(order, { picked: this.#picked.filter(like), anchor: this.#anchor }, key, { shiftKey, ctrlKey, metaKey });
+      const next = pickBy(
+        order,
+        { picked: this.#picked.filter(like), anchor: this.#anchor },
+        key,
+        { shiftKey, ctrlKey, metaKey },
+      );
       this.#setRows(next.picked);
       this.#anchor = next.anchor;
     }
@@ -234,7 +270,9 @@ export class Selection {
 
   /** The plots a command made on plot `id`, from its menu or its header, acts on: every selected plot when `id` is one of them, else `id` alone. */
   targets(id: string) {
-    return (this.plots.has(id) ? [...this.plots] : [id]).filter((i) => this.exists(i));
+    return (this.plots.has(id) ? [...this.plots] : [id]).filter((i) =>
+      this.exists(i),
+    );
   }
 
   /**
@@ -244,13 +282,18 @@ export class Selection {
    */
   pageTargets(scope: string) {
     if (this.plots.size) return [...this.plots].filter((i) => this.exists(i));
-    return scope === 'view' ? this.all() : [];
+    return scope === "view" ? this.all() : [];
   }
 
   /** What an undo step keeps of the selection: the plots, the plot clicked last and the property rows picked; never the signals. */
   snapshot(): Snapshot {
     const rows = this.#picks.filter((k) => !isSignal(k));
-    return { selected: [...this.plots], focusedId: this.last, rows, rowAt: rows.length ? this.#at : null };
+    return {
+      selected: [...this.plots],
+      focusedId: this.last,
+      rows,
+      rowAt: rows.length ? this.#at : null,
+    };
   }
 
   /**
@@ -271,14 +314,21 @@ export class Selection {
 
   /** Lets go of the plots that are gone or no longer show: the Workspace’s, whenever its tabs or its maximized plots change. */
   prune() {
-    if ([...this.plots].some((id) => !this.exists(id)) || (this.last !== null && !this.exists(this.last))) {
-      this.#setPlots([...this.plots].filter((id) => this.exists(id)), this.exists(this.last) ? this.last : null);
+    if (
+      [...this.plots].some((id) => !this.exists(id)) ||
+      (this.last !== null && !this.exists(this.last))
+    ) {
+      this.#setPlots(
+        [...this.plots].filter((id) => this.exists(id)),
+        this.exists(this.last) ? this.last : null,
+      );
     }
   }
 
   #setPlots(ids: readonly string[], last: string | null) {
     clock.cancel(this.#narrowing);
-    const same = ids.length === this.plots.size && ids.every((id) => this.plots.has(id));
+    const same =
+      ids.length === this.plots.size && ids.every((id) => this.plots.has(id));
     if (!same) {
       this.plots.clear();
       for (const id of ids) this.plots.add(id);

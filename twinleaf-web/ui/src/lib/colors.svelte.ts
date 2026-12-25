@@ -7,8 +7,17 @@
 // signal key, so a signal keeps its colour from visit to visit.
 
 /** How many colours there are, and their names, in the theme's order. */
-export const NAMES = ['Cyan', 'Magenta', 'Lime', 'Amber', 'Violet', 'Rose', 'Teal', 'Orange'];
-const STORE = 'twinleaf-colors';
+export const NAMES = [
+  "Cyan",
+  "Magenta",
+  "Lime",
+  "Amber",
+  "Violet",
+  "Rose",
+  "Teal",
+  "Orange",
+];
+const STORE = "twinleaf-colors";
 
 /** An index into NAMES, or any colour as '#rrggbb'. */
 export type Color = number | string;
@@ -30,13 +39,13 @@ export class Colors {
   /** The look the colours are drawn in: true dark, false light, null the page's (plot.ts `theme`). */
   dark = $state<boolean | null>(null);
 
-  declare storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined;
+  declare storage: Pick<Storage, "getItem" | "setItem"> | null | undefined;
 
   /** `storage` is where the colours are kept; none keeps them for this page alone. */
-  constructor(storage?: Pick<Storage, 'getItem' | 'setItem'> | null) {
+  constructor(storage?: Pick<Storage, "getItem" | "setItem"> | null) {
     this.storage = storage;
     try {
-      const kept = JSON.parse(storage?.getItem(STORE) ?? '{}');
+      const kept = JSON.parse(storage?.getItem(STORE) ?? "{}");
       this.given = kept.given ?? {};
       this.picked = kept.picked ?? {};
       this.last = kept.last ?? {};
@@ -48,7 +57,12 @@ export class Colors {
   /** A Colors with the colours as they are here now, in the same look, kept nowhere: a colour picked on it, or a look given it, changes it alone. */
   copy() {
     const c = new Colors(null);
-    Object.assign(c, { given: { ...this.given }, picked: { ...this.picked }, last: { ...this.last }, dark: this.dark });
+    Object.assign(c, {
+      given: { ...this.given },
+      picked: { ...this.picked },
+      last: { ...this.last },
+      dark: this.dark,
+    });
     return c;
   }
 
@@ -63,8 +77,11 @@ export class Colors {
     if (!fresh.length) return;
     const uses = NAMES.map(() => 0);
     for (const k of keys) {
-      const c = this.given[k] !== undefined || this.picked[k] !== undefined ? this.of(k) : null;
-      if (typeof c === 'number') uses[c]++;
+      const c =
+        this.given[k] !== undefined || this.picked[k] !== undefined
+          ? this.of(k)
+          : null;
+      if (typeof c === "number") uses[c]++;
     }
     const given = { ...this.given };
     for (const k of fresh) {
@@ -90,22 +107,36 @@ export class Colors {
 
   save() {
     try {
-      this.storage?.setItem(STORE, JSON.stringify({ given: this.given, picked: this.picked, last: this.last }));
+      this.storage?.setItem(
+        STORE,
+        JSON.stringify({
+          given: this.given,
+          picked: this.picked,
+          last: this.last,
+        }),
+      );
     } catch {
       // Storage full or blocked: the colours last for this page.
     }
   }
 }
 
-export const colors = new Colors(typeof localStorage === 'undefined' ? null : localStorage);
+export const colors = new Colors(
+  typeof localStorage === "undefined" ? null : localStorage,
+);
 
 /** Colour `hex` ('#rrggbb') as HSV. */
 export function hexToHsv(hex: string): Hsv {
-  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
-  const v = Math.max(r, g, b), d = v - Math.min(r, g, b);
+  const [r, g, b] = [1, 3, 5].map(
+    (i) => parseInt(hex.slice(i, i + 2), 16) / 255,
+  );
+  const v = Math.max(r, g, b),
+    d = v - Math.min(r, g, b);
   const s = v === 0 ? 0 : d / v;
   let h = 0;
-  if (d) h = v === r ? ((g - b) / d) % 6 : v === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  if (d)
+    h =
+      v === r ? ((g - b) / d) % 6 : v === g ? (b - r) / d + 2 : (r - g) / d + 4;
   return { h: (h * 60 + 360) % 360, s, v };
 }
 
@@ -115,5 +146,8 @@ export function hsvToHex({ h, s, v }: Hsv) {
     const k = (n + h / 60) % 6;
     return Math.round(255 * (v - v * s * Math.max(0, Math.min(k, 4 - k, 1))));
   };
-  return '#' + [f(5), f(3), f(1)].map((c) => c.toString(16).padStart(2, '0')).join('');
+  return (
+    "#" +
+    [f(5), f(3), f(1)].map((c) => c.toString(16).padStart(2, "0")).join("")
+  );
 }

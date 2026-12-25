@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { flushSync } from 'svelte';
-import { probe } from './runtime.probe.svelte.js';
+import { describe, expect, it } from "vitest";
+import { flushSync } from "svelte";
+import { probe } from "./runtime.probe.svelte.js";
 
-describe('the test runtime', () => {
+describe("the test runtime", () => {
   it("is Svelte's client runtime, so effects run and state is proxied", () => {
     const p = probe();
     expect(p.proxied).toBe(true);

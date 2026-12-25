@@ -25,23 +25,36 @@ export async function mouse(ctx, steps) {
   for (const step of steps) {
     const [type, x, y] = step;
     let take;
-    if (type === 'move') take = () => ctx.page.mouse.move(...at(x, y));
-    else if (type === 'down') take = () => (buttons.add(x ?? 'left'), ctx.page.mouse.down({ button: x ?? 'left' }));
-    else if (type === 'up') take = () => (buttons.delete(x ?? 'left'), ctx.page.mouse.up({ button: x ?? 'left' }));
-    else if (type === 'dblclick') take = () => ctx.page.mouse.dblclick(...at(x, y));
-    else if (type === 'hold') take = () => (keys.add(x), ctx.page.keyboard.down(x));
-    else if (type === 'let go') take = () => (keys.delete(x), ctx.page.keyboard.up(x));
-    else if (type === 'wait') take = () => frame.evaluate((ms) => window.pageWaits(ms), x);
-    else if (type === 'release') take = async () => {
-      for (const b of [...buttons]) {
-        buttons.delete(b);
-        await ctx.page.mouse.up({ button: b });
-      }
-      for (const k of [...keys]) {
-        keys.delete(k);
-        await ctx.page.keyboard.up(k);
-      }
-    };
+    if (type === "move") take = () => ctx.page.mouse.move(...at(x, y));
+    else if (type === "down")
+      take = () => (
+        buttons.add(x ?? "left"),
+        ctx.page.mouse.down({ button: x ?? "left" })
+      );
+    else if (type === "up")
+      take = () => (
+        buttons.delete(x ?? "left"),
+        ctx.page.mouse.up({ button: x ?? "left" })
+      );
+    else if (type === "dblclick")
+      take = () => ctx.page.mouse.dblclick(...at(x, y));
+    else if (type === "hold")
+      take = () => (keys.add(x), ctx.page.keyboard.down(x));
+    else if (type === "let go")
+      take = () => (keys.delete(x), ctx.page.keyboard.up(x));
+    else if (type === "wait")
+      take = () => frame.evaluate((ms) => window.pageWaits(ms), x);
+    else if (type === "release")
+      take = async () => {
+        for (const b of [...buttons]) {
+          buttons.delete(b);
+          await ctx.page.mouse.up({ button: b });
+        }
+        for (const k of [...keys]) {
+          keys.delete(k);
+          await ctx.page.keyboard.up(k);
+        }
+      };
     await within(take(), STEP_MS, `the mouse step ${JSON.stringify(step)}`);
   }
   await frame.evaluate(() => window.pagePressed?.());
@@ -51,16 +64,20 @@ export async function mouse(ctx, steps) {
 export async function fades(ctx, playbackRate) {
   if (!animations.has(ctx.page)) {
     const browser = await ctx.page.context().newCDPSession(ctx.page);
-    await browser.send('Animation.enable');
+    await browser.send("Animation.enable");
     animations.set(ctx.page, browser);
   }
-  await animations.get(ctx.page).send('Animation.setPlaybackRate', { playbackRate });
+  await animations
+    .get(ctx.page)
+    .send("Animation.setPlaybackRate", { playbackRate });
 }
 const animations = new WeakMap();
 
 /** The mouse buttons and keyboard keys `mouse` holds down on each Playwright page. */
 const held = new WeakMap();
-const heldOn = (page) => held.get(page) ?? held.set(page, { buttons: new Set(), keys: new Set() }).get(page);
+const heldOn = (page) =>
+  held.get(page) ??
+  held.set(page, { buttons: new Set(), keys: new Set() }).get(page);
 
 /** How long, in ms, a step of the mouse may take the browser. */
 const STEP_MS = 10_000;
@@ -68,6 +85,12 @@ const STEP_MS = 10_000;
 /** What `promise` gives, or a failure naming `what` once `ms` have passed without it. */
 function within(promise, ms, what) {
   let late;
-  const timeout = new Promise((_, fail) => (late = setTimeout(() => fail(new Error(`${what} not taken in ${ms} ms`)), ms)));
+  const timeout = new Promise(
+    (_, fail) =>
+      (late = setTimeout(
+        () => fail(new Error(`${what} not taken in ${ms} ms`)),
+        ms,
+      )),
+  );
   return Promise.race([promise, timeout]).finally(() => clearTimeout(late));
 }

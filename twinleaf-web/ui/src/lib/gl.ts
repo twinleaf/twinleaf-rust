@@ -108,7 +108,8 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string) {
   const s = gl.createShader(type)!;
   gl.shaderSource(s, src);
   gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)!);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s)!);
   return s;
 }
 
@@ -150,7 +151,8 @@ class GpuRing {
         data[i * 2 + 1] = trace.y[local];
       }
       gl.bufferSubData(gl.ARRAY_BUFFER, s * 8, data);
-      if (s === 0) gl.bufferSubData(gl.ARRAY_BUFFER, this.cap * 8, data.subarray(0, 2));
+      if (s === 0)
+        gl.bufferSubData(gl.ARRAY_BUFFER, this.cap * 8, data.subarray(0, 2));
       this.uploadedBytes += data.byteLength;
       a += n;
     }
@@ -158,7 +160,8 @@ class GpuRing {
 
   sync(trace: RingSource) {
     const gl = this.gl;
-    const start = trace.absStart, end = trace.absEnd;
+    const start = trace.absStart,
+      end = trace.absEnd;
     if (end === start) return;
     const newest = trace.x[trace.end - 1];
     let full = false;
@@ -214,7 +217,13 @@ class GpuStatic {
 }
 
 /** The frame of the page's canvas: the window, at the screen's pixel ratio. */
-export const windowFrame = (): Frame => ({ x: 0, y: 0, w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+export const windowFrame = (): Frame => ({
+  x: 0,
+  y: 0,
+  w: window.innerWidth,
+  h: window.innerHeight,
+  dpr: window.devicePixelRatio || 1,
+});
 
 /** The frame of a canvas that fills element `el`, at `dpr()` device pixels a CSS px. */
 export const boxFrame = (el: Element, dpr: () => number) => (): Frame => {
@@ -241,7 +250,7 @@ export class Renderer {
 
   /** Gives the context and every buffer back to the browser. */
   dispose() {
-    this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
   /**
@@ -250,30 +259,46 @@ export class Renderer {
    * pixel ratio whose pixels a plot keeps its time axis on (plot.ts
    * `onPixelGrid`): its pictures', the frame's own unless given.
    */
-  constructor(canvas: HTMLCanvasElement, frame: () => Frame, grid = () => this.dpr) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    frame: () => Frame,
+    grid = () => this.dpr,
+  ) {
     this.canvas = canvas;
     this.frame = frame;
     this.grid = grid;
     /** The frame as the last `begin` read it. */
     this.box = frame();
     this.dpr = this.box.dpr;
-    const gl = canvas.getContext('webgl2', { antialias: false, alpha: true, premultipliedAlpha: true });
-    if (!gl) throw new Error('WebGL2 is not available');
+    const gl = canvas.getContext("webgl2", {
+      antialias: false,
+      alpha: true,
+      premultipliedAlpha: true,
+    });
+    if (!gl) throw new Error("WebGL2 is not available");
     this.gl = gl;
     const prog = gl.createProgram();
     gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS));
     gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS));
     gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)!);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+      throw new Error(gl.getProgramInfoLog(prog)!);
     this.prog = prog;
     this.u = Object.fromEntries(
-      ['uOrigin', 'uScale', 'uViewport', 'uWidth', 'uColor'].map((n) => [n, gl.getUniformLocation(prog, n)]),
+      ["uOrigin", "uScale", "uViewport", "uWidth", "uColor"].map((n) => [
+        n,
+        gl.getUniformLocation(prog, n),
+      ]),
     );
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
     const corners = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, corners);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 0, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([0, -1, 0, 1, 1, -1, 1, 1]),
+      gl.STATIC_DRAW,
+    );
     gl.enableVertexAttribArray(2);
     gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
     gl.enableVertexAttribArray(0);
@@ -283,8 +308,8 @@ export class Renderer {
     this.rings = new WeakMap();
     this.statics = new WeakMap();
     this.stats = { drawCalls: 0, segments: 0, uploadBytes: 0 };
-    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-    this.gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'unknown';
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    this.gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : "unknown";
   }
 
   /**
@@ -294,7 +319,9 @@ export class Renderer {
    * allows. The canvas is cleared, and drawn again at the next frame.
    */
   fits(w: number, h: number) {
-    const gl = this.gl, [vw, vh] = gl.getParameter(gl.MAX_VIEWPORT_DIMS), most = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
+    const gl = this.gl,
+      [vw, vh] = gl.getParameter(gl.MAX_VIEWPORT_DIMS),
+      most = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
     if (w > Math.min(vw, most) || h > Math.min(vh, most)) return false;
     const { width, height } = this.canvas;
     this.canvas.width = w;
@@ -307,8 +334,12 @@ export class Renderer {
 
   /** Reads the frame, sizes the canvas to it, at `ratio` device pixels a CSS px in place of the frame's when given, and clears it. Returns the device pixel ratio. */
   begin(ratio: number | null = null) {
-    const gl = this.gl, read = this.frame(), box = (this.box = ratio === null ? read : { ...read, dpr: ratio }), dpr = box.dpr;
-    const w = Math.round(box.w * dpr), h = Math.round(box.h * dpr);
+    const gl = this.gl,
+      read = this.frame(),
+      box = (this.box = ratio === null ? read : { ...read, dpr: ratio }),
+      dpr = box.dpr;
+    const w = Math.round(box.w * dpr),
+      h = Math.round(box.h * dpr);
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -333,15 +364,31 @@ export class Renderer {
   /** Where a CSS-pixel rect in the viewport lies on the canvas, in device pixels from its top left. */
   deviceRect(r: Rect): Rect {
     const dpr = this.dpr;
-    return { x: Math.round((r.x - this.box.x) * dpr), y: Math.round((r.y - this.box.y) * dpr), w: Math.round(r.w * dpr), h: Math.round(r.h * dpr) };
+    return {
+      x: Math.round((r.x - this.box.x) * dpr),
+      y: Math.round((r.y - this.box.y) * dpr),
+      w: Math.round(r.w * dpr),
+      h: Math.round(r.h * dpr),
+    };
   }
 
   /** Converts a CSS-pixel rect in the viewport to a GL rect in device pixels, or null when off the canvas. */
   glRect(r: Rect): Rect | null {
-    const dpr = this.dpr, box = this.box;
-    const x = Math.round((r.x - box.x) * dpr), w = Math.round(r.w * dpr), h = Math.round(r.h * dpr);
+    const dpr = this.dpr,
+      box = this.box;
+    const x = Math.round((r.x - box.x) * dpr),
+      w = Math.round(r.w * dpr),
+      h = Math.round(r.h * dpr);
     const y = this.canvas.height - Math.round((r.y - box.y + r.h) * dpr);
-    if (w <= 0 || h <= 0 || x + w < 0 || y + h < 0 || x > this.canvas.width || y > this.canvas.height) return null;
+    if (
+      w <= 0 ||
+      h <= 0 ||
+      x + w < 0 ||
+      y + h < 0 ||
+      x > this.canvas.width ||
+      y > this.canvas.height
+    )
+      return null;
     return { x, y, w, h };
   }
 
@@ -367,7 +414,16 @@ export class Renderer {
   }
 
   /** Sets the lane's viewport, scissor and transform. x0/x1, y0/y1 are absolute data values. */
-  lane(rect: Rect, base: number, x0: number, x1: number, y0: number, y1: number, width: number, color: Rgba) {
+  lane(
+    rect: Rect,
+    base: number,
+    x0: number,
+    x1: number,
+    y0: number,
+    y1: number,
+    width: number,
+    color: Rgba,
+  ) {
     const g = this.glRect(rect);
     if (!g) return false;
     const gl = this.gl;
@@ -427,7 +483,8 @@ export class Renderer {
   staticBuffer(slot: object, source: unknown, makePoints: () => Float32Array) {
     let st = this.statics.get(slot);
     if (!st) this.statics.set(slot, (st = new GpuStatic(this.gl)));
-    if (st.source !== source) this.stats.uploadBytes += st.set(source, makePoints());
+    if (st.source !== source)
+      this.stats.uploadBytes += st.set(source, makePoints());
     return st;
   }
 
@@ -464,7 +521,8 @@ export class Renderer {
 }
 
 export function lowerBound(arr: ArrayLike<number>, v: number) {
-  let lo = 0, hi = arr.length;
+  let lo = 0,
+    hi = arr.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (arr[mid] < v) lo = mid + 1;

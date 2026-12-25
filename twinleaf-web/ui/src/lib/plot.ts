@@ -18,102 +18,191 @@
 // spectra of its shots (shots.ts `spectraShown`). What a slice plot draws of
 // one signal is a `Slice`.
 
-import { scaleLinear, scaleLog, scaleTime } from 'd3-scale';
-import type { ScaleContinuousNumeric } from 'd3-scale';
-import type { CursorName, Cursors, CursorEdits, Pair } from './cursors.ts';
-import type { Colors } from './colors.svelte.ts';
-import type { Rect, Renderer, Rgba } from './gl.ts';
-import type { Hub } from './hub.svelte.ts';
-import type { Capture, Detail, Points, Session, Trace } from './session.svelte.ts';
-import type { TraceInfo } from './protocol.ts';
-import type { ShotMode } from './shots.ts';
-import type { CursorFrame, LaidTag, Snapped } from './cursorlayer.ts';
-import type { SnapSignal } from './snap.ts';
-import type { AxisSettings, AxisSide, At, Plot } from './tabs.ts';
-import type { AxisFormat, Form } from './units.ts';
-import type { Ease, Wheel } from './wheelzoom.ts';
-import type { History } from './history.svelte.ts';
-import type { Kind, Mode } from './constants.ts';
-import { DRAG_START, isSlice } from './constants.ts';
-import { prefs } from './prefs.svelte.ts';
-import { axisFormat, fixedUnit, formOf, numberText, rangeText, si, spanText, tickText } from './units.ts';
-import { shotCount, shotMode, shown, shownText, spectraShown, xsOf } from './shots.ts';
-import { WINDOW_LIMITS, windowText } from './window.ts';
-import { placedIn, withX, withY, withoutX, withoutY, xOf, yOf } from './cursors.ts';
-import * as clock from './clock.ts';
-import { aimed, eased, LINE_PX, STILL, turn } from './wheelzoom.ts';
-import { CLEAR, layCursors, overlaps, paintCursors, snapTarget, TAB, TAG_HELD, tagSlot } from './cursorlayer.ts';
-import { STAND } from './snap.ts';
-import { watchShift } from './keys.ts';
+import { scaleLinear, scaleLog, scaleTime } from "d3-scale";
+import type { ScaleContinuousNumeric } from "d3-scale";
+import type { CursorName, Cursors, CursorEdits, Pair } from "./cursors.ts";
+import type { Colors } from "./colors.svelte.ts";
+import type { Rect, Renderer, Rgba } from "./gl.ts";
+import type { Hub } from "./hub.svelte.ts";
+import type {
+  Capture,
+  Detail,
+  Points,
+  Session,
+  Trace,
+} from "./session.svelte.ts";
+import type { TraceInfo } from "./protocol.ts";
+import type { ShotMode } from "./shots.ts";
+import type { CursorFrame, LaidTag, Snapped } from "./cursorlayer.ts";
+import type { SnapSignal } from "./snap.ts";
+import type { AxisSettings, AxisSide, At, Plot } from "./tabs.ts";
+import type { AxisFormat, Form } from "./units.ts";
+import type { Ease, Wheel } from "./wheelzoom.ts";
+import type { History } from "./history.svelte.ts";
+import type { Kind, Mode } from "./constants.ts";
+import { DRAG_START, isSlice } from "./constants.ts";
+import { prefs } from "./prefs.svelte.ts";
+import {
+  axisFormat,
+  fixedUnit,
+  formOf,
+  numberText,
+  rangeText,
+  si,
+  spanText,
+  tickText,
+} from "./units.ts";
+import {
+  shotCount,
+  shotMode,
+  shown,
+  shownText,
+  spectraShown,
+  xsOf,
+} from "./shots.ts";
+import { WINDOW_LIMITS, windowText } from "./window.ts";
+import {
+  placedIn,
+  withX,
+  withY,
+  withoutX,
+  withoutY,
+  xOf,
+  yOf,
+} from "./cursors.ts";
+import * as clock from "./clock.ts";
+import { aimed, eased, LINE_PX, STILL, turn } from "./wheelzoom.ts";
+import {
+  CLEAR,
+  layCursors,
+  overlaps,
+  paintCursors,
+  snapTarget,
+  TAB,
+  TAG_HELD,
+  tagSlot,
+} from "./cursorlayer.ts";
+import { STAND } from "./snap.ts";
+import { watchShift } from "./keys.ts";
 
 /** A signal that streams, as a plot holds one. */
-export type TraceSignal = Trace & { shots?: undefined; title?: undefined; meta: TraceInfo & { xUnits?: undefined } };
+export type TraceSignal = Trace & {
+  shots?: undefined;
+  title?: undefined;
+  meta: TraceInfo & { xUnits?: undefined };
+};
 /** A capture, as a plot holds one. */
-export type CaptureSignal = Capture & { meta: Capture['meta'] & { epoch?: undefined; rate?: undefined } };
+export type CaptureSignal = Capture & {
+  meta: Capture["meta"] & { epoch?: undefined; rate?: undefined };
+};
 export type PlotSignal = TraceSignal | CaptureSignal;
 
 /** An axis's ends, or a stretch of one. */
 export type Span = [lo: number, hi: number];
-export type Side = 'left' | 'right';
-const SIDES: readonly Side[] = ['left', 'right'];
+export type Side = "left" | "right";
+const SIDES: readonly Side[] = ["left", "right"];
 export type YScale = ScaleContinuousNumeric<number, number>;
 
 /** A plot's settings as it draws them, of its tab's (tabs.ts `Plot`). */
 export interface PlotConfig {
   kind: Kind; // The kind it is drawn as (constants.ts `drawnKind`).
-  captures?: boolean; mode: Mode; sides?: Plot['axisSides'];
+  captures?: boolean;
+  mode: Mode;
+  sides?: Plot["axisSides"];
   keys: string[]; // The signals it draws.
-  floorsHidden?: string[]; xLog?: boolean; yLog?: boolean; fRange?: Plot['fRange']; shots?: ShotMode; shotCount?: number; yFormat?: Plot['yFormat'] | null;
-  xFormat?: AxisSettings | null; grid?: boolean; xTime?: Plot['xTime'];
+  floorsHidden?: string[];
+  xLog?: boolean;
+  yLog?: boolean;
+  fRange?: Plot["fRange"];
+  shots?: ShotMode;
+  shotCount?: number;
+  yFormat?: Plot["yFormat"] | null;
+  xFormat?: AxisSettings | null;
+  grid?: boolean;
+  xTime?: Plot["xTime"];
   readoutAt?: At | null; // Where the cursors' readout sits, or null while the page places it, as while it is dragged.
 }
 
 /** The plot the pointer was last over, whose time under it every other time plot marks. */
-export interface HoverTime { from: PlotView | null; }
+export interface HoverTime {
+  from: PlotView | null;
+}
 
 /** What a slice plot draws of one signal: its x and y values, and a spectrum's noise floor. */
 export interface Slice {
-  f: Float32Array; a: Float32Array; floor: number | null;
-  under?: { of: object | undefined; f: Float32Array; a: Float32Array; alpha: number }[]; // The shots an overlay draws beneath it, `of` what it draws of each.
+  f: Float32Array;
+  a: Float32Array;
+  floor: number | null;
+  under?: {
+    of: object | undefined;
+    f: Float32Array;
+    a: Float32Array;
+    alpha: number;
+  }[]; // The shots an overlay draws beneath it, `of` what it draws of each.
   note?: string; // What it says of how many shots it shows.
   number?: number; // The hub's number of its newest shot.
 }
 
 /** Where a frame draws a signal: the range key of its y axis, its lane, and the y range that shows (`onAxes`). */
-interface OnAxis { key: string; lane: Rect; range: Span; }
+interface OnAxis {
+  key: string;
+  lane: Rect;
+  range: Span;
+}
 /** What a frame draws a time plot's signal from: points [a0, a1) of `src`, with y from `lo` to `hi`. */
 export interface TimePlan extends OnAxis {
-  t: TraceSignal; src: (Points & { ratio?: number }) | Detail;
+  t: TraceSignal;
+  src: (Points & { ratio?: number }) | Detail;
   fromWindow: boolean; // Whether `src` is a window of the hub's history rather than the live level.
-  level: number; a0: number; a1: number; lo: number; hi: number;
+  level: number;
+  a0: number;
+  a1: number;
+  lo: number;
+  hi: number;
   index: number; // The signal's place in the plot.
   s?: undefined;
 }
 export interface SlicePlan extends OnAxis {
-  t: PlotSignal; s: Slice; lo: number; hi: number; index: number; src?: undefined; a0?: undefined; a1?: undefined; fromWindow?: undefined; level?: undefined;
+  t: PlotSignal;
+  s: Slice;
+  lo: number;
+  hi: number;
+  index: number;
+  src?: undefined;
+  a0?: undefined;
+  a1?: undefined;
+  fromWindow?: undefined;
+  level?: undefined;
 }
 export type Plan = TimePlan | SlicePlan;
 
 /** What sets a slice plot's axes apart: whether it shows densities along frequency, its x unit, and which axes are log. */
-export interface SliceAxes { density: boolean; unit: string; log: { x: boolean; y: boolean }; }
+export interface SliceAxes {
+  density: boolean;
+  unit: string;
+  log: { x: boolean; y: boolean };
+}
 
 /** A y axis's band of the gutter, x0 to x1 in client px. */
 export interface AxisBand {
   side: Side;
   slot: number; // Its place from the plot outward.
-  x0: number; x1: number;
+  x0: number;
+  x1: number;
   keys?: string[]; // The range keys of an independent plot's axis.
 }
 
 /** A y axis as last drawn. */
 export interface Axis extends AxisBand, OnAxis {
-  color: string; plans: Plan[];
+  color: string;
+  plans: Plan[];
   ticks: number[]; // What a Y cursor dragged with Shift snaps to.
 }
 
 /** The plot area and lanes in client px, and what a frame draws in the gutters by them (`geometry`). */
 export interface Geometry {
-  plot: Rect; lanes: Rect[];
+  plot: Rect;
+  lanes: Rect[];
   head: number; // The foot of a floating header, or -Infinity.
   tabs: number[]; // How many of its two Y cursors' tabs each lane has room for, one above the other from its foot, below a floating header.
   xTabs: Record<CursorName, Rect>; // Where the X cursors' tabs rest: under the y axis, or with no room there on the x axis's left end.
@@ -122,15 +211,24 @@ export interface Geometry {
 }
 
 /** The label up a y axis's outer edge, centred between `y0` and `y1`. */
-interface AxisName { text: string; side: Side; slot: number; y0: number; y1: number; }
+interface AxisName {
+  text: string;
+  side: Side;
+  slot: number;
+  y0: number;
+  y1: number;
+}
 
 /** A box in client px that a press lands on, or goes `through`. */
 type PressableBase = Rect & {
-  through?: true; text?: string;
+  through?: true;
+  text?: string;
   alpha?: number; // How plainly it shows.
-  kind?: 'x' | 'y'; name?: CursorName;
+  kind?: "x" | "y";
+  name?: CursorName;
   key?: string; // A Y cursor's or a pointer tag's y axis, by range key.
-  axis?: Axis; fill?: string;
+  axis?: Axis;
+  fill?: string;
   at?: number; // Where its cursor is along its axis, in client px, on a line or a tag of one in view.
   edge?: boolean; // A tag at the plot's edge of a cursor out of view.
   band?: AxisBand;
@@ -146,47 +244,106 @@ type PressableBase = Rect & {
  */
 export type Pressable = PressableBase &
   (
-    | { part: 'plot' | 'xaxis' }
-    | { part: 'yaxis'; band: AxisBand }
-    | { part: 'line'; fill: string; runs: number[][] }
-    | { part: 'tag' | 'tab'; fill: string; text: string }
-    | { part: 'snap'; through: true; fill: string; cx?: number; cy?: number }
-    | { part: 'pointer' | 'tip'; through: true; value: string }
+    | { part: "plot" | "xaxis" }
+    | { part: "yaxis"; band: AxisBand }
+    | { part: "line"; fill: string; runs: number[][] }
+    | { part: "tag" | "tab"; fill: string; text: string }
+    | { part: "snap"; through: true; fill: string; cx?: number; cy?: number }
+    | { part: "pointer" | "tip"; through: true; value: string }
   );
 
 /** A signal's row of the legend: its value, a spectrum's floor, where its points come from, and its values at the cursors. */
-export interface LegendRow { value: string; floor: string | null; info: string; note: string; a: string; b: string; d: string; }
+export interface LegendRow {
+  value: string;
+  floor: string | null;
+  info: string;
+  note: string;
+  a: string;
+  b: string;
+  d: string;
+}
 /** The cursors' readout: where X1 and X2 are, and each y axis's Y1 and Y2. */
 export interface CursorReadout {
-  x: { v: 't' | 'f' | 'x'; a: string; b: string; d: string; rate: string } | null;
-  ys: { key: string; name: string; color: string | null; a: string; b: string; d: string; ratio: string }[];
+  x: {
+    v: "t" | "f" | "x";
+    a: string;
+    b: string;
+    d: string;
+    rate: string;
+  } | null;
+  ys: {
+    key: string;
+    name: string;
+    color: string | null;
+    a: string;
+    b: string;
+    d: string;
+    ratio: string;
+  }[];
 }
-export interface Legend { rows: Record<string, LegendRow>; cursors: CursorReadout | null; }
+export interface Legend {
+  rows: Record<string, LegendRow>;
+  cursors: CursorReadout | null;
+}
 
 /** How a time axis reads (`timeAxis`). */
-export interface TimeAxis { ticks(x0: number, x1: number, n: number): number[]; label(t: number): string; readout(t: number): string; }
+export interface TimeAxis {
+  ticks(x0: number, x1: number, n: number): number[];
+  label(t: number): string;
+  readout(t: number): string;
+}
 
 /** What an x axis counts: 'hz', 'unix', another epoch, or a capture's x in `unit`. */
 export type XKind = string | { unit: string };
 
-export interface CursorText { at(x: number, span: number): string; span(s: number): string; }
-
-export interface Theme {
-  dark: boolean; bg: string; bgRgba: Rgba; axisText: string; text: string; grid: string; frame: string; gap: string; crosshair: string; span: string;
-  tagText: string; tipBg: string; tipText: string; tipBorder: string; cursorA: string; cursorB: string; dataFont: string; seekBg: string; seekWindow: string;
-  seekEdge: string; live: string; liveText: string;
-  wash: string; // The live edge's wash, as an rgb triple to give an alpha.
-  traces: string[]; tracesRgba: Rgba[];
+export interface CursorText {
+  at(x: number, span: number): string;
+  span(s: number): string;
 }
 
-export interface AxisSlots { left: string[]; right: string[]; }
+export interface Theme {
+  dark: boolean;
+  bg: string;
+  bgRgba: Rgba;
+  axisText: string;
+  text: string;
+  grid: string;
+  frame: string;
+  gap: string;
+  crosshair: string;
+  span: string;
+  tagText: string;
+  tipBg: string;
+  tipText: string;
+  tipBorder: string;
+  cursorA: string;
+  cursorB: string;
+  dataFont: string;
+  seekBg: string;
+  seekWindow: string;
+  seekEdge: string;
+  live: string;
+  liveText: string;
+  wash: string; // The live edge's wash, as an rgb triple to give an alpha.
+  traces: string[];
+  tracesRgba: Rgba[];
+}
+
+export interface AxisSlots {
+  left: string[];
+  right: string[];
+}
 
 /** What is under a point of a plot, for its context menu. */
-export type Region = { kind: 'y'; keys: string[]; side: Side } | { kind: 'x' } | { kind: 'plot'; keys: string[] };
+export type Region =
+  | { kind: "y"; keys: string[]; side: Side }
+  | { kind: "x" }
+  | { kind: "plot"; keys: string[] };
 
 /** A y range, and how it follows the data while `auto` (`followY`). */
 export interface YRange {
-  range: Span | null; auto: boolean;
+  range: Span | null;
+  auto: boolean;
   at?: number; // The page time it was last followed at.
   goal?: Span | null;
   loose?: (number | null)[] | null; // Since when each bound has been loose.
@@ -194,19 +351,24 @@ export interface YRange {
 
 /** What a view shows, as a history step keeps it (`View.state`). */
 export interface ViewState {
-  live: boolean; window: number; span: number; right: number; pausedAt: number | null; pausedHistory: number | null;
+  live: boolean;
+  window: number;
+  span: number;
+  right: number;
+  pausedAt: number | null;
+  pausedHistory: number | null;
   yRanges: Record<string, Record<string, number[]>>; // The y ranges held, by the kind drawn and range key.
   spectra?: Map<PlotSignal, Slice | null> | null; // The slices a paused view holds.
 }
 
 /** What a view reads of the hub. */
-export type ViewHub = Pick<Hub, 'now'> & Partial<Pick<Hub, 'liveSeconds'>>;
+export type ViewHub = Pick<Hub, "now"> & Partial<Pick<Hub, "liveSeconds">>;
 
 /** A CSS colour as [r, g, b, a] in 0..1, resolved by the browser, so theme tokens work. */
 function cssRgba(css: string): Rgba {
-  const c = document.createElement('canvas');
+  const c = document.createElement("canvas");
   c.width = c.height = 1;
-  const ctx = c.getContext('2d')!;
+  const ctx = c.getContext("2d")!;
   ctx.fillStyle = css;
   ctx.fillRect(0, 0, 1, 1);
   const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
@@ -247,24 +409,55 @@ const LABEL_EVERY = [1, 2, 5, 10, 20, 50, 100];
  * is up to 1 px lower: so what a lane shows changes only one way as the
  * lane grows or shrinks, whatever pixel the lane starts on.
  */
-export function laneTicks(sy: YScale, lane: Pick<Rect, 'y' | 'h'>, numbered: (v: number) => boolean = () => true, reach = { above: LABEL_REACH, below: LABEL_REACH }) {
-  const count = Math.max(3, lane.h / 40), grid = sy.ticks(count);
-  const within = (r: { above: number; below: number }) => (v: number) => numbered(v) && sy(v) + LABEL.line - LABEL.up >= lane.y - r.above && sy(v) + 1 + LABEL.line + LABEL.down <= lane.y + lane.h + r.below;
-  const fits = within({ above: Math.min(LABEL_REACH, reach.above), below: Math.min(LABEL_REACH, reach.below) }), reaches = within(reach);
+export function laneTicks(
+  sy: YScale,
+  lane: Pick<Rect, "y" | "h">,
+  numbered: (v: number) => boolean = () => true,
+  reach = { above: LABEL_REACH, below: LABEL_REACH },
+) {
+  const count = Math.max(3, lane.h / 40),
+    grid = sy.ticks(count);
+  const within = (r: { above: number; below: number }) => (v: number) =>
+    numbered(v) &&
+    sy(v) + LABEL.line - LABEL.up >= lane.y - r.above &&
+    sy(v) + 1 + LABEL.line + LABEL.down <= lane.y + lane.h + r.below;
+  const fits = within({
+      above: Math.min(LABEL_REACH, reach.above),
+      below: Math.min(LABEL_REACH, reach.below),
+    }),
+    reaches = within(reach);
   const room = LABEL.up + LABEL.down + CLEAR + 1;
-  const spaced = (vs: number[]) => vs.every((v, i) => i === 0 || Math.abs(sy(v) - sy(vs[i - 1])) >= room);
+  const spaced = (vs: number[]) =>
+    vs.every((v, i) => i === 0 || Math.abs(sy(v) - sy(vs[i - 1])) >= room);
   // The kth tick from zero, on a linear axis's even steps, or from the first numbered one. A linear
   // axis steps by 1, 2 or 5 times a power of ten, which the difference of two ticks far from zero
   // gives only roughly, so the step is that difference rounded to one significant digit.
-  const gap = grid.length > 1 ? grid[1] - grid[0] : 1, unit = 10 ** Math.floor(Math.log10(Math.abs(gap)));
+  const gap = grid.length > 1 ? grid[1] - grid[0] : 1,
+    unit = 10 ** Math.floor(Math.log10(Math.abs(gap)));
   const step = Math.round(gap / unit) * unit;
-  const even = grid.every((v, i) => i === 0 || Math.abs(v - grid[i - 1] - step) <= Math.abs(step) * 1e-6 + Math.abs(v) * 1e-15);
-  const kth = (v: number, i: number, k: number) => (even ? Math.round(v / step) : i) % k === 0;
+  const even = grid.every(
+    (v, i) =>
+      i === 0 ||
+      Math.abs(v - grid[i - 1] - step) <=
+        Math.abs(step) * 1e-6 + Math.abs(v) * 1e-15,
+  );
+  const kth = (v: number, i: number, k: number) =>
+    (even ? Math.round(v / step) : i) % k === 0;
   const candidates = grid.filter(numbered);
   for (const k of LABEL_EVERY) {
     const labels = candidates.filter((v, i) => kth(v, i, k) && fits(v));
-    if (labels.length >= 2 && spaced(labels)) return { grid, labels: candidates.filter((v, i) => kth(v, i, k) && reaches(v)), count };
-    if (labels.length < 2 && k > 1 && candidates.filter((v, i) => kth(v, i, k)).length < 2) break;
+    if (labels.length >= 2 && spaced(labels))
+      return {
+        grid,
+        labels: candidates.filter((v, i) => kth(v, i, k) && reaches(v)),
+        count,
+      };
+    if (
+      labels.length < 2 &&
+      k > 1 &&
+      candidates.filter((v, i) => kth(v, i, k)).length < 2
+    )
+      break;
   }
   return { grid, labels: [], count };
 }
@@ -277,10 +470,14 @@ export const AXES_PER_SIDE = 2;
  * line outward. A signal not in `sides` takes the next side in turn, left,
  * right, left, right, and none after four. A side already full shows no more.
  */
-export function axisSlots(keys: readonly string[], sides: NonNullable<Plot['axisSides']> = {}): AxisSlots {
+export function axisSlots(
+  keys: readonly string[],
+  sides: NonNullable<Plot["axisSides"]> = {},
+): AxisSlots {
   const out: AxisSlots & { none?: string[] } = { left: [], right: [] };
   keys.forEach((k, i) => {
-    const side = sides[k] ?? (i < 2 * AXES_PER_SIDE ? (i % 2 ? 'right' : 'left') : 'none');
+    const side =
+      sides[k] ?? (i < 2 * AXES_PER_SIDE ? (i % 2 ? "right" : "left") : "none");
     if (out[side] && out[side].length < AXES_PER_SIDE) out[side].push(k);
   });
   return out;
@@ -294,34 +491,48 @@ export function axisSlots(keys: readonly string[], sides: NonNullable<Plot['axis
  * and `readout(t)` a time to the millisecond. With an `origin`, any
  * timescale reads as the seconds from that time.
  */
-export function timeAxis(epoch: string | undefined, origin: number | null = null): TimeAxis {
+export function timeAxis(
+  epoch: string | undefined,
+  origin: number | null = null,
+): TimeAxis {
   if (origin !== null) {
     return {
-      ticks: (x0, x1, n) => scaleLinear().domain([x0 - origin, x1 - origin]).ticks(n).map((v) => v + origin),
+      ticks: (x0, x1, n) =>
+        scaleLinear()
+          .domain([x0 - origin, x1 - origin])
+          .ticks(n)
+          .map((v) => v + origin),
       label: (t) => `${+(t - origin).toFixed(6)} s`,
       readout: (t) => `${(t - origin).toFixed(3)} s`,
     };
   }
-  if (epoch === 'unix') {
+  if (epoch === "unix") {
     // To the nearest millisecond: seconds times 1000 can land a hair under a
     // whole millisecond, which a Date would cut down to the one before.
     const date = (t: number) => new Date(Math.round(t * 1000));
-    const two = (n: number) => String(n).padStart(2, '0');
-    const clock = (d: Date) => `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+    const two = (n: number) => String(n).padStart(2, "0");
+    const clock = (d: Date) =>
+      `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
     return {
-      ticks: (x0, x1, n) => scaleTime().domain([date(x0), date(x1)]).ticks(n).map((d) => d.getTime() / 1000),
+      ticks: (x0, x1, n) =>
+        scaleTime()
+          .domain([date(x0), date(x1)])
+          .ticks(n)
+          .map((d) => d.getTime() / 1000),
       // A tick names only what changed at it, on a 24-hour clock: the hour
       // and minute on the minute, the seconds within one, the milliseconds
       // within a second.
       label(t) {
-        const d = date(t), ms = d.getMilliseconds(), sec = d.getSeconds();
-        if (ms) return `.${String(ms).padStart(3, '0')}`;
+        const d = date(t),
+          ms = d.getMilliseconds(),
+          sec = d.getSeconds();
+        if (ms) return `.${String(ms).padStart(3, "0")}`;
         if (sec) return `:${two(sec)}`;
         return `${two(d.getHours())}:${two(d.getMinutes())}`;
       },
       readout(t) {
         const d = date(t);
-        return `${clock(d)}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+        return `${clock(d)}.${String(d.getMilliseconds()).padStart(3, "0")}`;
       },
     };
   }
@@ -345,31 +556,38 @@ export function timeAxis(epoch: string | undefined, origin: number | null = null
  * an SI prefix throughout.
  */
 export function cursorText(kind: XKind | undefined): CursorText {
-  const unit = kind === 'hz' ? 'Hz' : (kind as { unit?: string } | undefined)?.unit;
-  if (unit !== undefined) return { at: (f) => si(f, unit), span: (s) => si(s, unit) };
+  const unit =
+    kind === "hz" ? "Hz" : (kind as { unit?: string } | undefined)?.unit;
+  if (unit !== undefined)
+    return { at: (f) => si(f, unit), span: (s) => si(s, unit) };
   const decimals = (span: number) => (span >= 2 ? 0 : span >= 2e-3 ? 3 : 6);
   /** `t` to `d` decimals, as its whole seconds and the digits after the point. */
   const split = (t: number, d: number): [whole: number, frac: string] => {
-    const [whole, frac = ''] = t.toFixed(d).split('.');
+    const [whole, frac = ""] = t.toFixed(d).split(".");
     return [Number(whole), frac];
   };
-  const two = (n: number) => String(n).padStart(2, '0');
+  const two = (n: number) => String(n).padStart(2, "0");
   const span = (s: number) => {
     s = Math.abs(s);
-    if (s < 60) return si(s, 's');
-    if (s < 3600) return `${Math.floor(s / 60)} min ${two(Math.floor(s % 60))} s`;
-    if (s < 86400) return `${Math.floor(s / 3600)} h ${two(Math.floor((s % 3600) / 60))} min`;
+    if (s < 60) return si(s, "s");
+    if (s < 3600)
+      return `${Math.floor(s / 60)} min ${two(Math.floor(s % 60))} s`;
+    if (s < 86400)
+      return `${Math.floor(s / 3600)} h ${two(Math.floor((s % 3600) / 60))} min`;
     return `${Math.floor(s / 86400)} d ${two(Math.floor((s % 86400) / 3600))} h`;
   };
-  if (kind === 'unix') {
+  if (kind === "unix") {
     const day = (t: number) => new Date(t * 1000).toDateString();
     return {
       at(t, between) {
         const [whole, frac] = split(t, decimals(between));
         const d = new Date(whole * 1000);
-        const hms = `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}${frac ? `.${frac}` : ''}`;
-        const dated = day(t) !== day(clock.wall() / 1000) || day(t) !== day(t + between);
-        return dated ? `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} ${hms}` : hms;
+        const hms = `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}${frac ? `.${frac}` : ""}`;
+        const dated =
+          day(t) !== day(clock.wall() / 1000) || day(t) !== day(t + between);
+        return dated
+          ? `${d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${hms}`
+          : hms;
       },
       span,
     };
@@ -377,15 +595,19 @@ export function cursorText(kind: XKind | undefined): CursorText {
   return {
     at(t, between) {
       const [whole, frac] = split(t, decimals(between));
-      const grouped = String(Math.abs(whole)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
-      return `${t < 0 ? '−' : ''}${grouped}${frac ? `.${frac}` : ''} s`;
+      const grouped = String(Math.abs(whole)).replace(
+        /\B(?=(\d{3})+(?!\d))/g,
+        " ",
+      );
+      return `${t < 0 ? "−" : ""}${grouped}${frac ? `.${frac}` : ""} s`;
     },
     span,
   };
 }
 
 /** How many lanes a plot of `n` signals in `mode` has. */
-export const lanesOf = (mode: Mode, n: number) => (mode === 'stacked' ? Math.max(1, n) : 1);
+export const lanesOf = (mode: Mode, n: number) =>
+  mode === "stacked" ? Math.max(1, n) : 1;
 
 // A plot smaller than these, in px, is a monitor: too narrow or too short
 // for its header, or a lane too short to read.
@@ -396,8 +618,14 @@ const MONITOR = { width: 360, height: 160, lane: 100 };
  * monitor: the lines fill it, read by their colours, and its header shows
  * over it only while the pointer is on it or it has focus.
  */
-export const monitorOf = (size: { width: number; height: number }, mode: Mode, n: number) =>
-  size.width < MONITOR.width || size.height < MONITOR.height || size.height / lanesOf(mode, n) < MONITOR.lane;
+export const monitorOf = (
+  size: { width: number; height: number },
+  mode: Mode,
+  n: number,
+) =>
+  size.width < MONITOR.width ||
+  size.height < MONITOR.height ||
+  size.height / lanesOf(mode, n) < MONITOR.lane;
 // The fraction across a live plot past which zooming in stays live, at the
 // least: the newest stretch, where a zoom is to resize the window, not to
 // hold a moment. A plot with a header reaches further, to below its actions.
@@ -416,7 +644,10 @@ const READ_MS = 250;
 const LIVE_FADE_MS = { in: 60, out: 100 };
 /** How long a time plot shows its window on the time axis after the window changes, in ms. */
 const WINDOW_SHOWN_MS = 1200;
-const reducedMotion = typeof matchMedia === 'undefined' ? null : matchMedia('(prefers-reduced-motion: reduce)');
+const reducedMotion =
+  typeof matchMedia === "undefined"
+    ? null
+    : matchMedia("(prefers-reduced-motion: reduce)");
 /**
  * The fewest points a pixel a plot draws a trace with, while a level that
  * fine exists. A coarser level gives about a quarter as many, and moves a
@@ -442,9 +673,16 @@ export const LEVEL_FLOOR = 4;
  * nothing says what is held. The zoom limit, the history bar, Back and a
  * plot an undo brings back all read it from `View.oldest`.
  */
-export function oldestShown(oldest: number | null, time: number, history: number | null, atPause: number | null = null) {
+export function oldestShown(
+  oldest: number | null,
+  time: number,
+  history: number | null,
+  atPause: number | null = null,
+) {
   const seconds = Math.min(history || Infinity, atPause || Infinity);
-  return oldest === null || seconds === Infinity ? oldest : Math.max(oldest, time - seconds);
+  return oldest === null || seconds === Infinity
+    ? oldest
+    : Math.max(oldest, time - seconds);
 }
 /**
  * How far past the floor a coarser level must reach before a plot moves to
@@ -477,13 +715,30 @@ export function onPixelGrid(x0: number, x1: number, width: number): Span {
  * does not reach back to x0, while a coarser one holds more history
  * (`holdsMore`), gives way to the coarser one.
  */
-export function pickLevel(levels: readonly Source[], x0: number, x1: number, width: number, was = 0) {
-  const count = (k: number) => levels[k].lowerBound(x1) - levels[k].lowerBound(x0);
-  const reaches = (k: number) => levels[k].length > 0 && levels[k].xAt(levels[k].absStart) <= x0;
+export function pickLevel(
+  levels: readonly Source[],
+  x0: number,
+  x1: number,
+  width: number,
+  was = 0,
+) {
+  const count = (k: number) =>
+    levels[k].lowerBound(x1) - levels[k].lowerBound(x0);
+  const reaches = (k: number) =>
+    levels[k].length > 0 && levels[k].xAt(levels[k].absStart) <= x0;
   let k = Math.min(Math.max(was, 0), levels.length - 1);
-  while (k + 1 < levels.length && count(k + 1) >= LEVEL_FLOOR * LEVEL_BAND * width) k++;
+  while (
+    k + 1 < levels.length &&
+    count(k + 1) >= LEVEL_FLOOR * LEVEL_BAND * width
+  )
+    k++;
   while (k > 0 && count(k) < LEVEL_FLOOR * width) k--;
-  while (k + 1 < levels.length && !reaches(k) && holdsMore(levels[k + 1], levels[k])) k++;
+  while (
+    k + 1 < levels.length &&
+    !reaches(k) &&
+    holdsMore(levels[k + 1], levels[k])
+  )
+    k++;
   return k;
 }
 
@@ -513,13 +768,15 @@ type ValueSource = Source & { yAt(abs: number): number };
 function holdsMore(coarse: Source, fine: Source) {
   if (coarse.length < 2) return false;
   if (fine.length === 0) return true;
-  const start = coarse.xAt(coarse.absStart), apart = (coarse.xAt(coarse.absEnd - 1) - start) / (coarse.length - 1);
+  const start = coarse.xAt(coarse.absStart),
+    apart = (coarse.xAt(coarse.absEnd - 1) - start) / (coarse.length - 1);
   return fine.xAt(fine.absStart) - start > LEVEL_REACH * apart;
 }
 
 /** The trace's point nearest time t, or null outside the points it keeps. */
 function traceAt(t: ValueSource, x: number) {
-  if (t.length === 0 || x < t.xAt(t.absStart) || x > t.xAt(t.absEnd - 1)) return null;
+  if (t.length === 0 || x < t.xAt(t.absStart) || x > t.xAt(t.absEnd - 1))
+    return null;
   let k = Math.min(Math.max(t.lowerBound(x), t.absStart), t.absEnd - 1);
   if (k > t.absStart && x - t.xAt(k - 1) < t.xAt(k) - x) k--;
   return { x: t.xAt(k), y: t.yAt(k) };
@@ -528,8 +785,14 @@ function traceAt(t: ValueSource, x: number) {
 /** The lowest and highest of the trace's points in [x0, x1], or null when it keeps fewer than two there. */
 function traceSpan(t: ValueSource, x0: number, x1: number) {
   if (t.length === 0) return null;
-  let lo = Infinity, hi = -Infinity, n = 0;
-  for (let k = Math.max(t.lowerBound(x0), t.absStart); k < t.absEnd && t.xAt(k) <= x1; k++, n++) {
+  let lo = Infinity,
+    hi = -Infinity,
+    n = 0;
+  for (
+    let k = Math.max(t.lowerBound(x0), t.absStart);
+    k < t.absEnd && t.xAt(k) <= x1;
+    k++, n++
+  ) {
     const y = t.yAt(k);
     if (y < lo) lo = y;
     if (y > hi) hi = y;
@@ -563,7 +826,9 @@ const STRIP_FLOOR = 0.01;
  */
 export function blurred(counts: ArrayLike<number>, sigma: number) {
   const r = Math.ceil(3 * sigma);
-  const kernel = Array.from({ length: 2 * r + 1 }, (_, i) => Math.exp(-((i - r) ** 2) / (2 * sigma * sigma)));
+  const kernel = Array.from({ length: 2 * r + 1 }, (_, i) =>
+    Math.exp(-((i - r) ** 2) / (2 * sigma * sigma)),
+  );
   const out = new Float32Array(counts.length);
   let max = 0;
   for (let i = 0; i < counts.length; i++) {
@@ -585,9 +850,16 @@ export function blurred(counts: ArrayLike<number>, sigma: number) {
  * rows are not counted. Null when the window holds fewer than two points,
  * or none in the rows.
  */
-export function rowCounts(t: ValueSource, x0: number, x1: number, rowOf: (y: number) => number, rows: number) {
+export function rowCounts(
+  t: ValueSource,
+  x0: number,
+  x1: number,
+  rowOf: (y: number) => number,
+  rows: number,
+) {
   if (t.length === 0 || rows < 1) return null;
-  const a0 = Math.max(t.lowerBound(x0), t.absStart), a1 = Math.min(t.lowerBound(x1), t.absEnd);
+  const a0 = Math.max(t.lowerBound(x0), t.absStart),
+    a1 = Math.min(t.lowerBound(x1), t.absEnd);
   if (a1 - a0 < 2) return null;
   const step = Math.ceil((a1 - a0) / MAX_BINNED);
   const counts = new Uint32Array(rows);
@@ -600,11 +872,20 @@ export function rowCounts(t: ValueSource, x0: number, x1: number, rowOf: (y: num
 }
 
 /** Draws shares `share`, 0 to 1 a row, as a strip `w` px wide from x, a row per px down from `top`, the fullest row `alpha` opaque. */
-function drawStrip(ctx: CanvasRenderingContext2D, share: Float32Array, color: string, x: number, w: number, top: number, alpha: number) {
+function drawStrip(
+  ctx: CanvasRenderingContext2D,
+  share: Float32Array,
+  color: string,
+  x: number,
+  w: number,
+  top: number,
+  alpha: number,
+) {
   ctx.fillStyle = color;
   for (let r = 0; r < share.length; r++) {
     if (share[r] < STRIP_FLOOR) continue;
-    ctx.globalAlpha = alpha * (STRIP_MIN_ALPHA + (1 - STRIP_MIN_ALPHA) * Math.cbrt(share[r]));
+    ctx.globalAlpha =
+      alpha * (STRIP_MIN_ALPHA + (1 - STRIP_MIN_ALPHA) * Math.cbrt(share[r]));
     ctx.fillRect(x, top + r, w, 1);
   }
   ctx.globalAlpha = 1;
@@ -618,17 +899,28 @@ function drawStrip(ctx: CanvasRenderingContext2D, share: Float32Array, color: st
  * with the most points across the view, where a window of the raw rows has
  * the most there are; and of those, the first.
  */
-export function pickSource<S extends Source>(held: readonly S[], x0: number, x1: number, width: number): S {
+export function pickSource<S extends Source>(
+  held: readonly S[],
+  x0: number,
+  x1: number,
+  width: number,
+): S {
   const column = (x1 - x0) / width;
   const score = (s: S) => {
     if (s.length === 0) return [0, 0];
-    const spanned = Math.min(s.xAt(s.absEnd - 1), x1) - Math.max(s.xAt(s.absStart), x0);
-    return [Math.round(Math.max(0, spanned) / column), s.ratio === 1 ? Infinity : s.lowerBound(x1) - s.lowerBound(x0)];
+    const spanned =
+      Math.min(s.xAt(s.absEnd - 1), x1) - Math.max(s.xAt(s.absStart), x0);
+    return [
+      Math.round(Math.max(0, spanned) / column),
+      s.ratio === 1 ? Infinity : s.lowerBound(x1) - s.lowerBound(x0),
+    ];
   };
-  let best = held[0], most = score(best);
+  let best = held[0],
+    most = score(best);
   for (const s of held.slice(1)) {
     const [columns, points] = score(s);
-    if (columns > most[0] || (columns === most[0] && points > most[1])) [best, most] = [s, [columns, points]];
+    if (columns > most[0] || (columns === most[0] && points > most[1]))
+      [best, most] = [s, [columns, points]];
   }
   return best;
 }
@@ -636,7 +928,8 @@ export function pickSource<S extends Source>(held: readonly S[], x0: number, x1:
 /** The spectrum's bin nearest frequency f. */
 function spectrumAt(s: Slice, f: number) {
   if (!s || f < s.f[0] || f > s.f.at(-1)!) return null;
-  let lo = 0, hi = s.f.length - 1;
+  let lo = 0,
+    hi = s.f.length - 1;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (s.f[mid] < f) lo = mid + 1;
@@ -647,7 +940,10 @@ function spectrumAt(s: Slice, f: number) {
 }
 
 /** A tick on a linear frequency axis, as few digits as it needs: 500 Hz, 1.5 kHz. */
-const hzLabel = (f: number) => (Math.abs(f) >= 1000 ? `${+(f / 1000).toPrecision(4)} kHz` : `${+f.toPrecision(4)} Hz`);
+const hzLabel = (f: number) =>
+  Math.abs(f) >= 1000
+    ? `${+(f / 1000).toPrecision(4)} kHz`
+    : `${+f.toPrecision(4)} Hz`;
 
 /**
  * How each place a plot writes a value of a y axis writes it on Auto
@@ -657,15 +953,25 @@ const hzLabel = (f: number) => (Math.abs(f) >= 1000 ? `${+(f / 1000).toPrecision
  * legend's value; `floor` a spectrum's noise floor. A spectrum's values
  * keep their exponent and their units apart, being per √Hz.
  */
-type YPlace = 'tag' | 'value' | 'legend' | 'floor';
+type YPlace = "tag" | "value" | "legend" | "floor";
 export const Y_AUTO: Record<YPlace, { time?: Form; spectrum: Form }> = {
-  tag: { time: { digits: 4, notation: 'fig' }, spectrum: { digits: 3, notation: 'exp' } },
-  value: { time: { digits: 4, notation: 'si' }, spectrum: { digits: 4, notation: 'exp' } },
-  legend: { time: { digits: 5, notation: 'fig' }, spectrum: { digits: 4, notation: 'exp' } },
-  floor: { spectrum: { digits: 3, notation: 'exp' } },
+  tag: {
+    time: { digits: 4, notation: "fig" },
+    spectrum: { digits: 3, notation: "exp" },
+  },
+  value: {
+    time: { digits: 4, notation: "si" },
+    spectrum: { digits: 4, notation: "exp" },
+  },
+  legend: {
+    time: { digits: 5, notation: "fig" },
+    spectrum: { digits: 4, notation: "exp" },
+  },
+  floor: { spectrum: { digits: 3, notation: "exp" } },
 };
 /** The units of a y axis whose signals are in `units`, as `PlotView.axisUnits` names them: each once and in order, a spectrum's per √Hz. */
-const unitsOf = (units: (string | undefined)[], spectrum: boolean) => [...new Set(units.map((u) => (spectrum ? `${u}/√Hz` : u)))].sort().join(' ');
+const unitsOf = (units: (string | undefined)[], spectrum: boolean) =>
+  [...new Set(units.map((u) => (spectrum ? `${u}/√Hz` : u)))].sort().join(" ");
 
 /**
  * The unit signal `key` is shown in on a plot of settings `cfg`, where
@@ -674,19 +980,37 @@ const unitsOf = (units: (string | undefined)[], spectrum: boolean) => [...new Se
  * signal with none. Everything within a plot that names a signal's unit
  * names this one.
  */
-export function shownUnit(cfg: Pick<PlotConfig, 'kind' | 'mode' | 'keys' | 'yFormat'>, key: string, unitOf: (key: string) => string | undefined): string {
+export function shownUnit(
+  cfg: Pick<PlotConfig, "kind" | "mode" | "keys" | "yFormat">,
+  key: string,
+  unitOf: (key: string) => string | undefined,
+): string {
   const u = unitOf(key);
-  if (!u) return '';
-  const spectrum = cfg.kind === 'spectrum', overlay = cfg.mode === 'overlay';
-  const fixed = fixedUnit(axisFormat(cfg.yFormat?.[overlay ? 'shared' : key]), unitsOf((overlay ? cfg.keys : [key]).map(unitOf), spectrum));
+  if (!u) return "";
+  const spectrum = cfg.kind === "spectrum",
+    overlay = cfg.mode === "overlay";
+  const fixed = fixedUnit(
+    axisFormat(cfg.yFormat?.[overlay ? "shared" : key]),
+    unitsOf((overlay ? cfg.keys : [key]).map(unitOf), spectrum),
+  );
   return fixed ? fixed.text : spectrum ? `${u}/√Hz` : u;
 }
 /** How a spectrum's x axis writes a frequency on Auto: a cursor's place, and the distance between two. */
-export const F_AUTO: Record<'at' | 'span', Form> = { at: { digits: 4, notation: 'fig' }, span: { digits: 4, notation: 'si' } };
+export const F_AUTO: Record<"at" | "span", Form> = {
+  at: { digits: 4, notation: "fig" },
+  span: { digits: 4, notation: "si" },
+};
 /** How a slice's x axis writes a value on Auto, by the plot's kind, as F_AUTO lays it out: a capture's with the SI prefix its size gives it. */
-export const X_AUTO: Partial<Record<Kind, typeof F_AUTO>> = { spectrum: F_AUTO, capture: { at: { digits: 4, notation: 'si' }, span: { digits: 4, notation: 'si' } } };
+export const X_AUTO: Partial<Record<Kind, typeof F_AUTO>> = {
+  spectrum: F_AUTO,
+  capture: {
+    at: { digits: 4, notation: "si" },
+    span: { digits: 4, notation: "si" },
+  },
+};
 /** How a tick of a slice's linear x axis in `unit` reads on Auto: a frequency as `hzLabel`, any other as units.ts `tickText`. */
-const xTickText = (unit: string | undefined) => (unit === 'Hz' ? hzLabel : (v: number) => tickText(v, unit));
+const xTickText = (unit: string | undefined) =>
+  unit === "Hz" ? hzLabel : (v: number) => tickText(v, unit);
 
 /**
  * The text of each of a y axis's numbered `ticks`, or of a slice's x
@@ -700,13 +1024,32 @@ const xTickText = (unit: string | undefined) => (unit === 'Hz' ? hzLabel : (v: n
  * An axis in `units` whose format fixes a unit (units.ts `fixedUnit`)
  * writes its ticks in that unit, Auto or not.
  */
-export function tickTexts(ticks: readonly number[], f: AxisFormat, auto: (v: number) => string, { log = false, x = null, units = '' }: { log?: boolean; x?: string | null; units?: string } = {}) {
+export function tickTexts(
+  ticks: readonly number[],
+  f: AxisFormat,
+  auto: (v: number) => string,
+  {
+    log = false,
+    x = null,
+    units = "",
+  }: { log?: boolean; x?: string | null; units?: string } = {},
+) {
   const fixed = fixedUnit(f, x ?? units);
-  if (f.digits === null && f.notation === 'auto' && !fixed) return ticks.map(auto);
-  const notation = f.notation !== 'auto' ? f.notation : x !== null ? 'si' : log ? 'exp' : 'plain';
+  if (f.digits === null && f.notation === "auto" && !fixed)
+    return ticks.map(auto);
+  const notation =
+    f.notation !== "auto"
+      ? f.notation
+      : x !== null
+        ? "si"
+        : log
+          ? "exp"
+          : "plain";
   const of = Math.max(0, ...ticks.map(Math.abs));
   for (let digits = f.digits ?? 1; ; digits++) {
-    const texts = ticks.map((v) => numberText(v, { digits, notation, fixed }, x ?? '', log ? v : of || v));
+    const texts = ticks.map((v) =>
+      numberText(v, { digits, notation, fixed }, x ?? "", log ? v : of || v),
+    );
     if (digits >= 17 || new Set(texts).size === texts.length) return texts;
   }
 }
@@ -728,8 +1071,8 @@ export function theme(dark: boolean = prefs.dark): Theme {
   if (!themed.has(dark)) {
     let probe = null;
     if (dark !== prefs.dark) {
-      probe = document.body.appendChild(document.createElement('div'));
-      probe.className = dark ? 'dark' : 'light';
+      probe = document.body.appendChild(document.createElement("div"));
+      probe.className = dark ? "dark" : "light";
       probe.hidden = true;
     }
     const style = getComputedStyle(probe ?? document.documentElement);
@@ -742,28 +1085,28 @@ export function theme(dark: boolean = prefs.dark): Theme {
     const traces = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => token(`--trace-${i}`));
     const read = {
       dark,
-      bg: token('--plot-bg'),
-      axisText: token('--plot-axis-text'),
-      text: token('--foreground'),
-      grid: token('--plot-grid'),
-      frame: token('--plot-frame'),
-      gap: token('--plot-gap'),
-      crosshair: token('--plot-crosshair'),
-      span: token('--plot-span'),
-      tagText: token('--plot-tag-text'),
-      tipBg: token('--popover'),
-      tipText: token('--popover-foreground'),
-      tipBorder: token('--border'),
-      cursorA: token('--cursor-a'),
-      cursorB: token('--cursor-b'),
-      dataFont: token('--font-data'),
-      seekBg: token('--plot-seek-bg'),
-      seekWindow: token('--plot-seek-window'),
-      seekEdge: token('--plot-seek-edge'),
-      live: token('--primary'),
-      liveText: token('--primary-foreground'),
+      bg: token("--plot-bg"),
+      axisText: token("--plot-axis-text"),
+      text: token("--foreground"),
+      grid: token("--plot-grid"),
+      frame: token("--plot-frame"),
+      gap: token("--plot-gap"),
+      crosshair: token("--plot-crosshair"),
+      span: token("--plot-span"),
+      tagText: token("--plot-tag-text"),
+      tipBg: token("--popover"),
+      tipText: token("--popover-foreground"),
+      tipBorder: token("--border"),
+      cursorA: token("--cursor-a"),
+      cursorB: token("--cursor-b"),
+      dataFont: token("--font-data"),
+      seekBg: token("--plot-seek-bg"),
+      seekWindow: token("--plot-seek-window"),
+      seekEdge: token("--plot-seek-edge"),
+      live: token("--primary"),
+      liveText: token("--primary-foreground"),
       // The live edge's wash: the plot's foreground, as an rgb triple to give an alpha.
-      wash: dark ? '255 255 255' : '0 0 0',
+      wash: dark ? "255 255 255" : "0 0 0",
       traces,
       tracesRgba: traces.map(cssRgba),
     } as Theme;
@@ -776,23 +1119,25 @@ export function theme(dark: boolean = prefs.dark): Theme {
 }
 /** Each picked colour other than the theme's, as GL's rgba. */
 const customRgba = new Map<string, Rgba>();
-type ColorSource = Pick<Colors, 'of' | 'dark'>;
+type ColorSource = Pick<Colors, "of" | "dark">;
 /** The trace's colour among `from`, as it gives it or it was picked, in the look its colours are drawn in. */
 export const colorOf = (trace: { key: string }, from: ColorSource): string => {
   const c = from.of(trace.key);
-  return typeof c === 'number' ? theme(from.dark ?? undefined).traces[c] : c;
+  return typeof c === "number" ? theme(from.dark ?? undefined).traces[c] : c;
 };
 /** The trace's colour among `from` as GL's rgba. */
 const rgbaOf = (trace: { key: string }, from: ColorSource): Rgba => {
   const c = from.of(trace.key);
-  if (typeof c === 'number') return theme(from.dark ?? undefined).tracesRgba[c];
+  if (typeof c === "number") return theme(from.dark ?? undefined).tracesRgba[c];
   if (!customRgba.has(c)) customRgba.set(c, cssRgba(c));
   return customRgba.get(c)!;
 };
 
 export interface PlotViewOptions {
-  body: HTMLElement; overlay: HTMLCanvasElement; config: () => PlotConfig;
-  hub: Pick<Hub, 'session' | 'now'>; // Holds the session whose traces it draws.
+  body: HTMLElement;
+  overlay: HTMLCanvasElement;
+  config: () => PlotConfig;
+  hub: Pick<Hub, "session" | "now">; // Holds the session whose traces it draws.
   view: View; // The plot's own time view, which it draws.
   targets: () => View[]; // The views a gesture on the plot acts on: every selected plot's, when this one is selected, or else its own.
   /**
@@ -800,25 +1145,42 @@ export interface PlotViewOptions {
    * `key`, or of a Y cursor on y axis `key` moves, each with its axis's
    * range key (commands.ts `cursorPeers`).
    */
-  cursorTargets?: (key?: string) => [pv: PlotView, axis?: string][]; hoverTime: HoverTime; plotId: string;
+  cursorTargets?: (key?: string) => [pv: PlotView, axis?: string][];
+  hoverTime: HoverTime;
+  plotId: string;
   renderer: Renderer; // Of the canvas its traces are drawn on (gl.ts), whose pixel ratio its overlay is drawn at too.
-  onFocus?: () => void; onFrequencies?: (lo: number, hi: number) => void; onFitY?: (key: string) => void;
+  onFocus?: () => void;
+  onFrequencies?: (lo: number, hi: number) => void;
+  onFitY?: (key: string) => void;
   onFollow: () => void; // Has the page follow live on the plots of `targets`, back at the windows they had before they paused.
   /** Given the `legend` a frame drew whose cursors read other than the last one's, as a cursor is placed, moved or cleared. */
   onReadout?: (legend: Legend) => void;
   /** Each drag, burst of wheel turns and command here that moves the views is a step of it. */
-  steps: Pick<History, 'burst' | 'step' | 'begin' | 'end'>;
-  cursors: Pick<CursorEdits, 'get' | 'saved' | 'draft' | 'commit' | 'cancel'>; // Holds the cursors the plot draws and writes those a drag here moves.
+  steps: Pick<History, "burst" | "step" | "begin" | "end">;
+  cursors: Pick<CursorEdits, "get" | "saved" | "draft" | "commit" | "cancel">; // Holds the cursors the plot draws and writes those a drag here moves.
   colors: ColorSource; // Its signals' colours.
 }
 
 export class PlotView {
-  declare body: PlotViewOptions['body']; declare overlay: PlotViewOptions['overlay']; declare config: PlotViewOptions['config'];
-  declare hub: PlotViewOptions['hub']; declare view: View; declare targets: PlotViewOptions['targets'];
-  declare cursorTargets: NonNullable<PlotViewOptions['cursorTargets']>; declare hoverTime: HoverTime; declare plotId: string; declare renderer: Renderer;
-  declare onFocus: PlotViewOptions['onFocus']; declare onFrequencies: PlotViewOptions['onFrequencies']; declare onFitY: PlotViewOptions['onFitY'];
-  declare onFollow: PlotViewOptions['onFollow']; declare onReadout: PlotViewOptions['onReadout']; declare steps: PlotViewOptions['steps'];
-  declare cursors: PlotViewOptions['cursors']; declare colors: ColorSource; declare ctx: CanvasRenderingContext2D;
+  declare body: PlotViewOptions["body"];
+  declare overlay: PlotViewOptions["overlay"];
+  declare config: PlotViewOptions["config"];
+  declare hub: PlotViewOptions["hub"];
+  declare view: View;
+  declare targets: PlotViewOptions["targets"];
+  declare cursorTargets: NonNullable<PlotViewOptions["cursorTargets"]>;
+  declare hoverTime: HoverTime;
+  declare plotId: string;
+  declare renderer: Renderer;
+  declare onFocus: PlotViewOptions["onFocus"];
+  declare onFrequencies: PlotViewOptions["onFrequencies"];
+  declare onFitY: PlotViewOptions["onFitY"];
+  declare onFollow: PlotViewOptions["onFollow"];
+  declare onReadout: PlotViewOptions["onReadout"];
+  declare steps: PlotViewOptions["steps"];
+  declare cursors: PlotViewOptions["cursors"];
+  declare colors: ColorSource;
+  declare ctx: CanvasRenderingContext2D;
   declare zoomBand: Span | null; // [x0, x1] in client px while a Ctrl+drag marks a range to zoom to.
   declare yAxes: Axis[]; // The y axes, as last drawn.
   /** What the plot last drew that a press lands on, in the order drawn: the last one at a point is on top there and takes the press (`pressAt`). */
@@ -836,20 +1198,49 @@ export class PlotView {
   declare gutter: Record<Side, number[]>; // Each y axis's width, in px, from the plot outward, fitted to its labels.
   declare hover: { x: number; y: number } | null; // The pointer over the plot, in client px, for the crosshair.
   declare geo?: Geometry; // As the last frame drew it, unset before the first, as `xd` and `drawn`.
-  declare xd?: Span; declare drawn?: { x0: number; x1: number; plans: Plan[] }; declare legend?: Legend; declare slice?: SliceAxes | null;
+  declare xd?: Span;
+  declare drawn?: { x0: number; x1: number; plans: Plan[] };
+  declare legend?: Legend;
+  declare slice?: SliceAxes | null;
   declare xTicks?: number[];
   declare fExtent?: Span | null; // The x a slice plot has bins for.
-  declare history?: Span | null; declare extents?: Map<string, Span>; declare axisBands?: AxisBand[];
+  declare history?: Span | null;
+  declare extents?: Map<string, Span>;
+  declare axisBands?: AxisBand[];
   declare timeZoom?: {
     wheel: Readonly<Wheel>;
     eases: Map<View, Ease & { mark: string }>; // Each view's ease, with what it was set to as the ease last left it (`viewMark`).
-    frame: ReturnType<typeof clock.frame> | null; axis: boolean; at: number; targets: View[];
+    frame: ReturnType<typeof clock.frame> | null;
+    axis: boolean;
+    at: number;
+    targets: View[];
   };
   declare slots?: WeakMap<object, Record<string, object>>;
-  declare shotSlices?: WeakMap<Capture, { newest: unknown; mode: ShotMode; count: number; spectra: boolean; slice: Slice | null }>; declare seeking?: boolean;
-  declare windowUntil: number; declare shownSpan?: number; declare overlayAt?: number; declare zone?: number; declare zoneFrom?: number;
-  declare hoverRead?: { x: number; y: number; at: number; reads: Map<string, { v?: number; span: { lo: number; hi: number } | null }> } | null;
-  declare readoutPlace?: { at: string; box: ReadoutBox | 'hidden' | null }; declare readoutShown?: string | null; declare frameEdges?: number[];
+  declare shotSlices?: WeakMap<
+    Capture,
+    {
+      newest: unknown;
+      mode: ShotMode;
+      count: number;
+      spectra: boolean;
+      slice: Slice | null;
+    }
+  >;
+  declare seeking?: boolean;
+  declare windowUntil: number;
+  declare shownSpan?: number;
+  declare overlayAt?: number;
+  declare zone?: number;
+  declare zoneFrom?: number;
+  declare hoverRead?: {
+    x: number;
+    y: number;
+    at: number;
+    reads: Map<string, { v?: number; span: { lo: number; hi: number } | null }>;
+  } | null;
+  declare readoutPlace?: { at: string; box: ReadoutBox | "hidden" | null };
+  declare readoutShown?: string | null;
+  declare frameEdges?: number[];
   declare letGo: () => void;
 
   /** Ends the plot as it goes from the surface, the pointer with it, as none is said to leave what is gone. */
@@ -860,15 +1251,56 @@ export class PlotView {
 
   /** The x value under the pointer on this plot, or null where there is none. */
   under() {
-    const x = this.hover?.x, P = this.geo?.plot;
-    return x !== undefined && P && x >= P.x && x <= P.x + P.w ? this.dataAt(x) : null;
+    const x = this.hover?.x,
+      P = this.geo?.plot;
+    return x !== undefined && P && x >= P.x && x <= P.x + P.w
+      ? this.dataAt(x)
+      : null;
   }
 
-  constructor({ body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, steps, cursors, colors }: PlotViewOptions) {
+  constructor({
+    body,
+    overlay,
+    config,
+    hub,
+    view,
+    targets,
+    cursorTargets,
+    hoverTime,
+    plotId,
+    renderer,
+    onFocus,
+    onFrequencies,
+    onFitY,
+    onFollow,
+    onReadout,
+    steps,
+    cursors,
+    colors,
+  }: PlotViewOptions) {
     cursorTargets ??= (key?: string) => [[this, key]];
-    Object.assign(this, { body, overlay, config, hub, view, targets, cursorTargets, hoverTime, plotId, renderer, onFocus, onFrequencies, onFitY, onFollow, onReadout, steps, cursors, colors });
+    Object.assign(this, {
+      body,
+      overlay,
+      config,
+      hub,
+      view,
+      targets,
+      cursorTargets,
+      hoverTime,
+      plotId,
+      renderer,
+      onFocus,
+      onFrequencies,
+      onFitY,
+      onFollow,
+      onReadout,
+      steps,
+      cursors,
+      colors,
+    });
     this.zoomBand = null;
-    this.ctx = overlay.getContext('2d')!;
+    this.ctx = overlay.getContext("2d")!;
     this.yAxes = [];
     this.pressable = [];
     this.snapped = null;
@@ -893,15 +1325,26 @@ export class PlotView {
    * step.
    */
   zoomFrequencies(factor: number, anchor: number) {
-    const xd = this.xd, ext = this.fExtent;
+    const xd = this.xd,
+      ext = this.fExtent;
     if (!xd || !ext) return;
-    const [to, from] = this.logX ? [Math.log10, (v: number) => 10 ** v] : [(v: number) => v, (v: number) => v];
-    const [a, b] = xd.map(to), [lo, hi] = ext.map(to), at = a + anchor * (b - a);
-    const [na, nb] = [Math.max(lo, at - (at - a) * factor), Math.min(hi, at + (b - at) * factor)];
+    const [to, from] = this.logX
+      ? [Math.log10, (v: number) => 10 ** v]
+      : [(v: number) => v, (v: number) => v];
+    const [a, b] = xd.map(to),
+      [lo, hi] = ext.map(to),
+      at = a + anchor * (b - a);
+    const [na, nb] = [
+      Math.max(lo, at - (at - a) * factor),
+      Math.min(hi, at + (b - at) * factor),
+    ];
     if ((na === a && nb === b) || nb - na < (hi - lo) / 100) return;
     // An end that has reached its last bin is that bin's frequency itself.
-    const lower = na === lo ? ext[0] : from(na), upper = nb === hi ? ext[1] : from(nb);
-    this.steps.burst('zoom', this.targets(), () => this.onFrequencies?.(lower, upper));
+    const lower = na === lo ? ext[0] : from(na),
+      upper = nb === hi ? ext[1] : from(nb);
+    this.steps.burst("zoom", this.targets(), () =>
+      this.onFrequencies?.(lower, upper),
+    );
   }
 
   /**
@@ -918,21 +1361,44 @@ export class PlotView {
    * meanwhile drops out of the ease.
    */
   turnTime(dy: number, axis: boolean, at: number) {
-    const now = clock.now(), z = (this.timeZoom ??= { wheel: STILL, eases: new Map(), frame: null } as unknown as NonNullable<PlotView['timeZoom']>);
+    const now = clock.now(),
+      z = (this.timeZoom ??= {
+        wheel: STILL,
+        eases: new Map(),
+        frame: null,
+      } as unknown as NonNullable<PlotView["timeZoom"]>);
     const turned = turn(z.wheel, dy, now);
-    Object.assign(z, { wheel: turned.wheel, axis, at, targets: this.targets() });
-    for (const v of z.targets) z.eases.set(v, { ...aimed(z.eases.get(v) as Ease, v.shown(now), now, turned, v.spans(now)), mark: viewMark(v) });
+    Object.assign(z, {
+      wheel: turned.wheel,
+      axis,
+      at,
+      targets: this.targets(),
+    });
+    for (const v of z.targets)
+      z.eases.set(v, {
+        ...aimed(
+          z.eases.get(v) as Ease,
+          v.shown(now),
+          now,
+          turned,
+          v.spans(now),
+        ),
+        mark: viewMark(v),
+      });
     const step = (t: number) => {
       z.frame = null;
       const edge = this.liveEdge();
-      this.steps.burst('zoom', z.targets, () => {
+      this.steps.burst("zoom", z.targets, () => {
         for (const [v, e] of z.eases) {
           if (viewMark(v) !== e.mark) {
             z.eases.delete(v);
             continue;
           }
-          const span = reducedMotion?.matches ? e.goal : eased(e.start, e.goal, t - e.t0);
-          if (span !== v.shown(t)) v.zoomTo(span, z.axis && v.live ? 1 : z.at, t, edge);
+          const span = reducedMotion?.matches
+            ? e.goal
+            : eased(e.start, e.goal, t - e.t0);
+          if (span !== v.shown(t))
+            v.zoomTo(span, z.axis && v.live ? 1 : z.at, t, edge);
           if (span === e.goal) z.eases.delete(v);
           else e.mark = viewMark(v);
         }
@@ -952,7 +1418,7 @@ export class PlotView {
   }
 
   /** The plot's GPU slot for trace `t`, which holds its window, or, by `variant`, its spectrum drawn in a pair of scales. */
-  slotOf(t: object, variant = '') {
+  slotOf(t: object, variant = "") {
     this.slots ??= new WeakMap();
     let slots: Record<string, object> | undefined = this.slots.get(t);
     if (!slots) this.slots.set(t, (slots = {}));
@@ -962,7 +1428,9 @@ export class PlotView {
   /** The traces of the plot's signals the hub has: a capture plot's captures, any other's signals that stream. */
   traces(): PlotSignal[] {
     const out: PlotSignal[] = [];
-    const session = this.hub.session, cfg = this.config(), captures = !!cfg.captures;
+    const session = this.hub.session,
+      cfg = this.config(),
+      captures = !!cfg.captures;
     for (const key of cfg.keys) {
       const t = session.byKey.get(key) as PlotSignal | undefined;
       if (t && !!t.shots === captures) out.push(t);
@@ -977,22 +1445,81 @@ export class PlotView {
    * so the tabs this frame rests always lie on their axis.
    */
   geometry(body: Rect, cfg: PlotConfig, n: number): Geometry {
-    const top = body.y + EDGE.above, height = body.h - EDGE.above - AXIS_BELOW - 22;
-    const count = lanesOf(cfg.mode, n), h = (height - LANE_GAP * (count - 1)) / count;
-    const ys = Array.from({ length: count }, (_, i) => ({ y: top + i * (h + LANE_GAP), h }));
-    const head = this.body.closest('.plot-card.monitor')?.querySelector('.plot-head')?.getBoundingClientRect().bottom ?? -Infinity;
+    const top = body.y + EDGE.above,
+      height = body.h - EDGE.above - AXIS_BELOW - 22;
+    const count = lanesOf(cfg.mode, n),
+      h = (height - LANE_GAP * (count - 1)) / count;
+    const ys = Array.from({ length: count }, (_, i) => ({
+      y: top + i * (h + LANE_GAP),
+      h,
+    }));
+    const head =
+      this.body
+        .closest(".plot-card.monitor")
+        ?.querySelector(".plot-head")
+        ?.getBoundingClientRect().bottom ?? -Infinity;
     // As with an axis's numbers (`laneTicks`), a tab that does not fit in its lane with CLEAR px about it is not drawn.
-    const tabs = ys.map((lane) => Math.min(2, Math.max(0, Math.floor((lane.y + lane.h - Math.max(lane.y, head) - CLEAR) / TAB.step))));
+    const tabs = ys.map((lane) =>
+      Math.min(
+        2,
+        Math.max(
+          0,
+          Math.floor(
+            (lane.y + lane.h - Math.max(lane.y, head) - CLEAR) / TAB.step,
+          ),
+        ),
+      ),
+    );
     const least = tabs.some((room) => room > 0) ? GUTTER.min : GUTTER.bare;
-    const slots: AxisSlots = cfg.mode === 'independent' ? axisSlots(cfg.keys, cfg.sides) : { left: ['shared'], right: [] }, labels = this.axisLabels(cfg, slots, ys, tabs, head);
-    const labelled = (side: Side, i: number) => [...labels.values()].some((l) => l.side === side && l.slot === i);
-    const widths = Object.fromEntries(SIDES.map((side) => [side, slots[side].map((_, i) => Math.max(this.gutter[side][i] ?? GUTTER.min, least) + (labelled(side, i) ? AXIS_LABEL : 0))])) as Record<Side, number[]>;
-    const width = (side: Side) => Math.max(widths[side].reduce((a, b) => a + b, 0), GUTTER.bare);
-    const left = width('left'), right = width('right');
-    const plot = { x: body.x + left, y: top, w: body.w - left - right, h: height };
-    const lanes = count === 1 ? [plot] : ys.map(({ y }) => ({ x: plot.x, y, w: plot.w, h }));
-    const xTab = { x: left >= 2 * TAB.w + 6 ? plot.x - 2 * TAB.w - 4 : plot.x + 2, y: top + height + AXIS_BELOW + 3, w: TAB.w, h: TAB.h };
-    return { plot, lanes, head, tabs, xTabs: { a: xTab, b: { ...xTab, x: xTab.x + TAB.w + 2 } }, widths, labels };
+    const slots: AxisSlots =
+        cfg.mode === "independent"
+          ? axisSlots(cfg.keys, cfg.sides)
+          : { left: ["shared"], right: [] },
+      labels = this.axisLabels(cfg, slots, ys, tabs, head);
+    const labelled = (side: Side, i: number) =>
+      [...labels.values()].some((l) => l.side === side && l.slot === i);
+    const widths = Object.fromEntries(
+      SIDES.map((side) => [
+        side,
+        slots[side].map(
+          (_, i) =>
+            Math.max(this.gutter[side][i] ?? GUTTER.min, least) +
+            (labelled(side, i) ? AXIS_LABEL : 0),
+        ),
+      ]),
+    ) as Record<Side, number[]>;
+    const width = (side: Side) =>
+      Math.max(
+        widths[side].reduce((a, b) => a + b, 0),
+        GUTTER.bare,
+      );
+    const left = width("left"),
+      right = width("right");
+    const plot = {
+      x: body.x + left,
+      y: top,
+      w: body.w - left - right,
+      h: height,
+    };
+    const lanes =
+      count === 1
+        ? [plot]
+        : ys.map(({ y }) => ({ x: plot.x, y, w: plot.w, h }));
+    const xTab = {
+      x: left >= 2 * TAB.w + 6 ? plot.x - 2 * TAB.w - 4 : plot.x + 2,
+      y: top + height + AXIS_BELOW + 3,
+      w: TAB.w,
+      h: TAB.h,
+    };
+    return {
+      plot,
+      lanes,
+      head,
+      tabs,
+      xTabs: { a: xTab, b: { ...xTab, x: xTab.x + TAB.w + 2 } },
+      widths,
+      labels,
+    };
   }
 
   /**
@@ -1008,20 +1535,59 @@ export class PlotView {
    * from each. A label longer than that room is the units alone, and where
    * those are longer too, or there are none, the axis has no label.
    */
-  axisLabels(cfg: PlotConfig, slots: AxisSlots, ys: Pick<Rect, 'y' | 'h'>[], tabs: number[], head: number): Map<string, AxisName> {
-    const out = new Map<string, AxisName>(), traces = this.traces();
-    const axes: [key: string, traces: PlotSignal[], lane: number, side: Side, slot: number][] =
-      cfg.mode === 'stacked' ? traces.map((t, i) => [t.key, [t], i, 'left', 0]) : SIDES.flatMap((side) => slots[side].map((key, slot): (typeof axes)[number] => [key, traces.filter((t) => this.rangeKey(cfg, t) === key), 0, side, slot]));
+  axisLabels(
+    cfg: PlotConfig,
+    slots: AxisSlots,
+    ys: Pick<Rect, "y" | "h">[],
+    tabs: number[],
+    head: number,
+  ): Map<string, AxisName> {
+    const out = new Map<string, AxisName>(),
+      traces = this.traces();
+    const axes: [
+      key: string,
+      traces: PlotSignal[],
+      lane: number,
+      side: Side,
+      slot: number,
+    ][] =
+      cfg.mode === "stacked"
+        ? traces.map((t, i) => [t.key, [t], i, "left", 0])
+        : SIDES.flatMap((side) =>
+            slots[side].map((key, slot): (typeof axes)[number] => [
+              key,
+              traces.filter((t) => this.rangeKey(cfg, t) === key),
+              0,
+              side,
+              slot,
+            ]),
+          );
     this.ctx.font = `11px ${this.theme().dataFont}`;
     for (const [key, ts, i, side, slot] of axes) {
-      const f = axisFormat(cfg.yFormat?.[key]), lane = ys[i];
-      if (f.label === 'off' || !ts.length || !lane) continue;
+      const f = axisFormat(cfg.yFormat?.[key]),
+        lane = ys[i];
+      if (f.label === "off" || !ts.length || !lane) continue;
       // A signal's units as the plot shows them (`shownUnit`).
-      const unitOf = (t: PlotSignal) => shownUnit(cfg, t.key, (k) => traces.find((x) => x.key === k)?.meta.units ?? '');
+      const unitOf = (t: PlotSignal) =>
+        shownUnit(
+          cfg,
+          t.key,
+          (k) => traces.find((x) => x.key === k)?.meta.units ?? "",
+        );
       const units = [...new Set(ts.map(unitOf).filter(Boolean))];
-      const named = units.length > 1 ? ts.map((t) => (unitOf(t) ? `${titleOf(t)} (${unitOf(t)})` : titleOf(t))).join(', ') : `${ts.map(titleOf).join(', ')}${units.length ? ` (${units[0]})` : ''}`;
-      const y0 = Math.max(lane.y, head + CLEAR) + CLEAR, y1 = lane.y + lane.h - tabs[i] * TAB.step - CLEAR;
-      const text = [f.label === 'name' && named, units.join(', ')].find((s) => s && this.ctx.measureText(s).width <= y1 - y0);
+      const named =
+        units.length > 1
+          ? ts
+              .map((t) =>
+                unitOf(t) ? `${titleOf(t)} (${unitOf(t)})` : titleOf(t),
+              )
+              .join(", ")
+          : `${ts.map(titleOf).join(", ")}${units.length ? ` (${units[0]})` : ""}`;
+      const y0 = Math.max(lane.y, head + CLEAR) + CLEAR,
+        y1 = lane.y + lane.h - tabs[i] * TAB.step - CLEAR;
+      const text = [f.label === "name" && named, units.join(", ")].find(
+        (s) => s && this.ctx.measureText(s).width <= y1 - y0,
+      );
       if (text) out.set(key, { text, side, slot, y0, y1 });
     }
     return out;
@@ -1035,7 +1601,9 @@ export class PlotView {
    */
   get y() {
     const cfg = this.config();
-    const kind = isSlice(cfg.kind) ? `${cfg.kind}:${cfg.yLog ? 'log' : 'linear'}` : cfg.kind;
+    const kind = isSlice(cfg.kind)
+      ? `${cfg.kind}:${cfg.yLog ? "log" : "linear"}`
+      : cfg.kind;
     let ranges = this.view.yByKind.get(kind);
     if (!ranges) this.view.yByKind.set(kind, (ranges = new Map()));
     return ranges;
@@ -1062,7 +1630,7 @@ export class PlotView {
   }
 
   rangeKey(cfg: PlotConfig, trace: { key: string }) {
-    return cfg.mode === 'overlay' ? 'shared' : trace.key;
+    return cfg.mode === "overlay" ? "shared" : trace.key;
   }
 
   /**
@@ -1092,8 +1660,13 @@ export class PlotView {
    */
   draw(perf: number, still = false) {
     if (still) {
-      const { hover, axisHover, windowUntil } = this, { from } = this.hoverTime;
-      Object.assign(this, { hover: null, axisHover: null, windowUntil: -Infinity });
+      const { hover, axisHover, windowUntil } = this,
+        { from } = this.hoverTime;
+      Object.assign(this, {
+        hover: null,
+        axisHover: null,
+        windowUntil: -Infinity,
+      });
       this.hoverTime.from = null;
       try {
         this.draw(perf);
@@ -1105,9 +1678,12 @@ export class PlotView {
     }
     const r = this.body.getBoundingClientRect();
     // Off screen, collapsed, or hidden behind a maximized plot: draw nothing.
-    const shown = this.body.checkVisibility ? this.body.checkVisibility({ visibilityProperty: true }) : true;
+    const shown = this.body.checkVisibility
+      ? this.body.checkVisibility({ visibilityProperty: true })
+      : true;
     const body = { x: r.left, y: r.top, w: r.width, h: r.height };
-    const visible = shown && r.width > 0 && r.height > 0 && this.renderer.shows(body);
+    const visible =
+      shown && r.width > 0 && r.height > 0 && this.renderer.shows(body);
     this.sizeOverlay(r);
     if (!visible) return;
     this.drawnOn = body;
@@ -1144,45 +1720,131 @@ export class PlotView {
    * `data-readout-from` naming them, or 'hidden'.
    */
   placeReadout(body: Rect, at: At | null) {
-    const el = at && this.body.querySelector('.cursor-readout');
+    const el = at && this.body.querySelector(".cursor-readout");
     if (!el) return this.publishReadout(null);
-    const { width: w, height: h } = el.getBoundingClientRect(), I = READOUT_INSET;
-    const right = at!.x === 1, foot = at!.y === 1;
-    const room = { l: body.x + I, t: body.y + I, r: body.x + body.w - I, b: body.y + body.h - I };
-    const placed = (a: At): Rect => ({ x: room.l + a.x * Math.max(0, room.r - room.l - w), y: room.t + a.y * Math.max(0, room.b - room.t - h), w, h });
-    const parts = this.pressable.filter((p) => p.part === 'tag' || p.part === 'tab');
-    const clear = (box: Rect, by = 0) => !parts.some((p) => overlaps({ x: p.x - by, y: p.y - by, w: p.w + 2 * by, h: p.h + 2 * by }, box));
-    const inRoom = (b: Rect) => b.x >= room.l - 0.5 && b.x + w <= room.r + 0.5 && b.y >= room.t - 0.5 && b.y + h <= room.b + 0.5;
-    const home = placed(at!), was = this.readoutPlace, same = was?.at === `${at!.x},${at!.y}`;
-    let to: Rect | 'hidden' | null = null;
+    const { width: w, height: h } = el.getBoundingClientRect(),
+      I = READOUT_INSET;
+    const right = at!.x === 1,
+      foot = at!.y === 1;
+    const room = {
+      l: body.x + I,
+      t: body.y + I,
+      r: body.x + body.w - I,
+      b: body.y + body.h - I,
+    };
+    const placed = (a: At): Rect => ({
+      x: room.l + a.x * Math.max(0, room.r - room.l - w),
+      y: room.t + a.y * Math.max(0, room.b - room.t - h),
+      w,
+      h,
+    });
+    const parts = this.pressable.filter(
+      (p) => p.part === "tag" || p.part === "tab",
+    );
+    const clear = (box: Rect, by = 0) =>
+      !parts.some((p) =>
+        overlaps(
+          { x: p.x - by, y: p.y - by, w: p.w + 2 * by, h: p.h + 2 * by },
+          box,
+        ),
+      );
+    const inRoom = (b: Rect) =>
+      b.x >= room.l - 0.5 &&
+      b.x + w <= room.r + 0.5 &&
+      b.y >= room.t - 0.5 &&
+      b.y + h <= room.b + 0.5;
+    const home = placed(at!),
+      was = this.readoutPlace,
+      same = was?.at === `${at!.x},${at!.y}`;
+    let to: Rect | "hidden" | null = null;
     if (!clear(home, same && was!.box ? TAG_HELD : 0)) {
-      const kept = same && typeof was!.box === 'object' && was!.box && { x: right ? body.x + body.w - was!.box.ax - w : body.x + was!.box.ax, y: foot ? body.y + body.h - was!.box.ay - h : body.y + was!.box.ay, w, h };
+      const kept = same &&
+        typeof was!.box === "object" &&
+        was!.box && {
+          x: right ? body.x + body.w - was!.box.ax - w : body.x + was!.box.ax,
+          y: foot ? body.y + body.h - was!.box.ay - h : body.y + was!.box.ay,
+          w,
+          h,
+        };
       if (kept && inRoom(kept) && clear(kept)) to = kept;
       else {
-        const corners = [home, ...[{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 0, y: 1 }, { x: 1, y: 1 }].map(placed)];
-        const ways = corners.flatMap((c) => [c, ...parts.flatMap((p) => (p.kind === 'x' ? [{ ...c, y: p.y + p.h + READOUT_GAP }, { ...c, y: p.y - READOUT_GAP - h }] : [{ ...c, x: p.x + p.w + READOUT_GAP }, { ...c, x: p.x - READOUT_GAP - w }]))]);
-        const xs = [...corners.map((c) => c.x), ...parts.flatMap((p) => [p.x + p.w + READOUT_GAP, p.x - READOUT_GAP - w])], ys = [...corners.map((c) => c.y), ...parts.flatMap((p) => [p.y + p.h + READOUT_GAP, p.y - READOUT_GAP - h])];
+        const corners = [
+          home,
+          ...[
+            { x: 0, y: 0 },
+            { x: 1, y: 0 },
+            { x: 0, y: 1 },
+            { x: 1, y: 1 },
+          ].map(placed),
+        ];
+        const ways = corners.flatMap((c) => [
+          c,
+          ...parts.flatMap((p) =>
+            p.kind === "x"
+              ? [
+                  { ...c, y: p.y + p.h + READOUT_GAP },
+                  { ...c, y: p.y - READOUT_GAP - h },
+                ]
+              : [
+                  { ...c, x: p.x + p.w + READOUT_GAP },
+                  { ...c, x: p.x - READOUT_GAP - w },
+                ],
+          ),
+        ]);
+        const xs = [
+            ...corners.map((c) => c.x),
+            ...parts.flatMap((p) => [
+              p.x + p.w + READOUT_GAP,
+              p.x - READOUT_GAP - w,
+            ]),
+          ],
+          ys = [
+            ...corners.map((c) => c.y),
+            ...parts.flatMap((p) => [
+              p.y + p.h + READOUT_GAP,
+              p.y - READOUT_GAP - h,
+            ]),
+          ];
         const d = (b: Rect) => Math.hypot(b.x - home.x, b.y - home.y);
-        const nearest = (of: Rect[]) => of.filter((b) => inRoom(b) && clear(b)).reduce<Rect | null>((best, b) => (!best || d(b) < d(best) ? b : best), null);
-        to = nearest(ways) ?? nearest(xs.flatMap((x) => ys.map((y) => ({ x, y, w, h })))) ?? 'hidden';
+        const nearest = (of: Rect[]) =>
+          of
+            .filter((b) => inRoom(b) && clear(b))
+            .reduce<Rect | null>(
+              (best, b) => (!best || d(b) < d(best) ? b : best),
+              null,
+            );
+        to =
+          nearest(ways) ??
+          nearest(xs.flatMap((x) => ys.map((y) => ({ x, y, w, h })))) ??
+          "hidden";
       }
     }
-    const box = to && to !== 'hidden' ? { ax: right ? body.x + body.w - to.x - w : to.x - body.x, ay: foot ? body.y + body.h - to.y - h : to.y - body.y, from: `${right ? 'right' : 'left'} ${foot ? 'bottom' : 'top'}` } : to;
+    const box =
+      to && to !== "hidden"
+        ? {
+            ax: right ? body.x + body.w - to.x - w : to.x - body.x,
+            ay: foot ? body.y + body.h - to.y - h : to.y - body.y,
+            from: `${right ? "right" : "left"} ${foot ? "bottom" : "top"}`,
+          }
+        : to;
     this.readoutPlace = { at: `${at!.x},${at!.y}`, box };
     this.publishReadout(box);
   }
 
   /** Sets where `placeReadout` has the readout on the body, null for where the page has it. Only a change is written. */
-  publishReadout(place: ReadoutBox | 'hidden' | null) {
-    const key = place === null || place === 'hidden' ? place : `${place.ax},${place.ay},${place.from}`;
+  publishReadout(place: ReadoutBox | "hidden" | null) {
+    const key =
+      place === null || place === "hidden"
+        ? place
+        : `${place.ax},${place.ay},${place.from}`;
     if (this.readoutShown === key) return;
     this.readoutShown = key;
     if (place === null) delete this.body.dataset.readout;
-    else this.body.dataset.readout = place === 'hidden' ? 'hidden' : 'moved';
-    if (place && place !== 'hidden') {
+    else this.body.dataset.readout = place === "hidden" ? "hidden" : "moved";
+    if (place && place !== "hidden") {
       this.body.dataset.readoutFrom = place.from;
-      this.body.style.setProperty('--readout-x', `${place.ax}px`);
-      this.body.style.setProperty('--readout-y', `${place.ay}px`);
+      this.body.style.setProperty("--readout-x", `${place.ax}px`);
+      this.body.style.setProperty("--readout-y", `${place.ay}px`);
     }
   }
 
@@ -1193,64 +1855,154 @@ export class PlotView {
    * written.
    */
   publishFrame(body: Rect, P: Rect) {
-    const edges = [P.x - body.x, P.y - body.y, body.x + body.w - P.x - P.w, body.y + body.h - P.y - P.h].map(Math.round);
+    const edges = [
+      P.x - body.x,
+      P.y - body.y,
+      body.x + body.w - P.x - P.w,
+      body.y + body.h - P.y - P.h,
+    ].map(Math.round);
     if (this.frameEdges?.every((v, i) => v === edges[i])) return;
     this.frameEdges = edges;
-    ['l', 't', 'r', 'b'].forEach((side, i) => this.body.style.setProperty(`--frame-${side}`, `${edges[i]}px`));
+    ["l", "t", "r", "b"].forEach((side, i) =>
+      this.body.style.setProperty(`--frame-${side}`, `${edges[i]}px`),
+    );
   }
 
   /**
    * `plans` each on its y axis: its range key, its lane and the y range
    * drawn there, which follows all that the plans of the key show this frame.
    */
-  onAxes<P extends Pick<Plan, 't' | 'lo' | 'hi' | 'index'>>(cfg: PlotConfig, geo: Geometry, plans: P[], perf: number): (P & OnAxis)[] {
+  onAxes<P extends Pick<Plan, "t" | "lo" | "hi" | "index">>(
+    cfg: PlotConfig,
+    geo: Geometry,
+    plans: P[],
+    perf: number,
+  ): (P & OnAxis)[] {
     const ext = (this.extents = new Map<string, Span>());
     for (const p of plans) {
-      const k = this.rangeKey(cfg, p.t), e = ext.get(k) ?? [Infinity, -Infinity];
+      const k = this.rangeKey(cfg, p.t),
+        e = ext.get(k) ?? [Infinity, -Infinity];
       ext.set(k, [Math.min(e[0], p.lo), Math.max(e[1], p.hi)]);
     }
-    const ranges = new Map([...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, perf)]));
+    const ranges = new Map(
+      [...ext].map(([k, [lo, hi]]) => [k, this.yRange(k, lo, hi, perf)]),
+    );
     return plans.map((p) => {
       const key = this.rangeKey(cfg, p.t);
-      return { ...p, key, lane: geo.lanes[cfg.mode === 'stacked' ? p.index : 0], range: ranges.get(key)! };
+      return {
+        ...p,
+        key,
+        lane: geo.lanes[cfg.mode === "stacked" ? p.index : 0],
+        range: ranges.get(key)!,
+      };
     });
   }
 
-  drawTime(cfg: PlotConfig, traces: TraceSignal[], geo: Geometry, body: Rect, perf: number) {
+  drawTime(
+    cfg: PlotConfig,
+    traces: TraceSignal[],
+    geo: Geometry,
+    body: Rect,
+    perf: number,
+  ) {
     // The range on the device pixel grid, which everything drawn below uses,
     // so a live plot scrolls by whole pixels and does not flicker: the
     // pixels of its pictures, so a preview drawn coarser shows their range.
-    const [x0, x1] = onPixelGrid(...this.view.range(this.hub.now(perf)), Math.max(1, Math.round(geo.plot.w * this.renderer.grid())));
+    const [x0, x1] = onPixelGrid(
+      ...this.view.range(this.hub.now(perf)),
+      Math.max(1, Math.round(geo.plot.w * this.renderer.grid())),
+    );
     const session = this.hub.session;
-    const plans = this.onAxes(cfg, geo, traces.map((t, index) => {
-      // Live, it draws the level of the live points that suits the window.
-      // Paused, it draws from whichever of the hub's history the page holds
-      // shows the view best (`pickSource`): the detail window, the overview
-      // of the whole capture, or that level.
-      const level = pickLevel(t.levels, x0, x1, geo.plot.w, this.drawnLevel.get(t));
-      this.drawnLevel.set(t, level);
-      const live = t.levels[level];
-      const d = this.view.live ? null : session.windowOf(this.plotId, 'detail', t);
-      const o = this.view.live ? null : session.windowOf(this.plotId, 'overview', t);
-      const src = pickSource([d, o, live].filter(Boolean) as TimePlan['src'][], x0, x1, geo.plot.w);
-      const a0 = Math.max(src.absStart, src.lowerBound(x0) - 1);
-      const a1 = Math.min(src.absEnd, src.lowerBound(x1) + 1);
-      const [lo, hi] = a1 > a0 ? src.extent(a0, a1) : [Infinity, -Infinity];
-      return { t, src, fromWindow: src !== live, level, a0, a1, lo, hi, index };
-    }), perf);
+    const plans = this.onAxes(
+      cfg,
+      geo,
+      traces.map((t, index) => {
+        // Live, it draws the level of the live points that suits the window.
+        // Paused, it draws from whichever of the hub's history the page holds
+        // shows the view best (`pickSource`): the detail window, the overview
+        // of the whole capture, or that level.
+        const level = pickLevel(
+          t.levels,
+          x0,
+          x1,
+          geo.plot.w,
+          this.drawnLevel.get(t),
+        );
+        this.drawnLevel.set(t, level);
+        const live = t.levels[level];
+        const d = this.view.live
+          ? null
+          : session.windowOf(this.plotId, "detail", t);
+        const o = this.view.live
+          ? null
+          : session.windowOf(this.plotId, "overview", t);
+        const src = pickSource(
+          [d, o, live].filter(Boolean) as TimePlan["src"][],
+          x0,
+          x1,
+          geo.plot.w,
+        );
+        const a0 = Math.max(src.absStart, src.lowerBound(x0) - 1);
+        const a1 = Math.min(src.absEnd, src.lowerBound(x1) + 1);
+        const [lo, hi] = a1 > a0 ? src.extent(a0, a1) : [Infinity, -Infinity];
+        return {
+          t,
+          src,
+          fromWindow: src !== live,
+          level,
+          a0,
+          a1,
+          lo,
+          hi,
+          index,
+        };
+      }),
+      perf,
+    );
     // What this frame draws: the times, and what each trace is drawn from.
     this.drawn = { x0, x1, plans };
     // The history the plot moves through, oldest to newest: what its view can show.
     this.history = this.view.limits(perf);
-    for (const { t, src, fromWindow, lane, range: [y0, y1], a0, a1 } of plans) {
+    for (const {
+      t,
+      src,
+      fromWindow,
+      lane,
+      range: [y0, y1],
+      a0,
+      a1,
+    } of plans) {
       if (fromWindow) {
         const st = this.renderer.detailBuffer(this.slotOf(t), src as Detail);
-        if (this.renderer.lane(lane, st.base, x0, x1, y0, y1, prefs.traceWidth, rgbaOf(t, this.colors)))
+        if (
+          this.renderer.lane(
+            lane,
+            st.base,
+            x0,
+            x1,
+            y0,
+            y1,
+            prefs.traceWidth,
+            rgbaOf(t, this.colors),
+          )
+        )
           this.renderer.drawDetail(st, src as Detail, a0, a1);
         continue;
       }
       const ring = this.renderer.ring(src);
-      if (this.renderer.lane(lane, ring.base, x0, x1, y0, y1, prefs.traceWidth, rgbaOf(t, this.colors))) this.renderer.drawTrace(src, ring, a0, a1);
+      if (
+        this.renderer.lane(
+          lane,
+          ring.base,
+          x0,
+          x1,
+          y0,
+          y1,
+          prefs.traceWidth,
+          rgbaOf(t, this.colors),
+        )
+      )
+        this.renderer.drawTrace(src, ring, a0, a1);
     }
     this.drawOverlay(cfg, geo, body, traces, plans, [x0, x1], null);
   }
@@ -1263,29 +2015,44 @@ export class PlotView {
    * where the plot says so (`cfg.yLog`).
    */
   sliceAxes(cfg: PlotConfig): SliceAxes {
-    const density = cfg.kind === 'spectrum';
-    return { density, unit: density ? 'Hz' : (this.traces()[0]?.meta.xUnits ?? ''), log: { x: density && !!cfg.xLog, y: !!cfg.yLog } };
+    const density = cfg.kind === "spectrum";
+    return {
+      density,
+      unit: density ? "Hz" : (this.traces()[0]?.meta.xUnits ?? ""),
+      log: { x: density && !!cfg.xLog, y: !!cfg.yLog },
+    };
   }
 
   /** Takes `legend` as what this frame drew, and gives it to `onReadout` when its cursors read otherwise than the last frame's. */
   showLegend(legend: Legend) {
-    const moved = JSON.stringify(legend.cursors) !== JSON.stringify(this.legend?.cursors ?? null);
+    const moved =
+      JSON.stringify(legend.cursors) !==
+      JSON.stringify(this.legend?.cursors ?? null);
     this.legend = legend;
     if (moved) this.onReadout?.(legend);
   }
 
   /** Draws a spectrum plot or a capture plot: of each signal the slice it shows (`sliceOf`), over the shots an overlay draws beneath it. */
-  drawSlice(cfg: PlotConfig, traces: PlotSignal[], geo: Geometry, body: Rect, perf: number) {
+  drawSlice(
+    cfg: PlotConfig,
+    traces: PlotSignal[],
+    geo: Geometry,
+    body: Rect,
+    perf: number,
+  ) {
     const slice = this.sliceAxes(cfg);
     // Each axis is log or linear: a log axis's GL coordinates are log10.
-    const lx = slice.log.x ? Math.log10 : (v: number) => v, ly = slice.log.y ? Math.log10 : (v: number) => v;
+    const lx = slice.log.x ? Math.log10 : (v: number) => v,
+      ly = slice.log.y ? Math.log10 : (v: number) => v;
     const found: Omit<SlicePlan, keyof OnAxis>[] = [];
-    let fmin = Infinity, fmax = -Infinity;
+    let fmin = Infinity,
+      fmax = -Infinity;
     for (const t of traces) {
       const s = this.sliceOf(t);
       if (!s || s.f.length < 2) continue;
       // A log axis has no place for a value at or below zero: it fits the rest, and its line breaks there.
-      let lo = Infinity, hi = -Infinity;
+      let lo = Infinity,
+        hi = -Infinity;
       for (const line of [s, ...(s.under ?? [])]) {
         for (const a of line.a) {
           if (slice.log.y && !(a > 0)) continue;
@@ -1300,14 +2067,31 @@ export class PlotView {
     const plans = this.onAxes(cfg, geo, found, perf);
     // The frequencies shown: those the plot was set to, or every bin.
     const [f0, f1] = cfg.fRange ?? [fmin, fmax];
-    const lx0 = lx(f0), lx1 = lx(f1);
+    const lx0 = lx(f0),
+      lx1 = lx(f1);
     const variant = `slice:${slice.log.x}:${slice.log.y}`;
     for (const p of plans) {
-      const { lane, range: [y0, y1] } = p;
+      const {
+        lane,
+        range: [y0, y1],
+      } = p;
       const rgba = rgbaOf(p.t, this.colors);
       // Each line from a buffer of its own, uploaded once: the slice's by the signal, a shot's beneath it by the shot.
-      const line = ({ f, a }: Pick<Slice, 'f' | 'a'>, of: object, source: unknown, alpha: number) => {
-        if (!this.renderer.lane(lane, 0, lx0, lx1, y0, y1, prefs.traceWidth, [rgba[0], rgba[1], rgba[2], rgba[3] * alpha])) return;
+      const line = (
+        { f, a }: Pick<Slice, "f" | "a">,
+        of: object,
+        source: unknown,
+        alpha: number,
+      ) => {
+        if (
+          !this.renderer.lane(lane, 0, lx0, lx1, y0, y1, prefs.traceWidth, [
+            rgba[0],
+            rgba[1],
+            rgba[2],
+            rgba[3] * alpha,
+          ])
+        )
+          return;
         this.renderer.drawStatic(this.slotOf(of, variant), source, () => {
           const pts = new Float32Array(f.length * 2);
           for (let i = 0; i < f.length; i++) {
@@ -1317,13 +2101,22 @@ export class PlotView {
           return pts;
         });
       };
-      for (const under of p.s.under ?? []) line(under, under.of!, under.of, under.alpha);
+      for (const under of p.s.under ?? [])
+        line(under, under.of!, under.of, under.alpha);
       line(p.s, p.t, p.s, 1);
     }
     // What this frame draws: the stretch of x, and each signal's slice.
     this.drawn = { x0: f0, x1: f1, plans };
     this.fExtent = plans.length ? [fmin, fmax] : null;
-    this.drawOverlay(cfg, geo, body, traces, plans, plans.length ? [f0, f1] : null, slice);
+    this.drawOverlay(
+      cfg,
+      geo,
+      body,
+      traces,
+      plans,
+      plans.length ? [f0, f1] : null,
+      slice,
+    );
   }
 
   /**
@@ -1332,11 +2125,15 @@ export class PlotView {
    * for. Showing every frequency, it has nowhere to go.
    */
   panFrequencies(fraction: number) {
-    const xd = this.xd, ext = this.fExtent;
+    const xd = this.xd,
+      ext = this.fExtent;
     if (!xd || !ext) return;
     // Along a log axis a pan multiplies; along a linear one it adds.
-    const [to, from] = this.logX ? [Math.log10, (v: number) => 10 ** v] : [(v: number) => v, (v: number) => v];
-    const [a, b] = xd.map(to), [lo, hi] = ext.map(to);
+    const [to, from] = this.logX
+      ? [Math.log10, (v: number) => 10 ** v]
+      : [(v: number) => v, (v: number) => v];
+    const [a, b] = xd.map(to),
+      [lo, hi] = ext.map(to);
     const shift = Math.min(hi - b, Math.max(lo - a, fraction * (b - a)));
     if (shift) this.onFrequencies?.(from(a + shift), from(b + shift));
   }
@@ -1344,7 +2141,8 @@ export class PlotView {
   /** Sizes the overlay's canvas to the body's box `r` at the renderer's pixel ratio. */
   sizeOverlay(r: DOMRect) {
     const dpr = this.renderer.dpr;
-    const w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
+    const w = Math.max(1, Math.round(r.width * dpr)),
+      h = Math.max(1, Math.round(r.height * dpr));
     if (this.overlay.width !== w || this.overlay.height !== h) {
       this.overlay.width = w;
       this.overlay.height = h;
@@ -1362,35 +2160,68 @@ export class PlotView {
    * the lane has no such place it is not drawn. It is a part of
    * `pressable`, 'tip', with the `value` it writes, which a press goes through.
    */
-  drawTip(ctx: CanvasRenderingContext2D, T: Theme, lane: Rect, near: { t: PlotSignal }, value: string, px: number, py: number) {
-    const title = titleOf(near.t), name = title.length > 18 ? `${title.slice(0, 17)}…` : title;
-    const SWATCH = 8, PAD = 5, H = 16, GAP = 10;
-    const nameW = ctx.measureText(name).width, valueW = ctx.measureText(value).width;
+  drawTip(
+    ctx: CanvasRenderingContext2D,
+    T: Theme,
+    lane: Rect,
+    near: { t: PlotSignal },
+    value: string,
+    px: number,
+    py: number,
+  ) {
+    const title = titleOf(near.t),
+      name = title.length > 18 ? `${title.slice(0, 17)}…` : title;
+    const SWATCH = 8,
+      PAD = 5,
+      H = 16,
+      GAP = 10;
+    const nameW = ctx.measureText(name).width,
+      valueW = ctx.measureText(value).width;
     const w = PAD + SWATCH + PAD + nameW + PAD + valueW + PAD;
     // Above and right of the pointer, flipped where that leaves the lane.
-    let x = px + GAP, y = py - GAP - H;
+    let x = px + GAP,
+      y = py - GAP - H;
     if (x + w > lane.x + lane.w) x = px - GAP - w;
     if (y < lane.y) y = py + GAP;
     x = Math.max(lane.x, x);
     y = Math.max(lane.y, Math.min(lane.y + lane.h - H, y));
-    const kept = this.pressable.filter((p) => p.part === 'pointer' || (p.text && (p.alpha ?? 1) > 0));
-    const clear = (x: number, y: number) => !kept.some((p) => overlaps(p, { x, y, w, h: H }));
+    const kept = this.pressable.filter(
+      (p) => p.part === "pointer" || (p.text && (p.alpha ?? 1) > 0),
+    );
+    const clear = (x: number, y: number) =>
+      !kept.some((p) => overlaps(p, { x, y, w, h: H }));
     if (!clear(x, y)) {
-      const xs = [px + GAP, px - GAP - w, ...kept.flatMap((p) => [p.x + p.w + 2, p.x - 2 - w])];
-      const ys = [py - GAP - H, py + GAP, ...kept.flatMap((p) => [p.y - 2 - H, p.y + p.h + 2])];
+      const xs = [
+        px + GAP,
+        px - GAP - w,
+        ...kept.flatMap((p) => [p.x + p.w + 2, p.x - 2 - w]),
+      ];
+      const ys = [
+        py - GAP - H,
+        py + GAP,
+        ...kept.flatMap((p) => [p.y - 2 - H, p.y + p.h + 2]),
+      ];
       let best = null as { x: number; y: number; d: number } | null;
       for (const cx of xs)
         for (const cy of ys) {
-          const inLane = cx >= lane.x && cx + w <= lane.x + lane.w && cy >= lane.y && cy + H <= lane.y + lane.h;
-          const onPointer = px > cx - 2 && px < cx + w + 2 && py > cy - 2 && py < cy + H + 2;
+          const inLane =
+            cx >= lane.x &&
+            cx + w <= lane.x + lane.w &&
+            cy >= lane.y &&
+            cy + H <= lane.y + lane.h;
+          const onPointer =
+            px > cx - 2 && px < cx + w + 2 && py > cy - 2 && py < cy + H + 2;
           if (!inLane || onPointer || !clear(cx, cy)) continue;
-          const d = Math.hypot(Math.max(cx - px, 0, px - cx - w), Math.max(cy - py, 0, py - cy - H));
+          const d = Math.hypot(
+            Math.max(cx - px, 0, px - cx - w),
+            Math.max(cy - py, 0, py - cy - H),
+          );
           if (!best || d < best.d) best = { x: cx, y: cy, d };
         }
       if (!best) return;
       ({ x, y } = best);
     }
-    this.pressable.push({ part: 'tip', through: true, value, x, y, w, h: H });
+    this.pressable.push({ part: "tip", through: true, value, x, y, w, h: H });
     ctx.fillStyle = T.tipBg;
     ctx.fillRect(x, y, w, H);
     ctx.strokeStyle = T.tipBorder;
@@ -1398,7 +2229,7 @@ export class PlotView {
     const color = colorOf(near.t, this.colors);
     ctx.fillStyle = color;
     ctx.fillRect(x + PAD, y + H / 2 - 1.5, SWATCH, 3);
-    ctx.textAlign = 'left';
+    ctx.textAlign = "left";
     ctx.fillStyle = T.tipText;
     ctx.fillText(name, x + PAD + SWATCH + PAD, y + 12);
     ctx.fillStyle = color;
@@ -1413,9 +2244,22 @@ export class PlotView {
    * `cfg.grid` false the grid is not drawn, and with `cfg.xTime`
    * 'seconds' a time axis reads the seconds from its left end.
    */
-  drawOverlay(cfg: PlotConfig, geo: Geometry, body: Rect, traces: PlotSignal[], plans: Plan[], xd: Span | null, slice: SliceAxes | null) {
-    const ctx = this.ctx, { dpr } = this.renderer, spectrum = !!slice?.density;
-    const T = cfg.grid === false ? { ...this.theme(), grid: 'rgb(0 0 0 / 0)' } : this.theme();
+  drawOverlay(
+    cfg: PlotConfig,
+    geo: Geometry,
+    body: Rect,
+    traces: PlotSignal[],
+    plans: Plan[],
+    xd: Span | null,
+    slice: SliceAxes | null,
+  ) {
+    const ctx = this.ctx,
+      { dpr } = this.renderer,
+      spectrum = !!slice?.density;
+    const T =
+      cfg.grid === false
+        ? { ...this.theme(), grid: "rgb(0 0 0 / 0)" }
+        : this.theme();
     ctx.setTransform(dpr, 0, 0, dpr, -body.x * dpr, -body.y * dpr);
     ctx.clearRect(body.x, body.y, body.w, body.h);
     ctx.font = `11px ${T.dataFont}`;
@@ -1424,22 +2268,34 @@ export class PlotView {
       this.showLegend({ rows: {}, cursors: null });
       this.pressable = [];
       ctx.fillStyle = T.axisText;
-      const shot = cfg.captures && spectrum && traces.some((t) => t.shots!.length);
-      const msg = !traces.length ? 'drop signals here' : shot ? 'no spectrum of this capture' : cfg.captures ? 'no capture yet' : 'waiting for data…';
-      ctx.textAlign = 'center';
+      const shot =
+        cfg.captures && spectrum && traces.some((t) => t.shots!.length);
+      const msg = !traces.length
+        ? "drop signals here"
+        : shot
+          ? "no spectrum of this capture"
+          : cfg.captures
+            ? "no capture yet"
+            : "waiting for data…";
+      ctx.textAlign = "center";
       ctx.fillText(msg, body.x + body.w / 2, body.y + body.h / 2);
       return;
     }
     this.xd = xd;
     this.slice = slice;
-    const P = geo.plot, { logX, logY } = this, sx = this.xScale()!;
+    const P = geo.plot,
+      { logX, logY } = this,
+      sx = this.xScale()!;
     const line = (x0: number, y0: number, x1: number, y1: number) => {
       ctx.beginPath();
       ctx.moveTo(x0, y0);
       ctx.lineTo(x1, y1);
       ctx.stroke();
     };
-    const time = timeAxis(plans[0]?.t.meta.epoch, cfg.xTime === 'seconds' ? xd[0] : null);
+    const time = timeAxis(
+      plans[0]?.t.meta.epoch,
+      cfg.xTime === "seconds" ? xd[0] : null,
+    );
 
     // The live edge, while the pointer is over it on a live time plot, where
     // a zoom keeps the plot live: a wash rising toward the newest edge, under
@@ -1449,9 +2305,20 @@ export class PlotView {
     const dt = Math.min(100, frameAt - (this.overlayAt ?? frameAt));
     this.overlayAt = frameAt;
     const pointer = this.hover;
-    const edgeX = pointer && !slice && this.view.live ? P.x + this.liveEdge() * P.w : Infinity;
-    const target = pointer && this.inPlot(pointer.x, pointer.y) && pointer.x >= edgeX ? 1 : 0, was = this.zone ?? 0;
-    this.zone = reducedMotion?.matches ? target : was + (target - was) * (1 - Math.exp(-dt / (target ? LIVE_FADE_MS.in : LIVE_FADE_MS.out)));
+    const edgeX =
+      pointer && !slice && this.view.live
+        ? P.x + this.liveEdge() * P.w
+        : Infinity;
+    const target =
+        pointer && this.inPlot(pointer.x, pointer.y) && pointer.x >= edgeX
+          ? 1
+          : 0,
+      was = this.zone ?? 0;
+    this.zone = reducedMotion?.matches
+      ? target
+      : was +
+        (target - was) *
+          (1 - Math.exp(-dt / (target ? LIVE_FADE_MS.in : LIVE_FADE_MS.out)));
     if (Math.abs(this.zone - target) < 0.01) this.zone = target;
     if (this.zone > 0) {
       const from = isFinite(edgeX) ? edgeX : (this.zoneFrom ?? P.x + P.w);
@@ -1461,84 +2328,198 @@ export class PlotView {
       g.addColorStop(0.35, `rgb(${T.wash} / ${0.03 * this.zone})`);
       g.addColorStop(1, `rgb(${T.wash} / ${0.075 * this.zone})`);
       ctx.fillStyle = g;
-      for (const lane of geo.lanes) ctx.fillRect(from, lane.y, P.x + P.w - from, lane.h);
+      for (const lane of geo.lanes)
+        ctx.fillRect(from, lane.y, P.x + P.w - from, lane.h);
     }
     // A log axis labels its decades only.
-    const decade = (v: number) => Number.isInteger(Math.round(Math.log10(v) * 1e6) / 1e6);
+    const decade = (v: number) =>
+      Number.isInteger(Math.round(Math.log10(v) * 1e6) / 1e6);
 
     // X grid and labels. A log axis showing under two decades labels its 2s
     // and 5s too. A label that would run into the one before it, or past the
     // plot's edge, is left out, so a narrow plot labels fewer ticks.
-    const xticks = logX ? sx.ticks(6) : slice ? sx.ticks(Math.max(2, P.w / 90)) : time.ticks(xd[0], xd[1], Math.max(2, P.w / 120));
+    const xticks = logX
+      ? sx.ticks(6)
+      : slice
+        ? sx.ticks(Math.max(2, P.w / 90))
+        : time.ticks(xd[0], xd[1], Math.max(2, P.w / 120));
     const fewDecades = logX && Math.log10(xd[1] / xd[0]) < 2;
-    const labelled = (f: number) => decade(f) || (fewDecades && [2, 5].includes(Math.round(f / 10 ** Math.floor(Math.log10(f) + 1e-9))));
+    const labelled = (f: number) =>
+      decade(f) ||
+      (fewDecades &&
+        [2, 5].includes(
+          Math.round(f / 10 ** Math.floor(Math.log10(f) + 1e-9)),
+        ));
     // The ticks an X cursor dragged with Shift snaps to: each one the grid has a line at.
     this.xTicks = xticks;
     ctx.fillStyle = T.axisText;
-    ctx.textAlign = 'center';
+    ctx.textAlign = "center";
     this.tickLabels = [];
     this.labelBoxes = [];
     // Where the X cursors' tabs rest on the axis's left end, its numbers begin after them.
     const tabsEnd = geo.xTabs.b.x + TAB.w;
     let labelEnd = tabsEnd > P.x ? tabsEnd : -Infinity;
     // A slice's x as its x axis's settings write it.
-    const xFormat = axisFormat(slice ? cfg.xFormat : null), fTicks = slice ? xticks.filter((f) => !logX || labelled(f)) : [];
-    const fTexts = new Map(tickTexts(fTicks, xFormat, xTickText(slice?.unit), { x: slice?.unit ?? null, log: logX }).map((text, i) => [fTicks[i], text]));
+    const xFormat = axisFormat(slice ? cfg.xFormat : null),
+      fTicks = slice ? xticks.filter((f) => !logX || labelled(f)) : [];
+    const fTexts = new Map(
+      tickTexts(fTicks, xFormat, xTickText(slice?.unit), {
+        x: slice?.unit ?? null,
+        log: logX,
+      }).map((text, i) => [fTicks[i], text]),
+    );
     for (const tv of xticks) {
       const px = Math.round(sx(tv)) + 0.5;
       if (px < P.x || px > P.x + P.w) continue;
       ctx.strokeStyle = T.grid;
       for (const lane of geo.lanes) line(px, lane.y, px, lane.y + lane.h);
-      const label = slice ? (fTexts.get(tv) ?? '') : time.label(tv);
+      const label = slice ? (fTexts.get(tv) ?? "") : time.label(tv);
       if (!label) continue;
-      const half = ctx.measureText(label).width / 2, y = P.y + P.h + AXIS_BELOW + 15;
-      if (px - half < labelEnd + X_LABEL_GAP || px + half > body.x + body.w) continue;
+      const half = ctx.measureText(label).width / 2,
+        y = P.y + P.h + AXIS_BELOW + 15;
+      if (px - half < labelEnd + X_LABEL_GAP || px + half > body.x + body.w)
+        continue;
       ctx.fillText(label, px, y);
-      this.tickLabels.push({ text: label, x: px - half, y: y - LABEL.up, w: 2 * half, h: LABEL.up + LABEL.down });
+      this.tickLabels.push({
+        text: label,
+        x: px - half,
+        y: y - LABEL.up,
+        w: 2 * half,
+        h: LABEL.up + LABEL.down,
+      });
       labelEnd = px + half;
     }
 
     // The y axes, each with the plans it scales and its band of the gutter,
     // from the plot outward; the outermost of a side reaches the plot's edge.
-    const axis = (of: Plan[], side: Side = 'left', slot = 0, outermost = true): Axis => {
-      const [{ t, key, lane, range }] = of, w = geo.widths[side], inner = w.slice(0, slot).reduce((a, b) => a + b, 0);
-      const [x0, x1] = side === 'left' ? [outermost ? body.x : P.x - inner - w[slot], P.x - inner] : [P.x + P.w + inner, outermost ? body.x + body.w : P.x + P.w + inner + w[slot]];
-      return { key, lane, range, side, slot, x0, x1, plans: of, color: cfg.mode === 'overlay' ? T.axisText : colorOf(t, this.colors), keys: cfg.mode === 'independent' ? [key] : undefined, ticks: [] };
+    const axis = (
+      of: Plan[],
+      side: Side = "left",
+      slot = 0,
+      outermost = true,
+    ): Axis => {
+      const [{ t, key, lane, range }] = of,
+        w = geo.widths[side],
+        inner = w.slice(0, slot).reduce((a, b) => a + b, 0);
+      const [x0, x1] =
+        side === "left"
+          ? [outermost ? body.x : P.x - inner - w[slot], P.x - inner]
+          : [
+              P.x + P.w + inner,
+              outermost ? body.x + body.w : P.x + P.w + inner + w[slot],
+            ];
+      return {
+        key,
+        lane,
+        range,
+        side,
+        slot,
+        x0,
+        x1,
+        plans: of,
+        color: cfg.mode === "overlay" ? T.axisText : colorOf(t, this.colors),
+        keys: cfg.mode === "independent" ? [key] : undefined,
+        ticks: [],
+      };
     };
-    const slots = axisSlots(plans.map((p) => p.key), cfg.sides);
+    const slots = axisSlots(
+      plans.map((p) => p.key),
+      cfg.sides,
+    );
     const axes =
-      cfg.mode === 'overlay' ? [axis(plans)]
-      : cfg.mode === 'stacked' ? plans.map((p) => axis([p]))
-      : SIDES.flatMap((side) => slots[side].map((key, slot, all) => axis([plans.find((p) => p.key === key)!], side, slot, slot === all.length - 1)));
-    this.axisBands = axes.map(({ side, slot, x0, x1, keys }) => ({ side, slot, x0, x1, keys }));
+      cfg.mode === "overlay"
+        ? [axis(plans)]
+        : cfg.mode === "stacked"
+          ? plans.map((p) => axis([p]))
+          : SIDES.flatMap((side) =>
+              slots[side].map((key, slot, all) =>
+                axis(
+                  [plans.find((p) => p.key === key)!],
+                  side,
+                  slot,
+                  slot === all.length - 1,
+                ),
+              ),
+            );
+    this.axisBands = axes.map(({ side, slot, x0, x1, keys }) => ({
+      side,
+      slot,
+      x0,
+      x1,
+      keys,
+    }));
     // The regions a press lands on, under everything drawn over them.
     this.pressable = [
-      { part: 'plot', x: P.x, y: P.y, w: P.w, h: P.h },
-      { part: 'xaxis', x: P.x, y: P.y + P.h, w: P.w, h: body.y + body.h - P.y - P.h },
-      ...this.axisBands!.map((band) => ({ part: 'yaxis' as const, band, x: band.x0, y: P.y, w: band.x1 - band.x0, h: P.h })),
+      { part: "plot", x: P.x, y: P.y, w: P.w, h: P.h },
+      {
+        part: "xaxis",
+        x: P.x,
+        y: P.y + P.h,
+        w: P.w,
+        h: body.y + body.h - P.y - P.h,
+      },
+      ...this.axisBands!.map((band) => ({
+        part: "yaxis" as const,
+        band,
+        x: band.x0,
+        y: P.y,
+        w: band.x1 - band.x0,
+        h: P.h,
+      })),
     ];
     this.yAxes = axes;
     // Over a y axis, the axis's gutter shows behind its labels how often each
     // signal it scales is at each height in view: a column per signal out
     // from the axis line, each overlapping the one before by half.
     const hy = (this.hover?.y ?? null) as number;
-    const hoverLane = hy === null ? null : geo.lanes.find((l) => hy >= l.y && hy <= l.y + l.h);
-    const band = hoverLane && this.yAxisAt(this.hover!.x, hy), hoverAxis = band ? axes.find((a) => a.lane === hoverLane && a.side === band.side && a.slot === band.slot) : undefined; // the axis the pointer is on
+    const hoverLane =
+      hy === null ? null : geo.lanes.find((l) => hy >= l.y && hy <= l.y + l.h);
+    const band = hoverLane && this.yAxisAt(this.hover!.x, hy),
+      hoverAxis = band
+        ? axes.find(
+            (a) =>
+              a.lane === hoverLane &&
+              a.side === band.side &&
+              a.slot === band.slot,
+          )
+        : undefined; // the axis the pointer is on
     // Leaving the axis lets the columns go, so the next hover fades them in.
     if (!hoverLane || !hoverAxis || slice) this.phosphor.clear();
     else {
       const sy = this.axisScale(hoverAxis);
       (hoverAxis.plans as TimePlan[]).forEach((p, i) => {
         // It counts the plot's own source when that is raw or a live level, else the live level the plot would draw.
-        const of = !p.fromWindow || p.src.ratio === 1 ? p.src : p.t.levels[p.level];
-        const hist = rowCounts(of, xd[0], xd[1], (y) => Math.floor(sy(y) - hoverLane.y), Math.ceil(hoverLane.h));
-        const target = hist ? blurred(hist.counts, AXIS_STRIP.blur) : new Float32Array(Math.ceil(hoverLane.h));
+        const of =
+          !p.fromWindow || p.src.ratio === 1 ? p.src : p.t.levels[p.level];
+        const hist = rowCounts(
+          of,
+          xd[0],
+          xd[1],
+          (y) => Math.floor(sy(y) - hoverLane.y),
+          Math.ceil(hoverLane.h),
+        );
+        const target = hist
+          ? blurred(hist.counts, AXIS_STRIP.blur)
+          : new Float32Array(Math.ceil(hoverLane.h));
         let shown = this.phosphor.get(p.t.key);
-        if (!shown || shown.length !== target.length) this.phosphor.set(p.t.key, (shown = new Float32Array(target.length)));
-        for (let r = 0; r < shown.length; r++) shown[r] += (target[r] - shown[r]) * AXIS_STRIP.ease;
+        if (!shown || shown.length !== target.length)
+          this.phosphor.set(p.t.key, (shown = new Float32Array(target.length)));
+        for (let r = 0; r < shown.length; r++)
+          shown[r] += (target[r] - shown[r]) * AXIS_STRIP.ease;
         const out = i * AXIS_STRIP.step;
-        const x = hoverAxis.side === 'left' ? hoverAxis.x1 - out - AXIS_STRIP.w : hoverAxis.x0 + out;
-        drawStrip(ctx, shown, colorOf(p.t, this.colors), x, AXIS_STRIP.w, hoverLane.y, AXIS_STRIP.alpha);
+        const x =
+          hoverAxis.side === "left"
+            ? hoverAxis.x1 - out - AXIS_STRIP.w
+            : hoverAxis.x0 + out;
+        drawStrip(
+          ctx,
+          shown,
+          colorOf(p.t, this.colors),
+          x,
+          AXIS_STRIP.w,
+          hoverLane.y,
+          AXIS_STRIP.alpha,
+        );
       });
     }
     // Each axis's grid and numbers, as `laneTicks` picks them by its lane's
@@ -1551,54 +2532,97 @@ export class PlotView {
     const head = geo.head;
     const need: Record<Side, number[]> = { left: [], right: [] };
     const reachOf = (lane: Rect) => ({
-      above: Math.min(lane === geo.lanes[0] ? EDGE.above : LABEL_REACH, lane.y - head - CLEAR),
+      above: Math.min(
+        lane === geo.lanes[0] ? EDGE.above : LABEL_REACH,
+        lane.y - head - CLEAR,
+      ),
       below: lane === geo.lanes.at(-1) ? EDGE.below : LABEL_REACH,
     });
     axes.forEach((ax, i) => {
       const sy = this.axisScale(ax);
-      const { grid, labels, count } = laneTicks(sy, ax.lane, logY ? decade : undefined, reachOf(ax.lane));
+      const { grid, labels, count } = laneTicks(
+        sy,
+        ax.lane,
+        logY ? decade : undefined,
+        reachOf(ax.lane),
+      );
       // Numbers take the precision of the ticks they label, so no two read the same.
-      const texts = tickTexts(labels, axisFormat(cfg.yFormat?.[ax.key]), logY ? (v) => v.toExponential(0) : sy.tickFormat(count), { log: logY, units: this.axisUnits(ax.key)! });
+      const texts = tickTexts(
+        labels,
+        axisFormat(cfg.yFormat?.[ax.key]),
+        logY ? (v) => v.toExponential(0) : sy.tickFormat(count),
+        { log: logY, units: this.axisUnits(ax.key)! },
+      );
       // The ticks a Y cursor dragged with Shift snaps to: where the axis draws its grid, or else its numbers.
-      ax.ticks = i === 0 || cfg.mode === 'stacked' ? grid : labels;
-      if (i === 0 || cfg.mode === 'stacked')
+      ax.ticks = i === 0 || cfg.mode === "stacked" ? grid : labels;
+      if (i === 0 || cfg.mode === "stacked")
         for (const tv of grid) {
           const py = Math.round(sy(tv)) + 0.5;
           ctx.strokeStyle = T.grid;
           line(ax.lane.x, py, ax.lane.x + ax.lane.w, py);
         }
-      ctx.textAlign = ax.side === 'left' ? 'right' : 'left';
+      ctx.textAlign = ax.side === "left" ? "right" : "left";
       ctx.fillStyle = ax.color;
       let widest = 0;
       for (const [n, tv] of labels.entries()) {
-        const y = Math.round(sy(tv)) + 0.5 + LABEL.line, label = texts[n], w = ctx.measureText(label).width;
+        const y = Math.round(sy(tv)) + 0.5 + LABEL.line,
+          label = texts[n],
+          w = ctx.measureText(label).width;
         widest = Math.max(widest, w);
-        ctx.fillText(label, ax.side === 'left' ? ax.x1 - GUTTER.gap : ax.x0 + GUTTER.gap, y);
-        this.tickLabels.push({ axis: ax.key, text: label, x: ax.side === 'left' ? ax.x1 - GUTTER.gap - w : ax.x0 + GUTTER.gap, y: y - LABEL.up, w, h: LABEL.up + LABEL.down });
+        ctx.fillText(
+          label,
+          ax.side === "left" ? ax.x1 - GUTTER.gap : ax.x0 + GUTTER.gap,
+          y,
+        );
+        this.tickLabels.push({
+          axis: ax.key,
+          text: label,
+          x: ax.side === "left" ? ax.x1 - GUTTER.gap - w : ax.x0 + GUTTER.gap,
+          y: y - LABEL.up,
+          w,
+          h: LABEL.up + LABEL.down,
+        });
       }
-      const want = labels.length ? Math.max(GUTTER.min, Math.ceil(widest + GUTTER.gap + GUTTER.pad)) : GUTTER.bare;
+      const want = labels.length
+        ? Math.max(GUTTER.min, Math.ceil(widest + GUTTER.gap + GUTTER.pad))
+        : GUTTER.bare;
       need[ax.side][ax.slot] = Math.max(need[ax.side][ax.slot] ?? 0, want);
       // Its label, which the frame's geometry made room for, running up the column at the band's outer edge.
       const named = geo.labels.get(ax.key);
       if (named) {
-        const w = geo.widths[ax.side][ax.slot], tw = ctx.measureText(named.text).width, cy = (named.y0 + named.y1) / 2;
-        const x = ax.side === 'left' ? ax.x1 - w + CLEAR + LABEL.up : ax.x0 + w - CLEAR - LABEL.down;
+        const w = geo.widths[ax.side][ax.slot],
+          tw = ctx.measureText(named.text).width,
+          cy = (named.y0 + named.y1) / 2;
+        const x =
+          ax.side === "left"
+            ? ax.x1 - w + CLEAR + LABEL.up
+            : ax.x0 + w - CLEAR - LABEL.down;
         ctx.save();
         ctx.translate(x, cy);
         ctx.rotate(-Math.PI / 2);
-        ctx.textAlign = 'center';
+        ctx.textAlign = "center";
         ctx.fillText(named.text, 0, 0);
         ctx.restore();
-        this.labelBoxes.push({ axis: ax.key, text: named.text, x: x - LABEL.up, y: cy - tw / 2, w: LABEL.up + LABEL.down, h: tw });
+        this.labelBoxes.push({
+          axis: ax.key,
+          text: named.text,
+          x: x - LABEL.up,
+          y: cy - tw / 2,
+          w: LABEL.up + LABEL.down,
+          h: tw,
+        });
       }
     });
     for (const side of SIDES)
       this.gutter[side] = need[side].map((want, slot) => {
         const had = this.gutter[side][slot];
-        return had !== undefined && want <= had && want >= had - GUTTER.slack ? had : want;
+        return had !== undefined && want <= had && want >= had - GUTTER.slack
+          ? had
+          : want;
       });
     ctx.strokeStyle = T.frame;
-    for (const lane of geo.lanes) ctx.strokeRect(lane.x + 0.5, lane.y + 0.5, lane.w - 1, lane.h - 1);
+    for (const lane of geo.lanes)
+      ctx.strokeRect(lane.x + 0.5, lane.y + 0.5, lane.w - 1, lane.h - 1);
 
     // Gaps, in the lane of their trace. Where a sample or a few are missing,
     // a dashed line marks the place. A gap wide enough to see, as when the
@@ -1612,8 +2636,10 @@ export class PlotView {
         const { lane } = p;
         for (const b of p.src.breaks) {
           if (b <= p.a0 || b >= p.a1) continue;
-          const x1 = Math.round(sx(p.src.xAt(b))) + 0.5, from = Math.max(lane.x, Math.round(sx(p.src.xAt(b - 1)))) + 0.5;
-          const band = x1 - from >= GAP_BAND, x0 = band ? from : x1;
+          const x1 = Math.round(sx(p.src.xAt(b))) + 0.5,
+            from = Math.max(lane.x, Math.round(sx(p.src.xAt(b - 1)))) + 0.5;
+          const band = x1 - from >= GAP_BAND,
+            x0 = band ? from : x1;
           this.gaps.push({ index: p.index, x0, x1, band });
           if (band) {
             ctx.globalAlpha = GAP_BAND_ALPHA;
@@ -1630,8 +2656,10 @@ export class PlotView {
     // The hover is where the pointer is now: a live plot scrolls under a still
     // pointer. Beside the plot, over a y axis, it reads no time. A time plot
     // the pointer is off reads the time under it on another.
-    const from = slice || this.hover ? null : this.hoverTime.from, pointed = this.hover ?? from?.hover;
-    const hover = from ? (from.slice ? null : from.under()) : this.under(), marks = this.markers();
+    const from = slice || this.hover ? null : this.hoverTime.from,
+      pointed = this.hover ?? from?.hover;
+    const hover = from ? (from.slice ? null : from.under()) : this.under(),
+      marks = this.markers();
     // A paused plot's history, as a scrollbar along its foot: what it
     // captured, from the oldest time the hub holds to the moment it paused,
     // and the window a thumb over it, as wide as the window is a share of it.
@@ -1642,37 +2670,58 @@ export class PlotView {
     const open = this.seeking || (!this.view.live && this.axisHover !== null);
     if ((this.seeking || !this.view.live) && !slice && this.history) {
       const [h0, h1] = this.history;
-      const [top, height] = open ? [P.y + P.h + AXIS_BELOW + 2, 18] : [body.y + body.h - SEEK_BAR, SEEK_BAR];
-      const at = (t: number) => P.x + ((Math.min(Math.max(t, h0), h1) - h0) / (h1 - h0)) * P.w;
+      const [top, height] = open
+        ? [P.y + P.h + AXIS_BELOW + 2, 18]
+        : [body.y + body.h - SEEK_BAR, SEEK_BAR];
+      const at = (t: number) =>
+        P.x + ((Math.min(Math.max(t, h0), h1) - h0) / (h1 - h0)) * P.w;
       ctx.fillStyle = T.seekBg;
       ctx.fillRect(P.x, top, P.w, height);
-      const x1 = Math.max(at(xd[1]), P.x + SEEK_MIN), x0 = Math.min(at(xd[0]), x1 - SEEK_MIN);
+      const x1 = Math.max(at(xd[1]), P.x + SEEK_MIN),
+        x0 = Math.min(at(xd[0]), x1 - SEEK_MIN);
       ctx.fillStyle = T.seekWindow;
       ctx.fillRect(x0, top, x1 - x0, height);
       ctx.strokeStyle = T.seekEdge;
-      ctx.strokeRect(Math.round(x0) + 0.5, top + 0.5, Math.round(x1 - x0) - 1, height - 1);
+      ctx.strokeRect(
+        Math.round(x0) + 0.5,
+        top + 0.5,
+        Math.round(x1 - x0) - 1,
+        height - 1,
+      );
       if (open && !this.view.live) {
         // Where the capture begins, how long it is, and when it paused, as
         // much of that as fits: on a narrow plot the start goes, then the
         // milliseconds, then the pause.
-        const span = `${spanText(h1 - h0)} captured`, start = time.readout(h0);
-        const paused = (t: string) => `paused ${t}`, whole = time.readout(h1), short = whole.replace(/\.\d+(?= s$|$)/, '');
-        const inset = Math.max(0, tabsEnd - P.x) + 6, room = P.w - inset - 6, gap = 16, w = (s: string) => ctx.measureText(s).width;
+        const span = `${spanText(h1 - h0)} captured`,
+          start = time.readout(h0);
+        const paused = (t: string) => `paused ${t}`,
+          whole = time.readout(h1),
+          short = whole.replace(/\.\d+(?= s$|$)/, "");
+        const inset = Math.max(0, tabsEnd - P.x) + 6,
+          room = P.w - inset - 6,
+          gap = 16,
+          w = (s: string) => ctx.measureText(s).width;
         // The span sits centred between the start and the pause, or beside the pause alone.
-        const fits = ([l, c, r]: [string | null, string, string | null]) => (l ? 2 * Math.max(w(l), w(r!)) + w(c) + 2 * gap : r ? w(c) + gap + w(r) : w(c)) <= room;
-        const layout =
-          ([
+        const fits = ([l, c, r]: [string | null, string, string | null]) =>
+          (l
+            ? 2 * Math.max(w(l), w(r!)) + w(c) + 2 * gap
+            : r
+              ? w(c) + gap + w(r)
+              : w(c)) <= room;
+        const layout = (
+          [
             [start, span, paused(whole)],
             [null, span, paused(whole)],
             [null, span, paused(short)],
-          ] as [string | null, string, string | null][]).find(fits) ?? [null, span, null];
+          ] as [string | null, string, string | null][]
+        ).find(fits) ?? [null, span, null];
         const [l, c, r] = layout;
         ctx.fillStyle = T.tipText;
         const y = top + 13;
-        if (l) (ctx.textAlign = 'left'), ctx.fillText(l, P.x + inset, y);
-        if (r) (ctx.textAlign = 'right'), ctx.fillText(r, P.x + P.w - 6, y);
+        if (l) ((ctx.textAlign = "left"), ctx.fillText(l, P.x + inset, y));
+        if (r) ((ctx.textAlign = "right"), ctx.fillText(r, P.x + P.w - 6, y));
         // The span centred, or, beside the pause alone, left.
-        ctx.textAlign = l || !r ? 'center' : 'left';
+        ctx.textAlign = l || !r ? "center" : "left";
         ctx.fillText(c, l || !r ? P.x + P.w / 2 : P.x + inset, y);
       }
     }
@@ -1680,10 +2729,22 @@ export class PlotView {
     // How the x axis writes a place on it.
     const fx = slice ? this.fText() : time.readout;
     const cursors: CursorFrame = {
-      geo, body, hover: this.hover, hoverAxis, snapped: this.snapped, labels: this.tickLabels, parted: this.cursorFrame?.parted ?? { name: false, value: false },
-      color: { a: T.cursorA, b: T.cursorB }, width: (text) => ctx.measureText(text).width,
+      geo,
+      body,
+      hover: this.hover,
+      hoverAxis,
+      snapped: this.snapped,
+      labels: this.tickLabels,
+      parted: this.cursorFrame?.parted ?? { name: false, value: false },
+      color: { a: T.cursorA, b: T.cursorB },
+      width: (text) => ctx.measureText(text).width,
       x: { pair: marks, scale: sx, ticks: xticks, text: fx },
-      ys: axes.map((axis) => ({ axis, pair: this.yPair(axis.key), scale: this.axisScale(axis), text: this.yValueText(axis.key) })),
+      ys: axes.map((axis) => ({
+        axis,
+        pair: this.yPair(axis.key),
+        scale: this.axisScale(axis),
+        text: this.yValueText(axis.key),
+      })),
     };
     const parts = layCursors(cursors);
     paintCursors(ctx, T, cursors, parts);
@@ -1696,7 +2757,12 @@ export class PlotView {
       ctx.strokeStyle = T.seekEdge;
       for (const lane of geo.lanes) {
         ctx.fillRect(l, lane.y, r - l, lane.h);
-        ctx.strokeRect(Math.round(l) + 0.5, lane.y + 0.5, Math.round(r - l), lane.h - 1);
+        ctx.strokeRect(
+          Math.round(l) + 0.5,
+          lane.y + 0.5,
+          Math.round(r - l),
+          lane.h - 1,
+        );
       }
     }
     if (hover !== null && hover >= xd[0] && hover <= xd[1]) {
@@ -1705,18 +2771,20 @@ export class PlotView {
       for (const lane of geo.lanes) line(px, lane.y, px, lane.y + lane.h);
     }
     if (this.zone > 0) {
-      const px = P.x + P.w - 1, top = P.y + TAB.h + 2;
+      const px = P.x + P.w - 1,
+        top = P.y + TAB.h + 2;
       ctx.save();
       ctx.globalAlpha = this.zone;
       ctx.strokeStyle = T.live;
       ctx.lineWidth = 1.5;
-      for (const lane of geo.lanes) line(px, Math.max(lane.y, top), px, lane.y + lane.h);
-      const w = ctx.measureText('LIVE').width + 8;
+      for (const lane of geo.lanes)
+        line(px, Math.max(lane.y, top), px, lane.y + lane.h);
+      const w = ctx.measureText("LIVE").width + 8;
       ctx.fillStyle = T.live;
       ctx.fillRect(P.x + P.w - w, P.y + 1, w, TAB.h);
       ctx.fillStyle = T.liveText;
-      ctx.textAlign = 'center';
-      ctx.fillText('LIVE', P.x + P.w - w / 2, P.y + 1 + TAB.h / 2 + 4);
+      ctx.textAlign = "center";
+      ctx.fillText("LIVE", P.x + P.w - w / 2, P.y + 1 + TAB.h / 2 + 4);
       ctx.restore();
     }
     // The crosshair's horizontal line, in the lane under the pointer, with the
@@ -1730,18 +2798,30 @@ export class PlotView {
       // lane at the pointer's height, those of several axes side by side. One
       // that would cover a cursor's tag there is not drawn, at whatever
       // height they would touch; it never moves aside.
-      const cursorTags = parts.filter((p) => p.text && (p.alpha ?? 1) > 0), laid: LaidTag[] = [];
+      const cursorTags = parts.filter((p) => p.text && (p.alpha ?? 1) > 0),
+        laid: LaidTag[] = [];
       for (const a of axes) {
         if (a.lane !== hoverLane) continue;
-        const text = this.yText(a.key, 'tag')(this.axisScale(a).invert(hy));
+        const text = this.yText(a.key, "tag")(this.axisScale(a).invert(hy));
         const w = ctx.measureText(text).width + 8;
-        const box = { x: tagSlot(laid, a.lane, a.side, py, w, 16), y: py - 8, w, h: 16 };
+        const box = {
+          x: tagSlot(laid, a.lane, a.side, py, w, 16),
+          y: py - 8,
+          w,
+          h: 16,
+        };
         if (cursorTags.some((p) => overlaps(p, box))) continue;
-        this.pressable.push({ part: 'pointer', through: true, key: a.key, value: text, ...box });
+        this.pressable.push({
+          part: "pointer",
+          through: true,
+          key: a.key,
+          value: text,
+          ...box,
+        });
         ctx.fillStyle = a.color;
         ctx.fillRect(box.x, box.y, w, 16);
         ctx.fillStyle = T.tagText;
-        ctx.textAlign = 'center';
+        ctx.textAlign = "center";
         ctx.fillText(text, box.x + w / 2, py + 4);
       }
     }
@@ -1751,7 +2831,8 @@ export class PlotView {
     if (spectrum)
       for (const p of plans as SlicePlan[]) {
         if (!p.s.floor || cfg.floorsHidden?.includes(p.t.key)) continue;
-        const { lane } = p, y = Math.round(this.axisScale(p)(p.s.floor)) + 0.5;
+        const { lane } = p,
+          y = Math.round(this.axisScale(p)(p.s.floor)) + 0.5;
         if (y < lane.y || y > lane.y + lane.h) continue;
         ctx.save();
         ctx.strokeStyle = colorOf(p.t, this.colors);
@@ -1765,85 +2846,162 @@ export class PlotView {
     // at the hover, or its newest value while live, and its values at A and
     // B with B - A. Each is written as its y axis's settings say, and a
     // slice's x as its x axis's.
-    const rows: Legend['rows'] = {};
+    const rows: Legend["rows"] = {};
     // Where a pixel's column holds several points, the hover reads all of
     // them, lowest to highest, as one point there would be any of them.
     const halfPx = slice || hover === null ? 0 : (xd[1] - xd[0]) / P.w / 2;
-    const now = clock.now(), held = this.hoverRead;
-    const hold = held && pointed && held.x === pointed.x && held.y === pointed.y && now - held.at < READ_MS;
+    const now = clock.now(),
+      held = this.hoverRead;
+    const hold =
+      held &&
+      pointed &&
+      held.x === pointed.x &&
+      held.y === pointed.y &&
+      now - held.at < READ_MS;
     // What the numbers say, held between reads; the marker reads anew.
-    const reads: NonNullable<PlotView['hoverRead']>['reads'] = hold ? held.reads : new Map();
-    let near = null as { d: number; t: PlotSignal; read?: { v?: number; span: { lo: number; hi: number } | null } } | null; // the signal whose point at the hover is nearest the pointer, in the pointer's lane
+    const reads: NonNullable<PlotView["hoverRead"]>["reads"] = hold
+      ? held.reads
+      : new Map();
+    let near = null as {
+      d: number;
+      t: PlotSignal;
+      read?: { v?: number; span: { lo: number; hi: number } | null };
+    } | null; // the signal whose point at the hover is nearest the pointer, in the pointer's lane
     plans.forEach((p) => {
       const sy = this.axisScale(p);
-      const at = (v: number | null) => (v === null ? null : slice ? spectrumAt((p as SlicePlan).s, v) : traceAt((p as TimePlan).src, v));
+      const at = (v: number | null) =>
+        v === null
+          ? null
+          : slice
+            ? spectrumAt((p as SlicePlan).s, v)
+            : traceAt((p as TimePlan).src, v);
       const pts = { hover: at(hover), a: at(marks.a), b: at(marks.b) };
-      const span = halfPx && pts.hover ? traceSpan((p as TimePlan).src, hover! - halfPx, hover! + halfPx) : null;
+      const span =
+        halfPx && pts.hover
+          ? traceSpan((p as TimePlan).src, hover! - halfPx, hover! + halfPx)
+          : null;
       if (!hold) reads.set(p.t.key, { v: pts.hover?.y, span });
       const read = reads.get(p.t.key);
       if (pts.hover && hoverLane && p.lane === hoverLane) {
-        const top = sy(span ? span.hi : pts.hover.y), bottom = sy(span ? span.lo : pts.hover.y);
+        const top = sy(span ? span.hi : pts.hover.y),
+          bottom = sy(span ? span.lo : pts.hover.y);
         const d = hy < top ? top - hy : hy > bottom ? hy - bottom : 0;
         if (!near || d < near.d) near = { d, t: p.t, read };
       }
       if (span) {
         ctx.fillStyle = colorOf(p.t, this.colors);
-        ctx.fillRect(sx(hover!) - 1.5, sy(span.hi) - 1.5, 3, sy(span.lo) - sy(span.hi) + 3);
+        ctx.fillRect(
+          sx(hover!) - 1.5,
+          sy(span.hi) - 1.5,
+          3,
+          sy(span.lo) - sy(span.hi) + 3,
+        );
       }
-      for (const [name, color] of [['hover', colorOf(p.t, this.colors)], ['a', T.cursorA], ['b', T.cursorB]] as [keyof typeof pts, string][]) {
+      for (const [name, color] of [
+        ["hover", colorOf(p.t, this.colors)],
+        ["a", T.cursorA],
+        ["b", T.cursorB],
+      ] as [keyof typeof pts, string][]) {
         const pt = pts[name];
-        if (!pt || (name === 'hover' && span)) continue;
+        if (!pt || (name === "hover" && span)) continue;
         ctx.fillStyle = color;
         ctx.beginPath();
         ctx.arc(sx(pt.x), sy(pt.y), 3, 0, Math.PI * 2);
         ctx.fill();
       }
-      const fy = this.yText(p.key, 'legend');
-      let value = '';
+      const fy = this.yText(p.key, "legend");
+      let value = "";
       if (pts.hover && read?.v !== undefined) value = fy(read.v);
-      else if (!slice && this.view.live && (p as TimePlan).t.length) value = fy((p as TimePlan).t.yAt((p as TimePlan).t.absEnd - 1));
+      else if (!slice && this.view.live && (p as TimePlan).t.length)
+        value = fy((p as TimePlan).t.yAt((p as TimePlan).t.absEnd - 1));
       // Where the points come from: raw samples, or how many raw rows per point; a capture's, how many it is of.
       let info = p.t.shots ? `${p.s!.f.length} points` : `${p.t.meta.rate} Hz`;
-      if (!slice) info += p.fromWindow ? ((p as TimePlan).src.ratio === 1 ? ' · raw' : ` · 1:${(p as TimePlan).src.ratio}`) : p.level ? ` · live, level ${p.level}` : ' · live';
-      const fv = this.yText(p.key, 'value', p.t.meta.units);
-      const cell = (pt: { y: number } | null) => (pt ? fv(pt.y) : '—');
+      if (!slice)
+        info += p.fromWindow
+          ? (p as TimePlan).src.ratio === 1
+            ? " · raw"
+            : ` · 1:${(p as TimePlan).src.ratio}`
+          : p.level
+            ? ` · live, level ${p.level}`
+            : " · live";
+      const fv = this.yText(p.key, "value", p.t.meta.units);
+      const cell = (pt: { y: number } | null) => (pt ? fv(pt.y) : "—");
       // A spectrum's floor, which its chip shows in place of a value, or a dash while there is none.
-      const floor = spectrum ? (p.s!.floor ? this.yText(p.key, 'floor')(p.s!.floor) : '—') : null;
-      rows[p.t.key] = { value, floor, info, note: p.s?.note ?? '', a: cell(pts.a), b: cell(pts.b), d: pts.a && pts.b ? fv(pts.b.y - pts.a.y) : '—' };
+      const floor = spectrum
+        ? p.s!.floor
+          ? this.yText(p.key, "floor")(p.s!.floor)
+          : "—"
+        : null;
+      rows[p.t.key] = {
+        value,
+        floor,
+        info,
+        note: p.s?.note ?? "",
+        a: cell(pts.a),
+        b: cell(pts.b),
+        d: pts.a && pts.b ? fv(pts.b.y - pts.a.y) : "—",
+      };
     });
     // The cursors' readout: where X1 and X2 are, with each signal's value
     // there, and each y axis's Y1 and Y2, a spectrum's also as a ratio in dB.
     const delta = marks.a !== null && marks.b !== null;
-    const xs: NonNullable<Legend['cursors']>['x'] =
+    const xs: NonNullable<Legend["cursors"]>["x"] =
       marks.a === null && marks.b === null
         ? null
         : {
-            v: spectrum ? 'f' : slice ? 'x' : 't',
-            a: marks.a === null ? '—' : fx(marks.a),
-            b: marks.b === null ? '—' : fx(marks.b),
-            d: delta ? (slice ? numberText(marks.b! - marks.a!, formOf(X_AUTO[cfg.kind]!.span, xFormat), slice.unit) : si(marks.b! - marks.a!, 's')) : '—',
-            rate: delta && !slice && marks.b !== marks.a ? si(1 / Math.abs(marks.b! - marks.a!), 'Hz') : '',
+            v: spectrum ? "f" : slice ? "x" : "t",
+            a: marks.a === null ? "—" : fx(marks.a),
+            b: marks.b === null ? "—" : fx(marks.b),
+            d: delta
+              ? slice
+                ? numberText(
+                    marks.b! - marks.a!,
+                    formOf(X_AUTO[cfg.kind]!.span, xFormat),
+                    slice.unit,
+                  )
+                : si(marks.b! - marks.a!, "s")
+              : "—",
+            rate:
+              delta && !slice && marks.b !== marks.a
+                ? si(1 / Math.abs(marks.b! - marks.a!), "Hz")
+                : "",
           };
-    const ys: NonNullable<Legend['cursors']>['ys'] = [];
-    for (const { axis: { key, color }, pair: { a, b }, text: fv } of cursors.ys) {
+    const ys: NonNullable<Legend["cursors"]>["ys"] = [];
+    for (const {
+      axis: { key, color },
+      pair: { a, b },
+      text: fv,
+    } of cursors.ys) {
       const both = a !== null && b !== null;
       if (a === null && b === null) continue;
       ys.push({
         key,
         name: this.axisName(key)!,
-        color: key === 'shared' ? null : color,
-        a: a === null ? '—' : fv(a),
-        b: b === null ? '—' : fv(b),
-        d: both ? fv(b - a) : '—',
-        ratio: both && spectrum && a > 0 && b > 0 ? `${(20 * Math.log10(b / a)).toFixed(2)} dB` : '',
+        color: key === "shared" ? null : color,
+        a: a === null ? "—" : fv(a),
+        b: b === null ? "—" : fv(b),
+        d: both ? fv(b - a) : "—",
+        ratio:
+          both && spectrum && a > 0 && b > 0
+            ? `${(20 * Math.log10(b / a)).toFixed(2)} dB`
+            : "",
       });
     }
     this.showLegend({ rows, cursors: xs || ys.length ? { x: xs, ys } : null });
-    if (!hold) this.hoverRead = pointed ? { x: pointed.x, y: pointed.y, at: now, reads } : null;
+    if (!hold)
+      this.hoverRead = pointed
+        ? { x: pointed.x, y: pointed.y, at: now, reads }
+        : null;
     if (near) {
-      const u = near.t.meta.units, key = this.rangeKey(cfg, near.t);
+      const u = near.t.meta.units,
+        key = this.rangeKey(cfg, near.t);
       const { v, span } = near.read ?? {};
-      const value = v === undefined ? '' : span ? rangeText(span.lo, span.hi, this.yForm(key, 'value'), u) : this.yText(key, 'value', u)(v);
+      const value =
+        v === undefined
+          ? ""
+          : span
+            ? rangeText(span.lo, span.hi, this.yForm(key, "value"), u)
+            : this.yText(key, "value", u)(v);
       this.drawTip(ctx, T, hoverLane!, near, value, sx(hover!), hy);
     }
     if (!slice) this.drawWindow(ctx, T, P, open, frameAt);
@@ -1855,16 +3013,31 @@ export class PlotView {
    * It shows while the pointer is on the time axis, unless the history bar
    * has the axis, and for WINDOW_SHOWN_MS after the window changes.
    */
-  drawWindow(ctx: CanvasRenderingContext2D, T: Theme, P: Rect, historyOpen: boolean, frameAt: number) {
+  drawWindow(
+    ctx: CanvasRenderingContext2D,
+    T: Theme,
+    P: Rect,
+    historyOpen: boolean,
+    frameAt: number,
+  ) {
     // It reads the seconds shown, and shows itself as the span asked of the view changes.
-    const span = this.view.shown(frameAt), asked = this.view.span;
+    const span = this.view.shown(frameAt),
+      asked = this.view.span;
     if (this.shownSpan !== asked) {
-      if (this.shownSpan !== undefined) this.windowUntil = frameAt + WINDOW_SHOWN_MS;
+      if (this.shownSpan !== undefined)
+        this.windowUntil = frameAt + WINDOW_SHOWN_MS;
       this.shownSpan = asked;
     }
-    if (historyOpen || (this.axisHover === null && !(frameAt < this.windowUntil))) return;
-    const text = windowText(span), H = 16;
-    const w = ctx.measureText(text).width + 22, x = P.x + P.w - w, y = P.y + P.h + AXIS_BELOW + 3;
+    if (
+      historyOpen ||
+      (this.axisHover === null && !(frameAt < this.windowUntil))
+    )
+      return;
+    const text = windowText(span),
+      H = 16;
+    const w = ctx.measureText(text).width + 22,
+      x = P.x + P.w - w,
+      y = P.y + P.h + AXIS_BELOW + 3;
     ctx.fillStyle = T.tipBg;
     ctx.fillRect(x, y, w, H);
     ctx.strokeStyle = T.tipBorder;
@@ -1879,7 +3052,7 @@ export class PlotView {
       ctx.fillRect(x + 6, y + H / 2 - 3, 6, 6);
     }
     ctx.fillStyle = T.tipText;
-    ctx.textAlign = 'left';
+    ctx.textAlign = "left";
     ctx.fillText(text, x + 16, y + 12);
   }
 
@@ -1892,9 +3065,15 @@ export class PlotView {
    */
   liveEdge() {
     const P = this.geo?.plot;
-    const actions = this.body.closest('.plot-card')?.querySelector('.plot-head > .plot-actions')?.getBoundingClientRect();
+    const actions = this.body
+      .closest(".plot-card")
+      ?.querySelector(".plot-head > .plot-actions")
+      ?.getBoundingClientRect();
     if (!P || !actions?.width) return LIVE_EDGE;
-    return Math.min(LIVE_EDGE, Math.max(0.5, (actions.left - LIVE_EDGE_BUFFER - P.x) / P.w));
+    return Math.min(
+      LIVE_EDGE,
+      Math.max(0.5, (actions.left - LIVE_EDGE_BUFFER - P.x) / P.w),
+    );
   }
 
   /** Whether (x, y) is on the plot's lanes, where a Ctrl+drag marks a range of x to zoom to. */
@@ -1911,7 +3090,8 @@ export class PlotView {
   /** Shows x between `a` and `b`, whichever is lower: a time plot's views that time, paused; a slice that stretch of its x. */
   showRange(a: number | null, b: number | null) {
     if (a === null || b === null || a === b) return;
-    const lo = Math.min(a, b), hi = Math.max(a, b);
+    const lo = Math.min(a, b),
+      hi = Math.max(a, b);
     if (isSlice(this.config().kind)) this.onFrequencies?.(lo, hi);
     else for (const v of this.targets()) v.show(lo, hi, clock.now());
   }
@@ -1931,16 +3111,37 @@ export class PlotView {
    * a layout change, the plot draws first, so the press is read against
    * where everything is now.
    */
-  pressAt(x: number, y: number, parts: Pressable['part'][] | null = null): Pressable | null {
-    const d = this.drawnOn, r = (d && this.body.getBoundingClientRect()) as DOMRect;
-    if (d && (r.left !== d.x || r.top !== d.y || r.width !== d.w || r.height !== d.h)) this.draw(clock.now());
-    return this.pressable.findLast((p) => !p.through && (!parts || parts.includes(p.part)) && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h) ?? null;
+  pressAt(
+    x: number,
+    y: number,
+    parts: Pressable["part"][] | null = null,
+  ): Pressable | null {
+    const d = this.drawnOn,
+      r = (d && this.body.getBoundingClientRect()) as DOMRect;
+    if (
+      d &&
+      (r.left !== d.x || r.top !== d.y || r.width !== d.w || r.height !== d.h)
+    )
+      this.draw(clock.now());
+    return (
+      this.pressable.findLast(
+        (p) =>
+          !p.through &&
+          (!parts || parts.includes(p.part)) &&
+          x >= p.x &&
+          x < p.x + p.w &&
+          y >= p.y &&
+          y < p.y + p.h,
+      ) ?? null
+    );
   }
 
   /** The y scale of a drawn y axis, value to client y. */
-  axisScale(axis: Pick<Axis, 'range' | 'lane'>): YScale {
+  axisScale(axis: Pick<Axis, "range" | "lane">): YScale {
     const range = this.logY ? axis.range.map((v) => 10 ** v) : axis.range;
-    return ((this.logY ? scaleLog() : scaleLinear()) as YScale).domain(range).range([axis.lane.y + axis.lane.h, axis.lane.y]);
+    return ((this.logY ? scaleLog() : scaleLinear()) as YScale)
+      .domain(range)
+      .range([axis.lane.y + axis.lane.h, axis.lane.y]);
   }
 
   /** The value of y axis `key` at client y, or null without that axis. */
@@ -1955,17 +3156,36 @@ export class PlotView {
 
   /** The plot's cursors with X1 and X2 a third of the way in from each side of the view; as they are before it has drawn an x axis. */
   xCursorsAdded(): Cursors | undefined {
-    const P = this.geo?.plot, kind = this.config().kind;
+    const P = this.geo?.plot,
+      kind = this.config().kind;
     if (!P || !this.xd) return this.placed;
-    return withX(withX(this.placed, kind, 'a', this.dataAt(P.x + P.w / 3)), kind, 'b', this.dataAt(P.x + (2 * P.w) / 3));
+    return withX(
+      withX(this.placed, kind, "a", this.dataAt(P.x + P.w / 3)),
+      kind,
+      "b",
+      this.dataAt(P.x + (2 * P.w) / 3),
+    );
   }
 
   /** The plot's cursors with Y1 and Y2 a third of the way in from the bottom and top of y axis `key`, or of the first axis. */
   yCursorsAdded(key?: string): Cursors | undefined {
-    const a = this.yAxes.find((a) => a.key === key) ?? this.yAxes[0], kind = this.config().kind;
+    const a = this.yAxes.find((a) => a.key === key) ?? this.yAxes[0],
+      kind = this.config().kind;
     if (!a) return this.placed;
     const sy = this.axisScale(a);
-    return withY(withY(this.placed, kind, a.key, 'a', sy.invert(a.lane.y + (2 * a.lane.h) / 3)), kind, a.key, 'b', sy.invert(a.lane.y + a.lane.h / 3));
+    return withY(
+      withY(
+        this.placed,
+        kind,
+        a.key,
+        "a",
+        sy.invert(a.lane.y + (2 * a.lane.h) / 3),
+      ),
+      kind,
+      a.key,
+      "b",
+      sy.invert(a.lane.y + a.lane.h / 3),
+    );
   }
 
   /** The plot's cursors without X1 and X2. */
@@ -1997,14 +3217,14 @@ export class PlotView {
   /** The signals of y axis `key`, as the readout names them, or null while the plot draws no such axis. */
   axisName(key: string) {
     const a = this.yAxes.find((a) => a.key === key);
-    return a ? a.plans.map((p) => titleOf(p.t)).join(', ') : null;
+    return a ? a.plans.map((p) => titleOf(p.t)).join(", ") : null;
   }
 
   /** What the plot's x axis counts, for `cursorText`: 'hz' on a spectrum, a capture plot's unit, else its first trace's epoch. */
   xKind(): XKind {
     const cfg = this.config();
-    if (!isSlice(cfg.kind)) return this.traces()[0]?.meta.epoch ?? 'zero';
-    return cfg.kind === 'spectrum' ? 'hz' : { unit: this.sliceAxes(cfg).unit };
+    if (!isSlice(cfg.kind)) return this.traces()[0]?.meta.epoch ?? "zero";
+    return cfg.kind === "spectrum" ? "hz" : { unit: this.sliceAxes(cfg).unit };
   }
 
   /** X1 and X2, in this plot's x units. */
@@ -2022,15 +3242,22 @@ export class PlotView {
   draftX(name: CursorName, value: number | null) {
     const kind = this.config().kind;
     for (const [p] of this.cursorTargets()) {
-      if (kind === 'time' && value !== null) p.view.pause(clock.now());
-      this.cursors.draft(p.plotId, withX(this.cursors.get(p.plotId), kind, name, value));
+      if (kind === "time" && value !== null) p.view.pause(clock.now());
+      this.cursors.draft(
+        p.plotId,
+        withX(this.cursors.get(p.plotId), kind, name, value),
+      );
     }
   }
 
   /** Shows Y cursor `name` of y axis `key` at `value`, or removed with null, while a drag moves it, on the axis in its units of every plot the drag moves it on. */
   draftY(key: string, name: CursorName, value: number | null) {
     const kind = this.config().kind;
-    for (const [p, axis] of this.cursorTargets(key)) this.cursors.draft(p.plotId, withY(this.cursors.get(p.plotId), kind, axis!, name, value));
+    for (const [p, axis] of this.cursorTargets(key))
+      this.cursors.draft(
+        p.plotId,
+        withY(this.cursors.get(p.plotId), kind, axis!, name, value),
+      );
   }
 
   /**
@@ -2041,18 +3268,45 @@ export class PlotView {
    */
   snapSignals(plans: readonly Plan[]): SnapSignal[] {
     if (this.slice?.density)
-      return (plans as SlicePlan[]).map(({ t, s }) => ({ key: t.key, n: s.f.length, x: (i) => s.f[i], y: (i) => s.a[i], stand: STAND.spectrumDb / 20, troughs: false, level: Math.log10 }));
+      return (plans as SlicePlan[]).map(({ t, s }) => ({
+        key: t.key,
+        n: s.f.length,
+        x: (i) => s.f[i],
+        y: (i) => s.a[i],
+        stand: STAND.spectrumDb / 20,
+        troughs: false,
+        level: Math.log10,
+      }));
     return plans.map(({ t, s, src, a0, a1 }) => {
-      const range = this.yAxes.find((a) => a.plans.some((p) => p.t === t))?.range ?? [0, 0], stand = STAND.timeShare * (range[1] - range[0]);
-      if (s) return { key: t.key, n: s.f.length, x: (i: number) => s.f[i], y: (i: number) => s.a[i], stand };
-      return { key: t.key, n: Math.max(0, a1 - a0), x: (i: number) => src.xAt(a0 + i), y: (i: number) => src.yAt(a0 + i), stand };
+      const range = this.yAxes.find((a) => a.plans.some((p) => p.t === t))
+          ?.range ?? [0, 0],
+        stand = STAND.timeShare * (range[1] - range[0]);
+      if (s)
+        return {
+          key: t.key,
+          n: s.f.length,
+          x: (i: number) => s.f[i],
+          y: (i: number) => s.a[i],
+          stand,
+        };
+      return {
+        key: t.key,
+        n: Math.max(0, a1 - a0),
+        x: (i: number) => src.xAt(a0 + i),
+        y: (i: number) => src.yAt(a0 + i),
+        stand,
+      };
     });
   }
 
   /** The scale of the x axis last drawn, x to client x, or null before there is one. */
   xScale(): YScale | null {
     const P = this.geo?.plot;
-    return P && this.xd ? ((this.logX ? scaleLog() : scaleLinear()) as YScale).domain(this.xd).range([P.x, P.x + P.w]) : null;
+    return P && this.xd
+      ? ((this.logX ? scaleLog() : scaleLinear()) as YScale)
+          .domain(this.xd)
+          .range([P.x, P.x + P.w])
+      : null;
   }
 
   /** The data x under clientX, and back. */
@@ -2069,9 +3323,10 @@ export class PlotView {
    */
   regionAt(x: number, y: number): Region {
     const band = this.yAxisAt(x, y);
-    if (band) return { kind: 'y', keys: this.axisTargets(band, y), side: band.side };
-    if (this.pressAt(x, y, ['xaxis'])) return { kind: 'x' };
-    return { kind: 'plot', keys: this.yTargets(y) };
+    if (band)
+      return { kind: "y", keys: this.axisTargets(band, y), side: band.side };
+    if (this.pressAt(x, y, ["xaxis"])) return { kind: "x" };
+    return { kind: "plot", keys: this.yTargets(y) };
   }
 
   /**
@@ -2081,13 +3336,20 @@ export class PlotView {
   axisUnits(key: string): string | null {
     const a = this.yAxes.find((a) => a.key === key);
     if (!a) return null;
-    return unitsOf(a.plans.map((p) => p.t.meta.units), this.config().kind === 'spectrum');
+    return unitsOf(
+      a.plans.map((p) => p.t.meta.units),
+      this.config().kind === "spectrum",
+    );
   }
 
   /** The form y axis `key` writes a value in at `place` of Y_AUTO, as its settings say, in the units it shows (units.ts `formOf`). */
   yForm(key: string, place: YPlace): Form {
     const cfg = this.config();
-    return formOf(Y_AUTO[place][cfg.kind === 'spectrum' ? 'spectrum' : 'time']!, axisFormat(cfg.yFormat?.[key]), this.axisUnits(key) ?? '');
+    return formOf(
+      Y_AUTO[place][cfg.kind === "spectrum" ? "spectrum" : "time"]!,
+      axisFormat(cfg.yFormat?.[key]),
+      this.axisUnits(key) ?? "",
+    );
   }
 
   /**
@@ -2095,24 +3357,34 @@ export class PlotView {
    * tags, the readout and the hover's tip at 'value': `units` after it on
    * a time plot, and none on a spectrum, which keeps its units apart.
    */
-  yText(key: string, place: YPlace, units = ''): (v: number) => string {
-    const form = this.yForm(key, place), spectrum = this.config().kind === 'spectrum';
-    return (v) => numberText(v, form, spectrum ? '' : units);
+  yText(key: string, place: YPlace, units = ""): (v: number) => string {
+    const form = this.yForm(key, place),
+      spectrum = this.config().kind === "spectrum";
+    return (v) => numberText(v, form, spectrum ? "" : units);
   }
 
   /** How y axis `key` writes a value of its own, as its Y cursors' tags and their readout do: in the units of its first signal. */
   yValueText(key: string) {
-    return this.yText(key, 'value', this.yAxes.find((a) => a.key === key)?.plans[0]?.t.meta.units ?? '');
+    return this.yText(
+      key,
+      "value",
+      this.yAxes.find((a) => a.key === key)?.plans[0]?.t.meta.units ?? "",
+    );
   }
 
   /** The unit y axis `key` fixes its numbers in (units.ts `fixedUnit`), or undefined where it fixes none. */
   yFixed(key: string) {
-    return fixedUnit(axisFormat(this.config().yFormat?.[key]), this.axisUnits(key) ?? '');
+    return fixedUnit(
+      axisFormat(this.config().yFormat?.[key]),
+      this.axisUnits(key) ?? "",
+    );
   }
 
   /** How a slice's x axis writes a value at a cursor's place, as its settings say, in its unit. */
   fText(): (f: number) => string {
-    const cfg = this.config(), form = formOf((X_AUTO[cfg.kind] ?? F_AUTO).at, axisFormat(cfg.xFormat)), unit = this.sliceAxes(cfg).unit;
+    const cfg = this.config(),
+      form = formOf((X_AUTO[cfg.kind] ?? F_AUTO).at, axisFormat(cfg.xFormat)),
+      unit = this.sliceAxes(cfg).unit;
     return (f) => numberText(f, form, unit);
   }
 
@@ -2132,7 +3404,11 @@ export class PlotView {
   /** Sets the y range of `keys` to [lo, hi], in the units the axis shows, to hold until a fit, as one view step. */
   setYBounds(keys: readonly string[], lo: number, hi: number) {
     this.steps.step(() => {
-      for (const k of keys) this.y.set(k, { range: this.logY ? [Math.log10(lo), Math.log10(hi)] : [lo, hi], auto: false });
+      for (const k of keys)
+        this.y.set(k, {
+          range: this.logY ? [Math.log10(lo), Math.log10(hi)] : [lo, hi],
+          auto: false,
+        });
     });
   }
 
@@ -2145,14 +3421,15 @@ export class PlotView {
     this.steps.step(() => {
       for (const k of keys) {
         const e = this.extents?.get(k);
-        if (this.y.has(k)) this.y.set(k, { range: (e && fitted(...e)) ?? null, auto: true });
+        if (this.y.has(k))
+          this.y.set(k, { range: (e && fitted(...e)) ?? null, auto: true });
       }
     });
   }
 
   /** The y axis band (x, y) is over, or null. */
   yAxisAt(x: number, y: number): AxisBand | null {
-    return this.pressAt(x, y, ['yaxis'])?.band ?? null;
+    return this.pressAt(x, y, ["yaxis"])?.band ?? null;
   }
 
   /**
@@ -2170,18 +3447,33 @@ export class PlotView {
    */
   axisDropAt(x: number, y: number): { side: Side; rect: Rect } | null {
     const P = this.geo?.plot;
-    if (this.config().mode !== 'independent' || !P || y < P.y || y > P.y + P.h) return null;
+    if (this.config().mode !== "independent" || !P || y < P.y || y > P.y + P.h)
+      return null;
     const b = this.body.getBoundingClientRect();
-    if (x < P.x + AXIS_DROP) return { side: 'left', rect: { x: b.left, y: P.y, w: P.x + AXIS_DROP - b.left, h: P.h } };
-    if (x > P.x + P.w - AXIS_DROP) return { side: 'right', rect: { x: P.x + P.w - AXIS_DROP, y: P.y, w: b.right - (P.x + P.w - AXIS_DROP), h: P.h } };
+    if (x < P.x + AXIS_DROP)
+      return {
+        side: "left",
+        rect: { x: b.left, y: P.y, w: P.x + AXIS_DROP - b.left, h: P.h },
+      };
+    if (x > P.x + P.w - AXIS_DROP)
+      return {
+        side: "right",
+        rect: {
+          x: P.x + P.w - AXIS_DROP,
+          y: P.y,
+          w: b.right - (P.x + P.w - AXIS_DROP),
+          h: P.h,
+        },
+      };
     return null;
   }
 
   /** The range keys the y gestures at clientY act on. */
   yTargets(clientY: number): string[] {
-    const cfg = this.config(), traces = this.traces();
-    if (cfg.mode === 'overlay') return ['shared'];
-    if (cfg.mode === 'independent') return traces.map((t) => t.key);
+    const cfg = this.config(),
+      traces = this.traces();
+    if (cfg.mode === "overlay") return ["shared"];
+    if (cfg.mode === "independent") return traces.map((t) => t.key);
     const lanes = this.geo?.lanes ?? [];
     const i = lanes.findIndex((l) => clientY >= l.y && clientY <= l.y + l.h);
     return i >= 0 && traces[i] ? [traces[i].key] : [];
@@ -2195,30 +3487,55 @@ export class PlotView {
       const P = this.geo?.plot;
       return P ? (clientX - P.x) / P.w : 0;
     };
-    const isTime = () => this.config().kind === 'time';
+    const isTime = () => this.config().kind === "time";
     // The wheel zooms y over a y axis, or anywhere with Shift, about the
     // value under the pointer, and zooms x elsewhere: time, eased to a span
     // that reads well (`turnTime`); a spectrum's frequencies, about the one
     // under the pointer.
-    el.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      const factor = Math.exp(e.deltaY * 0.0015);
-      const band = this.yAxisAt(e.clientX, e.clientY);
-      if (band || e.shiftKey) {
-        const keys = band ? this.axisTargets(band, e.clientY) : this.yTargets(e.clientY);
-        // This plot's y alone, a burst of its own kind.
-        this.steps.burst('zoomY', [this.view], () => holdY(keys, e.clientY, ([a, b], lane) => {
-          const v = a + ((lane.y + lane.h - e.clientY) / lane.h) * (b - a);
-          return [v - (v - a) * factor, v + (b - v) * factor];
-        }));
-      } else if (isTime()) this.turnTime(e.deltaMode === 1 ? e.deltaY * LINE_PX : e.deltaY, onAxis(e), fracX(e.clientX));
-      else this.zoomFrequencies(factor, Math.min(1, Math.max(0, fracX(e.clientX))));
-    }, { passive: false });
+    el.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        const factor = Math.exp(e.deltaY * 0.0015);
+        const band = this.yAxisAt(e.clientX, e.clientY);
+        if (band || e.shiftKey) {
+          const keys = band
+            ? this.axisTargets(band, e.clientY)
+            : this.yTargets(e.clientY);
+          // This plot's y alone, a burst of its own kind.
+          this.steps.burst("zoomY", [this.view], () =>
+            holdY(keys, e.clientY, ([a, b], lane) => {
+              const v = a + ((lane.y + lane.h - e.clientY) / lane.h) * (b - a);
+              return [v - (v - a) * factor, v + (b - v) * factor];
+            }),
+          );
+        } else if (isTime())
+          this.turnTime(
+            e.deltaMode === 1 ? e.deltaY * LINE_PX : e.deltaY,
+            onAxis(e),
+            fracX(e.clientX),
+          );
+        else
+          this.zoomFrequencies(
+            factor,
+            Math.min(1, Math.max(0, fracX(e.clientX))),
+          );
+      },
+      { passive: false },
+    );
     // The band under the plot holds the x axis.
-    const onAxis = (e: MouseEvent) => !!this.pressAt(e.clientX, e.clientY, ['xaxis']);
+    const onAxis = (e: MouseEvent) =>
+      !!this.pressAt(e.clientX, e.clientY, ["xaxis"]);
     // Of a pair, the cursor a pull places: the first not placed, else the
     // nearer to the pointer by `dist`.
-    const pick = (pair: Pair, dist: (v: number) => number): CursorName => (pair.a === null ? 'a' : pair.b === null ? 'b' : dist(pair.a) <= dist(pair.b) ? 'a' : 'b');
+    const pick = (pair: Pair, dist: (v: number) => number): CursorName =>
+      pair.a === null
+        ? "a"
+        : pair.b === null
+          ? "b"
+          : dist(pair.a) <= dist(pair.b)
+            ? "a"
+            : "b";
     // A drag's mode, by what its press landed on (`pressAt`): 'xcursor' and
     // 'ycursor', on a cursor's line, tag or tab, move the cursor, a line or
     // a tag held where it was pressed, and a tab, or the tag of a cursor out
@@ -2229,7 +3546,7 @@ export class PlotView {
     // offsetting ('y'); 'plot' pans; 'none' does nothing more. A drag, from
     // its press to its release, is one view step for what it moves of the
     // views, and one edit for a cursor it places, moves or removes.
-    el.addEventListener('pointerdown', (e) => {
+    el.addEventListener("pointerdown", (e) => {
       this.stopTime();
       this.onFocus?.();
       if (e.button !== 0) return;
@@ -2237,17 +3554,50 @@ export class PlotView {
       this.steps.begin();
       const on = this.pressAt(e.clientX, e.clientY);
       const cursor = (on?.kind ? on : null) as CursorPart | null;
-      const band = on?.part === 'yaxis' ? on.band : null;
+      const band = on?.part === "yaxis" ? on.band : null;
       // With Shift a click selects the plot, so a press off the cursors does
       // nothing here: no pan or offset moves the plot by accident. On a
       // cursor's part it drags the cursor, snapping from its first move; let
       // go where it was pressed, it is a Shift+click as anywhere.
-      const mode = cursor ? `${cursor.kind}cursor` : e.shiftKey ? 'none' : on?.part === 'xaxis' ? 'axis' : band ? 'y' : (e.ctrlKey || e.metaKey) && on?.part === 'plot' ? 'zoom' : 'plot';
-      const targets = band ? this.axisTargets(band, e.clientY) : this.yTargets(e.clientY);
+      const mode = cursor
+        ? `${cursor.kind}cursor`
+        : e.shiftKey
+          ? "none"
+          : on?.part === "xaxis"
+            ? "axis"
+            : band
+              ? "y"
+              : (e.ctrlKey || e.metaKey) && on?.part === "plot"
+                ? "zoom"
+                : "plot";
+      const targets = band
+        ? this.axisTargets(band, e.clientY)
+        : this.yTargets(e.clientY);
       // How far from the cursor the pointer holds it, along the cursor's axis.
       // Taken from where the cursor is on the scale a drag places it by, not from its line's place on the pixel grid.
-      const grab = cursor?.at === undefined ? 0 : cursor.kind === 'x' ? e.clientX - this.pxOf(this.markers()[cursor.name])! : e.clientY - this.axisScale(cursor.axis!)(this.yPair(cursor.key!)[cursor.name]!);
-      drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, moved: 0, mode, targets, band, cursor: cursor?.name, key: cursor?.key, grab, shift: e.shiftKey } as Drag;
+      const grab =
+        cursor?.at === undefined
+          ? 0
+          : cursor.kind === "x"
+            ? e.clientX - this.pxOf(this.markers()[cursor.name])!
+            : e.clientY -
+              this.axisScale(cursor.axis!)(
+                this.yPair(cursor.key!)[cursor.name]!,
+              );
+      drag = {
+        x: e.clientX,
+        y: e.clientY,
+        x0: e.clientX,
+        y0: e.clientY,
+        moved: 0,
+        mode,
+        targets,
+        band,
+        cursor: cursor?.name,
+        key: cursor?.key,
+        grab,
+        shift: e.shiftKey,
+      } as Drag;
       clickAfter = true;
       unwatchShift?.();
       unwatchShift = watchShift(onShift);
@@ -2255,25 +3605,33 @@ export class PlotView {
     // Turns an axis drag that has moved off the press into what its
     // direction says, and says whether it is still to decide.
     const decide = (e: PointerEvent) => {
-      const ax = e.clientX - drag.x0, ay = e.clientY - drag.y0;
+      const ax = e.clientX - drag.x0,
+        ay = e.clientY - drag.y0;
       if (Math.hypot(ax, ay) < DRAG_START) return false;
-      const across = drag.mode === 'axis' ? -ay > Math.abs(ax) : (drag.band.side === 'left' ? ax : -ax) > Math.abs(ay);
-      if (across && drag.mode === 'axis') {
+      const across =
+        drag.mode === "axis"
+          ? -ay > Math.abs(ax)
+          : (drag.band.side === "left" ? ax : -ax) > Math.abs(ay);
+      if (across && drag.mode === "axis") {
         // Up from the x axis: a Y cursor on the axis of the lowest lane.
         const lane = this.geo!.lanes.at(-1);
         const key = lane && this.yTargets(lane.y + lane.h / 2)[0];
-        if (!key) return (drag.mode = 'none'), true;
+        if (!key) return ((drag.mode = "none"), true);
         const a = this.yAxes.find((a) => a.key === key)!;
-        drag.mode = 'ycursor';
+        drag.mode = "ycursor";
         drag.key = key;
-        drag.cursor = pick(this.yPair(key), (v) => Math.abs(this.axisScale(a)(v) - e.clientY));
+        drag.cursor = pick(this.yPair(key), (v) =>
+          Math.abs(this.axisScale(a)(v) - e.clientY),
+        );
       } else if (across) {
         // In from a y axis: an X cursor.
-        drag.mode = 'xcursor';
-        drag.cursor = pick(this.markers(), (v) => Math.abs(this.pxOf(v)! - e.clientX));
-      } else if (drag.mode === 'axis') {
-        if (isTime()) (drag.mode = 'seek'), (this.seeking = true);
-        else drag.mode = 'none';
+        drag.mode = "xcursor";
+        drag.cursor = pick(this.markers(), (v) =>
+          Math.abs(this.pxOf(v)! - e.clientX),
+        );
+      } else if (drag.mode === "axis") {
+        if (isTime()) ((drag.mode = "seek"), (this.seeking = true));
+        else drag.mode = "none";
       } else drag.started = true;
       return true;
     };
@@ -2285,32 +3643,62 @@ export class PlotView {
     // the press: its grab is taken from where it is, not where its line is
     // drawn on the pixel grid.
     const placeCursor = () => {
-      const x = drag.mode === 'xcursor', at = (x ? drag.x : drag.y) - drag.grab;
-      const snap = drag.shift && this.cursorFrame && this.drawn ? snapTarget(this.cursorFrame, this.snapSignals(this.drawn.plans), drag.cursor, at, x ? drag.y : drag.x, x ? undefined : drag.key, this.snapped?.id) : null;
-      this.snapped = snap && { ...snap, kind: x ? 'x' : 'y', name: drag.cursor, axisKey: drag.key };
+      const x = drag.mode === "xcursor",
+        at = (x ? drag.x : drag.y) - drag.grab;
+      const snap =
+        drag.shift && this.cursorFrame && this.drawn
+          ? snapTarget(
+              this.cursorFrame,
+              this.snapSignals(this.drawn.plans),
+              drag.cursor,
+              at,
+              x ? drag.y : drag.x,
+              x ? undefined : drag.key,
+              this.snapped?.id,
+            )
+          : null;
+      this.snapped = snap && {
+        ...snap,
+        kind: x ? "x" : "y",
+        name: drag.cursor,
+        axisKey: drag.key,
+      };
       if (x) this.draftX(drag.cursor, snap ? snap.v : this.dataAt(at));
-      else this.draftY(drag.key, drag.cursor, snap ? snap.v : this.yValueAt(drag.key, at));
+      else
+        this.draftY(
+          drag.key,
+          drag.cursor,
+          snap ? snap.v : this.yValueAt(drag.key, at),
+        );
     };
     let unwatchShift: (() => void) | null = null;
     // Whether the click that follows a press is one: not after a drag whose
     // pointer went DRAG_START px or more from the press, wherever it was let
     // go, so a drag never selects or deselects the plot.
     let clickAfter = true;
-    el.addEventListener('click', (e) => clickAfter || e.stopPropagation());
+    el.addEventListener("click", (e) => clickAfter || e.stopPropagation());
     const onShift = (held: boolean) => {
-      if (!drag?.moved || (drag.mode !== 'xcursor' && drag.mode !== 'ycursor')) return;
+      if (!drag?.moved || (drag.mode !== "xcursor" && drag.mode !== "ycursor"))
+        return;
       drag.shift = held;
       placeCursor();
     };
     // Holds the y range of each of `keys` that has one where `to` moves it, given the lane at clientY, or the first when that is beside them all.
-    const holdY = (keys: string[], clientY: number, to: (range: Span, lane: Rect) => Span) => {
-      const lanes = this.geo?.lanes ?? [], lane = lanes.find((l) => clientY >= l.y && clientY <= l.y + l.h) ?? lanes[0];
+    const holdY = (
+      keys: string[],
+      clientY: number,
+      to: (range: Span, lane: Rect) => Span,
+    ) => {
+      const lanes = this.geo?.lanes ?? [],
+        lane =
+          lanes.find((l) => clientY >= l.y && clientY <= l.y + l.h) ?? lanes[0];
       for (const k of keys) {
         const range = this.y.get(k)?.range;
-        if (range && lane) this.y.set(k, { range: to(range, lane), auto: false });
+        if (range && lane)
+          this.y.set(k, { range: to(range, lane), auto: false });
       }
     };
-    el.addEventListener('pointermove', (e) => {
+    el.addEventListener("pointermove", (e) => {
       const P = this.geo?.plot;
       if (!P) return;
       this.hover = { x: e.clientX, y: e.clientY };
@@ -2319,37 +3707,60 @@ export class PlotView {
       const yAxis = this.yAxisAt(e.clientX, e.clientY);
       // Each region names its drag: an X cursor or the time axis moves
       // sideways, a Y cursor or a y axis up and down, and the plot pans by hand.
-      const mode = drag?.mode, over = drag ? null : this.pressAt(e.clientX, e.clientY);
-      if (mode === 'plot' && drag.started) el.style.cursor = 'grabbing';
-      else if (over?.part === 'tab' || over?.edge) el.style.cursor = 'grab';
-      else if (mode === 'ycursor' || over?.kind === 'y') el.style.cursor = 'ns-resize';
-      else if (mode === 'zoom' || (!drag && (e.ctrlKey || e.metaKey) && this.inPlot(e.clientX, e.clientY))) el.style.cursor = 'zoom-in';
-      else el.style.cursor = mode === 'xcursor' || over?.kind === 'x' || this.axisHover !== null ? 'ew-resize' : yAxis ? 'ns-resize' : 'grab';
+      const mode = drag?.mode,
+        over = drag ? null : this.pressAt(e.clientX, e.clientY);
+      if (mode === "plot" && drag.started) el.style.cursor = "grabbing";
+      else if (over?.part === "tab" || over?.edge) el.style.cursor = "grab";
+      else if (mode === "ycursor" || over?.kind === "y")
+        el.style.cursor = "ns-resize";
+      else if (
+        mode === "zoom" ||
+        (!drag && (e.ctrlKey || e.metaKey) && this.inPlot(e.clientX, e.clientY))
+      )
+        el.style.cursor = "zoom-in";
+      else
+        el.style.cursor =
+          mode === "xcursor" || over?.kind === "x" || this.axisHover !== null
+            ? "ew-resize"
+            : yAxis
+              ? "ns-resize"
+              : "grab";
       if (!drag) return;
-      if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) >= DRAG_START) clickAfter = false;
+      if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) >= DRAG_START)
+        clickAfter = false;
       // A pan, an offset or a pull starts once the pointer has moved off the
       // press, and its first step counts from the press, so nothing is lost.
-      if ((drag.mode === 'axis' || (drag.mode === 'y' && !drag.started)) && !decide(e)) return;
-      if (drag.mode === 'plot' && !drag.started) {
-        if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < DRAG_START) return;
+      if (
+        (drag.mode === "axis" || (drag.mode === "y" && !drag.started)) &&
+        !decide(e)
+      )
+        return;
+      if (drag.mode === "plot" && !drag.started) {
+        if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < DRAG_START)
+          return;
         drag.started = true;
       }
-      if (drag.mode === 'none') return;
-      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (drag.mode === "none") return;
+      const dx = e.clientX - drag.x,
+        dy = e.clientY - drag.y;
       // A move that goes nowhere from the press is no drag yet: a cursor's tab pressed and let go there places nothing.
       if (!drag.moved && !dx && !dy) return;
       drag.moved += Math.abs(dx) + Math.abs(dy);
       drag.x = e.clientX;
       drag.y = e.clientY;
-      if (drag.mode === 'zoom') {
+      if (drag.mode === "zoom") {
         // The range marked holds still under it: a live view pauses as it begins.
-        if (!this.zoomBand && isTime()) for (const v of this.targets()) v.pause(clock.now());
+        if (!this.zoomBand && isTime())
+          for (const v of this.targets()) v.pause(clock.now());
         const P0 = this.geo!.plot;
-        this.zoomBand = [drag.x0, Math.min(P0.x + P0.w, Math.max(P0.x, e.clientX))];
-      } else if (drag.mode === 'xcursor' || drag.mode === 'ycursor') {
+        this.zoomBand = [
+          drag.x0,
+          Math.min(P0.x + P0.w, Math.max(P0.x, e.clientX)),
+        ];
+      } else if (drag.mode === "xcursor" || drag.mode === "ycursor") {
         drag.shift = e.shiftKey;
         placeCursor();
-      } else if (drag.mode === 'seek') {
+      } else if (drag.mode === "seek") {
         // The window moves with the pointer, at the scale of the whole
         // history, and stays within it.
         const [lo, hi] = this.history ?? [0, 0];
@@ -2357,7 +3768,7 @@ export class PlotView {
           v.pan((dx * Math.max(hi - lo, v.span)) / P.w / v.span, clock.now());
           v.right = Math.min(hi, Math.max(lo + v.span, v.right));
         }
-      } else if (drag.mode === 'y') {
+      } else if (drag.mode === "y") {
         holdY(drag.targets, drag.y0, ([a, b], lane) => {
           const by = (dy / lane.h) * (b - a);
           return [a + by, b + by];
@@ -2368,24 +3779,41 @@ export class PlotView {
         for (const v of this.targets()) v.pan(-dx / P.w, clock.now());
       }
     });
-    el.addEventListener('pointerup', (e) => {
+    el.addEventListener("pointerup", (e) => {
       const P = this.geo?.plot;
       // A cursor let go off its lane is removed: an X cursor beside the plot,
       // a Y cursor above or below its lane, as a tab let go where it rests.
-      if (drag?.mode === 'xcursor' && drag.moved && P && (e.clientX < P.x || e.clientX > P.x + P.w)) this.draftX(drag.cursor, null);
-      if (drag?.mode === 'ycursor' && drag.moved) {
+      if (
+        drag?.mode === "xcursor" &&
+        drag.moved &&
+        P &&
+        (e.clientX < P.x || e.clientX > P.x + P.w)
+      )
+        this.draftX(drag.cursor, null);
+      if (drag?.mode === "ycursor" && drag.moved) {
         const lane = this.yAxes.find((a) => a.key === drag.key)?.lane;
-        if (lane && (e.clientY < lane.y || e.clientY > lane.y + lane.h)) this.draftY(drag.key, drag.cursor, null);
+        if (lane && (e.clientY < lane.y || e.clientY > lane.y + lane.h))
+          this.draftY(drag.key, drag.cursor, null);
       }
       // A cursor drag is one edit, written as it ends: the cursor placed, moved or removed.
-      if (drag?.mode === 'xcursor' || drag?.mode === 'ycursor') {
-        const saved = this.cursors.saved(this.plotId), kind = this.config().kind;
-        const pair = (c: Cursors | undefined) => (drag.mode === 'xcursor' ? xOf(c, kind) : yOf(c, kind, drag.key));
-        const was = pair(saved)[drag.cursor], now = pair(this.placed)[drag.cursor];
-        this.cursors.commit(`${was === null ? 'Place' : now === null ? 'Remove' : 'Move'} ${drag.mode === 'xcursor' ? 'X' : 'Y'}${drag.cursor === 'a' ? 1 : 2}`);
+      if (drag?.mode === "xcursor" || drag?.mode === "ycursor") {
+        const saved = this.cursors.saved(this.plotId),
+          kind = this.config().kind;
+        const pair = (c: Cursors | undefined) =>
+          drag.mode === "xcursor" ? xOf(c, kind) : yOf(c, kind, drag.key);
+        const was = pair(saved)[drag.cursor],
+          now = pair(this.placed)[drag.cursor];
+        this.cursors.commit(
+          `${was === null ? "Place" : now === null ? "Remove" : "Move"} ${drag.mode === "xcursor" ? "X" : "Y"}${drag.cursor === "a" ? 1 : 2}`,
+        );
       }
       // A range marked with Ctrl, wider than a slip, zooms to it.
-      if (drag?.mode === 'zoom' && this.zoomBand && Math.abs(this.zoomBand[1] - this.zoomBand[0]) >= DRAG_START) this.zoomTo(...this.zoomBand);
+      if (
+        drag?.mode === "zoom" &&
+        this.zoomBand &&
+        Math.abs(this.zoomBand[1] - this.zoomBand[0]) >= DRAG_START
+      )
+        this.zoomTo(...this.zoomBand);
       this.letGo();
     });
     /**
@@ -2405,8 +3833,8 @@ export class PlotView {
       this.cursors.cancel();
       this.steps.end();
     };
-    el.addEventListener('pointercancel', () => this.letGo());
-    el.addEventListener('pointerleave', () => {
+    el.addEventListener("pointercancel", () => this.letGo());
+    el.addEventListener("pointerleave", () => {
       this.axisHover = null;
       this.hover = null;
     });
@@ -2415,11 +3843,14 @@ export class PlotView {
     // On the plot it has the page follow the newest samples again
     // (`onFollow`), from wherever the view was, at the window it had before
     // it paused.
-    el.addEventListener('dblclick', (e) => {
+    el.addEventListener("dblclick", (e) => {
       // The time axis seeks; two clicks there do nothing more.
       if (onAxis(e)) return;
       const band = this.yAxisAt(e.clientX, e.clientY);
-      if (band) this.onFitY ? this.onFitY(this.axisTargets(band, e.clientY)[0]) : this.autoscale();
+      if (band)
+        this.onFitY
+          ? this.onFitY(this.axisTargets(band, e.clientY)[0])
+          : this.autoscale();
       else this.onFollow();
     });
   }
@@ -2436,7 +3867,8 @@ export class PlotView {
    */
   sliceOf(t: PlotSignal): Slice | null | undefined {
     const held = this.view.spectra;
-    if (this.view.live || !held.has(t)) held.set(t, t.shots ? this.shotsOf(t) : t.spectrum);
+    if (this.view.live || !held.has(t))
+      held.set(t, t.shots ? this.shotsOf(t) : t.spectrum);
     return held.get(t);
   }
 
@@ -2447,38 +3879,80 @@ export class PlotView {
    * until a shot arrives or a setting changes.
    */
   shotsOf(c: CaptureSignal): Slice | null {
-    const cfg = this.config(), mode = shotMode(cfg.shots), count = shotCount(cfg.shotCount), newest = c.shots.at(-1), spectra = cfg.kind === 'spectrum';
+    const cfg = this.config(),
+      mode = shotMode(cfg.shots),
+      count = shotCount(cfg.shotCount),
+      newest = c.shots.at(-1),
+      spectra = cfg.kind === "spectrum";
     this.shotSlices ??= new WeakMap();
     const was = this.shotSlices.get(c);
-    if (was && was.newest === newest && was.mode === mode && was.count === count && was.spectra === spectra) return was.slice;
+    if (
+      was &&
+      was.newest === newest &&
+      was.mode === mode &&
+      was.count === count &&
+      was.spectra === spectra
+    )
+      return was.slice;
     let slice: Slice | null = null;
     if (spectra) {
       const s = spectraShown(c.shots, mode, count);
-      slice = s && { f: s.line.f, a: s.line.a, floor: null, under: s.under.map((u) => ({ ...u, of: u.shot.spectrum! })), note: shownText(mode, s), number: newest!.number };
+      slice = s && {
+        f: s.line.f,
+        a: s.line.a,
+        floor: null,
+        under: s.under.map((u) => ({ ...u, of: u.shot.spectrum! })),
+        note: shownText(mode, s),
+        number: newest!.number,
+      };
     } else {
       const s = shown(c.shots, mode, count);
-      slice = s && { f: xsOf(s.line), a: s.line.y, floor: null, under: s.under.map(({ shot, alpha }) => ({ shot, of: shot, f: xsOf(shot), a: shot.y, alpha })), note: shownText(mode, s), number: newest!.number };
+      slice = s && {
+        f: xsOf(s.line),
+        a: s.line.y,
+        floor: null,
+        under: s.under.map(({ shot, alpha }) => ({
+          shot,
+          of: shot,
+          f: xsOf(shot),
+          a: shot.y,
+          alpha,
+        })),
+        note: shownText(mode, s),
+        number: newest!.number,
+      };
     }
     this.shotSlices.set(c, { newest, mode, count, spectra, slice });
     return slice;
   }
-
 }
 
 /** Where `placeReadout` moved the readout: the px from the body's edges `from` names. */
-interface ReadoutBox { ax: number; ay: number; from: string; }
+interface ReadoutBox {
+  ax: number;
+  ay: number;
+  from: string;
+}
 
 /** A pressable part of a cursor. */
-type CursorPart = Pressable & { kind: 'x' | 'y'; name: CursorName };
+type CursorPart = Pressable & { kind: "x" | "y"; name: CursorName };
 
 /** A drag from its press to its release, `cursor`, `key` and `band` as its mode needs them. */
 interface Drag {
   x: number; // The pointer as it last moved, and at the press.
-  y: number; x0: number; y0: number; moved: number; mode: 'xcursor' | 'ycursor' | 'axis' | 'y' | 'plot' | 'zoom' | 'seek' | 'none';
+  y: number;
+  x0: number;
+  y0: number;
+  moved: number;
+  mode:
+    "xcursor" | "ycursor" | "axis" | "y" | "plot" | "zoom" | "seek" | "none";
   targets: string[]; // The range keys it offsets.
-  band: AxisBand; cursor: CursorName; key: string;
+  band: AxisBand;
+  cursor: CursorName;
+  key: string;
   grab: number; // How far from the cursor the pointer holds it, along the cursor's axis.
-  shift: boolean; started?: boolean;
+  shift: boolean;
+  started?: boolean;
 }
 
 /**
@@ -2507,9 +3981,11 @@ const AXIS_LABEL = 11 + 2 * CLEAR;
  * however narrow, as a seek drags anywhere along the axis, not the thumb; the
  * least width only keeps it in sight.
  */
-const SEEK_BAR = 4, SEEK_MIN = 2;
+const SEEK_BAR = 4,
+  SEEK_MIN = 2;
 /** The space between the cursors' readout and the plot body's edge, in px, as plot.css keeps it; and the least it leaves beside a cursor's part it moved off. */
-const READOUT_INSET = 4, READOUT_GAP = 2;
+const READOUT_INSET = 4,
+  READOUT_GAP = 2;
 /** A tick label, in px, in the axes' 11 px type: how far below its tick's line it is written, `line`, and how far its digits reach above and below that. */
 const LABEL = { line: 4, up: 9, down: 2 };
 /** The least room, in px, between two x axis labels. */
@@ -2528,7 +4004,11 @@ const AXIS_DROP = 48;
 export const Y_FOLLOW = { room: 0.1, slack: 0.25, settleMs: 2000, easeMs: 120 };
 
 /** A `YRange` as `followY` leaves it: it sets what of these one lacks. */
-export type Following = YRange & { range: Span; goal: Span; loose: (number | null)[] };
+export type Following = YRange & {
+  range: Span;
+  goal: Span;
+  loose: (number | null)[];
+};
 
 /**
  * Moves `st`, a y range that fits itself, after the values from `lo` to
@@ -2545,44 +4025,65 @@ export type Following = YRange & { range: Span; goal: Span; loose: (number | nul
  * drifts is followed a step at a time.
  */
 export function followY(st: Following, lo: number, hi: number, perf: number) {
-  const want = fitted(lo, hi)!, shown = [lo, hi];
+  const want = fitted(lo, hi)!,
+    shown = [lo, hi];
   const dt = Math.min(100, perf - (st.at ?? perf));
   st.at = perf;
-  if (!st.range || !st.goal) Object.assign(st, { range: st.range ?? [...want], loose: [null, null] }), (st.goal = [...st.range]);
-  const span = st.goal[1] - st.goal[0], room = Y_FOLLOW.room * (want[1] - want[0]);
+  if (!st.range || !st.goal)
+    (Object.assign(st, { range: st.range ?? [...want], loose: [null, null] }),
+      (st.goal = [...st.range]));
+  const span = st.goal[1] - st.goal[0],
+    room = Y_FOLLOW.room * (want[1] - want[0]);
   const ease = reducedMotion?.matches ? 1 : 1 - Math.exp(-dt / Y_FOLLOW.easeMs);
   for (const i of [0, 1]) {
     // The way out of the range at this bound, and how far inside it a fit would be.
-    const out = i ? 1 : -1, past = (want[i] - st.goal[i]) * out;
+    const out = i ? 1 : -1,
+      past = (want[i] - st.goal[i]) * out;
     if ((shown[i] - st.goal[i]) * out > 0) {
       st.goal[i] = st.range[i] = want[i] + out * room;
       st.loose[i] = null;
     } else if (-past > Y_FOLLOW.slack * span) {
       st.loose[i] ??= perf;
-      if (perf - st.loose[i] >= Y_FOLLOW.settleMs) (st.goal[i] = want[i]), (st.loose[i] = null);
+      if (perf - st.loose[i] >= Y_FOLLOW.settleMs)
+        ((st.goal[i] = want[i]), (st.loose[i] = null));
     } else st.loose[i] = null;
     const left = st.goal[i] - st.range[i];
-    st.range[i] = Math.abs(left) <= 1e-3 * span ? st.goal[i] : st.range[i] + left * ease;
+    st.range[i] =
+      Math.abs(left) <= 1e-3 * span ? st.goal[i] : st.range[i] + left * ease;
   }
 }
 
 /** A y range fitted to values from `lo` to `hi`, with room above and below, or null when they are not numbers. */
 function fitted(lo: number, hi: number): Span | null {
   if (!isFinite(lo) || !isFinite(hi)) return null;
-  if (lo === hi) (lo -= 0.5), (hi += 0.5);
+  if (lo === hi) ((lo -= 0.5), (hi += 0.5));
   const pad = (hi - lo) * 0.08;
   return [lo - pad, hi + pad];
 }
 
 /** Of `m`, kind -> key -> value, the values `keep` takes, as `copy` gives them, in an object by kind and key in their order. */
-function byKindOf<V, R>(m: Map<string, Map<string, V>>, keep: (v: V) => boolean, copy: (v: V) => R) {
+function byKindOf<V, R>(
+  m: Map<string, Map<string, V>>,
+  keep: (v: V) => boolean,
+  copy: (v: V) => R,
+) {
   const out: Record<string, Record<string, R>> = {};
   for (const [kind, byKey] of [...m].sort(([a], [b]) => (a < b ? -1 : 1)))
-    for (const [key, v] of [...byKey].sort(([a], [b]) => (a < b ? -1 : 1))) if (keep(v)) (out[kind] ??= {})[key] = copy(v);
+    for (const [key, v] of [...byKey].sort(([a], [b]) => (a < b ? -1 : 1)))
+      if (keep(v)) (out[kind] ??= {})[key] = copy(v);
   return out;
 }
 /** The maps, kind -> key -> value, of `o`, an object `byKindOf` gave, each value as `make` makes it. */
-const mapsOf = <V, R>(o: Record<string, Record<string, V>>, make: (v: V) => R) => new Map(Object.entries(o).map(([kind, byKey]) => [kind, new Map(Object.entries(byKey).map(([key, v]) => [key, make(v)]))]));
+const mapsOf = <V, R>(
+  o: Record<string, Record<string, V>>,
+  make: (v: V) => R,
+) =>
+  new Map(
+    Object.entries(o).map(([kind, byKey]) => [
+      kind,
+      new Map(Object.entries(byKey).map(([key, v]) => [key, make(v)])),
+    ]),
+  );
 
 /**
  * Whether View states `a` and `b`, as `state` gives them, show the same.
@@ -2590,14 +4091,21 @@ const mapsOf = <V, R>(o: Record<string, Record<string, V>>, make: (v: V) => R) =
  * samples; held spectra count by which they are.
  */
 export function sameView(a: ViewState, b: ViewState) {
-  const plain = ({ spectra, ...s }: ViewState) => JSON.stringify(s.live ? { ...s, right: null, pausedAt: null, pausedHistory: null } : s);
+  const plain = ({ spectra, ...s }: ViewState) =>
+    JSON.stringify(
+      s.live ? { ...s, right: null, pausedAt: null, pausedHistory: null } : s,
+    );
   if (plain(a) !== plain(b)) return false;
   if (!a.spectra || !b.spectra) return !a.spectra === !b.spectra;
-  return a.spectra.size === b.spectra.size && [...a.spectra].every(([t, sp]) => b.spectra!.get(t) === sp);
+  return (
+    a.spectra.size === b.spectra.size &&
+    [...a.spectra].every(([t, sp]) => b.spectra!.get(t) === sp)
+  );
 }
 
 /** What a view's span and edge are set to, as a string: two are equal while nothing has moved the view. */
-const viewMark = (v: View) => (v.live ? `live ${v.span}` : `${v.span} ${v.right}`);
+const viewMark = (v: View) =>
+  v.live ? `live ${v.span}` : `${v.span} ${v.right}`;
 
 /**
  * What one plot shows: a time plot's x range, live, trailing the newest
@@ -2621,7 +4129,11 @@ export class View {
   /** The hub's History setting when the view paused, in seconds: null while live, or when the hub had said none. `oldestShown` reads it. */
   pausedHistory: number | null = null;
   /** What the hub holds of the plot's signals. Views sets it for the plot the view is of. */
-  held: () => ReturnType<Session['held']> = () => ({ oldest: null, dropped: false, history: null });
+  held: () => ReturnType<Session["held"]> = () => ({
+    oldest: null,
+    dropped: false,
+    history: null,
+  });
   yByKind = new Map<string, Map<string, YRange>>(); // plot kind, a spectrum's by y scale -> range key: PlotView's `y`
   spectra = new Map<PlotSignal, Slice | null>(); // held while paused: PlotView's `sliceOf`
   listeners = new Set<() => void>();
@@ -2641,7 +4153,9 @@ export class View {
 
   /** `span`, or the width of `limits` when that is less, never under the narrowest span. */
   static fit(span: number, limits: Span | null) {
-    return limits ? Math.min(span, Math.max(WINDOW_LIMITS[0], limits[1] - limits[0])) : span;
+    return limits
+      ? Math.min(span, Math.max(WINDOW_LIMITS[0], limits[1] - limits[0]))
+      : span;
   }
 
   /** [oldest, newest] of what a view whose time is device time `time` can show, or null when nothing before it can be. */
@@ -2654,7 +4168,11 @@ export class View {
   /** The times the view shows at device time `now`. */
   range(now: number): Span {
     const right = this.live ? now - this.delay : this.right;
-    return [right - (this.live ? View.fit(this.span, this.limitsAt(right)) : this.span), right];
+    return [
+      right -
+        (this.live ? View.fit(this.span, this.limitsAt(right)) : this.span),
+      right,
+    ];
   }
 
   /** The seconds the view shows at page time `perf`: its span, within its limits. */
@@ -2677,7 +4195,9 @@ export class View {
    * paused while paused, whatever `perf`.
    */
   time(perf?: number): number {
-    return this.live || this.pausedAt === null ? this.hub.now(perf!) - this.delay : this.pausedAt;
+    return this.live || this.pausedAt === null
+      ? this.hub.now(perf!) - this.delay
+      : this.pausedAt;
   }
 
   /** The oldest time the view can show at page time `perf`, as `oldestShown` gives it, or null when nothing says. */
@@ -2718,20 +4238,28 @@ export class View {
    * decimation keeps.
    */
   spans(perf: number): Span {
-    const limits = this.limits(perf), held = limits ? limits[1] - limits[0] : WINDOW_LIMITS[1];
-    return [WINDOW_LIMITS[0], this.live ? Math.min(this.liveSeconds(), held) : held];
+    const limits = this.limits(perf),
+      held = limits ? limits[1] - limits[0] : WINDOW_LIMITS[1];
+    return [
+      WINDOW_LIMITS[0],
+      this.live ? Math.min(this.liveSeconds(), held) : held,
+    ];
   }
 
   /** Zooms to show `asked` seconds, within `spans`, about the point at fraction `anchor` across the plot, as `zoom`. */
   zoomTo(asked: number, anchor: number, perf: number, edge = LIVE_EDGE) {
-    const [narrowest, widest] = this.spans(perf), shown = this.shown(perf);
+    const [narrowest, widest] = this.spans(perf),
+      shown = this.shown(perf);
     const span = Math.min(widest, Math.max(narrowest, asked));
     if (this.live && asked < shown && anchor < edge) this.pause(perf);
     if (!this.live) {
       // It stays within what has arrived: zooming out past the newest
       // sample widens it into the past instead.
       const at = this.right - (1 - anchor) * this.span;
-      this.right = Math.min(this.hub.now(perf) - this.delay, at + (1 - anchor) * span);
+      this.right = Math.min(
+        this.hub.now(perf) - this.delay,
+        at + (1 - anchor) * span,
+      );
       this.span = span;
     } else if (span !== shown) this.window = this.span = span;
     this.keepWithin();
@@ -2754,12 +4282,14 @@ export class View {
     if (this.live) return;
     const limits = this.limits();
     if (limits) [this.span, this.right] = this.#within(limits);
-    else if (this.pausedAt !== null) this.right = Math.min(this.right, this.pausedAt);
+    else if (this.pausedAt !== null)
+      this.right = Math.min(this.right, this.pausedAt);
   }
 
   /** [span, right], the paused view's span and right edge kept within `limits`. */
   #within(limits: Span): [span: number, right: number] {
-    const [lo, hi] = limits, span = View.fit(this.span, limits);
+    const [lo, hi] = limits,
+      span = View.fit(this.span, limits);
     return [span, Math.min(hi, Math.max(lo + span, this.right))];
   }
 
@@ -2770,7 +4300,8 @@ export class View {
    */
   holds(perf: number) {
     const limits = this.live ? null : this.limits(perf);
-    if (!limits || this.pausedAt! > this.hub.now(perf) - this.delay) return false;
+    if (!limits || this.pausedAt! > this.hub.now(perf) - this.delay)
+      return false;
     const [span, right] = this.#within(limits);
     return span === this.span && right === this.right;
   }
@@ -2780,7 +4311,10 @@ export class View {
    * ends now, within what a paused view captured.
    */
   setSpan(span: number) {
-    this.window = Math.min(this.liveSeconds(), Math.max(WINDOW_LIMITS[0], span));
+    this.window = Math.min(
+      this.liveSeconds(),
+      Math.max(WINDOW_LIMITS[0], span),
+    );
     this.span = this.live ? this.window : Math.max(WINDOW_LIMITS[0], span);
     this.keepWithin();
     this.notify();
@@ -2817,7 +4351,10 @@ export class View {
   pan(fraction: number, perf: number) {
     if (this.live && fraction >= 0) return;
     this.pause(perf);
-    this.right = Math.min(this.hub.now(perf) - this.delay, this.right + fraction * this.span);
+    this.right = Math.min(
+      this.hub.now(perf) - this.delay,
+      this.right + fraction * this.span,
+    );
     this.keepWithin();
     this.notify();
   }
@@ -2843,8 +4380,17 @@ export class View {
   state(): ViewState {
     const { live, window, span, right, pausedAt, pausedHistory } = this;
     return {
-      live, window, span, right, pausedAt, pausedHistory,
-      yRanges: byKindOf(this.yByKind, (st) => !st.auto && !!st.range, (st) => [...st.range!]),
+      live,
+      window,
+      span,
+      right,
+      pausedAt,
+      pausedHistory,
+      yRanges: byKindOf(
+        this.yByKind,
+        (st) => !st.auto && !!st.range,
+        (st) => [...st.range!],
+      ),
       spectra: live ? null : new Map(this.spectra),
     };
   }
@@ -2858,12 +4404,21 @@ export class View {
    * range it does not hold fits itself to the data again.
    */
   restore(s: ViewState, perf: number) {
-    const newest = this.hub.now(perf) - this.delay, end = (t: number) => (newest > -Infinity ? Math.min(t, newest) : t);
+    const newest = this.hub.now(perf) - this.delay,
+      end = (t: number) => (newest > -Infinity ? Math.min(t, newest) : t);
     Object.assign(this, { live: s.live, window: s.window, span: s.span });
     if (s.live) this.pausedAt = this.pausedHistory = null;
-    else [this.right, this.pausedAt, this.pausedHistory] = [end(s.right), end(s.pausedAt ?? s.right), s.pausedHistory ?? null];
+    else
+      [this.right, this.pausedAt, this.pausedHistory] = [
+        end(s.right),
+        end(s.pausedAt ?? s.right),
+        s.pausedHistory ?? null,
+      ];
     if (!this.held().dropped) this.keepWithin();
-    this.yByKind = mapsOf(s.yRanges, (range) => ({ range: [...range] as Span, auto: false }));
+    this.yByKind = mapsOf(s.yRanges, (range) => ({
+      range: [...range] as Span,
+      auto: false,
+    }));
     this.spectra = new Map(s.spectra ?? []);
     this.notify();
   }
@@ -2878,11 +4433,21 @@ export class View {
   startHeld(perf: number) {
     const oldest = this.oldest();
     if (this.live || oldest === null || !this.held().dropped) return false;
-    const newest = this.pausedAt ?? this.right, now = this.hub.now(perf) - this.delay;
-    if (this.span <= newest - oldest && this.right >= Math.min(newest, oldest + this.span)) return false;
-    const span = View.fit(this.span, [oldest, now]), right = Math.min(now, Math.max(this.right, oldest + span));
+    const newest = this.pausedAt ?? this.right,
+      now = this.hub.now(perf) - this.delay;
+    if (
+      this.span <= newest - oldest &&
+      this.right >= Math.min(newest, oldest + this.span)
+    )
+      return false;
+    const span = View.fit(this.span, [oldest, now]),
+      right = Math.min(now, Math.max(this.right, oldest + span));
     if (span === this.span && right === this.right) return false;
-    Object.assign(this, { span, right, pausedAt: Math.max(this.pausedAt ?? right, right) });
+    Object.assign(this, {
+      span,
+      right,
+      pausedAt: Math.max(this.pausedAt ?? right, right),
+    });
     this.notify();
     return true;
   }

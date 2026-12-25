@@ -13,13 +13,13 @@
   // size, and each frame its picture, at `scale` times `screenRatio`, the
   // screen's device pixels a CSS px, is drawn on the canvas shown. So the
   // preview has the picture's layout, ticks and text, however small it is.
-  import { onMount, untrack } from 'svelte';
-  import PlotCard from './PlotCard.svelte';
-  import { boxFrame } from './gl.ts';
-  import { bandsOf } from './figure.ts';
-  import * as clock from './clock.ts';
-  import type { PlotHost } from './plothost.ts';
-  import type { Figure } from './figure.ts';
+  import { onMount, untrack } from "svelte";
+  import PlotCard from "./PlotCard.svelte";
+  import { boxFrame } from "./gl.ts";
+  import { bandsOf } from "./figure.ts";
+  import * as clock from "./clock.ts";
+  import type { PlotHost } from "./plothost.ts";
+  import type { Figure } from "./figure.ts";
 
   interface Props {
     /** The PlotHost of plot `id`. */
@@ -35,25 +35,45 @@
     screenRatio?: number;
   }
 
-  let { host, id, width, height, pixelRatio = 1, figure = null, scale = null, screenRatio = 1 }: Props = $props();
+  let {
+    host,
+    id,
+    width,
+    height,
+    pixelRatio = 1,
+    figure = null,
+    scale = null,
+    screenRatio = 1,
+  }: Props = $props();
   const plot = $derived(host.plot(id));
-  const bands = $derived(figure ? bandsOf(figure, width) : { top: 0, bottom: 0 });
+  const bands = $derived(
+    figure ? bandsOf(figure, width) : { top: 0, bottom: 0 },
+  );
   const apart = $derived(scale !== null);
   /** The device pixels a CSS px the plot is drawn at each frame: its picture's on the page, the preview's apart. */
   const drawRatio = () => (scale === null ? pixelRatio : scale * screenRatio);
   /** The look the host's colours are drawn in, for what the page lays over the plot. */
-  const look = $derived(host.colors.dark === null ? '' : host.colors.dark ? 'dark' : 'light');
-  let box = $state<HTMLDivElement>(), canvas = $state<HTMLCanvasElement>(), shown = $state<HTMLCanvasElement>();
+  const look = $derived(
+    host.colors.dark === null ? "" : host.colors.dark ? "dark" : "light",
+  );
+  let box = $state<HTMLDivElement>(),
+    canvas = $state<HTMLCanvasElement>(),
+    shown = $state<HTMLCanvasElement>();
   /** Whether the host has its surface, which the plot mounts once it has. */
   let surfaced = $state(false);
 
   onMount(() => {
-    const release = host.surface(canvas!, boxFrame(box!, drawRatio), () => pixelRatio);
+    const release = host.surface(
+      canvas!,
+      boxFrame(box!, drawRatio),
+      () => pixelRatio,
+    );
     surfaced = true;
     let frame: ReturnType<typeof clock.frame>;
     const loop = (perf: number) => {
       if (scale === null) host.draw(perf);
-      else if (host.pv(id) && shown) host.picture(id, { ratio: drawRatio(), into: shown, figure });
+      else if (host.pv(id) && shown)
+        host.picture(id, { ratio: drawRatio(), into: shown, figure });
       frame = clock.frame(loop);
     };
     frame = clock.frame(loop);
@@ -71,12 +91,26 @@
   });
 </script>
 
-<div class="plot-stage" class:apart style="width: {width * (scale ?? 1)}px; height: {height * (scale ?? 1)}px">
+<div
+  class="plot-stage"
+  class:apart
+  style="width: {width * (scale ?? 1)}px; height: {height * (scale ?? 1)}px"
+>
   <div class="stage-room">
-    <div class="stage-box {look}" bind:this={box} style="width: {width}px; height: {height - bands.top - bands.bottom}px; margin-top: {apart ? 0 : bands.top}px">
+    <div
+      class="stage-box {look}"
+      bind:this={box}
+      style="width: {width}px; height: {height -
+        bands.top -
+        bands.bottom}px; margin-top: {apart ? 0 : bands.top}px"
+    >
       <canvas class="stage-gl" bind:this={canvas}></canvas>
       {#if surfaced && plot}<PlotCard {plot} {host} />{/if}
     </div>
   </div>
-  {#if apart}<canvas class="stage-shown" bind:this={shown} style="width: {width * scale!}px; height: {height * scale!}px"></canvas>{/if}
+  {#if apart}<canvas
+      class="stage-shown"
+      bind:this={shown}
+      style="width: {width * scale!}px; height: {height * scale!}px"
+    ></canvas>{/if}
 </div>

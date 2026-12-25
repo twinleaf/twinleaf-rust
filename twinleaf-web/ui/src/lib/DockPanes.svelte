@@ -5,14 +5,14 @@
   // what dock `side`'s frame holds, its panels, or its rail while `railed`;
   // `tiles` the pane between the docks; and `onpress` hears a press in a
   // dock's frame.
-  import { untrack } from 'svelte';
-  import { MediaQuery } from 'svelte/reactivity';
-  import * as Resizable from '$lib/components/ui/resizable/index.ts';
-  import { claim } from './keyrouter.ts';
-  import { prefs } from './prefs.svelte.ts';
-  import * as clock from './clock.ts';
-  import type { Snippet } from 'svelte';
-  import type { Docks, Side } from './docks.svelte.ts';
+  import { untrack } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
+  import * as Resizable from "$lib/components/ui/resizable/index.ts";
+  import { claim } from "./keyrouter.ts";
+  import { prefs } from "./prefs.svelte.ts";
+  import * as clock from "./clock.ts";
+  import type { Snippet } from "svelte";
+  import type { Docks, Side } from "./docks.svelte.ts";
 
   interface Props {
     docks: Docks;
@@ -25,13 +25,21 @@
   // Each dock's width, a share of the page, dragged at its edge or moved
   // with the arrows there, and kept for the next visit. A double-click puts
   // it back.
-  const DOCK = { default: 22, min: 12, max: 45, keys: { left: 'tl-side-size', right: 'tl-right-size' } };
+  const DOCK = {
+    default: 22,
+    min: 12,
+    max: 45,
+    keys: { left: "tl-side-size", right: "tl-right-size" },
+  };
   // A narrow window puts the left dock above the tiles and the right below.
-  const narrow = new MediaQuery('max-width: 760px');
+  const narrow = new MediaQuery("max-width: 760px");
   type Pane = ReturnType<typeof Resizable.Pane>;
-  const dockPanes = $state<Record<Side, Pane | null>>({ left: null, right: null });
+  const dockPanes = $state<Record<Side, Pane | null>>({
+    left: null,
+    right: null,
+  });
   const dockSize = Object.fromEntries(
-    (['left', 'right'] as const).map((side) => {
+    (["left", "right"] as const).map((side) => {
       try {
         const saved = Number(localStorage.getItem(DOCK.keys[side]));
         if (saved >= DOCK.min && saved <= DOCK.max) return [side, saved];
@@ -47,13 +55,17 @@
    * widths, unless a dock is sliding to its own.
    */
   function docksResized(sizes: number[]) {
-    for (const [side, size] of [['left', sizes[0]], ['right', sizes[2]]] as [Side, number][]) {
+    for (const [side, size] of [
+      ["left", sizes[0]],
+      ["right", sizes[2]],
+    ] as [Side, number][]) {
       if (byHandle(side)) {
         if (docks.shown(side) && size >= DOCK.min) keepDockSize(side, size);
         continue;
       }
       const target = docks.shown(side) ? dockSize[side] : railPct[side];
-      if (settled && !slide[side] && Math.abs(size - target) >= 0.01) dockPanes[side]?.resize(target);
+      if (settled && !slide[side] && Math.abs(size - target) >= 0.01)
+        dockPanes[side]?.resize(target);
     }
   }
   /**
@@ -62,7 +74,9 @@
    * window's narrowness changes, lays its panes out from their first sizes,
    * which no handle moved.
    */
-  const byHandle = (side: Side) => dragFrom[side]?.narrow === narrow.current || (!!dockHandles[side] && document.activeElement === dockHandles[side]);
+  const byHandle = (side: Side) =>
+    dragFrom[side]?.narrow === narrow.current ||
+    (!!dockHandles[side] && document.activeElement === dockHandles[side]);
   /** Keeps `size` as dock `side`'s width, the one it shows at. */
   function keepDockSize(side: Side, size: number) {
     dockSize[side] = size;
@@ -71,9 +85,13 @@
     } catch {}
   }
   /** A handle between panes: clear at rest, a line in the accent while the pointer is on it, and 3 px from each pane. */
-  const HANDLE = 'mx-[3px] bg-transparent transition-colors after:w-3 hover:bg-primary/60 data-[direction=vertical]:mx-0 data-[direction=vertical]:my-[3px] data-[direction=vertical]:after:h-3';
+  const HANDLE =
+    "mx-[3px] bg-transparent transition-colors after:w-3 hover:bg-primary/60 data-[direction=vertical]:mx-0 data-[direction=vertical]:my-[3px] data-[direction=vertical]:after:h-3";
   /** Each dock's handle, the element. */
-  const dockHandles = $state<Record<Side, HTMLElement | null>>({ left: null, right: null });
+  const dockHandles = $state<Record<Side, HTMLElement | null>>({
+    left: null,
+    right: null,
+  });
   /** A dock as a drag of its handle found it. */
   interface DragFrom {
     /** Its width, which it opens to again when that drag collapsed it, and which Escape puts back. */
@@ -121,25 +139,35 @@
     dragFrom[side]?.ends();
     dragFrom[side] = null;
     if (!dragging) return;
-    const from = { width: dockSize[side], hidden: !docks.shown(side), narrow: narrow.current } as DragFrom;
-    const unclaim = claim('drag', { on: { cancel: () => (putBack(side, from), release(), from.ends()) } });
+    const from = {
+      width: dockSize[side],
+      hidden: !docks.shown(side),
+      narrow: narrow.current,
+    } as DragFrom;
+    const unclaim = claim("drag", {
+      on: { cancel: () => (putBack(side, from), release(), from.ends()) },
+    });
     const blur = () => (release(), from.ends());
     const pressed = handlePress;
-    const moved = (e: MouseEvent) => pressed !== null && along(e, from.narrow) === along(pressed, from.narrow) && putBack(side, from);
-    window.addEventListener('blur', blur);
-    document.body.addEventListener('mousemove', moved);
+    const moved = (e: MouseEvent) =>
+      pressed !== null &&
+      along(e, from.narrow) === along(pressed, from.narrow) &&
+      putBack(side, from);
+    window.addEventListener("blur", blur);
+    document.body.addEventListener("mousemove", moved);
     from.ends = () => {
       unclaim();
-      window.removeEventListener('blur', blur);
-      document.body.removeEventListener('mousemove', moved);
-      window.removeEventListener('pointerup', from.ends);
+      window.removeEventListener("blur", blur);
+      document.body.removeEventListener("mousemove", moved);
+      window.removeEventListener("pointerup", from.ends);
     };
     dragFrom[side] = from;
   }
   /** The press on a dock's handle that began the drag of it under way, the mouse event, or null. */
   let handlePress: MouseEvent | null = null;
   /** Where mouse event `e` is along the way a handle moves: down the page in a `narrow` window, else across it, in px. */
-  const along = (e: MouseEvent, narrow: boolean) => (narrow ? e.clientY : e.clientX);
+  const along = (e: MouseEvent, narrow: boolean) =>
+    narrow ? e.clientY : e.clientX;
   /**
    * Puts dock `side` back as a drag of its handle found it, `from`: at its
    * width, hidden or shown, in the panes there are now. With none, as the
@@ -153,7 +181,7 @@
     docks.hide(side, from.hidden);
   }
   /** The pane library's release of a drag of a handle, as the pointer let go. */
-  const release = () => window.dispatchEvent(new MouseEvent('mouseup'));
+  const release = () => window.dispatchEvent(new MouseEvent("mouseup"));
   // The pane group lives as long as the page and the window's narrowness
   // (the `{#key}` about it): before it goes, a drag of its handles ends
   // where it is, released while its handle still hears it, so no drag
@@ -162,10 +190,12 @@
   $effect.pre(() => {
     void narrow.current;
     return () => {
-      const held = (['left', 'right'] as const).map((side) => dragFrom[side]).filter(Boolean) as DragFrom[];
+      const held = (["left", "right"] as const)
+        .map((side) => dragFrom[side])
+        .filter(Boolean) as DragFrom[];
       dragFrom.left = dragFrom.right = null;
       if (held.length) release();
-      for (const from of held) window.addEventListener('pointerup', from.ends);
+      for (const from of held) window.addEventListener("pointerup", from.ends);
     };
   });
   /** Puts dock `side` back to the width it starts at, showing it if hidden. */
@@ -194,10 +224,17 @@
   let paneRoom = $state(0);
   /** A rail's width in px: one holding panels has its dock's button, 6 px in from its border each side; an empty one is a strip to drop on, wider while a panel is dragged. */
   const RAIL_PX = { panels: 34, empty: 8, awaiting: 56 };
-  const railPx = (side: Side) => (docks.dragging ? RAIL_PX.awaiting : docks[side].length ? RAIL_PX.panels : RAIL_PX.empty);
+  const railPx = (side: Side) =>
+    docks.dragging
+      ? RAIL_PX.awaiting
+      : docks[side].length
+        ? RAIL_PX.panels
+        : RAIL_PX.empty;
   /** A side's rail as a share of the panes' room, the size its pane collapses to. */
-  const railShare = (side: Side) => (paneRoom ? (railPx(side) / paneRoom) * 100 : 0);
-  const railLeft = $derived(railShare('left')), railRight = $derived(railShare('right'));
+  const railShare = (side: Side) =>
+    paneRoom ? (railPx(side) / paneRoom) * 100 : 0;
+  const railLeft = $derived(railShare("left")),
+    railRight = $derived(railShare("right"));
   /**
    * Each side's rail share. Each is a number of its own, so a pane, which
    * lays the panes out anew when told the size it collapses to, is told only
@@ -215,23 +252,42 @@
    * The size `side`'s pane starts at, its width or its rail's while hidden.
    * Read once as the panes mount: a hide or a show after that is a slide.
    */
-  const startSize = (side: Side) => untrack(() => (docks.shown(side) ? dockSize[side] : railPct[side]));
-  const paneSize = (el: HTMLElement) => (narrow.current ? el.offsetHeight : el.offsetWidth);
-  const panesOf = () => ([...(dockGroup?.children ?? [])] as HTMLElement[]).filter((el) => el.hasAttribute('data-pane-id'));
+  const startSize = (side: Side) =>
+    untrack(() => (docks.shown(side) ? dockSize[side] : railPct[side]));
+  const paneSize = (el: HTMLElement) =>
+    narrow.current ? el.offsetHeight : el.offsetWidth;
+  const panesOf = () =>
+    ([...(dockGroup?.children ?? [])] as HTMLElement[]).filter((el) =>
+      el.hasAttribute("data-pane-id"),
+    );
   $effect(() => {
     if (!dockGroup) return;
-    const measure = () => (paneRoom = panesOf().reduce((n, el) => n + paneSize(el), 0));
-    const watch = new ResizeObserver(() => !dockGroup!.classList.contains('sliding') && measure());
+    const measure = () =>
+      (paneRoom = panesOf().reduce((n, el) => n + paneSize(el), 0));
+    const watch = new ResizeObserver(
+      () => !dockGroup!.classList.contains("sliding") && measure(),
+    );
     watch.observe(dockGroup);
     measure();
     return () => watch.disconnect();
   });
   // Whether a side's frame is its rail or holds its panels. It turns to the
   // rail only once a slide shut ends.
-  let railed = $state(untrack(() => ({ left: !docks.shown('left'), right: !docks.shown('right') })));
+  let railed = $state(
+    untrack(() => ({
+      left: !docks.shown("left"),
+      right: !docks.shown("right"),
+    })),
+  );
   /** Each side's slide under way, 'opening' or 'closing', or null. */
-  let slide = $state<Record<Side, 'opening' | 'closing' | null>>({ left: null, right: null });
-  let contentSize = $state<Record<Side, number | null>>({ left: null, right: null });
+  let slide = $state<Record<Side, "opening" | "closing" | null>>({
+    left: null,
+    right: null,
+  });
+  let contentSize = $state<Record<Side, number | null>>({
+    left: null,
+    right: null,
+  });
   /**
    * How long a dock takes to slide: opening over Material's duration-medium2,
    * shutting over medium1, as a collapse is quicker; both on its standard
@@ -243,10 +299,10 @@
   let slideDone: clock.Cancel | undefined;
   let settled = false;
   $effect(() => {
-    const want = { left: docks.shown('left'), right: docks.shown('right') };
+    const want = { left: docks.shown("left"), right: docks.shown("right") };
     const rail = { left: railPct.left, right: railPct.right };
     untrack(() => {
-      for (const side of ['left', 'right'] as const) {
+      for (const side of ["left", "right"] as const) {
         const pane = dockPanes[side];
         const now = pane?.getSize?.();
         if (!pane || now === undefined || !paneRoom) continue;
@@ -254,7 +310,8 @@
         // Already there, as a drag of the handle collapses the pane itself:
         // the frame turns to the rail, or back, at once.
         if (Math.abs(now - target) < 0.01) {
-          if (railed[side] === want[side]) railed = { ...railed, [side]: !want[side] };
+          if (railed[side] === want[side])
+            railed = { ...railed, [side]: !want[side] };
           continue;
         }
         // The first measure only sets a hidden dock's rail to its width: no slide.
@@ -262,18 +319,30 @@
           pane.resize(target);
           continue;
         }
-        const own = panesOf().find((el) => el.dataset.paneId === `dock-${side}`);
+        const own = panesOf().find(
+          (el) => el.dataset.paneId === `dock-${side}`,
+        );
         // A rail growing or shrinking, as a panel is dragged, has no panels to pin.
-        const kind = want[side] === railed[side] ? (want[side] ? 'opening' : 'closing') : null;
+        const kind =
+          want[side] === railed[side]
+            ? want[side]
+              ? "opening"
+              : "closing"
+            : null;
         // The panels keep the width the frame has open: the width it has now
         // when shutting, the width it opens to when opening. A frame's border
         // and padding, 1 and 6 px a side, are not theirs.
-        const open = want[side] ? (paneRoom * dockSize[side]) / 100 : own ? paneSize(own) : 0;
+        const open = want[side]
+          ? (paneRoom * dockSize[side]) / 100
+          : own
+            ? paneSize(own)
+            : 0;
         contentSize = { ...contentSize, [side]: kind ? open - 14 : null };
         slide = { ...slide, [side]: kind };
         if (want[side]) railed = { ...railed, [side]: false };
         clock.cancel(slideDone);
-        const ms = kind === 'opening' ? DOCK_SLIDE_MS.opening : DOCK_SLIDE_MS.closing;
+        const ms =
+          kind === "opening" ? DOCK_SLIDE_MS.opening : DOCK_SLIDE_MS.closing;
         // The slide starts a frame after the panels mount, so the work of
         // mounting them is not the slide's first frame; or after
         // SLIDE_START_MS, on a page the browser draws no frames for, so the
@@ -282,12 +351,15 @@
         const start = () => {
           if (started) return;
           started = true;
-          dockGroup?.style.setProperty('--slide-ms', `${ms}ms`);
-          dockGroup?.classList.add('sliding');
+          dockGroup?.style.setProperty("--slide-ms", `${ms}ms`);
+          dockGroup?.classList.add("sliding");
           pane.resize(target);
           slideDone = clock.after(ms + 50, () => {
-            dockGroup?.classList.remove('sliding');
-            railed = { left: !docks.shown('left'), right: !docks.shown('right') };
+            dockGroup?.classList.remove("sliding");
+            railed = {
+              left: !docks.shown("left"),
+              right: !docks.shown("right"),
+            };
             slide = { left: null, right: null };
             contentSize = { left: null, right: null };
           });
@@ -307,10 +379,12 @@
     class:rail={railed[side]}
     class:holding={docks[side].length > 0}
     class:awaiting={railed[side] && docks.dragging}
-    class:opening={slide[side] === 'opening'}
-    class:closing={slide[side] === 'closing'}
+    class:opening={slide[side] === "opening"}
+    class:closing={slide[side] === "closing"}
     class:pinned={contentSize[side] !== null}
-    style:--content={contentSize[side] !== null ? `${contentSize[side]}px` : null}
+    style:--content={contentSize[side] !== null
+      ? `${contentSize[side]}px`
+      : null}
     onpointerdown={onpress}
   >
     {@render dock(side, railed[side])}
@@ -321,9 +395,9 @@
   <Resizable.Handle
     bind:ref={dockHandles[side]}
     disabled={!docks[side].length}
-    data-dock-empty={docks[side].length ? undefined : ''}
+    data-dock-empty={docks[side].length ? undefined : ""}
     aria-label="{side === 'left' ? 'Left' : 'Right'} dock width"
-    title={prefs.hints ? 'Drag to resize; double-click resets' : undefined}
+    title={prefs.hints ? "Drag to resize; double-click resets" : undefined}
     class={HANDLE}
     ondblclick={() => resetDock(side)}
     onmousedown={(e) => (handlePress = e)}
@@ -333,17 +407,49 @@
 
 {#key narrow.current}
   <div class="docked" class:narrow={narrow.current}>
-    <Resizable.PaneGroup direction={narrow.current ? 'vertical' : 'horizontal'} class="layout" bind:ref={dockGroup} onLayoutChange={docksResized}>
-      <Resizable.Pane id="dock-left" order={1} bind:this={dockPanes.left} defaultSize={startSize('left')} minSize={DOCK.min} maxSize={DOCK.max} collapsible collapsedSize={railPct.left} onResize={(size) => dockResized('left', size)} class="flex min-h-0">
-        {@render dockFrame('left')}
+    <Resizable.PaneGroup
+      direction={narrow.current ? "vertical" : "horizontal"}
+      class="layout"
+      bind:ref={dockGroup}
+      onLayoutChange={docksResized}
+    >
+      <Resizable.Pane
+        id="dock-left"
+        order={1}
+        bind:this={dockPanes.left}
+        defaultSize={startSize("left")}
+        minSize={DOCK.min}
+        maxSize={DOCK.max}
+        collapsible
+        collapsedSize={railPct.left}
+        onResize={(size) => dockResized("left", size)}
+        class="flex min-h-0"
+      >
+        {@render dockFrame("left")}
       </Resizable.Pane>
-      {@render dockHandle('left')}
-      <Resizable.Pane id="tiles" order={2} defaultSize={100 - startSize('left') - startSize('right')} class="flex min-h-0 min-w-0">
+      {@render dockHandle("left")}
+      <Resizable.Pane
+        id="tiles"
+        order={2}
+        defaultSize={100 - startSize("left") - startSize("right")}
+        class="flex min-h-0 min-w-0"
+      >
         {@render tiles()}
       </Resizable.Pane>
-      {@render dockHandle('right')}
-      <Resizable.Pane id="dock-right" order={3} bind:this={dockPanes.right} defaultSize={startSize('right')} minSize={DOCK.min} maxSize={DOCK.max} collapsible collapsedSize={railPct.right} onResize={(size) => dockResized('right', size)} class="flex min-h-0">
-        {@render dockFrame('right')}
+      {@render dockHandle("right")}
+      <Resizable.Pane
+        id="dock-right"
+        order={3}
+        bind:this={dockPanes.right}
+        defaultSize={startSize("right")}
+        minSize={DOCK.min}
+        maxSize={DOCK.max}
+        collapsible
+        collapsedSize={railPct.right}
+        onResize={(size) => dockResized("right", size)}
+        class="flex min-h-0"
+      >
+        {@render dockFrame("right")}
       </Resizable.Pane>
     </Resizable.PaneGroup>
   </div>

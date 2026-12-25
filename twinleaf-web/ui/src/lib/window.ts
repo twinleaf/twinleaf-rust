@@ -10,18 +10,26 @@
  */
 export const WINDOW_LIMITS = [0.002, 120];
 
-export type SpanUnit = 'h' | 'min' | 's' | 'ms';
+export type SpanUnit = "h" | "min" | "s" | "ms";
 
 /** The units a span is written in, longest first, each with its seconds. */
 const UNITS: [SpanUnit, number][] = [
-  ['h', 3600],
-  ['min', 60],
-  ['s', 1],
-  ['ms', 0.001],
+  ["h", 3600],
+  ["min", 60],
+  ["s", 1],
+  ["ms", 0.001],
 ];
 
 /** What a typed unit means, in seconds. */
-const TYPED_UNITS: Record<string, number> = { ms: 0.001, s: 1, sec: 1, m: 60, min: 60, h: 3600, hr: 3600 };
+const TYPED_UNITS: Record<string, number> = {
+  ms: 0.001,
+  s: 1,
+  sec: 1,
+  m: 60,
+  min: 60,
+  h: 3600,
+  hr: 3600,
+};
 
 /** The significant figures a span is written to. */
 const FIGURES = 3;
@@ -36,16 +44,16 @@ export function windowParts(s: number): [number: string, unit: SpanUnit] {
   let longest: [string, SpanUnit] | null = null;
   for (const [unit, u] of UNITS) {
     const n = +(s / u).toPrecision(FIGURES);
-    if (!(n >= 1 && (n < 1000 || unit === 'h'))) continue;
+    if (!(n >= 1 && (n < 1000 || unit === "h"))) continue;
     if (Math.abs(n * u - s) <= s * 1e-9) return [String(n), unit];
     longest ??= [String(n), unit];
   }
-  return longest ?? [String(+(s / 0.001).toPrecision(FIGURES)), 'ms'];
+  return longest ?? [String(+(s / 0.001).toPrecision(FIGURES)), "ms"];
 }
 
 /** Span `s` as the window's readouts write it: "30 s", "1.5 min", "2 h", "250 ms". */
 export function windowText(s: number) {
-  return windowParts(s).join(' ');
+  return windowParts(s).join(" ");
 }
 
 /**
@@ -53,7 +61,7 @@ export function windowText(s: number) {
  * "2H" or "500ms", a number alone in `unit`, one of the units a span is
  * shown in; or null when it is none or not over 0.
  */
-export function parseSpan(text: unknown, unit = 's') {
+export function parseSpan(text: unknown, unit = "s") {
   const m = /^\s*(\d+\.?\d*|\.\d+)\s*([a-z]*)\s*$/i.exec(String(text));
   const u = m && TYPED_UNITS[(m[2] || unit).toLowerCase()];
   const s = u ? +m[1] * u : 0;
@@ -69,9 +77,15 @@ const SLACK = 1 + 0.5 * 10 ** (1 - FIGURES);
  * is shown to). One under the narrowest window is the narrowest, and one
  * just over `widest` is `widest`.
  */
-export function windowTyped(text: unknown, widest = WINDOW_LIMITS[1], unit = 's'): { s: number; refused?: undefined } | { refused: 'none' | 'long'; s?: undefined } {
+export function windowTyped(
+  text: unknown,
+  widest = WINDOW_LIMITS[1],
+  unit = "s",
+):
+  | { s: number; refused?: undefined }
+  | { refused: "none" | "long"; s?: undefined } {
   const s = parseSpan(text, unit);
-  if (s === null) return { refused: 'none' };
-  if (s > widest * SLACK) return { refused: 'long' };
+  if (s === null) return { refused: "none" };
+  if (s > widest * SLACK) return { refused: "long" };
   return { s: Math.min(widest, Math.max(WINDOW_LIMITS[0], s)) };
 }

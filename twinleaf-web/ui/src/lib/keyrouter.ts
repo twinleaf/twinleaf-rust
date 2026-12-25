@@ -57,23 +57,29 @@
 //
 // Shift going down or up is told, before anything else, to what watches it
 // (keys.ts `watchShift`), as a cursor drag that snaps while it is held.
-import { actionFor } from './keymap.ts';
-import type { Place } from './keymap.ts';
-import { keepsKey, keyPressed, shiftHeard, withheld } from './keys.ts';
-import { runShownKey } from './menus.ts';
+import { actionFor } from "./keymap.ts";
+import type { Place } from "./keymap.ts";
+import { keepsKey, keyPressed, shiftHeard, withheld } from "./keys.ts";
+import { runShownKey } from "./menus.ts";
 
 /** What a claimant answers to hand a key to the page: the element never hears it, and the claimants after the element take it as pressed on no element. */
-export const PAGE = Symbol('page');
+export const PAGE = Symbol("page");
 
 /** The element with focus, in ORDER. */
-const ELEMENT = 'element';
+const ELEMENT = "element";
 
 type Handler = (e: KeyboardEvent, at: EventTarget | null) => unknown;
 
 /** What one claim does with keys, as `claim` takes it. */
 export interface Claim {
   when?: (e: KeyboardEvent, at: EventTarget | null) => unknown;
-  on: Partial<Record<string, Handler>> | ((action: string | null, e: KeyboardEvent, at: EventTarget | null) => unknown);
+  on:
+    | Partial<Record<string, Handler>>
+    | ((
+        action: string | null,
+        e: KeyboardEvent,
+        at: EventTarget | null,
+      ) => unknown);
 }
 
 /** A claimant's place in ORDER. */
@@ -86,36 +92,44 @@ export interface Claimant {
   /** Offers it a key the element took. */
   taken?: boolean;
   /** What a claimant that is always there does. */
-  on?: Claim['on'];
+  on?: Claim["on"];
 }
 
 /** The claimants, in the order a key is offered to them. */
 export const ORDER: Claimant[] = [
-  { id: 'drag', place: 'drag' },
-  { id: 'menu', on: (action, e, at) => runShownKey(e, at) },
-  { id: 'panel', place: 'panel' },
-  { id: 'tabs', place: 'tabs' },
-  { id: 'signals', place: 'signals' },
-  { id: 'list', place: 'list' },
-  { id: 'properties', place: 'properties' },
-  { id: 'log', place: 'log' },
-  { id: 'window', place: 'window' },
-  { id: 'kind', place: 'kind' },
+  { id: "drag", place: "drag" },
+  { id: "menu", on: (action, e, at) => runShownKey(e, at) },
+  { id: "panel", place: "panel" },
+  { id: "tabs", place: "tabs" },
+  { id: "signals", place: "signals" },
+  { id: "list", place: "list" },
+  { id: "properties", place: "properties" },
+  { id: "log", place: "log" },
+  { id: "window", place: "window" },
+  { id: "kind", place: "kind" },
   { id: ELEMENT },
-  { id: 'palette', place: 'page', kept: true, taken: true },
-  { id: 'plot', place: 'plot', kept: true, taken: true },
-  { id: 'restore', place: 'page' },
-  { id: 'deselect', place: 'page' },
-  { id: 'navigation', kept: true },
-  { id: 'page', place: 'page', taken: true },
-  { id: 'plots', place: 'plot' },
-  { id: 'pause', place: 'page', taken: true },
+  { id: "palette", place: "page", kept: true, taken: true },
+  { id: "plot", place: "plot", kept: true, taken: true },
+  { id: "restore", place: "page" },
+  { id: "deselect", place: "page" },
+  { id: "navigation", kept: true },
+  { id: "page", place: "page", taken: true },
+  { id: "plots", place: "plot" },
+  { id: "pause", place: "page", taken: true },
 ];
-const BEFORE = ORDER.slice(0, ORDER.findIndex((o) => o.id === ELEMENT));
+const BEFORE = ORDER.slice(
+  0,
+  ORDER.findIndex((o) => o.id === ELEMENT),
+);
 const AFTER = ORDER.slice(BEFORE.length + 1);
 
 /** What is claimed now, by claimant id. */
-const claims = new Map(ORDER.map((o): [string, Set<Claim>] => [o.id, new Set(o.on ? [{ on: o.on }] : [])]));
+const claims = new Map(
+  ORDER.map((o): [string, Set<Claim>] => [
+    o.id,
+    new Set(o.on ? [{ on: o.on }] : []),
+  ]),
+);
 
 /**
  * Claims keys as claimant `id` of ORDER until the function it returns is
@@ -127,23 +141,32 @@ const claims = new Map(ORDER.map((o): [string, Set<Claim>] => [o.id, new Set(o.o
  */
 export function claim(id: string, { when, on }: Claim) {
   const set = claims.get(id);
-  if (!set || id === ELEMENT) throw new Error(`"${id}" is no claimant in the key router's order`);
+  if (!set || id === ELEMENT)
+    throw new Error(`"${id}" is no claimant in the key router's order`);
   const claimant = { when, on };
   set.add(claimant);
   return () => set.delete(claimant);
 }
 
 /** Offers `e`, pressed on `at`, to each of `order` that `open(o)` lets hear it: the id of the claimant that took it with true, or with PAGE of the one that handed it on; else null. */
-function offer(order: Claimant[], e: KeyboardEvent, at: EventTarget | null, open: (o: Claimant) => unknown = () => true): [id: string, took: boolean] | null {
+function offer(
+  order: Claimant[],
+  e: KeyboardEvent,
+  at: EventTarget | null,
+  open: (o: Claimant) => unknown = () => true,
+): [id: string, took: boolean] | null {
   for (const o of order) {
     if (!open(o)) continue;
     const action = o.place ? actionFor(o.place, e) : null;
     if (o.place && !action) continue;
     for (const c of [...claims.get(o.id)!]) {
       if (c.when && !c.when(e, at)) continue;
-      const fn = typeof c.on === 'function' ? c.on : c.on[action!];
+      const fn = typeof c.on === "function" ? c.on : c.on[action!];
       if (!fn) continue;
-      const answer = typeof c.on === 'function' ? (fn as Extract<Claim['on'], Function>)(action, e, at) : (fn as Handler)(e, at);
+      const answer =
+        typeof c.on === "function"
+          ? (fn as Extract<Claim["on"], Function>)(action, e, at)
+          : (fn as Handler)(e, at);
       if (answer !== false) return [o.id, answer !== PAGE];
     }
   }
@@ -163,9 +186,15 @@ function element(e: Event) {
 
 /** The claimants after the element, for `e` pressed on `at`. */
 function after(e: KeyboardEvent, at: EventTarget | null) {
-  const kept = keepsKey(e, at), taken = heard?.e === e && heard.taken;
+  const kept = keepsKey(e, at),
+    taken = heard?.e === e && heard.taken;
   heard = null;
-  const hit = offer(AFTER, e, at, (o) => (!kept || o.kept) && (!taken || o.taken));
+  const hit = offer(
+    AFTER,
+    e,
+    at,
+    (o) => (!kept || o.kept) && (!taken || o.taken),
+  );
   last = { key: e.key, by: hit?.[0] ?? null, page: true };
   if (hit) e.preventDefault();
 }
@@ -178,7 +207,7 @@ function after(e: KeyboardEvent, at: EventTarget | null) {
  */
 function down(e: KeyboardEvent) {
   keyPressed();
-  if (e.key === 'Shift' && !e.repeat) shiftHeard(true);
+  if (e.key === "Shift" && !e.repeat) shiftHeard(true);
   last = { key: e.key, by: null, page: false };
   const hit = offer(BEFORE, e, e.target);
   if (!hit && withheld(e)) {
@@ -199,13 +228,13 @@ function down(e: KeyboardEvent) {
  * button focused by a click presses nothing.
  */
 function up(e: KeyboardEvent) {
-  if (e.key === 'Shift') shiftHeard(false);
-  if (e.key === ' ' && !keepsKey(e)) e.preventDefault();
+  if (e.key === "Shift") shiftHeard(false);
+  if (e.key === " " && !keepsKey(e)) e.preventDefault();
 }
 
-if (typeof window !== 'undefined') {
-  window.addEventListener('keydown', down, true);
-  document.addEventListener('keydown', element);
-  window.addEventListener('keydown', (e) => after(e, e.target));
-  window.addEventListener('keyup', up);
+if (typeof window !== "undefined") {
+  window.addEventListener("keydown", down, true);
+  document.addEventListener("keydown", element);
+  window.addEventListener("keydown", (e) => after(e, e.target));
+  window.addEventListener("keyup", up);
 }

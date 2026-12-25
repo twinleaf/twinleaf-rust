@@ -32,33 +32,38 @@
   // never a dock's panels as a list. Where the dragged panel would land
   // shows its header alone, and the place is read from the cursor, as the
   // panel dragged is its header too.
-  import { onDestroy, tick } from 'svelte';
-  import { PAGE, claim } from './keyrouter.ts';
-  import * as clock from './clock.ts';
-  import { flip } from 'svelte/animate';
-  import { dragHandleZone, dragHandle, TRIGGERS, SHADOW_ITEM_MARKER_PROPERTY_NAME as SHADOW } from 'svelte-dnd-action';
-  import * as ContextMenu from '$lib/components/ui/context-menu/index.ts';
-  import RiGrip from '@lucide/svelte/icons/grip-vertical';
-  import RiChevron from '@lucide/svelte/icons/chevron-right';
-  import RiHideLeft from '@lucide/svelte/icons/panel-left-close';
-  import RiShowLeft from '@lucide/svelte/icons/panel-left-open';
-  import RiHideRight from '@lucide/svelte/icons/panel-right-close';
-  import RiShowRight from '@lucide/svelte/icons/panel-right-open';
-  import RiFold from '@lucide/svelte/icons/chevrons-down-up';
-  import RiUp from '@lucide/svelte/icons/arrow-up';
-  import RiDown from '@lucide/svelte/icons/arrow-down';
-  import RiToLeft from '@lucide/svelte/icons/panel-left';
-  import RiToRight from '@lucide/svelte/icons/panel-right';
-  import RiReset from '@lucide/svelte/icons/rotate-ccw';
-  import { PANELS } from './docks.svelte.ts';
-  import { enter, focusNode } from './focus.ts';
-  import { focusedByKeyboard } from './keys.ts';
-  import Tip from './Tip.svelte';
-  import { counted } from './menus.ts';
-  import type { Snippet } from 'svelte';
-  import type { DndEvent } from 'svelte-dnd-action';
-  import type { Docks, Panel, PanelId, Side } from './docks.svelte.ts';
-  import type { Drags } from './drag.svelte.ts';
+  import { onDestroy, tick } from "svelte";
+  import { PAGE, claim } from "./keyrouter.ts";
+  import * as clock from "./clock.ts";
+  import { flip } from "svelte/animate";
+  import {
+    dragHandleZone,
+    dragHandle,
+    TRIGGERS,
+    SHADOW_ITEM_MARKER_PROPERTY_NAME as SHADOW,
+  } from "svelte-dnd-action";
+  import * as ContextMenu from "$lib/components/ui/context-menu/index.ts";
+  import RiGrip from "@lucide/svelte/icons/grip-vertical";
+  import RiChevron from "@lucide/svelte/icons/chevron-right";
+  import RiHideLeft from "@lucide/svelte/icons/panel-left-close";
+  import RiShowLeft from "@lucide/svelte/icons/panel-left-open";
+  import RiHideRight from "@lucide/svelte/icons/panel-right-close";
+  import RiShowRight from "@lucide/svelte/icons/panel-right-open";
+  import RiFold from "@lucide/svelte/icons/chevrons-down-up";
+  import RiUp from "@lucide/svelte/icons/arrow-up";
+  import RiDown from "@lucide/svelte/icons/arrow-down";
+  import RiToLeft from "@lucide/svelte/icons/panel-left";
+  import RiToRight from "@lucide/svelte/icons/panel-right";
+  import RiReset from "@lucide/svelte/icons/rotate-ccw";
+  import { PANELS } from "./docks.svelte.ts";
+  import { enter, focusNode } from "./focus.ts";
+  import { focusedByKeyboard } from "./keys.ts";
+  import Tip from "./Tip.svelte";
+  import { counted } from "./menus.ts";
+  import type { Snippet } from "svelte";
+  import type { DndEvent } from "svelte-dnd-action";
+  import type { Docks, Panel, PanelId, Side } from "./docks.svelte.ts";
+  import type { Drags } from "./drag.svelte.ts";
 
   interface Props {
     /** The page's Docks. */
@@ -74,10 +79,18 @@
     /** Draws the rail in the panels' place: the page says when, as a dock sliding shut keeps its panels until it has. */
     railed: boolean;
     /** What the page's Drags carries: while it is something, the panel that takes rows shows it does, and shows it more while the pointer is on it. */
-    carrying?: Drags['carrying'];
+    carrying?: Drags["carrying"];
   }
 
-  let { docks, side, content, menu = undefined, top = undefined, railed, carrying = null }: Props = $props();
+  let {
+    docks,
+    side,
+    content,
+    menu = undefined,
+    top = undefined,
+    railed,
+    carrying = null,
+  }: Props = $props();
 
   // Panels slide only while one is dragged, so a fold resizes them in place.
   const FLIP_MS = 150;
@@ -93,9 +106,11 @@
     if (!had) return;
     const until = clock.now() + RAIL_WAIT_MS;
     const land = () => {
-      const now = document.querySelector<HTMLElement>(hidden ? `.dock-side.${side}.rail` : `.dock-side.${side}:not(.rail)`);
+      const now = document.querySelector<HTMLElement>(
+        hidden ? `.dock-side.${side}.rail` : `.dock-side.${side}:not(.rail)`,
+      );
       if (!now) return void (clock.now() < until && clock.frame(land));
-      const show = hidden && now.querySelector<HTMLElement>('.dock-button');
+      const show = hidden && now.querySelector<HTMLElement>(".dock-button");
       if (show) focusNode(show);
       else if (!enter(now)) focusNode(now);
     };
@@ -107,21 +122,32 @@
   let pressedAt: { x: number; y: number } | null = null;
   /** Folds or unfolds panel `id` when a click on its header was a click, not the end of a drag. */
   function clickHead(e: MouseEvent, id: PanelId) {
-    const still = pressedAt && Math.hypot(e.clientX - pressedAt.x, e.clientY - pressedAt.y) < CLICK_SLOP;
+    const still =
+      pressedAt &&
+      Math.hypot(e.clientX - pressedAt.x, e.clientY - pressedAt.y) < CLICK_SLOP;
     pressedAt = null;
     if (still && e.button === 0) docks.toggle(id);
   }
   /** The panel whose header is `head`. */
-  const panelOf = (head: HTMLElement) => items.find((p) => `panel-${p.id}` === head.dataset.focusKey);
+  const panelOf = (head: HTMLElement) =>
+    items.find((p) => `panel-${p.id}` === head.dataset.focusKey);
   /** What a header's key does only when the keyboard moved focus to the header, as keys.ts has buttons keep the keys that press them; after a click the key is the page's, so Space pauses the plots. */
-  const whenReached = (fn: (head: HTMLElement, panel: Panel) => unknown) => (e: KeyboardEvent, head: EventTarget | null) => (focusedByKeyboard(head as HTMLElement) ? fn(head as HTMLElement, panelOf(head as HTMLElement)!) : PAGE);
+  const whenReached =
+    (fn: (head: HTMLElement, panel: Panel) => unknown) =>
+    (e: KeyboardEvent, head: EventTarget | null) =>
+      focusedByKeyboard(head as HTMLElement)
+        ? fn(head as HTMLElement, panelOf(head as HTMLElement)!)
+        : PAGE;
   // A header's keys (keymap.ts, place 'panel'): Space folds or unfolds, and
   // Enter goes into the contents, unfolding them first. Neither reaches the
   // drag library, whose listeners on the header and its panel would start a
   // keyboard drag of the panel.
   onDestroy(
-    claim('panel', {
-      when: (e, at) => at instanceof Element && at.matches('.dock-head') && !!root?.contains(at),
+    claim("panel", {
+      when: (e, at) =>
+        at instanceof Element &&
+        at.matches(".dock-head") &&
+        !!root?.contains(at),
       on: {
         fold: whenReached((head, p) => void docks.toggle(p.id)),
         enter: whenReached((head, p) => {
@@ -138,8 +164,9 @@
     const own = rail ? [] : docks[side];
     if (!docks.dragging) items = own.map((p) => ({ ...p }));
   });
-  const other = $derived(side === 'left' ? 'right' : 'left');
-  const [HideIcon, ShowIcon] = side === 'left' ? [RiHideLeft, RiShowLeft] : [RiHideRight, RiShowRight];
+  const other = $derived(side === "left" ? "right" : "left");
+  const [HideIcon, ShowIcon] =
+    side === "left" ? [RiHideLeft, RiShowLeft] : [RiHideRight, RiShowRight];
 
   function consider(e: CustomEvent<DndEvent<Panel>>) {
     if (e.detail.info.trigger === TRIGGERS.DRAG_STARTED) docks.startDrag();
@@ -150,7 +177,11 @@
     const { id, trigger } = e.detail.info;
     if (trigger === TRIGGERS.DROPPED_INTO_ANOTHER) return docks.endDrag();
     // A rail draws none of its dock's panels, so what lands on it joins them at the end.
-    docks.drop(id as PanelId, side, rail ? docks[side].length : e.detail.items.findIndex((p) => p.id === id));
+    docks.drop(
+      id as PanelId,
+      side,
+      rail ? docks[side].length : e.detail.items.findIndex((p) => p.id === id),
+    );
   }
 </script>
 
@@ -162,78 +193,136 @@
   class:bare={!rail && !top}
   class:hidden={rail && docks[side].length > 0}
   class:awaiting={rail && docks.dragging}
-  title={rail ? (docks[side].length ? `Show the ${side} dock` : 'Drop a panel here') : undefined}
+  title={rail
+    ? docks[side].length
+      ? `Show the ${side} dock`
+      : "Drop a panel here"
+    : undefined}
   data-focus="dock"
   tabindex="-1"
   bind:this={root}
   onclick={() => rail && docks[side].length && setHidden(false)}
 >
   {#if docks[side].length}
-    {@const does = docks.hidden[side] ? 'Show' : 'Hide'}
+    {@const does = docks.hidden[side] ? "Show" : "Hide"}
     <Tip text="{does} the {side} dock">
       {#snippet children(tip)}
         <!-- Shown, the dock keeps it out of the Tab order, which steps between the panels; the panels' menu and the commands hide the dock too. -->
-        <button {...tip} class="dock-button" aria-label="{does} the {side} dock" data-focus-skip={rail ? undefined : ''} onclick={(e) => (e.stopPropagation(), setHidden(!docks.hidden[side]))}>
+        <button
+          {...tip}
+          class="dock-button"
+          aria-label="{does} the {side} dock"
+          data-focus-skip={rail ? undefined : ""}
+          onclick={(e) => (e.stopPropagation(), setHidden(!docks.hidden[side]))}
+        >
           {#if docks.hidden[side]}<ShowIcon />{:else}<HideIcon />{/if}
         </button>
       {/snippet}
     </Tip>
   {/if}
   {#if !rail && top}<div class="dock-top">{@render top(side)}</div>{/if}
-<div
-  class="dock"
-  role="list"
-  aria-label="{side === 'left' ? 'Left' : 'Right'} dock"
-  use:dragHandleZone={{ items, type: 'panel', flipDurationMs: FLIP_MS, dropTargetStyle: {}, dropTargetClasses: ['dock-target'], zoneTabIndex: -1, useCursorForDetection: true, morphDisabled: true }}
-  onconsider={consider}
-  onfinalize={finalize}
->
-  {#each items as p, i (p.id)}
-    <!-- The drag library's placeholder for a panel from the other dock has an id of its own. -->
-    {@const panel = PANELS[p.id] ?? { title: '' }}
-    <section class="dock-panel" class:shadow={p[SHADOW]} class:open={p.open} class:awaiting={carrying && panel.takes === 'rows'} class:drop-target={carrying?.over && panel.takes === 'rows'} data-takes={panel.takes} role="listitem" aria-label={panel.title} animate:flip={{ duration: docks.dragging ? FLIP_MS : 0 }}>
-      <ContextMenu.Root>
-        <ContextMenu.Trigger>
-          {#snippet child({ props })}
-            <header
-              {...props}
-              class="dock-head"
-              role="button"
-              use:dragHandle
-              aria-label="{panel.title}: click or Space folds, Enter goes in, drag to move, the menu key moves"
-              aria-expanded={p.open}
-              tabindex="0"
-              data-focus="panel"
-              data-focus-key="panel-{p.id}"
-              onpointerdowncapture={(e) => {
-                pressedAt = { x: e.clientX, y: e.clientY };
-                // The drag library keeps a press from focusing the header, so a
-                // press focuses it here, for Enter and Space to act on it next.
-                e.currentTarget.focus({ preventScroll: true });
-              }}
-              onclick={(e) => clickHead(e, p.id)}
+  <div
+    class="dock"
+    role="list"
+    aria-label="{side === 'left' ? 'Left' : 'Right'} dock"
+    use:dragHandleZone={{
+      items,
+      type: "panel",
+      flipDurationMs: FLIP_MS,
+      dropTargetStyle: {},
+      dropTargetClasses: ["dock-target"],
+      zoneTabIndex: -1,
+      useCursorForDetection: true,
+      morphDisabled: true,
+    }}
+    onconsider={consider}
+    onfinalize={finalize}
+  >
+    {#each items as p, i (p.id)}
+      <!-- The drag library's placeholder for a panel from the other dock has an id of its own. -->
+      {@const panel = PANELS[p.id] ?? { title: "" }}
+      <section
+        class="dock-panel"
+        class:shadow={p[SHADOW]}
+        class:open={p.open}
+        class:awaiting={carrying && panel.takes === "rows"}
+        class:drop-target={carrying?.over && panel.takes === "rows"}
+        data-takes={panel.takes}
+        role="listitem"
+        aria-label={panel.title}
+        animate:flip={{ duration: docks.dragging ? FLIP_MS : 0 }}
+      >
+        <ContextMenu.Root>
+          <ContextMenu.Trigger>
+            {#snippet child({ props })}
+              <header
+                {...props}
+                class="dock-head"
+                role="button"
+                use:dragHandle
+                aria-label="{panel.title}: click or Space folds, Enter goes in, drag to move, the menu key moves"
+                aria-expanded={p.open}
+                tabindex="0"
+                data-focus="panel"
+                data-focus-key="panel-{p.id}"
+                onpointerdowncapture={(e) => {
+                  pressedAt = { x: e.clientX, y: e.clientY };
+                  // The drag library keeps a press from focusing the header, so a
+                  // press focuses it here, for Enter and Space to act on it next.
+                  e.currentTarget.focus({ preventScroll: true });
+                }}
+                onclick={(e) => clickHead(e, p.id)}
+              >
+                <span class="dock-fold" aria-hidden="true"><RiChevron /></span>
+                <span class="dock-title">{panel.title}</span>
+                <RiGrip class="dock-grip" aria-hidden="true" />
+              </header>
+            {/snippet}
+          </ContextMenu.Trigger>
+          <ContextMenu.Content class="menu-icons">
+            {@render menu?.(p.id)}
+            <ContextMenu.Item onSelect={() => docks.toggle(p.id)}
+              ><RiFold class="menu-icon" />{p.open
+                ? "Fold"
+                : "Unfold"}</ContextMenu.Item
             >
-              <span class="dock-fold" aria-hidden="true"><RiChevron /></span>
-              <span class="dock-title">{panel.title}</span>
-              <RiGrip class="dock-grip" aria-hidden="true" />
-            </header>
-          {/snippet}
-        </ContextMenu.Trigger>
-        <ContextMenu.Content class="menu-icons">
-          {@render menu?.(p.id)}
-          <ContextMenu.Item onSelect={() => docks.toggle(p.id)}><RiFold class="menu-icon" />{p.open ? 'Fold' : 'Unfold'}</ContextMenu.Item>
-          <ContextMenu.Item disabled={i === 0} onSelect={() => docks.step(p.id, -1)}><RiUp class="menu-icon" />Move up<span class="menu-value">{i + 1} of {items.length}</span></ContextMenu.Item>
-          <ContextMenu.Item disabled={i === items.length - 1} onSelect={() => docks.step(p.id, 1)}><RiDown class="menu-icon" />Move down<span class="menu-value">{i + 1} of {items.length}</span></ContextMenu.Item>
-          <ContextMenu.Item onSelect={() => docks.moveTo(p.id, other, docks[other].length)}>{#if other === 'left'}<RiToLeft class="menu-icon" />{:else}<RiToRight class="menu-icon" />{/if}Move to the {other} dock<span class="menu-value">{counted(docks[other].length, 'panel')}</span></ContextMenu.Item>
-          <ContextMenu.Separator />
-          <ContextMenu.Item onSelect={() => setHidden(true)}><HideIcon class="menu-icon" />Hide the {side} dock</ContextMenu.Item>
-          <ContextMenu.Item onSelect={() => docks.reset()}><RiReset class="menu-icon" />Reset every panel</ContextMenu.Item>
-        </ContextMenu.Content>
-      </ContextMenu.Root>
-      {#if p.open && !p[SHADOW]}
-        <div class="dock-body" data-focus-group="panel-{p.id}">{@render content(p.id)}</div>
-      {/if}
-    </section>
-  {/each}
-</div>
+            <ContextMenu.Item
+              disabled={i === 0}
+              onSelect={() => docks.step(p.id, -1)}
+              ><RiUp class="menu-icon" />Move up<span class="menu-value"
+                >{i + 1} of {items.length}</span
+              ></ContextMenu.Item
+            >
+            <ContextMenu.Item
+              disabled={i === items.length - 1}
+              onSelect={() => docks.step(p.id, 1)}
+              ><RiDown class="menu-icon" />Move down<span class="menu-value"
+                >{i + 1} of {items.length}</span
+              ></ContextMenu.Item
+            >
+            <ContextMenu.Item
+              onSelect={() => docks.moveTo(p.id, other, docks[other].length)}
+              >{#if other === "left"}<RiToLeft
+                  class="menu-icon"
+                />{:else}<RiToRight class="menu-icon" />{/if}Move to the {other} dock<span
+                class="menu-value">{counted(docks[other].length, "panel")}</span
+              ></ContextMenu.Item
+            >
+            <ContextMenu.Separator />
+            <ContextMenu.Item onSelect={() => setHidden(true)}
+              ><HideIcon class="menu-icon" />Hide the {side} dock</ContextMenu.Item
+            >
+            <ContextMenu.Item onSelect={() => docks.reset()}
+              ><RiReset class="menu-icon" />Reset every panel</ContextMenu.Item
+            >
+          </ContextMenu.Content>
+        </ContextMenu.Root>
+        {#if p.open && !p[SHADOW]}
+          <div class="dock-body" data-focus-group="panel-{p.id}">
+            {@render content(p.id)}
+          </div>
+        {/if}
+      </section>
+    {/each}
+  </div>
 </div>

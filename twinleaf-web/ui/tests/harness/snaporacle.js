@@ -11,12 +11,20 @@
 // catches. At one cost or one jump, the first in order.
 
 /** The rule's numbers: the farthest jump, the farthest sideways, the weight of sideways in a point's cost, and the share of its cost the held target is taken at. */
-export const RULE = Object.freeze({ jump: 6, sideways: 100, weight: 0.5, hold: 0.7 });
+export const RULE = Object.freeze({
+  jump: 6,
+  sideways: 100,
+  weight: 0.5,
+  hold: 0.7,
+});
 
 /** Target `t`'s jump and sideways distance from `pointer`, sideways null for a line alone. */
 export function reach(t, pointer) {
   const point = t.across !== null && t.across !== undefined;
-  return { jump: Math.abs(t.along - pointer.along), side: point ? Math.abs(t.across - pointer.across) : null };
+  return {
+    jump: Math.abs(t.along - pointer.along),
+    side: point ? Math.abs(t.across - pointer.across) : null,
+  };
 }
 
 /** Whether target `t` qualifies as a point with the pointer at `pointer`. */
@@ -28,7 +36,10 @@ export function qualifies(t, pointer) {
 /** The cost of point `t` with the pointer at `pointer`, `held` the id of the target held from the move before. */
 export function cost(t, pointer, held = null) {
   const { jump, side } = reach(t, pointer);
-  return Math.hypot(jump, RULE.weight * side) * (held !== null && t.id === held ? RULE.hold : 1);
+  return (
+    Math.hypot(jump, RULE.weight * side) *
+    (held !== null && t.id === held ? RULE.hold : 1)
+  );
 }
 
 /**
@@ -42,14 +53,29 @@ export function cost(t, pointer, held = null) {
  * @param {string | null} held
  */
 export function oracleSnap(targets, pointer, held = null) {
-  const points = targets.filter((t) => qualifies(t, pointer)).map((t) => ({ t, by: cost(t, pointer, held) }));
-  const lines = targets.filter((t) => t.line && reach(t, pointer).jump <= RULE.jump).map((t) => ({ t, by: reach(t, pointer).jump }));
+  const points = targets
+    .filter((t) => qualifies(t, pointer))
+    .map((t) => ({ t, by: cost(t, pointer, held) }));
+  const lines = targets
+    .filter((t) => t.line && reach(t, pointer).jump <= RULE.jump)
+    .map((t) => ({ t, by: reach(t, pointer).jump }));
   const pool = (points.length ? points : lines).sort((a, b) => a.by - b.by);
-  const next = pool.find((e) => e.t.id !== pool[0].t.id && (e.t.v === undefined || e.t.v !== pool[0].t.v));
+  const next = pool.find(
+    (e) =>
+      e.t.id !== pool[0].t.id && (e.t.v === undefined || e.t.v !== pool[0].t.v),
+  );
   let close = next ? next.by - pool[0].by : Infinity;
   for (const t of targets) {
     const { jump, side } = reach(t, pointer);
-    close = Math.min(close, Math.abs(jump - RULE.jump), side === null ? Infinity : Math.abs(side - RULE.sideways));
+    close = Math.min(
+      close,
+      Math.abs(jump - RULE.jump),
+      side === null ? Infinity : Math.abs(side - RULE.sideways),
+    );
   }
-  return { target: pool[0]?.t ?? null, tier: points.length ? 'point' : lines.length ? 'line' : null, close };
+  return {
+    target: pool[0]?.t ?? null,
+    tier: points.length ? "point" : lines.length ? "line" : null,
+    close,
+  };
 }

@@ -8,53 +8,82 @@
 // a drop could go, and the one under the pointer is the target, named
 // beside it.
 
-import { dock, dockOuter, leaf, rects, restrict } from './layout.ts';
-import type { Box, Edge, Tree } from './layout.ts';
-import { OUTER_SHARE, cellAt, moveCells, signalCells } from './moves.ts';
-import type { Cell, MoveCell } from './moves.ts';
-import { chip, kindWith, newPlot } from './tabs.ts';
-import type { AxisSide, Item } from './tabs.ts';
-import type { Workspace } from './workspace.svelte.ts';
-import type { History } from './history.svelte.ts';
-import { DRAG_START } from './constants.ts';
-import { claim } from './keyrouter.ts';
-import * as clock from './clock.ts';
+import { dock, dockOuter, leaf, rects, restrict } from "./layout.ts";
+import type { Box, Edge, Tree } from "./layout.ts";
+import { OUTER_SHARE, cellAt, moveCells, signalCells } from "./moves.ts";
+import type { Cell, MoveCell } from "./moves.ts";
+import { chip, kindWith, newPlot } from "./tabs.ts";
+import type { AxisSide, Item } from "./tabs.ts";
+import type { Workspace } from "./workspace.svelte.ts";
+import type { History } from "./history.svelte.ts";
+import { DRAG_START } from "./constants.ts";
+import { claim } from "./keyrouter.ts";
+import * as clock from "./clock.ts";
 
 /** A signal as it is dragged: a chip, or a row of the signal list. */
-type Signal = Pick<Item, 'id' | 'key'>;
+type Signal = Pick<Item, "id" | "key">;
 
 /** What a plot being moved is over: a compass cell, or a tab. */
-type Target = { cell: MoveCell; label: string; tabId?: undefined } | { tabId: string; cell?: undefined };
+type Target =
+  | { cell: MoveCell; label: string; tabId?: undefined }
+  | { tabId: string; cell?: undefined };
 
 /** A spot along the layout's edge, for a new plot; no edge on an empty tab. */
-type OuterDrop = { outer: true; edge?: Edge; plotId?: undefined; side?: undefined; items?: undefined };
+type OuterDrop = {
+  outer: true;
+  edge?: Edge;
+  plotId?: undefined;
+  side?: undefined;
+  items?: undefined;
+};
 /** Where a signal being dragged would go: `add` is into the plot. */
-type Drop = OuterDrop | { plotId: string; edge: 'add'; outer?: undefined } | { plotId: string; edge: Edge | 'axis'; side?: AxisSide; outer?: undefined; items?: undefined };
+type Drop =
+  | OuterDrop
+  | { plotId: string; edge: "add"; outer?: undefined }
+  | {
+      plotId: string;
+      edge: Edge | "axis";
+      side?: AxisSide;
+      outer?: undefined;
+      items?: undefined;
+    };
 
 /** Where `moveSignal` puts a signal. */
-type SignalTarget = OuterDrop | { plotId: string; edge?: Edge | 'axis'; side?: AxisSide; items?: readonly Item[] | null; outer?: undefined };
+type SignalTarget =
+  | OuterDrop
+  | {
+      plotId: string;
+      edge?: Edge | "axis";
+      side?: AxisSide;
+      items?: readonly Item[] | null;
+      outer?: undefined;
+    };
 
 const LANDED_MS = 700;
 /** The empty background a box selection starts on, besides what listens for it: a dock, a panel's body, a list's own space below its items. */
-const EMPTY = '.dock, .dock-side, .dock-body, .palette, [data-slot=scroll-area-viewport]';
+const EMPTY =
+  ".dock, .dock-side, .dock-body, .palette, [data-slot=scroll-area-viewport]";
 
 /**
  * Runs `move` on every pointer move until the pointer is let go, then `up`
  * with the last event. Returns a function that stops following, without `up`.
  */
-function follow(move: (ev: PointerEvent) => void, up: (ev: PointerEvent) => void) {
+function follow(
+  move: (ev: PointerEvent) => void,
+  up: (ev: PointerEvent) => void,
+) {
   const stop = () => {
-    window.removeEventListener('pointermove', move);
-    window.removeEventListener('pointerup', done);
-    window.removeEventListener('pointercancel', done);
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", done);
+    window.removeEventListener("pointercancel", done);
   };
   const done = (ev: PointerEvent) => {
     stop();
     up(ev);
   };
-  window.addEventListener('pointermove', move);
-  window.addEventListener('pointerup', done);
-  window.addEventListener('pointercancel', done);
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", done);
+  window.addEventListener("pointercancel", done);
   return stop;
 }
 
@@ -66,18 +95,24 @@ function swallowClick() {
     done();
   };
   const done = () => {
-    window.removeEventListener('click', swallow, true);
-    window.removeEventListener('pointerdown', done, true);
+    window.removeEventListener("click", swallow, true);
+    window.removeEventListener("pointerdown", done, true);
     clock.cancel(frame);
   };
-  window.addEventListener('click', swallow, true);
-  window.addEventListener('pointerdown', done, true);
+  window.addEventListener("click", swallow, true);
+  window.addEventListener("pointerdown", done, true);
   const frame = clock.frame(done);
 }
 
 export class Drags {
   /** The plot being moved, and the plots that move with it. */
-  moving = $state<{ plotId: string; group: Set<string>; x: number; y: number; target: Target | null } | null>(null);
+  moving = $state<{
+    plotId: string;
+    group: Set<string>;
+    x: number;
+    y: number;
+    target: Target | null;
+  } | null>(null);
   drop = $state<Drop | null>(null);
   /** The compass cells shown. */
   compass = $state<(Cell & { active: boolean })[] | null>(null);
@@ -88,9 +123,20 @@ export class Drags {
   /** Plots that just landed, flashed so the eye finds them. */
   landed = $state<Set<string> | null>(null);
   /** Property rows or actions being carried: `over` while the pointer is on a panel that takes them. */
-  carrying = $state<{ names: string[]; x: number; y: number; over: boolean } | null>(null);
+  carrying = $state<{
+    names: string[];
+    x: number;
+    y: number;
+    over: boolean;
+  } | null>(null);
   /** Which side's axes a signal dropped at (x, y) on plot `plotId` would join, or null: set by the page, which has the plots. */
-  axisDropAt: ((plotId: string, x: number, y: number) => { side: AxisSide; rect: Box } | null) | null = null;
+  axisDropAt:
+    | ((
+        plotId: string,
+        x: number,
+        y: number,
+      ) => { side: AxisSide; rect: Box } | null)
+    | null = null;
   /** Where the last signal drag was let go, read as its drop lands. */
   traceDrop: Drop | null = null;
   /** The signals dragged with the one held, by key, which land with it. */
@@ -109,7 +155,11 @@ export class Drags {
    * `ws` is the Workspace, `changed()` runs when the selection changes, and
    * `history` is the page's History, which takes each drag as one step.
    */
-  constructor(ws: Workspace, changed: () => void, history: History | null = null) {
+  constructor(
+    ws: Workspace,
+    changed: () => void,
+    history: History | null = null,
+  ) {
     this.ws = ws;
     this.changed = changed;
     this.history = history;
@@ -141,13 +191,17 @@ export class Drags {
    * below its last item.
    */
   startMarquee(e: PointerEvent) {
-    if (e.button !== 0 || (e.target !== e.currentTarget && !(e.target as Element).matches?.(EMPTY))) return;
+    if (
+      e.button !== 0 ||
+      (e.target !== e.currentTarget && !(e.target as Element).matches?.(EMPTY))
+    )
+      return;
     const ws = this.ws;
     const base = e.shiftKey ? [...ws.selected] : [];
     const [x0, y0] = [e.clientX, e.clientY];
     let drawn = false;
     // Escape puts the box away and clears the selection, Shift or not.
-    const unclaim = claim('drag', {
+    const unclaim = claim("drag", {
       on: {
         cancel: () => {
           stop();
@@ -159,22 +213,39 @@ export class Drags {
     });
     const stop = follow(
       (ev) => {
-        if (!drawn && Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_START) return;
+        if (!drawn && Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_START)
+          return;
         drawn = true;
-        const m = { x: Math.min(x0, ev.clientX), y: Math.min(y0, ev.clientY), w: Math.abs(ev.clientX - x0), h: Math.abs(ev.clientY - y0) };
+        const m = {
+          x: Math.min(x0, ev.clientX),
+          y: Math.min(y0, ev.clientY),
+          w: Math.abs(ev.clientX - x0),
+          h: Math.abs(ev.clientY - y0),
+        };
         this.marquee = m;
         // The plots it touches, of those that show: only the maximized ones while some are.
-        const hit = new Set(base), shown = new Set(ws.shownIds());
-        for (const el of document.querySelectorAll<HTMLElement>('.leaf[data-plot]')) {
+        const hit = new Set(base),
+          shown = new Set(ws.shownIds());
+        for (const el of document.querySelectorAll<HTMLElement>(
+          ".leaf[data-plot]",
+        )) {
           const r = el.getBoundingClientRect();
-          if (shown.has(el.dataset.plot!) && r.left < m.x + m.w && r.right > m.x && r.top < m.y + m.h && r.bottom > m.y) hit.add(el.dataset.plot!);
+          if (
+            shown.has(el.dataset.plot!) &&
+            r.left < m.x + m.w &&
+            r.right > m.x &&
+            r.top < m.y + m.h &&
+            r.bottom > m.y
+          )
+            hit.add(el.dataset.plot!);
         }
         this.selection.only([...hit], null);
       },
       () => {
         unclaim();
         // A click that draws no box clears the selection, but in what keeps it, as the Signals panel.
-        if (!drawn && !e.shiftKey && !this.selection.keeps(e.target as Element)) this.selection.clear();
+        if (!drawn && !e.shiftKey && !this.selection.keeps(e.target as Element))
+          this.selection.clear();
         this.marquee = null;
         this.changed();
       },
@@ -198,20 +269,40 @@ export class Drags {
     e.stopPropagation();
     const ws = this.ws;
     const [x0, y0] = [e.clientX, e.clientY];
-    const group = new Set(ws.selected.has(plotId) && ws.selected.size > 1 ? ws.selected : [plotId]);
+    const group = new Set(
+      ws.selected.has(plotId) && ws.selected.size > 1 ? ws.selected : [plotId],
+    );
     // Set once the plot is picked up.
-    let lifted: { tabId: string; tree: Tree | null; cells: MoveCell[]; shown: Map<string, Box>; maximized: readonly string[] | null } | null = null;
+    let lifted: {
+      tabId: string;
+      tree: Tree | null;
+      cells: MoveCell[];
+      shown: Map<string, Box>;
+      maximized: readonly string[] | null;
+    } | null = null;
     let target: Target | null = null; // the cell or tab the pointer is over
     const targetAt = (x: number, y: number): Target | null => {
-      const under = document.elementsFromPoint(x, y).find((el) => !el.closest('.move-ghost, .compass'));
-      const tabEl = under?.closest<HTMLElement>('[data-tab]');
+      const under = document
+        .elementsFromPoint(x, y)
+        .find((el) => !el.closest(".move-ghost, .compass"));
+      const tabEl = under?.closest<HTMLElement>("[data-tab]");
       if (tabEl) {
         this.compass = null;
-        return tabEl.dataset.tab === ws.activeId ? null : { tabId: tabEl.dataset.tab! };
+        return tabEl.dataset.tab === ws.activeId
+          ? null
+          : { tabId: tabEl.dataset.tab! };
       }
       // The plot under the pointer, as the layout lays it out.
       let over = null;
-      for (const [id, r] of lifted!.shown) if (!group.has(id) && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) over = id;
+      for (const [id, r] of lifted!.shown)
+        if (
+          !group.has(id) &&
+          x >= r.x &&
+          x < r.x + r.w &&
+          y >= r.y &&
+          y < r.y + r.h
+        )
+          over = id;
       const cells = lifted!.cells.filter((c) => c.outer || c.plotId === over);
       const hit = cellAt(cells, x, y);
       this.compass = cells.map((c) => ({ ...c, active: c === hit }));
@@ -221,26 +312,37 @@ export class Drags {
       (ev) => {
         if (!lifted) {
           if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_START) return;
-          const r = document.querySelector('.tile-box')!.getBoundingClientRect();
+          const r = document
+            .querySelector(".tile-box")!
+            .getBoundingClientRect();
           const box = { x: r.left, y: r.top, w: r.width, h: r.height };
           const tree = ws.tab.layout;
-          lifted = { tabId: ws.activeId, tree, cells: moveCells(tree, box, group), shown: rects(tree, box), maximized: ws.maximized };
+          lifted = {
+            tabId: ws.activeId,
+            tree,
+            cells: moveCells(tree, box, group),
+            shown: rects(tree, box),
+            maximized: ws.maximized,
+          };
           ws.restoreLayout();
         }
         // A tab opened or a layout changed under the move, as by a key, ends it.
-        if (ws.activeId !== lifted.tabId || ws.tab.layout !== lifted.tree) return cancel();
+        if (ws.activeId !== lifted.tabId || ws.tab.layout !== lifted.tree)
+          return cancel();
         target = targetAt(ev.clientX, ev.clientY);
         this.moving = { plotId, group, x: ev.clientX, y: ev.clientY, target };
-        this.preview = target?.cell ? { ...target.cell.preview, outer: target.cell.outer } : null;
+        this.preview = target?.cell
+          ? { ...target.cell.preview, outer: target.cell.outer }
+          : null;
       },
-      (ev) => end(ev.type === 'pointerup'),
+      (ev) => end(ev.type === "pointerup"),
     );
     /** Ends the move with nothing put down. */
     const cancel = () => {
       stop();
       end(false);
     };
-    const unclaim = claim('drag', {
+    const unclaim = claim("drag", {
       on: {
         cancel: () => {
           cancel();
@@ -254,14 +356,23 @@ export class Drags {
       this.preview = null;
       this.moving = null;
       if (!lifted) return;
-      const lands = drop && target && ws.activeId === lifted.tabId && ws.tab.layout === lifted.tree;
+      const lands =
+        drop &&
+        target &&
+        ws.activeId === lifted.tabId &&
+        ws.tab.layout === lifted.tree;
       // What is put down nowhere leaves the tab as it was: the plots that filled it, those it still has, fill it again.
       if (!lands) {
-        if (ws.activeId === lifted.tabId && ws.maximized === null && lifted.maximized) ws.maximize(lifted.maximized);
+        if (
+          ws.activeId === lifted.tabId &&
+          ws.maximized === null &&
+          lifted.maximized
+        )
+          ws.maximize(lifted.maximized);
         return;
       }
       // The drop is one step.
-      const label = group.size > 1 ? `Move ${group.size} plots` : 'Move plot';
+      const label = group.size > 1 ? `Move ${group.size} plots` : "Move plot";
       this.group(label, () => {
         if (target!.tabId) {
           for (const id of group) ws.movePlotToTab(id, target!.tabId!);
@@ -286,18 +397,27 @@ export class Drags {
     if (e.button !== 0 || !names.length) return;
     const [x0, y0] = [e.clientX, e.clientY];
     let unclaim: (() => void) | null = null; // Escape's claim, once picked up
-    const takes = (x: number, y: number) => !!document.elementsFromPoint(x, y).find((el) => !el.closest('.move-ghost'))?.closest('[data-takes=rows]');
+    const takes = (x: number, y: number) =>
+      !!document
+        .elementsFromPoint(x, y)
+        .find((el) => !el.closest(".move-ghost"))
+        ?.closest("[data-takes=rows]");
     const stop = follow(
       (ev) => {
         if (!(ev.buttons & 1)) return cancel();
         if (!unclaim) {
           if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_START) return;
-          unclaim = claim('drag', { on: { cancel } });
+          unclaim = claim("drag", { on: { cancel } });
           document.getSelection()?.removeAllRanges();
         }
-        this.carrying = { names, x: ev.clientX, y: ev.clientY, over: takes(ev.clientX, ev.clientY) };
+        this.carrying = {
+          names,
+          x: ev.clientX,
+          y: ev.clientY,
+          over: takes(ev.clientX, ev.clientY),
+        };
       },
-      (ev) => end(ev.type === 'pointerup' && takes(ev.clientX, ev.clientY)),
+      (ev) => end(ev.type === "pointerup" && takes(ev.clientX, ev.clientY)),
     );
     const cancel = () => {
       stop();
@@ -327,44 +447,80 @@ export class Drags {
     this.traceDrop = null;
     this.traceWith = others;
     // The cells over each plot, and along the edge, as the layout lays them out when the drag begins.
-    const tiles = document.querySelector('.tile-box')?.getBoundingClientRect();
-    const box = tiles && { x: tiles.left, y: tiles.top, w: tiles.width, h: tiles.height };
+    const tiles = document.querySelector(".tile-box")?.getBoundingClientRect();
+    const box = tiles && {
+      x: tiles.left,
+      y: tiles.top,
+      w: tiles.width,
+      h: tiles.height,
+    };
     // The layout as it shows: only the maximized plots while some are.
-    const tree = this.ws.maximized ? restrict(this.ws.layout, new Set(this.ws.maximized)) : this.ws.layout, cellsOver = new Map<string | null, Cell[]>();
+    const tree = this.ws.maximized
+        ? restrict(this.ws.layout, new Set(this.ws.maximized))
+        : this.ws.layout,
+      cellsOver = new Map<string | null, Cell[]>();
     const cellsFor = (plotId: string | null) => {
-      if (!cellsOver.has(plotId)) cellsOver.set(plotId, signalCells(tree, box!, plotId));
+      if (!cellsOver.has(plotId))
+        cellsOver.set(plotId, signalCells(tree, box!, plotId));
       return cellsOver.get(plotId)!;
     };
     // Over a plot's header the signal joins its chips, and shows no compass.
     const move = (ev: PointerEvent) => {
       const [x, y] = [ev.clientX, ev.clientY];
-      const under = document.elementsFromPoint(x, y).find((e) => !e.closest('#dnd-action-dragged-el, .compass'));
-      const el = under?.closest<HTMLElement>('[data-plot]');
+      const under = document
+        .elementsFromPoint(x, y)
+        .find((e) => !e.closest("#dnd-action-dragged-el, .compass"));
+      const el = under?.closest<HTMLElement>("[data-plot]");
       const plotId = el?.dataset.plot;
-      const area = document.querySelector('.tiles')?.getBoundingClientRect();
-      const onTiles = area && x >= area.left && x < area.right && y >= area.top && y < area.bottom;
+      const area = document.querySelector(".tiles")?.getBoundingClientRect();
+      const onTiles =
+        area &&
+        x >= area.left &&
+        x < area.right &&
+        y >= area.top &&
+        y < area.bottom;
       // Beside an independent plot's edge, the signal joins that side's axes.
-      const axis = plotId && under!.closest('.plot-body') ? this.axisDropAt?.(plotId, x, y) : null;
+      const axis =
+        plotId && under!.closest(".plot-body")
+          ? this.axisDropAt?.(plotId, x, y)
+          : null;
       if (axis) {
         this.compass = null;
-        this.drop = { plotId: plotId!, edge: 'axis', side: axis.side };
-        this.preview = { ...axis.rect, label: `${axis.side === 'left' ? 'Left' : 'Right'} axis` };
+        this.drop = { plotId: plotId!, edge: "axis", side: axis.side };
+        this.preview = {
+          ...axis.rect,
+          label: `${axis.side === "left" ? "Left" : "Right"} axis`,
+        };
         return;
       }
       this.preview = null;
-      if (!tree || !box || !onTiles || (plotId && !under!.closest('.plot-body'))) {
+      if (
+        !tree ||
+        !box ||
+        !onTiles ||
+        (plotId && !under!.closest(".plot-body"))
+      ) {
         this.compass = null;
-        this.drop = plotId ? { plotId, edge: 'add' } : onTiles && !this.ws.layout ? { outer: true } : null;
+        this.drop = plotId
+          ? { plotId, edge: "add" }
+          : onTiles && !this.ws.layout
+            ? { outer: true }
+            : null;
         return;
       }
-      const cells = cellsFor(plotId ?? null), hit = cellAt(cells, x, y);
+      const cells = cellsFor(plotId ?? null),
+        hit = cellAt(cells, x, y);
       this.compass = cells.map((c) => ({ ...c, active: c === hit }));
       if (hit?.outer) this.drop = { outer: true, edge: hit.edge };
-      else if (plotId) this.drop = hit && hit.edge !== 'center' ? { plotId, edge: hit.edge } : { plotId, edge: 'add' };
+      else if (plotId)
+        this.drop =
+          hit && hit.edge !== "center"
+            ? { plotId, edge: hit.edge }
+            : { plotId, edge: "add" };
       else this.drop = null;
     };
     follow(move, (ev) => {
-      if (ev.type === 'pointerup') move(ev);
+      if (ev.type === "pointerup") move(ev);
       else this.drop = null;
       this.traceDrop = this.drop;
       this.drop = null;
@@ -384,16 +540,34 @@ export class Drags {
    * dragged with it join the plot it went to, after it, as the same step.
    * Returns the id of that plot, or null.
    */
-  landSignal(item: Signal, into: string | null = null, items: readonly Item[] | null = null) {
-    const drop = this.traceDrop, others = this.traceWith;
+  landSignal(
+    item: Signal,
+    into: string | null = null,
+    items: readonly Item[] | null = null,
+  ) {
+    const drop = this.traceDrop,
+      others = this.traceWith;
     this.traceDrop = null;
     this.traceWith = [];
     if (!drop) return null;
-    return this.group(others.length ? `Move ${others.length + 1} signals` : 'Move signal', () => {
-      const id = this.moveSignal(item, drop.edge !== 'add' ? drop : { plotId: drop.plotId, items: into === drop.plotId ? items : null });
-      if (id) for (const key of others) this.moveSignal({ id: `pal:${key}`, key }, { plotId: id });
-      return id;
-    });
+    return this.group(
+      others.length ? `Move ${others.length + 1} signals` : "Move signal",
+      () => {
+        const id = this.moveSignal(
+          item,
+          drop.edge !== "add"
+            ? drop
+            : {
+                plotId: drop.plotId,
+                items: into === drop.plotId ? items : null,
+              },
+        );
+        if (id)
+          for (const key of others)
+            this.moveSignal({ id: `pal:${key}`, key }, { plotId: id });
+        return id;
+      },
+    );
   }
 
   /**
@@ -411,27 +585,51 @@ export class Drags {
    */
   moveSignal(item: Signal, to: SignalTarget) {
     const ws = this.ws;
-    const from = Object.values(ws.plots).find((p) => p.items.some((i) => i.id === item.id));
+    const from = Object.values(ws.plots).find((p) =>
+      p.items.some((i) => i.id === item.id),
+    );
     // A chip from the signal list has the list's id until it gets its own.
-    const own = (i: Item) => (i.id.startsWith('pal:') ? chip(i.key) : i);
-    const opens = to.outer || (to.edge && to.edge !== 'axis');
+    const own = (i: Item) => (i.id.startsWith("pal:") ? chip(i.key) : i);
+    const opens = to.outer || (to.edge && to.edge !== "axis");
     /** The plot it goes to, the layout changed to hold it. */
     const place = () => {
       if (opens) {
-        const p = newPlot(kindWith({ kind: ws.plots[to.plotId!]?.kind ?? 'time', items: [] }, item.key)!, 'overlay', [item.key]);
-        ws.placePlot(p, to.plotId ? dock(ws.layout, p.id, to.plotId, to.edge as Edge) : dockOuter(ws.layout, leaf(p.id), to.edge as Edge, OUTER_SHARE));
+        const p = newPlot(
+          kindWith(
+            { kind: ws.plots[to.plotId!]?.kind ?? "time", items: [] },
+            item.key,
+          )!,
+          "overlay",
+          [item.key],
+        );
+        ws.placePlot(
+          p,
+          to.plotId
+            ? dock(ws.layout, p.id, to.plotId, to.edge as Edge)
+            : dockOuter(ws.layout, leaf(p.id), to.edge as Edge, OUTER_SHARE),
+        );
         return p.id;
       }
       const p = ws.plots[to.plotId!];
       if (!p) return null;
-      const kind = kindWith({ kind: p.kind, items: p.items.filter((i) => i.id !== item.id) }, item.key);
-      if (!kind) return this.refused(), null;
+      const kind = kindWith(
+        { kind: p.kind, items: p.items.filter((i) => i.id !== item.id) },
+        item.key,
+      );
+      if (!kind) return (this.refused(), null);
       const seen = new Set();
-      const items = (to.items ?? [...p.items, item]).map(own).filter((i) => !seen.has(i.key) && seen.add(i.key));
-      ws.setPlot(p.id, to.edge === 'axis' ? { kind, items, axisSides: { ...p.axisSides, [item.key]: to.side! } } : { kind, items });
+      const items = (to.items ?? [...p.items, item])
+        .map(own)
+        .filter((i) => !seen.has(i.key) && seen.add(i.key));
+      ws.setPlot(
+        p.id,
+        to.edge === "axis"
+          ? { kind, items, axisSides: { ...p.axisSides, [item.key]: to.side! } }
+          : { kind, items },
+      );
       return p.id;
     };
-    const id = this.group('Move signal', () => {
+    const id = this.group("Move signal", () => {
       const id = place();
       if (id && from && from.id !== id) {
         const left = from.items.filter((i) => i.id !== item.id);

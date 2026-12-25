@@ -22,26 +22,33 @@
 // Whether the drawer is open and how tall it is are kept under KEY, as the
 // docks' arrangement is under its own.
 
-import type { Level, LogMessage, LossLine, SampleLossLine, Source } from './protocol.ts';
+import type {
+  Level,
+  LogMessage,
+  LossLine,
+  SampleLossLine,
+  Source,
+} from "./protocol.ts";
 
 /** The most rows the page keeps: the oldest go first. */
 export const KEPT = 1000;
 /** The levels, gravest first, as the drawer's toggles list them. */
-export const LEVELS: Level[] = ['error', 'warn', 'info', 'debug'];
+export const LEVELS: Level[] = ["error", "warn", "info", "debug"];
 /** The localStorage key of the drawer's state. */
-export const KEY = 'tl-log-v1';
+export const KEY = "tl-log-v1";
 /** The drawer's height, a share of the page between the top bar and the status bar: where it starts, and how far a drag takes it. */
 export const SIZE = { default: 30, min: 15, max: 70 };
 
 /** What tells two lines that say the same apart from any other, or null for a line that is always a row of its own. */
 function sameAs(line: LogMessage) {
-  if (line.loss?.cause === 'link') return null;
-  if (line.loss) return `loss ${line.route} ${line.loss.cause} ${line.loss.stream}`;
+  if (line.loss?.cause === "link") return null;
+  if (line.loss)
+    return `loss ${line.route} ${line.loss.cause} ${line.loss.stream}`;
   return `${line.level} ${line.source} ${line.part} ${line.route} ${line.text}`;
 }
 
 /** What marks a part of the proxy among the sources a filter may name, ahead of the part's name: no device's route starts so. */
-export const PART = 'part:';
+export const PART = "part:";
 
 /** One line, or several in a row that say the same. */
 export interface Row {
@@ -89,11 +96,24 @@ export interface Unseen {
  * it, holds every word typed; and `cut`, the divider of the outage after the
  * row of a link's drop, whatever else the filter hides.
  */
-export function shows(row: Row, { levels, lossOnly, source, query }: Filter, text: (row: Row) => string) {
+export function shows(
+  row: Row,
+  { levels, lossOnly, source, query }: Filter,
+  text: (row: Row) => string,
+) {
   const of = !source || row.route === source || PART + row.part === source;
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean), said = words.length ? text(row).toLowerCase() : '';
-  const line = of && levels[row.level] && (!lossOnly || !!row.loss) && words.every((w) => said.includes(w));
-  return { row, line, cut: of && row.loss?.cause === 'link' && row.loss.seconds == null };
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean),
+    said = words.length ? text(row).toLowerCase() : "";
+  const line =
+    of &&
+    levels[row.level] &&
+    (!lossOnly || !!row.loss) &&
+    words.every((w) => said.includes(w));
+  return {
+    row,
+    line,
+    cut: of && row.loss?.cause === "link" && row.loss.seconds == null,
+  };
 }
 
 export class Log {
@@ -104,13 +124,18 @@ export class Log {
   /** Whether the drawer is open. */
   open = $state(false);
   /** The levels the drawer shows. */
-  levels = $state<Record<Level, boolean>>({ error: true, warn: true, info: true, debug: false });
+  levels = $state<Record<Level, boolean>>({
+    error: true,
+    warn: true,
+    info: true,
+    debug: false,
+  });
   /** Whether the drawer shows only the lines of a loss. */
   lossOnly = $state(false);
   /** The source whose lines the drawer shows: '' for all, a device's route, or PART and a part of the proxy. */
-  source = $state('');
+  source = $state("");
   /** What the drawer's filter holds. */
-  query = $state('');
+  query = $state("");
   /** The drawer's height, as a share of SIZE's. */
   size = $state(SIZE.default);
 
@@ -121,21 +146,25 @@ export class Log {
   /** The number of the newest line taken of the hub. */
   #last = 0;
 
-  declare storage: Pick<Storage, 'getItem' | 'setItem'> | null;
+  declare storage: Pick<Storage, "getItem" | "setItem"> | null;
 
   /** `storage` is localStorage, or anything with its getItem and setItem. */
-  constructor(storage: Pick<Storage, 'getItem' | 'setItem'> | null = null) {
+  constructor(storage: Pick<Storage, "getItem" | "setItem"> | null = null) {
     this.storage = storage;
     try {
-      const saved = JSON.parse(storage?.getItem(KEY) ?? 'null');
+      const saved = JSON.parse(storage?.getItem(KEY) ?? "null");
       this.open = saved?.open === true;
-      if (saved?.size >= SIZE.min && saved?.size <= SIZE.max) this.size = saved.size;
+      if (saved?.size >= SIZE.min && saved?.size <= SIZE.max)
+        this.size = saved.size;
     } catch {}
   }
 
   #save() {
     try {
-      this.storage?.setItem(KEY, JSON.stringify({ open: this.open, size: this.size }));
+      this.storage?.setItem(
+        KEY,
+        JSON.stringify({ open: this.open, size: this.size }),
+      );
     } catch {}
   }
 
@@ -151,8 +180,13 @@ export class Log {
 
   /** The sources the filter may name: the devices at `routes`, and the devices and the parts of the proxy the rows are of, with the one chosen while no row is of it. */
   sources(routes: Iterable<string>) {
-    const of = this.rows.flatMap((row) => [row.route, row.part === null ? null : PART + row.part]);
-    return [...new Set([...routes, ...of, this.source || null])].filter((source) => source !== null);
+    const of = this.rows.flatMap((row) => [
+      row.route,
+      row.part === null ? null : PART + row.part,
+    ]);
+    return [...new Set([...routes, ...of, this.source || null])].filter(
+      (source) => source !== null,
+    );
   }
 
   /** Notes a snapshot of hub `id`: the lines of another hub go, the unseen among them too. */
@@ -169,18 +203,69 @@ export class Log {
   take(msg: LogMessage, inSnapshot: boolean) {
     if (!(msg.n > this.#last)) return;
     this.#last = msg.n;
-    const { n, wall, time = null, level, source, part = null, route = null, text, loss } = msg;
-    if (level in this.unseen && !this.open && !(inSnapshot && this.#fresh)) this.unseen = { ...this.unseen, [level]: this.unseen[level as keyof Unseen] + 1 };
-    const rows = this.rows.slice(), last = rows.at(-1), key = sameAs(msg);
-    if (loss?.cause === 'link' && loss.seconds != null) {
-      const down = rows.findLastIndex((r) => r.route === route && r.loss?.cause === 'link' && r.loss.seconds == null && r.back === undefined);
+    const {
+      n,
+      wall,
+      time = null,
+      level,
+      source,
+      part = null,
+      route = null,
+      text,
+      loss,
+    } = msg;
+    if (level in this.unseen && !this.open && !(inSnapshot && this.#fresh))
+      this.unseen = {
+        ...this.unseen,
+        [level]: this.unseen[level as keyof Unseen] + 1,
+      };
+    const rows = this.rows.slice(),
+      last = rows.at(-1),
+      key = sameAs(msg);
+    if (loss?.cause === "link" && loss.seconds != null) {
+      const down = rows.findLastIndex(
+        (r) =>
+          r.route === route &&
+          r.loss?.cause === "link" &&
+          r.loss.seconds == null &&
+          r.back === undefined,
+      );
       if (down >= 0) rows[down] = { ...rows[down], back: loss.seconds };
     }
     if (last && key !== null && last.key === key) {
       // A link's lines have no key, so lines that share one lost samples.
-      const summed = loss ? { ...(loss as SampleLossLine), samples: (last.loss as SampleLossLine).samples + (loss as SampleLossLine).samples } : undefined;
-      rows[rows.length - 1] = { ...last, n, count: last.count + 1, wall, time, text, loss: summed };
-    } else rows.push({ id: n, key, n, count: 1, wall, time, level, source, part, route, text, loss });
+      const summed = loss
+        ? {
+            ...(loss as SampleLossLine),
+            samples:
+              (last.loss as SampleLossLine).samples +
+              (loss as SampleLossLine).samples,
+          }
+        : undefined;
+      rows[rows.length - 1] = {
+        ...last,
+        n,
+        count: last.count + 1,
+        wall,
+        time,
+        text,
+        loss: summed,
+      };
+    } else
+      rows.push({
+        id: n,
+        key,
+        n,
+        count: 1,
+        wall,
+        time,
+        level,
+        source,
+        part,
+        route,
+        text,
+        loss,
+      });
     this.rows = rows.length > KEPT ? rows.slice(rows.length - KEPT) : rows;
   }
 

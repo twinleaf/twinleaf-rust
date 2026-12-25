@@ -18,16 +18,24 @@
 // lacks joins its default dock, so a page that adds a panel shows it to
 // someone who arranged the old ones.
 
-import type { Channel } from './properties.ts';
+import type { Channel } from "./properties.ts";
 
-export type Side = 'left' | 'right';
-export type PanelId = 'devices' | 'signals' | 'settings' | 'reports' | 'actions' | 'diagnostics' | 'other' | 'favorites';
+export type Side = "left" | "right";
+export type PanelId =
+  | "devices"
+  | "signals"
+  | "settings"
+  | "reports"
+  | "actions"
+  | "diagnostics"
+  | "other"
+  | "favorites";
 
 interface PanelKind {
   title: string;
   /** The entries it lists, for a panel of property rows. */
   channels?: readonly Channel[];
-  takes?: 'rows';
+  takes?: "rows";
 }
 
 /** Where one panel is: its side, its rank among that side's panels, and whether it is open. */
@@ -52,7 +60,7 @@ export interface SavedDocks {
 }
 
 /** The localStorage key of the arrangement. */
-export const KEY = 'tl-docks-v1';
+export const KEY = "tl-docks-v1";
 
 /**
  * Every panel, by id. `channels` names the RPC channels a Properties panel
@@ -67,31 +75,31 @@ export const KEY = 'tl-docks-v1';
  * dock has one at most, changes height with the other panels.
  */
 export const PANELS: Record<PanelId, PanelKind> = {
-  devices: { title: 'Devices' },
-  signals: { title: 'Signals' },
-  settings: { title: 'Settings', channels: ['setting'] },
-  reports: { title: 'Reports', channels: ['report'] },
-  actions: { title: 'Actions', channels: ['action'] },
-  diagnostics: { title: 'Diagnostics', channels: ['diagnostic'] },
-  other: { title: 'Other', channels: [null] },
-  favorites: { title: 'Favorites', channels: ['favorite'], takes: 'rows' },
+  devices: { title: "Devices" },
+  signals: { title: "Signals" },
+  settings: { title: "Settings", channels: ["setting"] },
+  reports: { title: "Reports", channels: ["report"] },
+  actions: { title: "Actions", channels: ["action"] },
+  diagnostics: { title: "Diagnostics", channels: ["diagnostic"] },
+  other: { title: "Other", channels: [null] },
+  favorites: { title: "Favorites", channels: ["favorite"], takes: "rows" },
 };
 
-export const SIDES: readonly Side[] = ['left', 'right'];
+export const SIDES: readonly Side[] = ["left", "right"];
 
 /** Where each panel starts: its side, in order, and whether it is open. */
 export const DEFAULT: Record<Side, readonly Panel[]> = {
   left: [
-    { id: 'devices', open: true },
-    { id: 'signals', open: true },
+    { id: "devices", open: true },
+    { id: "signals", open: true },
   ],
   right: [
-    { id: 'favorites', open: true },
-    { id: 'settings', open: true },
-    { id: 'reports', open: true },
-    { id: 'actions', open: true },
-    { id: 'diagnostics', open: false },
-    { id: 'other', open: false },
+    { id: "favorites", open: true },
+    { id: "settings", open: true },
+    { id: "reports", open: true },
+    { id: "actions", open: true },
+    { id: "diagnostics", open: false },
+    { id: "other", open: false },
   ],
 };
 
@@ -105,11 +113,20 @@ export function normalize(saved: SavedDocks | null | undefined) {
   const places = {} as Record<PanelId, Place>;
   let rank = 0;
   const place = (side: Side, p: { id: PanelId; open?: unknown }) => {
-    if (PANELS[p?.id] && !places[p.id]) places[p.id] = { side, rank: rank++, open: p.open !== false };
+    if (PANELS[p?.id] && !places[p.id])
+      places[p.id] = { side, rank: rank++, open: p.open !== false };
   };
-  for (const side of SIDES) for (const p of Array.isArray(saved?.[side]) ? saved[side] : []) place(side, p);
+  for (const side of SIDES)
+    for (const p of Array.isArray(saved?.[side]) ? saved[side] : [])
+      place(side, p);
   for (const side of SIDES) for (const p of DEFAULT[side]) place(side, p);
-  return { places, hidden: { left: saved?.hidden?.left === true, right: saved?.hidden?.right === true } };
+  return {
+    places,
+    hidden: {
+      left: saved?.hidden?.left === true,
+      right: saved?.hidden?.right === true,
+    },
+  };
 }
 
 /** The panels `places` has on `side`, in order. */
@@ -121,9 +138,16 @@ export function panelsOn(places: Places, side: Side): Panel[] {
 }
 
 /** `places` with panel `id` at `index` of `side`'s panels, the others of that side around it in the order they had. */
-export function move(places: Places, id: PanelId, side: Side, index: number): Places {
+export function move(
+  places: Places,
+  id: PanelId,
+  side: Side,
+  index: number,
+): Places {
   if (!places[id]) return places;
-  const ids = panelsOn(places, side).map((p) => p.id).filter((other) => other !== id);
+  const ids = panelsOn(places, side)
+    .map((p) => p.id)
+    .filter((other) => other !== id);
   ids.splice(Math.max(0, Math.min(index, ids.length)), 0, id);
   const out = { ...places, [id]: { ...places[id], side } };
   ids.forEach((other, rank) => (out[other] = { ...out[other], rank }));
@@ -134,21 +158,24 @@ export class Docks {
   /** Where every panel is, by id. */
   #places = $state.raw({} as Places);
   /** Whether each dock is hidden, by side. */
-  #hidden = $state.raw<Readonly<Record<Side, boolean>>>({ left: false, right: false });
+  #hidden = $state.raw<Readonly<Record<Side, boolean>>>({
+    left: false,
+    right: false,
+  });
   #dragging = $state(false);
   /** The left dock's panels, in order. */
-  left = $derived(panelsOn(this.#places, 'left'));
+  left = $derived(panelsOn(this.#places, "left"));
   /** The right dock's panels, in order. */
-  right = $derived(panelsOn(this.#places, 'right'));
+  right = $derived(panelsOn(this.#places, "right"));
 
   /** localStorage, or anything with its getItem and setItem. */
-  declare storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined;
+  declare storage: Pick<Storage, "getItem" | "setItem"> | null | undefined;
 
-  constructor(storage?: Pick<Storage, 'getItem' | 'setItem'> | null) {
+  constructor(storage?: Pick<Storage, "getItem" | "setItem"> | null) {
     this.storage = storage;
     let saved = null;
     try {
-      saved = JSON.parse(storage?.getItem(KEY) ?? 'null');
+      saved = JSON.parse(storage?.getItem(KEY) ?? "null");
     } catch {}
     this.#arrange(normalize(saved), false);
   }
@@ -169,13 +196,22 @@ export class Docks {
    * saves the arrangement unless `save` is false, as for one just read.
    * While a panel is dragged it does nothing.
    */
-  #arrange({ places = this.#places, hidden = this.#hidden }: { places?: Places; hidden?: Readonly<Record<Side, boolean>> }, save = true) {
+  #arrange(
+    {
+      places = this.#places,
+      hidden = this.#hidden,
+    }: { places?: Places; hidden?: Readonly<Record<Side, boolean>> },
+    save = true,
+  ) {
     if (this.#dragging) return;
     this.#places = places;
     this.#hidden = hidden;
     if (!save) return;
     try {
-      this.storage?.setItem(KEY, JSON.stringify({ left: this.left, right: this.right, hidden }));
+      this.storage?.setItem(
+        KEY,
+        JSON.stringify({ left: this.left, right: this.right, hidden }),
+      );
     } catch {}
   }
 
@@ -196,7 +232,10 @@ export class Docks {
 
   /** Moves panel `id` to `index` of `side`'s panels, and shows that dock. */
   moveTo(id: PanelId, side: Side, index: number) {
-    this.#arrange({ places: move(this.#places, id, side, index), hidden: { ...this.#hidden, [side]: false } });
+    this.#arrange({
+      places: move(this.#places, id, side, index),
+      hidden: { ...this.#hidden, [side]: false },
+    });
   }
 
   /** Moves panel `id` by `step` places within its side. */
@@ -208,7 +247,9 @@ export class Docks {
   /** Folds panel `id`, or unfolds it. */
   toggle(id: PanelId) {
     const at = this.#places[id];
-    this.#arrange({ places: { ...this.#places, [id]: { ...at, open: !at.open } } });
+    this.#arrange({
+      places: { ...this.#places, [id]: { ...at, open: !at.open } },
+    });
   }
 
   /** Puts every panel back where it starts, and shows both docks. */

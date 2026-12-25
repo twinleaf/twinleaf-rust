@@ -1,5 +1,8 @@
 // Vitest's Playwright provider with a browser for each of its workers.
-import { playwright, PlaywrightBrowserProvider } from '@vitest/browser-playwright';
+import {
+  playwright,
+  PlaywrightBrowserProvider,
+} from "@vitest/browser-playwright";
 
 /**
  * Opens a browser for every worker, where the provider opens one that all
@@ -18,7 +21,9 @@ class OwnBrowsers extends PlaywrightBrowserProvider {
       return browser;
     }
     const { headless } = this.project.config.browser;
-    const other = await browser.browserType().launch({ ...this.options.launchOptions, headless });
+    const other = await browser
+      .browserType()
+      .launch({ ...this.options.launchOptions, headless });
     this.others.push(other);
     return other;
   }
@@ -30,4 +35,7 @@ class OwnBrowsers extends PlaywrightBrowserProvider {
 }
 
 /** Playwright as Vitest's browser provider, each worker in a browser of its own; `options` as `playwright` takes them. */
-export const ownBrowsers = (options) => ({ ...playwright(options), providerFactory: (project) => new OwnBrowsers(project, options) });
+export const ownBrowsers = (options) => ({
+  ...playwright(options),
+  providerFactory: (project) => new OwnBrowsers(project, options),
+});

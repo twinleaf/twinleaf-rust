@@ -4,12 +4,17 @@
 // tests/fixtures/hub, which the page's tests read.
 
 /** Every member of a union with the other members' fields too, absent, so each reads before the union is narrowed. */
-type Loose<U, K extends PropertyKey = U extends unknown ? keyof U : never> = U extends unknown ? U & Partial<Record<Exclude<K, keyof U>, undefined>> : never;
+type Loose<
+  U,
+  K extends PropertyKey = U extends unknown ? keyof U : never,
+> = U extends unknown
+  ? U & Partial<Record<Exclude<K, keyof U>, undefined>>
+  : never;
 
-export type Presence = 'connecting' | 'alive' | 'lost';
-export type Level = 'error' | 'warn' | 'info' | 'debug';
+export type Presence = "connecting" | "alive" | "lost";
+export type Level = "error" | "warn" | "info" | "debug";
 /** Who said a line of the log: the device it names, or the proxy, of what its hub sees. */
-export type Source = 'device' | 'proxy';
+export type Source = "device" | "proxy";
 
 /** A trace, one float column of a stream. */
 export interface TraceInfo {
@@ -70,7 +75,7 @@ export interface StreamLoss {
 
 /** A link's drop, with no `seconds` yet, or its return after `seconds` down. */
 export interface LinkLossLine {
-  cause: 'link';
+  cause: "link";
   seconds: number | null;
   why?: string;
   url?: string;
@@ -78,7 +83,7 @@ export interface LinkLossLine {
 
 /** Samples of one stream lost. */
 export interface SampleLossLine {
-  cause: 'skipped' | 'proxy' | 'hub';
+  cause: "skipped" | "proxy" | "hub";
   stream: string;
   samples: number;
 }
@@ -101,15 +106,15 @@ export interface CaptureInfo {
 
 /** Where a capture RPC stands. */
 export type CaptureState = Loose<
-  | { state: 'idle' | 'capturing' | 'waiting' | 'busy' | 'timeout' }
-  | { state: 'reading'; read: number; size: number }
-  | { state: 'error'; error: string; gone: boolean }
+  | { state: "idle" | "capturing" | "waiting" | "busy" | "timeout" }
+  | { state: "reading"; read: number; size: number }
+  | { state: "error"; error: string; gone: boolean }
 >;
 
 /** What a call of an entry may do. */
-export type Access = 'read' | 'write';
+export type Access = "read" | "write";
 /** An entry, or what a task takes, as a bound, a lock or an edge names it; `hidden` is one the session may not see. */
-export type End = { entry: string } | 'hidden' | { output: string };
+export type End = { entry: string } | "hidden" | { output: string };
 
 /** A set of entries a device treats as one. */
 export interface GroupInfo {
@@ -129,7 +134,7 @@ export interface RpcInfo {
   /** The type it takes and returns, or null for none. */
   type: string | null;
   /** The class of value a person types for it. */
-  class: 'int' | 'float' | 'bool' | 'string' | 'bytes' | 'none';
+  class: "int" | "float" | "bool" | "string" | "bytes" | "none";
   min: string | null;
   max: string | null;
   /** Whether `min` and `max` are a range the device states. */
@@ -143,8 +148,8 @@ export interface RpcInfo {
   persistent: boolean;
   /** Whether a call with no argument reads its value. */
   readable: boolean;
-  channel: 'setting' | 'report' | 'protocol' | 'action' | 'diagnostic' | null;
-  role?: 'request' | 'view' | 'report' | 'action' | 'reason';
+  channel: "setting" | "report" | "protocol" | "action" | "diagnostic" | null;
+  role?: "request" | "view" | "report" | "action" | "reason";
   unit?: string;
   /** The position of its group among the table's. */
   group?: number;
@@ -157,7 +162,7 @@ export interface RpcInfo {
   capped_by?: End[];
   floored_by?: End[];
   /** The value whose write asks a person first. */
-  confirm?: 'true' | 'false' | 'always';
+  confirm?: "true" | "false" | "always";
   /** The names of its values, the value being a name's position. */
   choices?: string[];
   /** The names of its value's bits, from bit zero. */
@@ -169,7 +174,9 @@ export interface RpcInfo {
 }
 
 /** A device's RPC table as it loaded, or why it did not. */
-export type TableState = Loose<{ rpcs: RpcInfo[]; groups?: GroupInfo[] } | { error: string }>;
+export type TableState = Loose<
+  { rpcs: RpcInfo[]; groups?: GroupInfo[] } | { error: string }
+>;
 
 /** The firmware a device runs, as its `dev.desc` says. */
 export interface Installed {
@@ -192,21 +199,25 @@ export interface ReleaseInfo {
 }
 
 /** How a device's firmware compares with the newest release. */
-export type UpdateStatus = 'update' | 'current' | 'none' | 'development' | 'unknown';
+export type UpdateStatus =
+  "update" | "current" | "none" | "development" | "unknown";
 
 /** What the catalog of published firmware holds for a device. */
 export type CatalogState =
-  | { state: 'unchecked' }
-  | { state: 'checking' }
-  | { state: 'unreachable'; error: string }
-  | { state: 'checked'; status: UpdateStatus; releases: ReleaseInfo[] };
+  | { state: "unchecked" }
+  | { state: "checking" }
+  | { state: "unreachable"; error: string }
+  | { state: "checked"; status: UpdateStatus; releases: ReleaseInfo[] };
 
 /** The image an upgrade asks for; a `file`'s `size` bytes follow in binary frames. */
-export type ImageSource = { kind: 'latest' } | { kind: 'release'; file: string } | { kind: 'file'; name: string; size: number };
-export type SourceKind = ImageSource['kind'];
+export type ImageSource =
+  | { kind: "latest" }
+  | { kind: "release"; file: string }
+  | { kind: "file"; name: string; size: number };
+export type SourceKind = ImageSource["kind"];
 
 /** The step an upgrade failed at; `check` is a failure before anything was stopped or sent. */
-export type Step = 'check' | 'download' | 'upload' | 'finalize';
+export type Step = "check" | "download" | "upload" | "finalize";
 
 /** What names the image of every upgrade state but `idle`: its source, and the release as `<date> <build>` or the file's name. */
 interface Target {
@@ -216,45 +227,45 @@ interface Target {
 
 /** Where an upgrade stands. */
 export type UpgradeState = Loose<
-  | { state: 'idle' }
+  | { state: "idle" }
   | (Target &
       (
-        | { state: 'queued' | 'downloading' | 'finalizing' | 'restarting' }
-        | { state: 'uploading'; sent: number; size: number }
-        | { state: 'done'; installed: Installed | null }
-        | { state: 'failed'; step: Step; error: string }
+        | { state: "queued" | "downloading" | "finalizing" | "restarting" }
+        | { state: "uploading"; sent: number; size: number }
+        | { state: "done"; installed: Installed | null }
+        | { state: "failed"; step: Step; error: string }
       ))
 >;
 
 /** What a page asked that the hub refused. */
-export type Ask = 'upgrade' | 'cancel' | 'retry';
+export type Ask = "upgrade" | "cancel" | "retry";
 
 /** Starts a snapshot: the hub's id, the number of the last change it holds, and how many changes it is sent in place of. */
 export interface HubStart {
-  type: 'hub';
+  type: "hub";
   id: string;
   seq: number;
   behind: number;
 }
 
 export interface TraceMessage {
-  type: 'trace';
+  type: "trace";
   trace: TraceInfo;
 }
 
 export interface ClearMessage {
-  type: 'clear';
+  type: "clear";
 }
 
 export interface ConfigMessage {
-  type: 'config';
+  type: "config";
   pps: number;
   /** The seconds a page keeps each level of the decimation, finest first. */
   levels: number[];
 }
 
 export interface MemoryMessage {
-  type: 'memory';
+  type: "memory";
   bytes: number;
   budget: number;
   seconds: number;
@@ -267,13 +278,13 @@ export interface MemoryMessage {
 }
 
 export interface RoutesMessage {
-  type: 'routes';
+  type: "routes";
   routes: string[];
   mounts: MountInfo[] | null;
 }
 
 export interface DeviceMessage {
-  type: 'device';
+  type: "device";
   route: string;
   name: string | null;
   serial: string | null;
@@ -282,7 +293,7 @@ export interface DeviceMessage {
 }
 
 export interface LossMessage {
-  type: 'loss';
+  type: "loss";
   route: string;
   link: Link;
   /** By stream name. */
@@ -290,7 +301,7 @@ export interface LossMessage {
 }
 
 export interface LogMessage {
-  type: 'log';
+  type: "log";
   n: number;
   wall: number;
   time: number | null;
@@ -302,22 +313,22 @@ export interface LogMessage {
   loss?: LossLine;
 }
 
-export type TableMessage = { type: 'table'; route: string } & TableState;
+export type TableMessage = { type: "table"; route: string } & TableState;
 
 export interface SettingsMessage {
-  type: 'settings';
+  type: "settings";
   route: string;
   values: Record<string, unknown>;
 }
 
 export interface CapturesMessage {
-  type: 'captures';
+  type: "captures";
   route: string;
   captures: CaptureInfo[];
 }
 
 export type CaptureMessage = {
-  type: 'capture';
+  type: "capture";
   route: string;
   rpc: string;
   number: number;
@@ -325,17 +336,21 @@ export type CaptureMessage = {
 } & CaptureState;
 
 export interface FirmwareMessage {
-  type: 'firmware';
+  type: "firmware";
   route: string;
   installed: Installed | null;
   catalog: CatalogState;
   image_limit: number;
 }
 
-export type UpgradeMessage = { type: 'upgrade'; route: string; cancellable: boolean } & UpgradeState;
+export type UpgradeMessage = {
+  type: "upgrade";
+  route: string;
+  cancellable: boolean;
+} & UpgradeState;
 
 export interface Refused {
-  type: 'refused';
+  type: "refused";
   ask: Ask;
   route: string;
   error: string;
@@ -363,19 +378,19 @@ export type Message = HubStart | Refused | (State & { seq?: number });
 
 /** Every text message the page sends. */
 export type PageMessage =
-  | { type: 'spectra'; traces: number[] }
-  | { type: 'hold'; on: boolean }
-  | { type: 'capture' | 'stop'; route: string; rpc: string }
-  | { type: 'repeat'; route: string; rpc: string; delay: number }
-  | { type: 'check' }
-  | { type: 'upgrade'; route: string; source: ImageSource }
-  | { type: 'cancel' | 'retry'; route: string };
+  | { type: "spectra"; traces: number[] }
+  | { type: "hold"; on: boolean }
+  | { type: "capture" | "stop"; route: string; rpc: string }
+  | { type: "repeat"; route: string; rpc: string; delay: number }
+  | { type: "check" }
+  | { type: "upgrade"; route: string; source: ImageSource }
+  | { type: "cancel" | "retry"; route: string };
 
 /** The bytes before a binary frame's body: u8 kind, 7 pad, u64 seq. */
 const HEADER = 16;
 
 /** What marks a capture's key among signal keys, ahead of its RPC's name. */
-const CAPTURE = 'capture:';
+const CAPTURE = "capture:";
 
 /**
  * The name a plot keeps a capture by: its RPC's name after `capture:`, with
@@ -383,21 +398,57 @@ const CAPTURE = 'capture:';
  * and `0/capture:fid.capture`. No signal's key reads so.
  */
 export function captureKey({ route, rpc }: { route: string; rpc: string }) {
-  const at = route && route !== '/' ? `${route.slice(1)}/` : '';
+  const at = route && route !== "/" ? `${route.slice(1)}/` : "";
   return `${at}${CAPTURE}${rpc}`;
 }
 
 /** Whether `key` is a capture's (`captureKey`) and no signal's. */
-export const isCaptureKey = (key: string) => key.slice(key.lastIndexOf('/') + 1).startsWith(CAPTURE);
-
+export const isCaptureKey = (key: string) =>
+  key.slice(key.lastIndexOf("/") + 1).startsWith(CAPTURE);
 
 /** The protocol's code of each element type a capture frame carries. */
-export type ElementType = 0x10 | 0x11 | 0x20 | 0x21 | 0x40 | 0x41 | 0x42 | 0x80 | 0x81 | 0x82;
-export type Elements = Uint8Array | Int8Array | Uint16Array | Int16Array | Uint32Array | Int32Array | Float32Array | BigUint64Array | BigInt64Array | Float64Array;
+export type ElementType =
+  0x10 | 0x11 | 0x20 | 0x21 | 0x40 | 0x41 | 0x42 | 0x80 | 0x81 | 0x82;
+export type Elements =
+  | Uint8Array
+  | Int8Array
+  | Uint16Array
+  | Int16Array
+  | Uint32Array
+  | Int32Array
+  | Float32Array
+  | BigUint64Array
+  | BigInt64Array
+  | Float64Array;
 /** The typed array of each element type, by its code. */
-const ELEMENTS: Record<ElementType, new (buffer: ArrayBuffer, offset: number, length: number) => Elements> = { 0x10: Uint8Array, 0x11: Int8Array, 0x20: Uint16Array, 0x21: Int16Array, 0x40: Uint32Array, 0x41: Int32Array, 0x42: Float32Array, 0x80: BigUint64Array, 0x81: BigInt64Array, 0x82: Float64Array };
+const ELEMENTS: Record<
+  ElementType,
+  new (buffer: ArrayBuffer, offset: number, length: number) => Elements
+> = {
+  0x10: Uint8Array,
+  0x11: Int8Array,
+  0x20: Uint16Array,
+  0x21: Int16Array,
+  0x40: Uint32Array,
+  0x41: Int32Array,
+  0x42: Float32Array,
+  0x80: BigUint64Array,
+  0x81: BigInt64Array,
+  0x82: Float64Array,
+};
 /** The name of each element type a capture frame carries, by the protocol's code, as the hub's wire format names them (twinleaf-web/src/wire.rs). */
-export const ELEMENT_NAMES: Record<ElementType, string> = { 0x10: 'u8', 0x11: 'i8', 0x20: 'u16', 0x21: 'i16', 0x40: 'u32', 0x41: 'i32', 0x42: 'f32', 0x80: 'u64', 0x81: 'i64', 0x82: 'f64' };
+export const ELEMENT_NAMES: Record<ElementType, string> = {
+  0x10: "u8",
+  0x11: "i8",
+  0x20: "u16",
+  0x21: "i16",
+  0x40: "u32",
+  0x41: "i32",
+  0x42: "f32",
+  0x80: "u64",
+  0x81: "i64",
+  0x82: "f64",
+};
 /** The bytes of a capture frame before its strings. */
 const CAPTURE_HEAD = HEADER + 48;
 
@@ -413,19 +464,24 @@ export interface Chunk {
 }
 
 export interface PointsFrame {
-  kind: 'points';
+  kind: "points";
   seq: number;
   chunks: Chunk[];
 }
 
 export interface SpectraFrame {
-  kind: 'spectra';
+  kind: "spectra";
   seq: number;
-  spectra: { id: number; f: Float32Array; a: Float32Array; floor: number | null }[];
+  spectra: {
+    id: number;
+    f: Float32Array;
+    a: Float32Array;
+    floor: number | null;
+  }[];
 }
 
 export interface CaptureFrame {
-  kind: 'capture';
+  kind: "capture";
   /** Always 0: a capture is no numbered change. */
   seq: number;
   route: string;
@@ -466,73 +522,121 @@ export function decodeFrame(buf: ArrayBuffer): Frame | null {
       const level = dv.getUint8(off + 3);
       const n = dv.getUint32(off + 4, true);
       off += 8;
-      const xs = new Float64Array(n), ys = new Float32Array(n);
+      const xs = new Float64Array(n),
+        ys = new Float32Array(n);
       for (let i = 0; i < n; i++) xs[i] = dv.getFloat64(off + i * 8, true);
       off += n * 8;
       for (let i = 0; i < n; i++) ys[i] = dv.getFloat32(off + i * 4, true);
       off += n * 4;
       chunks.push({ id, level, brk, xs, ys });
     }
-    return { kind: 'points', seq, chunks };
+    return { kind: "points", seq, chunks };
   }
   if (kind === 2) {
     const count = dv.getUint16(HEADER, true);
-    const spectra: SpectraFrame['spectra'] = [];
+    const spectra: SpectraFrame["spectra"] = [];
     let off = HEADER + 8;
     for (let s = 0; s < count; s++) {
-      const id = dv.getUint16(off, true), n = dv.getUint32(off + 4, true), floor = dv.getFloat64(off + 8, true);
+      const id = dv.getUint16(off, true),
+        n = dv.getUint32(off + 4, true),
+        floor = dv.getFloat64(off + 8, true);
       off += 16;
-      const f = new Float32Array(n), a = new Float32Array(n);
+      const f = new Float32Array(n),
+        a = new Float32Array(n);
       for (let i = 0; i < n; i++) f[i] = dv.getFloat32(off + i * 4, true);
       for (let i = 0; i < n; i++) a[i] = dv.getFloat32(off + (n + i) * 4, true);
       off += n * 8;
       spectra.push({ id, f, a, floor: isNaN(floor) ? null : floor });
     }
-    return { kind: 'spectra', seq, spectra };
+    return { kind: "spectra", seq, spectra };
   }
   if (kind === 3) {
-    const type = dv.getUint8(28) as ElementType, Elements = ELEMENTS[type];
+    const type = dv.getUint8(28) as ElementType,
+      Elements = ELEMENTS[type];
     if (!Elements) return null;
     const utf8 = new TextDecoder();
     let off = CAPTURE_HEAD;
-    const [route, rpc, name, units, xName, xUnits] = Array.from({ length: 6 }, (_, i) => {
-      const length = dv.getUint16(48 + 2 * i, true), text = utf8.decode(new Uint8Array(buf, off, length));
-      off += length;
-      return text;
-    });
-    const start = Math.ceil(off / 8) * 8, elements = new Elements(buf, start, dv.getUint32(24, true));
-    const bins = Math.ceil((start + elements.byteLength) / 8) * 8, m = dv.getUint32(bins, true);
-    const spectrum = { f: new Float32Array(buf, bins + 8, m), a: new Float32Array(buf, bins + 8 + 4 * m, m) };
-    return { kind: 'capture', seq, route, rpc, number: Number(dv.getBigUint64(16, true)), type, calibration: dv.getFloat32(32, true), x0: dv.getFloat32(36, true), dx: dv.getFloat32(40, true), name, units, xName, xUnits, elements, spectrum };
+    const [route, rpc, name, units, xName, xUnits] = Array.from(
+      { length: 6 },
+      (_, i) => {
+        const length = dv.getUint16(48 + 2 * i, true),
+          text = utf8.decode(new Uint8Array(buf, off, length));
+        off += length;
+        return text;
+      },
+    );
+    const start = Math.ceil(off / 8) * 8,
+      elements = new Elements(buf, start, dv.getUint32(24, true));
+    const bins = Math.ceil((start + elements.byteLength) / 8) * 8,
+      m = dv.getUint32(bins, true);
+    const spectrum = {
+      f: new Float32Array(buf, bins + 8, m),
+      a: new Float32Array(buf, bins + 8 + 4 * m, m),
+    };
+    return {
+      kind: "capture",
+      seq,
+      route,
+      rpc,
+      number: Number(dv.getBigUint64(16, true)),
+      type,
+      calibration: dv.getFloat32(32, true),
+      x0: dv.getFloat32(36, true),
+      dx: dv.getFloat32(40, true),
+      name,
+      units,
+      xName,
+      xUnits,
+      elements,
+      spectrum,
+    };
   }
   return null;
 }
 
 /** The page's message naming the trace ids it shows as spectra. */
-export const spectraMessage = (ids: number[]) => JSON.stringify({ type: 'spectra', traces: ids } satisfies PageMessage);
+export const spectraMessage = (ids: number[]) =>
+  JSON.stringify({ type: "spectra", traces: ids } satisfies PageMessage);
 /** Whether the page holds a plot paused, so the hub holds its history as it was then. */
-export const holdMessage = (on: boolean) => JSON.stringify({ type: 'hold', on } satisfies PageMessage);
+export const holdMessage = (on: boolean) =>
+  JSON.stringify({ type: "hold", on } satisfies PageMessage);
 /**
  * The page's ask of capture RPC `rpc` of the device at `route`: `type`
  * 'capture' for one capture now, 'repeat' for captures again and again
  * `delay` seconds after each, or 'stop' to take both back.
  */
-export const captureMessage = (type: 'capture' | 'repeat' | 'stop', route: string, rpc: string, delay?: number) => JSON.stringify({ type, route, rpc, ...(type === 'repeat' && { delay }) });
+export const captureMessage = (
+  type: "capture" | "repeat" | "stop",
+  route: string,
+  rpc: string,
+  delay?: number,
+) => JSON.stringify({ type, route, rpc, ...(type === "repeat" && { delay }) });
 
 /** The page's ask that the hub look each device up in the catalog of published firmware. */
-export const checkMessage = () => JSON.stringify({ type: 'check' } satisfies PageMessage);
+export const checkMessage = () =>
+  JSON.stringify({ type: "check" } satisfies PageMessage);
 /** The page's ask to upgrade the device at `route` from `source`, a file's bytes following with no other message between. */
-export const upgradeMessage = (route: string, source: ImageSource) => JSON.stringify({ type: 'upgrade', route, source } satisfies PageMessage);
+export const upgradeMessage = (route: string, source: ImageSource) =>
+  JSON.stringify({ type: "upgrade", route, source } satisfies PageMessage);
 /** The source of an upgrade: the newest release, the release in `file`, or the file `name` of `size` bytes. */
-export const imageSource = { latest: (): ImageSource => ({ kind: 'latest' }), release: (file: string): ImageSource => ({ kind: 'release', file }), file: (name: string, size: number): ImageSource => ({ kind: 'file', name, size }) };
+export const imageSource = {
+  latest: (): ImageSource => ({ kind: "latest" }),
+  release: (file: string): ImageSource => ({ kind: "release", file }),
+  file: (name: string, size: number): ImageSource => ({
+    kind: "file",
+    name,
+    size,
+  }),
+};
 /** The page's ask of the upgrade of the device at `route`: `type` 'cancel' to take it back or clear it, 'retry' to run a failed one again. */
-export const upgradeAsk = (type: 'cancel' | 'retry', route: string) => JSON.stringify({ type, route } satisfies PageMessage);
+export const upgradeAsk = (type: "cancel" | "retry", route: string) =>
+  JSON.stringify({ type, route } satisfies PageMessage);
 
 /** What one device made of a call or a read; `unknown` may or may not have taken effect, and `skipped` sent nothing as another refused. */
 export type Outcome =
-  | { state: 'ok'; route: string; value: unknown }
-  | { state: 'error' | 'unknown' | 'refused'; route: string; error: string }
-  | { state: 'skipped'; route: string };
+  | { state: "ok"; route: string; value: unknown }
+  | { state: "error" | "unknown" | "refused"; route: string; error: string }
+  | { state: "skipped"; route: string };
 
 /** An outcome for every route the call named, in its order. Nothing was sent unless `sent`. */
 export interface CallReply {
@@ -623,7 +727,7 @@ export interface ExportRange {
 
 /** A request of an /api route, `R` its reply. */
 interface Outgoing<R> {
-  method: 'GET' | 'POST';
+  method: "GET" | "POST";
   url: string;
   body?: string;
   /** Never set: what `send` types the reply by. */
@@ -631,9 +735,20 @@ interface Outgoing<R> {
 }
 
 /** The /api request of `path`: a GET with `query`, or a POST of `body` as JSON. */
-const request = <R>(path: string, { query, body }: { query?: Record<string, string | number | boolean | null>; body?: object } = {}): Outgoing<R> => ({
-  method: body === undefined ? 'GET' : 'POST',
-  url: query ? `${path}?${new URLSearchParams(query as Record<string, string>)}` : path,
+const request = <R>(
+  path: string,
+  {
+    query,
+    body,
+  }: {
+    query?: Record<string, string | number | boolean | null>;
+    body?: object;
+  } = {},
+): Outgoing<R> => ({
+  method: body === undefined ? "GET" : "POST",
+  url: query
+    ? `${path}?${new URLSearchParams(query as Record<string, string>)}`
+    : path,
   ...(body !== undefined && { body: JSON.stringify(body) }),
 });
 
@@ -642,10 +757,23 @@ const request = <R>(path: string, { query, body }: { query?: Record<string, stri
  * an Error. Aborting `signal` ends the request, its reply unread, and
  * throws the signal's reason.
  */
-async function send<R>({ method, url, body }: Outgoing<R>, signal?: AbortSignal): Promise<R> {
-  const init = method === 'GET' ? { signal } : { method, headers: { 'content-type': 'application/json' }, body, signal };
+async function send<R>(
+  { method, url, body }: Outgoing<R>,
+  signal?: AbortSignal,
+): Promise<R> {
+  const init =
+    method === "GET"
+      ? { signal }
+      : {
+          method,
+          headers: { "content-type": "application/json" },
+          body,
+          signal,
+        };
   const r = await fetch(url, init);
-  const reply = await r.json().catch(() => ({ error: `${r.status} ${r.statusText}` }));
+  const reply = await r
+    .json()
+    .catch(() => ({ error: `${r.status} ${r.statusText}` }));
   if (!r.ok) throw new Error(reply.error ?? `${r.status} ${r.statusText}`);
   return reply;
 }
@@ -653,28 +781,54 @@ async function send<R>({ method, url, body }: Outgoing<R>, signal?: AbortSignal)
 /** The request of each /api route, the one `protocol.rs` declares, as `api` sends it. */
 export const requests = {
   /** Calls RPC `name` with `value`, as typed, on every device of `routes`. */
-  call: (name: string, value: string, routes: string[]) => request<CallReply>('/api/call', { body: { name, value, routes } }),
+  call: (name: string, value: string, routes: string[]) =>
+    request<CallReply>("/api/call", { body: { name, value, routes } }),
   /** Reads `names` of the device at `route`. */
-  read: (route: string, names: string[]) => request<ReadReply>('/api/read', { body: { route, names } }),
+  read: (route: string, names: string[]) =>
+    request<ReadReply>("/api/read", { body: { route, names } }),
   /** Looks for devices, on the network too when `network`. */
-  discover: (network: boolean) => request<DiscoverReply>('/api/discover', { query: { network } }),
+  discover: (network: boolean) =>
+    request<DiscoverReply>("/api/discover", { query: { network } }),
   /** Opens the devices in place of the hub's, or the proxy's default for none. */
-  mount: (mounts: MountArg[]) => request<Record<string, never>>('/api/mount', { body: { mounts } }),
+  mount: (mounts: MountArg[]) =>
+    request<Record<string, never>>("/api/mount", { body: { mounts } }),
   /** Sets the decimation every page shares. */
-  setPps: (pps: number) => request<Pps>('/api/pps', { body: { pps } }),
+  setPps: (pps: number) => request<Pps>("/api/pps", { body: { pps } }),
   /** Keeps `seconds` of each stream's raw history, in at most `bytes` across every stream. */
-  setHistory: (seconds: number, bytes: number) => request<History>('/api/history', { body: { seconds, bytes: Math.round(bytes) } }),
+  setHistory: (seconds: number, bytes: number) =>
+    request<History>("/api/history", {
+      body: { seconds, bytes: Math.round(bytes) },
+    }),
   /** Reads trace `id` of hub `hub` between t0 and t1 for a plot `width` px wide. */
-  window: ({ hub, id, t0, t1, width }: WindowArgs) => request<WindowReply>('/api/window', { query: { hub, id, t0, t1, width: Math.round(width) } }),
+  window: ({ hub, id, t0, t1, width }: WindowArgs) =>
+    request<WindowReply>("/api/window", {
+      query: { hub, id, t0, t1, width: Math.round(width) },
+    }),
   /** Reads every raw row of trace `id` of hub `hub` between t0 and t1, or, past `limit` rows, only how many. */
-  rows: ({ hub, id, t0, t1, limit }: RowsArgs) => request<RowsReply>('/api/rows', { query: { hub, id, t0, t1, limit } }),
+  rows: ({ hub, id, t0, t1, limit }: RowsArgs) =>
+    request<RowsReply>("/api/rows", { query: { hub, id, t0, t1, limit } }),
 };
 
-type Api = { [K in keyof typeof requests]: (typeof requests)[K] extends (...args: infer A) => Outgoing<infer R> ? (...args: A) => Promise<R> : never };
+type Api = {
+  [K in keyof typeof requests]: (typeof requests)[K] extends (
+    ...args: infer A
+  ) => Outgoing<infer R>
+    ? (...args: A) => Promise<R>
+    : never;
+};
 
 /**
  * The /api routes. Each sends the request of `requests` its arguments
  * build and returns its reply. A window read ends as `signal` among its
  * arguments aborts it.
  */
-export const api = Object.fromEntries(Object.entries(requests).map(([name, build]) => [name, (...args: unknown[]) => send((build as (...args: unknown[]) => Outgoing<unknown>)(...args), (args[0] as { signal?: AbortSignal } | undefined)?.signal)])) as Api;
+export const api = Object.fromEntries(
+  Object.entries(requests).map(([name, build]) => [
+    name,
+    (...args: unknown[]) =>
+      send(
+        (build as (...args: unknown[]) => Outgoing<unknown>)(...args),
+        (args[0] as { signal?: AbortSignal } | undefined)?.signal,
+      ),
+  ]),
+) as Api;

@@ -1,0 +1,3 @@
+# The messages the hub and the page record, compared byte for byte.
+tests/fixtures/hub/
+tests/fixtures/page/

@@ -2,13 +2,24 @@
 // (twinleaf-web/src/wire.rs `encode_capture`), and a hub that lists capture
 // RPCs, takes the page's asks and tells where each capture stands as the
 // hub does (twinleaf-web/src/captures.rs).
-import { captureKey } from '../../src/lib/protocol.ts';
-import { chip } from '../../src/lib/tabs.ts';
-import * as clock from '../../src/lib/clock.ts';
-import { change } from '../fixtures/hub.js';
+import { captureKey } from "../../src/lib/protocol.ts";
+import { chip } from "../../src/lib/tabs.ts";
+import * as clock from "../../src/lib/clock.ts";
+import { change } from "../fixtures/hub.js";
 
 /** The typed array of each element type a capture frame carries, by the protocol's code. */
-export const ELEMENTS = { 0x10: Uint8Array, 0x11: Int8Array, 0x20: Uint16Array, 0x21: Int16Array, 0x40: Uint32Array, 0x41: Int32Array, 0x42: Float32Array, 0x80: BigUint64Array, 0x81: BigInt64Array, 0x82: Float64Array };
+export const ELEMENTS = {
+  0x10: Uint8Array,
+  0x11: Int8Array,
+  0x20: Uint16Array,
+  0x21: Int16Array,
+  0x40: Uint32Array,
+  0x41: Int32Array,
+  0x42: Float32Array,
+  0x80: BigUint64Array,
+  0x81: BigInt64Array,
+  0x82: Float64Array,
+};
 
 /**
  * The frame of capture `number` of `rpc` of the device at `route`, as the
@@ -17,12 +28,36 @@ export const ELEMENTS = { 0x10: Uint8Array, 0x11: Int8Array, 0x20: Uint16Array, 
  * `xUnits`, and `spectrum`, {f, a}, the hub's estimate of their spectrum
  * along the reciprocal of x, none unless given. Returns its ArrayBuffer.
  */
-export function encodeCapture({ route, rpc, number, type, calibration, x0, dx, name, units, xName, xUnits, elements, spectrum = { f: [], a: [] } }) {
-  const utf8 = new TextEncoder(), strings = [route, rpc, name, units, xName, xUnits].map((s) => utf8.encode(s));
-  const text = strings.reduce((n, s) => n + s.length, 0), padded = Math.ceil(text / 8) * 8;
-  const data = new Uint8Array(elements.buffer, elements.byteOffset, elements.byteLength);
-  const bins = 64 + padded + Math.ceil(data.length / 8) * 8, m = spectrum.f.length;
-  const bytes = new Uint8Array(bins + 8 + 8 * m), dv = new DataView(bytes.buffer);
+export function encodeCapture({
+  route,
+  rpc,
+  number,
+  type,
+  calibration,
+  x0,
+  dx,
+  name,
+  units,
+  xName,
+  xUnits,
+  elements,
+  spectrum = { f: [], a: [] },
+}) {
+  const utf8 = new TextEncoder(),
+    strings = [route, rpc, name, units, xName, xUnits].map((s) =>
+      utf8.encode(s),
+    );
+  const text = strings.reduce((n, s) => n + s.length, 0),
+    padded = Math.ceil(text / 8) * 8;
+  const data = new Uint8Array(
+    elements.buffer,
+    elements.byteOffset,
+    elements.byteLength,
+  );
+  const bins = 64 + padded + Math.ceil(data.length / 8) * 8,
+    m = spectrum.f.length;
+  const bytes = new Uint8Array(bins + 8 + 8 * m),
+    dv = new DataView(bytes.buffer);
   dv.setUint32(bins, m, true);
   for (let i = 0; i < m; i++) {
     dv.setFloat32(bins + 8 + 4 * i, spectrum.f[i], true);
@@ -47,7 +82,7 @@ export function encodeCapture({ route, rpc, number, type, calibration, x0, dx, n
 }
 
 /** The capture key of capture RPC `rpc` of the device at `route`, the root's unless given. */
-export const keyOf = (rpc, route = '/') => captureKey({ route, rpc });
+export const keyOf = (rpc, route = "/") => captureKey({ route, rpc });
 
 /**
  * Makes plot `id` of `page`'s open tab a plot of `kind`, with the fields of
@@ -58,16 +93,49 @@ export const keyOf = (rpc, route = '/') => captureKey({ route, rpc });
  * a sine of three turns, 1 ms apart, in V.
  */
 export function asKind(page, id, kind, more = {}) {
-  if (kind !== 'capture') return page.history.group('Prepare', () => page.ws.setPlot(id, { kind, ...more }));
-  const captures = page.ws.plots[id].items.map(({ key }) => ({ rpc: `${key}.capture`, label: { name: key, units: 'V', x_name: 'Time', x_units: 's' }, shot: () => ({ type: 0x42, calibration: 1, x0: 0, dx: 1e-3, elements: Float32Array.from({ length: 400 }, (_, i) => Math.sin((i / 400) * 6 * Math.PI)) }) }));
+  if (kind !== "capture")
+    return page.history.group("Prepare", () =>
+      page.ws.setPlot(id, { kind, ...more }),
+    );
+  const captures = page.ws.plots[id].items.map(({ key }) => ({
+    rpc: `${key}.capture`,
+    label: { name: key, units: "V", x_name: "Time", x_units: "s" },
+    shot: () => ({
+      type: 0x42,
+      calibration: 1,
+      x0: 0,
+      dx: 1e-3,
+      elements: Float32Array.from({ length: 400 }, (_, i) =>
+        Math.sin((i / 400) * 6 * Math.PI),
+      ),
+    }),
+  }));
   showCaptures(page.hub, captures);
-  page.history.group('Prepare', () => page.ws.setPlot(id, { kind, items: captures.map((c) => chip(keyOf(c.rpc))), ...more }));
+  page.history.group("Prepare", () =>
+    page.ws.setPlot(id, {
+      kind,
+      items: captures.map((c) => chip(keyOf(c.rpc))),
+      ...more,
+    }),
+  );
 }
 
 /** Serves `captures` on hub `hub`, as serveCaptures does, one shot of each sent already. */
 export function showCaptures(hub, captures) {
   serveCaptures(hub, captures);
-  for (const { rpc, label, shot } of captures) hub.binary(encodeCapture({ route: '/', rpc, number: 1, name: label.name, units: label.units, xName: label.x_name, xUnits: label.x_units, ...shot(1) }));
+  for (const { rpc, label, shot } of captures)
+    hub.binary(
+      encodeCapture({
+        route: "/",
+        rpc,
+        number: 1,
+        name: label.name,
+        units: label.units,
+        xName: label.x_name,
+        xUnits: label.x_units,
+        ...shot(1),
+      }),
+    );
 }
 
 /** Where the spectrum `fid` gives a shot peaks, as a bin of FID_BINS, near the sine's 2 MHz / (24π), 26.5 kHz. */
@@ -82,14 +150,34 @@ export const FID_BINS = 511;
  * 2 MHz / 1024 apart, a line at bin FID_PEAK over a floor, as large as the
  * shot.
  */
-export const fid = (n = 1500, amplitude = 20000) => (number) => ({
-  type: 0x21, calibration: 1e-4, x0: 0, dx: 5e-7,
-  elements: Int16Array.from({ length: n }, (_, i) => Math.round(amplitude * (1 + number / 100) * Math.exp(-i / (n / 3)) * Math.sin(i / 12))),
-  spectrum: {
-    f: Float32Array.from({ length: FID_BINS }, (_, k) => ((k + 1) * 2e6) / 1024),
-    a: Float32Array.from({ length: FID_BINS }, (_, k) => (1 + number / 100) * (1e-3 / (1 + ((k + 1 - FID_PEAK) / 1.5) ** 2) + 2e-6)),
-  },
-});
+export const fid =
+  (n = 1500, amplitude = 20000) =>
+  (number) => ({
+    type: 0x21,
+    calibration: 1e-4,
+    x0: 0,
+    dx: 5e-7,
+    elements: Int16Array.from({ length: n }, (_, i) =>
+      Math.round(
+        amplitude *
+          (1 + number / 100) *
+          Math.exp(-i / (n / 3)) *
+          Math.sin(i / 12),
+      ),
+    ),
+    spectrum: {
+      f: Float32Array.from(
+        { length: FID_BINS },
+        (_, k) => ((k + 1) * 2e6) / 1024,
+      ),
+      a: Float32Array.from(
+        { length: FID_BINS },
+        (_, k) =>
+          (1 + number / 100) *
+          (1e-3 / (1 + ((k + 1 - FID_PEAK) / 1.5) ** 2) + 2e-6),
+      ),
+    },
+  });
 
 /**
  * Has stub hub `hub` (hub.js `stubHub`) list `captures` as the capture
@@ -111,15 +199,41 @@ export const fid = (n = 1500, amplitude = 20000) => (number) => ({
  *   captures dropped, each capture in flight ended as the hub ends it.
  *   `find()` brings it back, alive, its captures listed again.
  */
-export function serveCaptures(hub, captures, route = '/') {
+export function serveCaptures(hub, captures, route = "/") {
   const send = (name, fields) => hub.text(change(name, hub.seq + 1, fields));
-  const slots = new Map(captures.map((c) => [c.rpc, { ...c, once: false, repeat: null, number: 0, running: false, timer: null, told: null }]));
-  const list = () => send('captures', { route, captures: captures.map(({ rpc }) => ({ rpc, label: slots.get(rpc).label ?? null })) });
+  const slots = new Map(
+    captures.map((c) => [
+      c.rpc,
+      {
+        ...c,
+        once: false,
+        repeat: null,
+        number: 0,
+        running: false,
+        timer: null,
+        told: null,
+      },
+    ]),
+  );
+  const list = () =>
+    send("captures", {
+      route,
+      captures: captures.map(({ rpc }) => ({
+        rpc,
+        label: slots.get(rpc).label ?? null,
+      })),
+    });
   const tell = (slot, state, more = {}) => {
     const told = JSON.stringify([state, more, slot.repeat, slot.number]);
     if (slot.told === told) return;
     slot.told = told;
-    send(`capture-${state}`, { route, rpc: slot.rpc, number: slot.number, repeat: slot.repeat, ...more });
+    send(`capture-${state}`, {
+      route,
+      rpc: slot.rpc,
+      number: slot.number,
+      repeat: slot.repeat,
+      ...more,
+    });
   };
   const wanted = (slot) => slot.once || slot.repeat !== null;
   /**
@@ -139,35 +253,61 @@ export function serveCaptures(hub, captures, route = '/') {
   /** Takes one capture of `slot`, and the next while the page asks for them again and again. */
   const run = (slot) => {
     slot.running = true;
-    tell(slot, 'capturing');
+    tell(slot, "capturing");
     slot.timer = clock.after(api.latency, () => {
       const failed = api.failing[slot.rpc];
       delete api.failing[slot.rpc];
       if (failed) {
         slot.once = false;
-        tell(slot, failed.error ? 'error' : failed, failed.error ? { error: failed.error, gone: false } : {});
+        tell(
+          slot,
+          failed.error ? "error" : failed,
+          failed.error ? { error: failed.error, gone: false } : {},
+        );
       } else if (wanted(slot)) {
         slot.number++;
-        const label = slot.label ?? { name: '', units: '', x_name: '', x_units: '' };
-        const frame = encodeCapture({ route, rpc: slot.rpc, number: slot.number, name: label.name, units: label.units, xName: label.x_name, xUnits: label.x_units, ...slot.shot(slot.number) });
+        const label = slot.label ?? {
+          name: "",
+          units: "",
+          x_name: "",
+          x_units: "",
+        };
+        const frame = encodeCapture({
+          route,
+          rpc: slot.rpc,
+          number: slot.number,
+          name: label.name,
+          units: label.units,
+          xName: label.x_name,
+          xUnits: label.x_units,
+          ...slot.shot(slot.number),
+        });
         slot.once = false;
         hub.binary(frame);
-        tell(slot, slot.repeat !== null ? 'waiting' : 'idle');
-      } else tell(slot, 'idle');
+        tell(slot, slot.repeat !== null ? "waiting" : "idle");
+      } else tell(slot, "idle");
       if (slot.repeat === null) return void (slot.running = false);
-      slot.timer = clock.after(Math.max(slot.repeat * 1000, failed ? 1000 : 0), () => (wanted(slot) ? run(slot) : ((slot.running = false), tell(slot, 'idle'))));
+      slot.timer = clock.after(
+        Math.max(slot.repeat * 1000, failed ? 1000 : 0),
+        () =>
+          wanted(slot)
+            ? run(slot)
+            : ((slot.running = false), tell(slot, "idle")),
+      );
     });
   };
   /** Takes one message of the page's, as the hub does once it has arrived. */
   const take = (msg) => {
-    const slot = msg.route === route && !api.lost ? slots.get(msg.rpc) : undefined;
+    const slot =
+      msg.route === route && !api.lost ? slots.get(msg.rpc) : undefined;
     if (!slot) return;
-    if (msg.type === 'capture') slot.once = true;
-    else if (msg.type === 'repeat') slot.repeat = Math.min(10, Math.max(0.05, msg.delay));
-    else if (msg.type === 'stop') [slot.once, slot.repeat] = [false, null];
+    if (msg.type === "capture") slot.once = true;
+    else if (msg.type === "repeat")
+      slot.repeat = Math.min(10, Math.max(0.05, msg.delay));
+    else if (msg.type === "stop") [slot.once, slot.repeat] = [false, null];
     else return;
     if (wanted(slot) && !slot.running) run(slot);
-    else if (!wanted(slot) && !slot.running) tell(slot, 'idle');
+    else if (!wanted(slot) && !slot.running) tell(slot, "idle");
   };
   // A message is on its way as the page's send returns, and the hub answers after, as over a socket.
   hub.post = (message) => {
@@ -176,30 +316,45 @@ export function serveCaptures(hub, captures, route = '/') {
     Promise.resolve().then(() => take(msg));
     return true;
   };
-  const presence = (state) => send('device', { route, name: 'test', serial: route, firmware: '1', presence: state });
+  const presence = (state) =>
+    send("device", {
+      route,
+      name: "test",
+      serial: route,
+      firmware: "1",
+      presence: state,
+    });
   Object.assign(api, {
-    asks: (rpc) => ({ once: slots.get(rpc).once, repeat: slots.get(rpc).repeat }),
+    asks: (rpc) => ({
+      once: slots.get(rpc).once,
+      repeat: slots.get(rpc).repeat,
+    }),
     number: (rpc) => slots.get(rpc).number,
-    reading: (rpc, read, size) => tell(slots.get(rpc), 'reading', { read, size }),
+    reading: (rpc, read, size) =>
+      tell(slots.get(rpc), "reading", { read, size }),
     lose() {
       api.lost = true;
-      presence('lost');
+      presence("lost");
       for (const slot of slots.values()) {
         const had = wanted(slot) || slot.running;
         clock.cancel(slot.timer);
         Object.assign(slot, { once: false, repeat: null, running: false });
-        if (had) tell(slot, 'error', { error: 'the device is gone', gone: true });
+        if (had)
+          tell(slot, "error", { error: "the device is gone", gone: true });
       }
     },
     find() {
       api.lost = false;
-      presence('alive');
+      presence("alive");
       list();
     },
   });
   if (!hub.session.devices.has(route)) {
-    send('routes', { mounts: null, routes: [...hub.session.devices.keys(), route] });
-    presence('alive');
+    send("routes", {
+      mounts: null,
+      routes: [...hub.session.devices.keys(), route],
+    });
+    presence("alive");
   }
   list();
   hub.captures = api;

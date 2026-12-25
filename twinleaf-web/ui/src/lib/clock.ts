@@ -90,8 +90,14 @@ export const cancel = (handle: Cancel | null | undefined) => void handle?.();
  * what a virtual clock still held when it ended, or when another began,
  * never runs.
  */
-export function virtual({ start = 10_000, wallStart = Date.UTC(2026, 0, 1) } = {}) {
-  let t = start, made = 0, timers: Timer[] = [], asked: Asked[] = [];
+export function virtual({
+  start = 10_000,
+  wallStart = Date.UTC(2026, 0, 1),
+} = {}) {
+  let t = start,
+    made = 0,
+    timers: Timer[] = [],
+    asked: Asked[] = [];
   /** Adds `entry` to `list` and returns what calls it off. */
   const hold = <E extends Asked | Timer>(list: E[], entry: E) => {
     list.push(entry);
@@ -102,12 +108,20 @@ export function virtual({ start = 10_000, wallStart = Date.UTC(2026, 0, 1) } = {
   /** The timer to run next of those due by `until`, if any. */
   const next = (until: number, among = timers) => {
     let first: Timer | null = null;
-    for (const e of among) if (e.fn && e.due <= until && (!first || e.due < first.due || (e.due === first.due && e.made < first.made))) first = e;
+    for (const e of among)
+      if (
+        e.fn &&
+        e.due <= until &&
+        (!first ||
+          e.due < first.due ||
+          (e.due === first.due && e.made < first.made))
+      )
+        first = e;
     return first;
   };
   const advance = (ms: number) => {
     const until = t + ms;
-    for (let e; (e = next(until)); ) {
+    for (let e; (e = next(until));) {
       t = e.due;
       const fn = e.fn;
       if (e.every) e.due += e.every;
@@ -127,8 +141,15 @@ export function virtual({ start = 10_000, wallStart = Date.UTC(2026, 0, 1) } = {
     now: () => t,
     wall: () => wallStart + (t - start),
     frame: (fn) => hold(asked, { fn }),
-    after: (ms, fn) => hold(timers, { fn, due: t + Math.max(0, ms || 0), made: made++ }),
-    every: (ms, fn) => hold(timers, { fn, due: t + Math.max(1, ms || 0), made: made++, every: Math.max(1, ms || 0) }),
+    after: (ms, fn) =>
+      hold(timers, { fn, due: t + Math.max(0, ms || 0), made: made++ }),
+    every: (ms, fn) =>
+      hold(timers, {
+        fn,
+        due: t + Math.max(1, ms || 0),
+        made: made++,
+        every: Math.max(1, ms || 0),
+      }),
   };
   clock = mine;
   return {
@@ -138,7 +159,14 @@ export function virtual({ start = 10_000, wallStart = Date.UTC(2026, 0, 1) } = {
       for (let i = 0; i < n; i++) nextFrame();
     },
     runTimers() {
-      for (let e; (e = next(Infinity, timers.filter((x) => !x.every))); ) advance(e.due - t);
+      for (
+        let e;
+        (e = next(
+          Infinity,
+          timers.filter((x) => !x.every),
+        ));
+      )
+        advance(e.due - t);
     },
     end() {
       timers = [];

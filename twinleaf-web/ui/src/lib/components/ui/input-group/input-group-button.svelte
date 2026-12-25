@@ -1,47 +1,48 @@
 <script module lang="ts">
-	import { tv } from "tailwind-variants";
+  import { tv } from "tailwind-variants";
 
-	const inputGroupButtonVariants = tv({
-		base: "gap-2 text-sm flex items-center shadow-none",
-		variants: {
-			size: {
-				xs: "h-6 gap-1 rounded-[calc(var(--radius)_-_3px)] px-1.5 [&>svg:not([class*='size-'])]:size-3.5",
-				sm: "",
-				"icon-xs": "size-6 rounded-[calc(var(--radius)_-_3px)] p-0 has-[>svg]:p-0",
-				"icon-sm": "size-8 p-0 has-[>svg]:p-0",
-			},
-		},
-		defaultVariants: {
-			size: "xs",
-		},
-	});
+  const inputGroupButtonVariants = tv({
+    base: "gap-2 text-sm flex items-center shadow-none",
+    variants: {
+      size: {
+        xs: "h-6 gap-1 rounded-[calc(var(--radius)_-_3px)] px-1.5 [&>svg:not([class*='size-'])]:size-3.5",
+        sm: "",
+        "icon-xs":
+          "size-6 rounded-[calc(var(--radius)_-_3px)] p-0 has-[>svg]:p-0",
+        "icon-sm": "size-8 p-0 has-[>svg]:p-0",
+      },
+    },
+    defaultVariants: {
+      size: "xs",
+    },
+  });
 </script>
 
 <script lang="ts">
-	import { Button } from "$lib/components/ui/button/index.ts";
-	import { cn } from "$lib/utils.ts";
-	import type { VariantProps } from "tailwind-variants";
-	import type { ComponentProps } from "svelte";
-	let {
-		ref = $bindable(null),
-		class: className,
-		children,
-		type = "button",
-		variant = "ghost",
-		size = "xs",
-		...restProps
-	}: Omit<ComponentProps<typeof Button>, "href" | "size"> & {
-		size?: VariantProps<typeof inputGroupButtonVariants>["size"];
-	} = $props();
+  import { Button } from "$lib/components/ui/button/index.ts";
+  import { cn } from "$lib/utils.ts";
+  import type { VariantProps } from "tailwind-variants";
+  import type { ComponentProps } from "svelte";
+  let {
+    ref = $bindable(null),
+    class: className,
+    children,
+    type = "button",
+    variant = "ghost",
+    size = "xs",
+    ...restProps
+  }: Omit<ComponentProps<typeof Button>, "href" | "size"> & {
+    size?: VariantProps<typeof inputGroupButtonVariants>["size"];
+  } = $props();
 </script>
 
 <Button
-	bind:ref
-	{type}
-	data-size={size}
-	{variant}
-	class={cn(inputGroupButtonVariants({ size }), className)}
-	{...restProps}
+  bind:ref
+  {type}
+  data-size={size}
+  {variant}
+  class={cn(inputGroupButtonVariants({ size }), className)}
+  {...restProps}
 >
-	{@render children?.()}
+  {@render children?.()}
 </Button>

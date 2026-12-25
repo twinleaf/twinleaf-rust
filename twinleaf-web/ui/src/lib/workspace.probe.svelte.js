@@ -1,13 +1,13 @@
 // What the Workspace test reads: effects over the open tab's layout and two
 // of its plots, each through a derived as a tile reads its plot, counting
 // their runs, and a change to what one plot's view shows.
-import { flushSync } from 'svelte';
-import { Workspace } from './workspace.svelte.ts';
-import { makeTab } from './tabs.ts';
-import { plotIds } from './layout.ts';
+import { flushSync } from "svelte";
+import { Workspace } from "./workspace.svelte.ts";
+import { makeTab } from "./tabs.ts";
+import { plotIds } from "./layout.ts";
 
 export function probe() {
-  const t = makeTab('A');
+  const t = makeTab("A");
   const ws = new Workspace({ tabs: [t], activeId: t.id });
   const [a, b] = plotIds(ws.layout);
   const runs = { layout: 0, other: 0, changed: 0 };

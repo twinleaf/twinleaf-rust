@@ -1,20 +1,23 @@
 <script lang="ts">
-	import { cn } from "$lib/utils.ts";
-	import type { HTMLAttributes } from "svelte/elements";
-	import type { WithElementRef } from "$lib/utils.ts";
-	let {
-		ref = $bindable(null),
-		class: className,
-		children,
-		...restProps
-	}: WithElementRef<HTMLAttributes<HTMLTableSectionElement>> = $props();
+  import { cn } from "$lib/utils.ts";
+  import type { HTMLAttributes } from "svelte/elements";
+  import type { WithElementRef } from "$lib/utils.ts";
+  let {
+    ref = $bindable(null),
+    class: className,
+    children,
+    ...restProps
+  }: WithElementRef<HTMLAttributes<HTMLTableSectionElement>> = $props();
 </script>
 
 <tfoot
-	bind:this={ref}
-	data-slot="table-footer"
-	class={cn("bg-muted/50 border-t font-medium [&>tr]:last:border-b-0", className)}
-	{...restProps}
+  bind:this={ref}
+  data-slot="table-footer"
+  class={cn(
+    "bg-muted/50 border-t font-medium [&>tr]:last:border-b-0",
+    className,
+  )}
+  {...restProps}
 >
-	{@render children?.()}
+  {@render children?.()}
 </tfoot>
