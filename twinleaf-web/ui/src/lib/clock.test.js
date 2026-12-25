@@ -106,14 +106,11 @@ describe("the virtual clock", () => {
   it("runs a timer made by a timer in the same advance when it comes due within it", () => {
     v = clock.virtual();
     const ran = [];
-    clock.after(
-      10,
-      () => (
-        ran.push("a"),
-        clock.after(5, () => ran.push("b")),
-        clock.after(50, () => ran.push("late"))
-      ),
-    );
+    clock.after(10, () => {
+      ran.push("a");
+      clock.after(5, () => ran.push("b"));
+      return clock.after(50, () => ran.push("late"));
+    });
     clock.after(15, () => ran.push("c"));
     v.advance(20);
     expect(ran).toEqual(["a", "c", "b"]);
@@ -122,12 +119,10 @@ describe("the virtual clock", () => {
   it("runs a frame’s callbacks after the timers due by it, in the order asked, the ones they ask for a frame later", () => {
     v = clock.virtual({ start: 0 });
     const ran = [];
-    clock.frame(
-      (t) => (
-        ran.push(["first", t]),
-        clock.frame(() => ran.push(["next frame", clock.now()]))
-      ),
-    );
+    clock.frame((t) => {
+      ran.push(["first", t]);
+      return clock.frame(() => ran.push(["next frame", clock.now()]));
+    });
     const off = clock.frame(() => ran.push(["called off"]));
     clock.frame(() => ran.push(["third"]));
     clock.after(1, () => ran.push(["timer", clock.now()]));
@@ -155,10 +150,10 @@ describe("the virtual clock", () => {
     v = clock.virtual({ start: 0 });
     const ran = [];
     clock.every(40, () => ran.push(`tick ${clock.now()}`));
-    clock.after(
-      100,
-      () => (ran.push("a"), clock.after(30, () => ran.push("b"))),
-    );
+    clock.after(100, () => {
+      ran.push("a");
+      return clock.after(30, () => ran.push("b"));
+    });
     v.runTimers();
     expect(ran).toEqual(["tick 40", "tick 80", "a", "tick 120", "b"]);
     expect(clock.now()).toBe(130);

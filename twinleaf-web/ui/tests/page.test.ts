@@ -21,7 +21,6 @@ import {
   dropped,
   feed,
   focusPage,
-  frames,
   glide,
   headerSpot,
   leafOf,

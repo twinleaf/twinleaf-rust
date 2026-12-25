@@ -213,7 +213,10 @@
           class="dock-button"
           aria-label="{does} the {side} dock"
           data-focus-skip={rail ? undefined : ""}
-          onclick={(e) => (e.stopPropagation(), setHidden(!docks.hidden[side]))}
+          onclick={(e) => {
+            e.stopPropagation();
+            setHidden(!docks.hidden[side]);
+          }}
         >
           {#if docks.hidden[side]}<ShowIcon />{:else}<HideIcon />{/if}
         </button>

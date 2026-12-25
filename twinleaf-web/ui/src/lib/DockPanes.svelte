@@ -145,9 +145,18 @@
       narrow: narrow.current,
     } as DragFrom;
     const unclaim = claim("drag", {
-      on: { cancel: () => (putBack(side, from), release(), from.ends()) },
+      on: {
+        cancel: () => {
+          putBack(side, from);
+          release();
+          return from.ends();
+        },
+      },
     });
-    const blur = () => (release(), from.ends());
+    const blur = () => {
+      release();
+      return from.ends();
+    };
     const pressed = handlePress;
     const moved = (e: MouseEvent) =>
       pressed !== null &&

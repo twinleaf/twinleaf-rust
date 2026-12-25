@@ -49,7 +49,7 @@ const windows = (p) => [
   ...new Set(plotIds(p.ws.layout).map((id) => p.views.get(id).window)),
 ];
 /** The text each plot draws in its readout of the window, on the next frames, as the readout shows a while after the window changes. */
-async function readouts(p) {
+async function readouts() {
   const fillText = vi.spyOn(CanvasRenderingContext2D.prototype, "fillText");
   await frames(3);
   const drawn = fillText.mock.calls.map(([text]) => String(text));
@@ -90,7 +90,7 @@ describe("the window field", () => {
           await until(() => reads() === windowText(s)),
           `${text} reads as ${windowText(s)}, not ${reads()}`,
         ).toBe(true);
-        const drawn = await readouts(p);
+        const drawn = await readouts();
         expect(
           drawn.filter((t) => t === windowText(s)).length,
           `${text}: each plot's readout, among ${drawn.join(" | ")}`,

@@ -413,7 +413,11 @@ describe("the hub’s messages", () => {
 });
 
 describe("a plot", () => {
-  afterEach(() => (gone(), vi.unstubAllGlobals(), vi.restoreAllMocks()));
+  afterEach(() => {
+    gone();
+    vi.unstubAllGlobals();
+    return vi.restoreAllMocks();
+  });
 
   it("marks a gap a sample wide with a line, and one wide enough to see with a band from the point before to that after", async () => {
     const w = await drawnPlots([["sine.sine"]]),

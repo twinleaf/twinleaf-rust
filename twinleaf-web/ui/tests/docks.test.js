@@ -413,7 +413,10 @@ async function rest() {
   expect(await rested(stand, 3), "the docks stand still").toBe(true);
 }
 /** Lets the rails widen for a panel held. */
-const held = async () => (await wait(500), await rested(stand, 3));
+const held = async () => {
+  await wait(500);
+  return await rested(stand, 3);
+};
 const press = (side) => clickOn(frameOf(side).querySelector(".dock-button"));
 /** Moves `panel` to the other dock by its header's menu. */
 async function sendAcross(panel) {
@@ -511,7 +514,10 @@ const PLAY = {
     }
     if (how === "escape") await pressKey("Escape");
     else await carry(spot(across(side)));
-    if (how === "back") (await carry(overPlots()), await carry(spot(side)));
+    if (how === "back") {
+      await carry(overPlots());
+      await carry(spot(side));
+    }
     await held();
     const places = all(".dock-side:not(.rail) .dock-button").flatMap((el) =>
       all(".dock-panel.shadow:first-child", el.closest(".dock-frame")).map(
@@ -607,13 +613,17 @@ const PLAY = {
   /** Folds every panel of the properties in the dock. */
   async shut({ side }) {
     for (const panel of filteredIn(side))
-      if (panel.matches(".open"))
-        (await clickOn(titleIn(panel)), await settle(6));
+      if (panel.matches(".open")) {
+        await clickOn(titleIn(panel));
+        await settle(6);
+      }
   },
   /** Picks a setting, whose panel then shows its edit bar. */
   async pick() {
-    if (!panelOf("settings").matches(".open"))
-      (await clickOn(titleIn(panelOf("settings"))), await settle(6));
+    if (!panelOf("settings").matches(".open")) {
+      await clickOn(titleIn(panelOf("settings")));
+      await settle(6);
+    }
     panelOf("settings").querySelector(LIST).scrollTop = 0;
     await clickOn(panelOf("settings").querySelector("tr[id^=prop-] td"));
   },
@@ -938,10 +948,10 @@ const LAWS = {
   ],
   "a handle stays under the pointer that drags it, and where it is let go": [
     ({ s }) => s.t === "handle",
-    ({ s, off, to, by }) => (
-      near(off, 0, 2 + Math.abs(by) / 25),
-      near(centre(handleOf(s.side))[0], to, 2 + Math.abs(by) / 25)
-    ),
+    ({ s, off, to, by }) => {
+      near(off, 0, 2 + Math.abs(by) / 25);
+      return near(centre(handleOf(s.side))[0], to, 2 + Math.abs(by) / 25);
+    },
   ],
   "a handle moves its own dock alone, at every frame": [
     ({ s }) => s.t === "handle",
@@ -979,7 +989,8 @@ async function ready(s) {
   else if (s.t === "pick") s.side = holding((id) => id === "settings");
   else if (s.t === "use") {
     // In a low window, and in a dock with a list that scrolls there, if one has.
-    (await browser.viewport(1200, 340), await rest());
+    await browser.viewport(1200, 340);
+    await rest();
     s.side =
       [s.side, across(s.side)].find(
         (side) => barsOf(side).length > !!laneOf(side),
@@ -993,12 +1004,17 @@ async function ready(s) {
     ...(s.rail && { [across(s.side)]: true }),
   };
   for (const side of SIDES)
-    if (side in asked && railed(side) !== asked[side])
-      (await press(side), await rest());
+    if (side in asked && railed(side) !== asked[side]) {
+      await press(side);
+      await rest();
+    }
   s.panel = pick(panelsOf(s.side), s.n);
 }
 
-afterAll(() => (on.dispose(), browser.viewport(1200, 900)));
+afterAll(() => {
+  on.dispose();
+  return browser.viewport(1200, 900);
+});
 
 it("the docks show their panels whole, apart and in reach, and stay where they are but for what is asked of them", async () => {
   const laws = judge(LAWS),

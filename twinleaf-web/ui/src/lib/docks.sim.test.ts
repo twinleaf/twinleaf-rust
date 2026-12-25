@@ -210,7 +210,10 @@ beforeAll(() => {
     scrollIntoView() {},
   });
 });
-afterAll(() => (vi.restoreAllMocks(), vi.unstubAllGlobals()));
+afterAll(() => {
+  vi.restoreAllMocks();
+  return vi.unstubAllGlobals();
+});
 
 let page: Page,
   time: ReturnType<typeof clock.virtual>,
@@ -234,26 +237,33 @@ function open(ws: Workspace, history: History) {
     target: document.body,
     context: new Map([["page", page]]),
   });
-  close = () => (void unmount(app), time.end());
+  close = () => {
+    void unmount(app);
+    return time.end();
+  };
   rest();
 }
 /** Lets a dock that slides come to rest. */
-const rest = () => (flushSync(), time.advance(600), flushSync());
-const narrowed = (is: boolean) => (
-  (narrow = is),
-  asking.dispatchEvent(new Event("change")),
-  rest()
-);
-const escape = () => (
+const rest = () => {
+  flushSync();
+  time.advance(600);
+  return flushSync();
+};
+const narrowed = (is: boolean) => {
+  narrow = is;
+  asking.dispatchEvent(new Event("change"));
+  return rest();
+};
+const escape = () => {
   document.body.dispatchEvent(
     new KeyboardEvent("keydown", {
       key: "Escape",
       bubbles: true,
       cancelable: true,
     }),
-  ),
-  flushSync()
-);
+  );
+  return flushSync();
+};
 /** The pointer at (x, y), on `el`, or over the page too once that has left it, sending events `types`. */
 function mouse(el: Element, x: number, y: number, ...types: string[]) {
   for (const type of types)
@@ -315,7 +325,10 @@ type Look = ReturnType<typeof look>;
 
 /** Does what `how` says to the page. `narrow` is the window made narrow and wide again, `gone` the page closed and opened again, and one ending in `Escape` that and then Escape; after one ending in `Up` the pointer is let go without moving. */
 function end(how: string) {
-  if (how.startsWith("narrow")) (narrowed(true), narrowed(false));
+  if (how.startsWith("narrow")) {
+    narrowed(true);
+    narrowed(false);
+  }
   if (how === "blur") window.dispatchEvent(new FocusEvent("blur"));
   if (how.startsWith("undo")) page.history.undo();
   if (how.startsWith("tab"))

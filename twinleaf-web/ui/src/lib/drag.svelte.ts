@@ -616,7 +616,10 @@ export class Drags {
         { kind: p.kind, items: p.items.filter((i) => i.id !== item.id) },
         item.key,
       );
-      if (!kind) return (this.refused(), null);
+      if (!kind) {
+        this.refused();
+        return null;
+      }
       const seen = new Set();
       const items = (to.items ?? [...p.items, item])
         .map(own)

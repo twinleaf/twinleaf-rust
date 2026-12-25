@@ -190,7 +190,10 @@ describe("the Selection, against a model of it", () => {
             rowNarrowing = null;
             if (a.how === "right") {
               s.rowMenu(a.key);
-              if (!before.includes(a.key)) (setRows([a.key]), (anchor = a.key));
+              if (!before.includes(a.key)) {
+                setRows([a.key]);
+                anchor = a.key;
+              }
             } else if (
               a.how === "click" &&
               a.clicks &&
@@ -307,7 +310,10 @@ describe("the Selection, against a model of it", () => {
               expect([...s.plots].sort()).toEqual(
                 narrowing ? [narrowing] : [...was].sort(),
               );
-              if (rowNarrowing) (setRows([rowNarrowing]), seen.rowNarrowed++);
+              if (rowNarrowing) {
+                setRows([rowNarrowing]);
+                seen.rowNarrowed++;
+              }
               narrowing = null;
             } else if (!narrowing && !rowNarrowing)
               expect(state()).toBe(before);

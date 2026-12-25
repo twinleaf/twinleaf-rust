@@ -193,10 +193,10 @@
                   class="size-5"
                   tabindex={-1}
                   data-command="duplicateTab"
-                  onclick={(e) => (
-                    e.stopPropagation(),
-                    runOn("duplicateTab", t.id)
-                  )}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    runOn("duplicateTab", t.id);
+                  }}
                 />
                 <IconButton
                   icon={close.icon!}
@@ -204,10 +204,10 @@
                   class="size-5"
                   tabindex={-1}
                   data-command="closeTab"
-                  onclick={(e) => (
-                    e.stopPropagation(),
-                    runOn("closeTab", t.id)
-                  )}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    runOn("closeTab", t.id);
+                  }}
                 />
               </div>
             {/snippet}

@@ -61,11 +61,14 @@ export async function whole(
   drawing();
   const timers = new Map<number, clock.Cancel>();
   let ids = 1e9;
-  const hold = (cancel: clock.Cancel) => (timers.set(++ids, cancel), ids),
-    release = (id: number) => (
-      clock.cancel(timers.get(id)),
-      void timers.delete(id)
-    );
+  const hold = (cancel: clock.Cancel) => {
+      timers.set(++ids, cancel);
+      return ids;
+    },
+    release = (id: number) => {
+      clock.cancel(timers.get(id));
+      return void timers.delete(id);
+    };
   vi.stubGlobal(
     "setTimeout",
     (fn: (...args: unknown[]) => void, ms: number, ...args: unknown[]) =>
@@ -213,13 +216,13 @@ export async function click(
 export const menuOf = (
   el: Element,
   { keys = false, ...at }: MouseEventInit & { keys?: boolean } = {},
-) => (
+) => {
   keys &&
     el.dispatchEvent(
       new MouseEvent("contextmenu", { bubbles: true, cancelable: true, ...at }),
-    ),
-  click(el, { button: 2, times: keys ? 0 : 1, ...at })
-);
+    );
+  return click(el, { button: 2, times: keys ? 0 : 1, ...at });
+};
 
 /** Presses the last key `name` names, those before it held, as 'Control+z', where focus is, and lets go of it. Enter and Space press the button focus is on, a letter goes into the field it is in and Backspace takes one out, unless the page takes them. */
 export function strike(name: string) {
@@ -258,4 +261,7 @@ export function type(el: HTMLInputElement, text: string) {
   el.dispatchEvent(new InputEvent("input", { bubbles: true }));
 }
 /** `strike`s, and lets the page draw what the key did. */
-export const key = (name: string) => (strike(name), frames(2));
+export const key = (name: string) => {
+  strike(name);
+  return frames(2);
+};

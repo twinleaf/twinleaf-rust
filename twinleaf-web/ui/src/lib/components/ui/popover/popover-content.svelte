@@ -34,11 +34,17 @@
       className,
     )}
     {...restProps}
-    onInteractOutside={(e) => (layer.outside(), onInteractOutside?.(e))}
-    onCloseAutoFocus={(e) => (layer.closing(e), onCloseAutoFocus?.(e))}
-    onEscapeKeydown={(e) => (
-      layer.escape(e),
-      e.defaultPrevented || onEscapeKeydown?.(e)
-    )}
+    onInteractOutside={(e) => {
+      layer.outside();
+      return onInteractOutside?.(e);
+    }}
+    onCloseAutoFocus={(e) => {
+      layer.closing(e);
+      return onCloseAutoFocus?.(e);
+    }}
+    onEscapeKeydown={(e) => {
+      layer.escape(e);
+      return e.defaultPrevented || onEscapeKeydown?.(e);
+    }}
   />
 </PopoverPortal>

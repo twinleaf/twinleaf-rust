@@ -66,24 +66,30 @@ const TIME = '[aria-label="Time limit"]',
   POPOVER = ".history-set";
 /** Lets what an event began run on: effects, and what the popups do a tick later. */
 async function rest() {
-  for (let i = 0; i < 3; i++)
-    (flushSync(), await tick(), await new Promise((done) => setTimeout(done)));
+  for (let i = 0; i < 3; i++) {
+    flushSync();
+    await tick();
+    await new Promise((done) => setTimeout(done));
+  }
 }
-const press = (el: HTMLElement, type: string) => (
-    el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 })),
-    rest()
-  ),
-  click = (el: HTMLElement) => (el.click(), rest());
-const escape = () => (
+const press = (el: HTMLElement, type: string) => {
+    el.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }));
+    return rest();
+  },
+  click = (el: HTMLElement) => {
+    el.click();
+    return rest();
+  };
+const escape = () => {
   document.activeElement!.dispatchEvent(
     new KeyboardEvent("keydown", {
       key: "Escape",
       bubbles: true,
       cancelable: true,
     }),
-  ),
-  rest()
-);
+  );
+  return rest();
+};
 const open = () => click(one(".history"));
 /** Picks `to` s from the time limit's list, which marks the limit set. */
 async function pick(to: number) {
@@ -111,9 +117,10 @@ beforeEach(() => {
     scrollIntoView() {},
   });
   hub = new Hub();
-  vi.spyOn(api, "setHistory").mockImplementation(
-    async (seconds, bytes) => (sent.push([seconds, bytes]), { seconds, bytes }),
-  );
+  vi.spyOn(api, "setHistory").mockImplementation(async (seconds, bytes) => {
+    sent.push([seconds, bytes]);
+    return { seconds, bytes };
+  });
   const bar = { hub, hud: { rxKBs: 0, gpu: "", fps: 60 }, onKeys() {} },
     row = () => ({ label: "Show the log", icon: () => {} });
   const children = createRawSnippet(() => ({
@@ -130,9 +137,12 @@ beforeEach(() => {
   });
   end = () => void unmount(page);
 });
-afterEach(
-  () => (end(), hub.close(), vi.unstubAllGlobals(), vi.restoreAllMocks()),
-);
+afterEach(() => {
+  end();
+  hub.close();
+  vi.unstubAllGlobals();
+  return vi.restoreAllMocks();
+});
 
 const acts = fc.array(
   fc.oneof(
@@ -228,8 +238,10 @@ it("asks before a lower limit drops history held, and sends each limit set once"
             lost >= 1 || pausedLost >= 1
               ? { ...to, from: act === "less" ? LESS : TIME }
               : null;
-          if (!asked) ((set = to), seen.set++);
-          else {
+          if (!asked) {
+            set = to;
+            seen.set++;
+          } else {
             expect(all(`${ASK} p`).map(read)).toEqual([
               ...(lost > 0
                 ? [`This drops the oldest ${spanText(lost)} now held`]

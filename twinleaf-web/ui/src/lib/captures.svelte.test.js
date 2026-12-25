@@ -23,7 +23,10 @@ const KEYS = {
 function reached(rpcs = Object.keys(KEYS)) {
   const hub = new Hub(),
     sent = [];
-  hub.post = (message) => (sent.push(JSON.parse(message)), true);
+  hub.post = (message) => {
+    sent.push(JSON.parse(message));
+    return true;
+  };
   const say = (msg) => hub.text({ ...msg, seq: hub.seq + 1 });
   hub.text(message("hub"));
   say(message("routes"));
@@ -200,10 +203,10 @@ describe("what the page asks of the hub’s captures", () => {
           else if (s.do === "lose" && alive) {
             alive = false;
             // The hub drops every ask, and says so of each capture it was taking.
-            const lost = () => (
-              say(message("device", { presence: "lost" })),
-              (told = false)
-            );
+            const lost = () => {
+              say(message("device", { presence: "lost" }));
+              return (told = false);
+            };
             const gone = [...held.keys()];
             held.clear();
             if (!s.goneFirst) lost();

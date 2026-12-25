@@ -15,7 +15,11 @@ import type { Figure } from "./figure.ts";
 import type { PlotHost } from "./plothost.ts";
 import type { Plot } from "./tabs.ts";
 
-afterEach(() => (gone(), vi.unstubAllGlobals(), vi.restoreAllMocks()));
+afterEach(() => {
+  gone();
+  vi.unstubAllGlobals();
+  return vi.restoreAllMocks();
+});
 
 const KEYS = ["sine.sine", "aux.saw"];
 type Size = {

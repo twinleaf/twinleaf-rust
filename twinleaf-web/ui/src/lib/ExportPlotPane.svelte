@@ -117,17 +117,15 @@
     );
 
   /** The units the axis shows (PlotView `axisUnits`), the units it may fix its numbers in, and the one it fixes, which its range fields read and take (PlotView `yFixed`). */
-  const units = $derived(
-    (plot.items,
-    plot.mode,
-    plot.kind,
-    plot.captureView,
-    (axis && copy.pv(cid)?.axisUnits(axis)) ?? ""),
-  );
+  const units = $derived.by(() => {
+    void [plot.items, plot.mode, plot.kind, plot.captureView];
+    return (axis && copy.pv(cid)?.axisUnits(axis)) ?? "";
+  });
   const choices = $derived(unitChoices(units));
-  const fixed = $derived(
-    (plot.yFormat, axis ? copy.pv(cid)?.yFixed(axis) : undefined),
-  );
+  const fixed = $derived.by(() => {
+    void plot.yFormat;
+    return axis ? copy.pv(cid)?.yFixed(axis) : undefined;
+  });
   /** The value of each axis setting `field` as its <select> shows it: a unit the axis's units do not offer at Auto. */
   const current = (field: keyof AxisFormat) =>
     field === "unit" && !fixed ? null : set[field];
@@ -219,10 +217,10 @@
     a.top < b.bottom &&
     b.top < a.bottom;
   /** Lays the copy's plot out and draws it, as a frame does, so what it lays over itself is where the next frame shows it: the readout moves clear of the cursors' tags as it draws (plot.ts `placeReadout`). */
-  const laidOut = () => (
-    flushSync(),
-    copy.renderer && copy.draw(clock.now(), { still: true })
-  );
+  const laidOut = () => {
+    flushSync();
+    return copy.renderer && copy.draw(clock.now(), { still: true });
+  };
   /**
    * Puts overlay `which` at place `at`, as one edit. Where it then lies over
    * the other one, the other moves to the place nearest its own where the
@@ -345,11 +343,21 @@
       role="listitem"
       draggable={stacked ? "true" : undefined}
       data-key={item.key}
-      ondragstart={(e) =>
-        stacked &&
-        ((dragged = i), e.dataTransfer?.setData("text/plain", item.key))}
-      ondragover={(e) => dragged !== null && (e.preventDefault(), (over = i))}
-      ondrop={(e) => (e.preventDefault(), drop(i), (dragged = over = null))}
+      ondragstart={(e) => {
+        if (!stacked) return;
+        dragged = i;
+        e.dataTransfer?.setData("text/plain", item.key);
+      }}
+      ondragover={(e) => {
+        if (dragged === null) return;
+        e.preventDefault();
+        over = i;
+      }}
+      ondrop={(e) => {
+        e.preventDefault();
+        drop(i);
+        dragged = over = null;
+      }}
       ondragend={() => (dragged = over = null)}
     >
       {#if stacked}<span class="grip" aria-hidden="true">⋮⋮</span>{:else}<span

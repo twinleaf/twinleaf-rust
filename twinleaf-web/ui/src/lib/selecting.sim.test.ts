@@ -313,15 +313,15 @@ const LAWS: Laws<Went> = {
           left = RPCS.filter((p) => p.name !== gone),
           kept = a.rows.filter((key) => !key.endsWith(`:${gone}`));
         expect(mid.rows.length).toBeGreaterThan(0);
-        const say = (rpcs: typeof RPCS) => (
+        const say = (rpcs: typeof RPCS) => {
           w.hub.text(
             message("table", {
               seq: w.hub.seq + 1,
               rpcs: rpcs.map((p) => entry("f32", p)),
             }),
-          ),
-          flushSync()
-        );
+          );
+          return flushSync();
+        };
         w.selection.only([w.ws.shownIds()[0]]);
         say(left);
         for (const go of ["undo", "redo"] as const) {
@@ -421,7 +421,7 @@ const LAWS: Laws<Went> = {
     ],
   "an arrow, Home or End moves the cursor, to the ends of the list, and picks nothing but with Shift":
     [
-      ({ s, on }) => s.t === "list" && moved(s.key, 0, 1) !== undefined,
+      ({ s }) => s.t === "list" && moved(s.key, 0, 1) !== undefined,
       ({ s, a, b, on }) => {
         const list = inList();
         expect(a.cursor).toBe(

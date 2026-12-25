@@ -167,7 +167,12 @@
   function choose(id: CommandId, to: string) {
     run(id, { ...how, to } as How);
     if (id === "captureView")
-      clock.frame(() => clock.frame(() => ((error = ""), read())));
+      clock.frame(() =>
+        clock.frame(() => {
+          error = "";
+          return read();
+        }),
+      );
   }
 </script>
 
@@ -185,7 +190,10 @@
         aria-label={row.label}
         data-command={id}
         disabled={row.disabled}
-        onclick={() => (run(id, how), (open = false))}><row.icon /></button
+        onclick={() => {
+          run(id, how);
+          open = false;
+        }}><row.icon /></button
       >{/snippet}
   </Tip>
 {/snippet}
@@ -309,7 +317,10 @@
         <WindowField
           data-command="window"
           value={shown}
-          onchange={(s, typed) => (run("window", { s, typed }), readWindow())}
+          onchange={(s, typed) => {
+            run("window", { s, typed });
+            readWindow();
+          }}
           widest={() => view.spans(clock.now())[1]}
         />
       </div>

@@ -340,8 +340,10 @@ describe("a measured value", () => {
     }
     if (u) {
       const last = t.at(-1);
-      if (last in PREFIX)
-        ((scale = PREFIX[last]), (t = t.slice(0, -1).trimEnd()));
+      if (last in PREFIX) {
+        scale = PREFIX[last];
+        t = t.slice(0, -1).trimEnd();
+      }
       scale -= u.e;
     }
     expect(t, s).toMatch(/^-?\d+(\.\d+)?(e[+-]\d+)?$/);

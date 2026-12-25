@@ -34,6 +34,9 @@
       className,
     )}
     {...restProps}
-    onCloseAutoFocus={(e) => (layer.closing(e), onCloseAutoFocus?.(e))}
+    onCloseAutoFocus={(e) => {
+      layer.closing(e);
+      return onCloseAutoFocus?.(e);
+    }}
   />
 </AlertDialogPortal>

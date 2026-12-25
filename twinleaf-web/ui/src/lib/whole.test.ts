@@ -100,10 +100,10 @@ it("the count a plot’s menu shows for a copy is, once every count is back, tha
         ),
       ),
   );
-  const answer = async (k: number) => (
-    pending.splice(k % pending.length, 1)[0]?.(),
-    await frames()
-  );
+  const answer = async (k: number) => {
+    pending.splice(k % pending.length, 1)[0]?.();
+    return await frames();
+  };
   const PLAY = {
     open: () => menuOf(body(id), { clientX: 200, clientY: 200 }),
     close: () => key("Escape"),

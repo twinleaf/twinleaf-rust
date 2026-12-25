@@ -184,12 +184,10 @@ function rig(hub: Hub) {
     back = Object.fromEntries(ROUTES.map((route) => [route, 0]));
   const calls: Call[] = [],
     waiting: ((reply: ReturnType<typeof message>) => void)[] = [];
-  vi.spyOn(hub, "call").mockImplementation(
-    (name, text, routes) => (
-      calls.push({ name, text, routes }),
-      new Promise((done) => waiting.push(done))
-    ),
-  );
+  vi.spyOn(hub, "call").mockImplementation((name, text, routes) => {
+    calls.push({ name, text, routes });
+    return new Promise((done) => waiting.push(done));
+  });
   vi.spyOn(hub, "read").mockImplementation(async () =>
     reply("read", { values: {} }),
   );
@@ -263,8 +261,10 @@ function rig(hub: Hub) {
           return outcome("unknown", { route, error: "timed out" });
         if (is[route] === "busy")
           return outcome("error", { route, error: "busy" });
-        if (text)
-          ((holds[route][name] = JSON.parse(text)), devices.announce(route));
+        if (text) {
+          holds[route][name] = JSON.parse(text);
+          devices.announce(route);
+        }
         return outcome("ok", {
           route,
           value: is[route] === "bare" || !text ? null : JSON.parse(text),
@@ -336,8 +336,8 @@ async function walk(steps: string) {
     at: string | null = null;
   let unchecked: string[] = [],
     stars: string[] = [],
-    undos: string[] = [],
     redos: string[] = [];
+  const undos: string[] = [];
   /** Of the calls: those not answered, oldest first, each of the hub it went to; what each cell's last came to; and what `mode` took last. */
   const queue: (Call & { op: Op; hub: number })[] = [],
     took = new Map<string, string>();
@@ -597,11 +597,12 @@ async function walk(steps: string) {
         const next = () => {
           if (done.length === on.length) return report(null);
           const { name } = on[done.length];
-          send([on[done.length]], (results) =>
-            results.every((r) => r.state === "ok")
-              ? (done.push(name), next())
-              : report({ name, results }),
-          );
+          send([on[done.length]], (results) => {
+            if (!results.every((r) => r.state === "ok"))
+              return report({ name, results });
+            done.push(name);
+            next();
+          });
         };
         next();
       },
@@ -864,16 +865,18 @@ async function walk(steps: string) {
         ) ?? null;
       if (by?.why === "action") owed.push(["warning", words.UNDO_ACTION, ""]);
       if (by?.why === "revert") marked = clock.now() + POINT_MS;
-      if (!by && step)
-        (restored("Undo", step, step.before, step.selBefore),
-          redos.push(undos.pop()!));
+      if (!by && step) {
+        restored("Undo", step, step.before, step.selBefore);
+        redos.push(undos.pop()!);
+      }
       strike(document.body, "z", { ctrlKey: true });
     },
     redo() {
       const step = history.redos.at(-1);
-      if (step)
-        (restored("Redo", step, step.after, step.selAfter),
-          undos.push(redos.pop()!));
+      if (step) {
+        restored("Redo", step, step.after, step.selAfter);
+        undos.push(redos.pop()!);
+      }
       strike(document.body, "y", { ctrlKey: true });
     },
     /** The pointer comes on the notice, or leaves it: while it is on, the notice stays. */
@@ -885,7 +888,11 @@ async function walk(steps: string) {
           new MouseEvent(on === "on" ? "pointerenter" : "pointerleave"),
         );
     },
-    close: () => (untell(), sonner.dismiss("device-write"), writes.closed()),
+    close: () => {
+      untell();
+      sonner.dismiss("device-write");
+      return writes.closed();
+    },
     filter: (words) => (page.propertyFilter = words === "none" ? "" : words),
   };
   /** What the devices and time do, and which devices are checked, whatever the page asks, and the answer to what it asks. */
@@ -1177,14 +1184,17 @@ async function walk(steps: string) {
     const [does, on, ...how] = step.split(" ");
     if (question && does in PERSON) continue;
     await (PERSON[does] ?? REST[does])(on, how.join(" "));
-    const sent = async () => (
-      await settle(),
-      expect(devices.calls.splice(0), `the calls of ${step}`).toEqual(
+    const sent = async () => {
+      await settle();
+      return expect(devices.calls.splice(0), `the calls of ${step}`).toEqual(
         calls.splice(0),
-      )
-    );
+      );
+    };
     await sent();
-    while (!slow && queue.length) (await answer(), await sent());
+    while (!slow && queue.length) {
+      await answer();
+      await sent();
+    }
     check(step);
   }
   ends.abort();
@@ -1697,10 +1707,10 @@ describe("a panel of devices that state what their entries are", () => {
     press(button("fast", pace.panel)!);
     expect(pace.call.mock.calls).toEqual([["ramp.pace", "2", ["/0", "/1"]]]);
     const load = boards("load.resistance", ["/0", "/1"]),
-      shown = async () => (
-        await settle(),
-        [load.field().value, load.bar().split(", ").at(-1)]
-      );
+      shown = async () => {
+        await settle();
+        return [load.field().value, load.bar().split(", ").at(-1)];
+      };
     press(load.names()[0]);
     expect(await shown(), "as it is picked").toEqual([
       "20",
@@ -1761,12 +1771,12 @@ it.for<[by: string | null, keys: string[]]>([
   });
   for (const key of keys) {
     press(panel.querySelector("td")!);
-    const takes = (el: Element) => (
+    const takes = (el: Element) => {
       strike(el, key.replace("Control ", ""), {
         ctrlKey: key.startsWith("Control "),
-      }),
-      lastKey()?.by
-    );
+      });
+      return lastKey()?.by;
+    };
     expect(takes(panel.querySelector("[role=grid]")!), key).toBe(by);
     if (by === null)
       expect(takes(document.body), `${key} on the page`).toBe("plots");

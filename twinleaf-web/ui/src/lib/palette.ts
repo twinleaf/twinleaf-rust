@@ -95,8 +95,10 @@ function find(s: string, f: string, from: number): [number, number] | null {
     let k = 1,
       j = i + 1;
     while (k < f.length && j < s.length) {
-      if (s[j] === f[k]) (k++, j++);
-      else if (SEPARATOR.test(s[j])) j++;
+      if (s[j] === f[k]) {
+        k++;
+        j++;
+      } else if (SEPARATOR.test(s[j])) j++;
       else break;
     }
     if (k === f.length) return [i, j];

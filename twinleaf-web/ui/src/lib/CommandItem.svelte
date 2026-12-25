@@ -87,7 +87,10 @@
     data-command={id}
     variant={row.destructive ? "destructive" : undefined}
     disabled={row.disabled}
-    onSelect={(e) => (run(how), onran?.(e))}
+    onSelect={(e) => {
+      run(how);
+      return onran?.(e);
+    }}
     ><row.icon
       class="menu-icon"
     />{row.label}{@render trailing()}{#if row.show}<Menu.Shortcut

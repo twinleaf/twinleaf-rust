@@ -168,7 +168,8 @@ function checkHeader(plot: Plot, where: string) {
       [plus.right <= actions.left + 0.5, Math.abs(actions.right - end) < 1],
       `${where}: the + before the actions, at the header's right end`,
     ).toEqual([true, true]);
-  (meet(over ? "runs past an edge" : "fits"), meet("empty", !chips.length));
+  meet(over ? "runs past an edge" : "fits");
+  meet("empty", !chips.length);
   if (!s) return;
   // One dash for each signal, in its colour, dim exactly while its chip is out of view, and one lit while the row shows any.
   const seen = inView(p),
@@ -205,13 +206,13 @@ function checkHeader(plot: Plot, where: string) {
     ],
     `${where}: ${dashes.length} dashes in ${s.width} px`,
   ).toEqual([true, true, !fits, true]);
-  (meet("a chip out of view", seen.includes(false)),
-    meet("dashes crowded", !fits),
-    meet("no chip wholly in view", !chips.some((c) => wholly(c, p))),
-    meet(
-      "a chip lit, cut at an edge",
-      chips.some((c, i) => !wholly(c, p) && seen[i]),
-    ));
+  meet("a chip out of view", seen.includes(false));
+  meet("dashes crowded", !fits);
+  meet("no chip wholly in view", !chips.some((c) => wholly(c, p)));
+  meet(
+    "a chip lit, cut at an edge",
+    chips.some((c, i) => !wholly(c, p) && seen[i]),
+  );
 }
 
 /** What a person does: `t`, a row of PLAY; what `of`, where not left to `n`; and what `n` and `m` pick: a signal, a plot, a place across. */

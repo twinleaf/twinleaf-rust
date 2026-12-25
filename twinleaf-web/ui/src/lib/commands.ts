@@ -631,19 +631,19 @@ const SIDE_ICONS: Record<AxisSide, Icon> = {
   none: RiTrash,
 };
 /** Which side `plot`'s axis of signal `key` is on, of SIDES. */
-function sideOf(plot: Plot, key: string) {
+function sideOf(plot: Plot, key?: string) {
   const s = axisSlots(
     plot.items.filter((i) => !i.hidden).map((i) => i.key),
     plot.axisSides,
   );
-  return s.left.includes(key)
+  return s.left.some((k) => k === key)
     ? "left"
-    : s.right.includes(key)
+    : s.right.some((k) => k === key)
       ? "right"
       : "none";
 }
 /** Whether `plot` is an independent plot that shows signal `key`, which then has an axis to place. */
-const sided = (plot: Plot, key: string) =>
+const sided = (plot: Plot, key?: string) =>
   plot.mode === "independent" && plot.items.some((i) => i.key === key);
 
 // The peak commands move an X cursor to a peak of the signals a plot shows,
@@ -1493,18 +1493,19 @@ export const COMMANDS = [
     scope: "plot",
     needs: ["axis"],
     icon: RiAxis,
-    iconOf: (ctx: Context, how?: AxisSideHow) => SIDE_ICONS[how?.to!],
-    label: (ctx: Context, how?: AxisSideHow) => SIDE_LABELS[how?.to!] ?? "Axis",
+    iconOf: (ctx: Context, how?: AxisSideHow) => how && SIDE_ICONS[how.to],
+    label: (ctx: Context, how?: AxisSideHow) =>
+      (how && SIDE_LABELS[how.to]) ?? "Axis",
     when: (ctx) => ctx.on?.plot.mode === "independent",
     value: (ctx: Context, how?: AxisSideHow) =>
       common(
         ctx.plots
-          .filter((t) => sided(t.plot, how?.key!))
-          .map((t) => nameIn(SIDES, sideOf(t.plot, how?.key!))),
+          .filter((t) => sided(t.plot, how?.key))
+          .map((t) => nameIn(SIDES, sideOf(t.plot, how?.key))),
       ),
     choices: () => SIDES,
     chosen: (ctx: Context, how?: AxisSideHow) =>
-      ctx.on ? sideOf(ctx.on.plot, how?.key!) : undefined,
+      ctx.on ? sideOf(ctx.on.plot, how?.key) : undefined,
     run: (ctx: Context, how: AxisSideHow) => {
       const { key, to } = how ?? {};
       if (!SIDES.some(([side]) => side === to)) return false;

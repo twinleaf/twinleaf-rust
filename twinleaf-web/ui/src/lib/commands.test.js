@@ -152,10 +152,14 @@ function plotOf(id, kind, log, live = true, items = ["s"]) {
           if (key === "markers") return () => ({ a: null, b: null });
           if (key === "cursorsPlaced") return () => 0;
           if (key === "then") return undefined;
-          return (...args) => (
-            log.push(`${name}.${String(key)}`),
-            key === "axisUnits" ? "V" : key === "axisIn" ? "shared" : args[0]
-          );
+          return (...args) => {
+            log.push(`${name}.${String(key)}`);
+            return key === "axisUnits"
+              ? "V"
+              : key === "axisIn"
+                ? "shared"
+                : args[0];
+          };
         },
       },
     );
@@ -195,14 +199,14 @@ function page(
   if (signals.length) selection.pickRows(signals.map((k) => SIGNAL + k));
   const view = {
     maximized,
-    maximize: (ids) => (
-      (view.maximized = ids),
-      void log.push(`maximize ${ids}`)
-    ),
-    restoreLayout: () => (
-      (view.maximized = null),
-      void log.push("restoreLayout")
-    ),
+    maximize: (ids) => {
+      view.maximized = ids;
+      return void log.push(`maximize ${ids}`);
+    },
+    restoreLayout: () => {
+      view.maximized = null;
+      return void log.push("restoreLayout");
+    },
     tabs: [
       { id: "T", name: "T", layout: null },
       { id: "U", name: "U", layout: null },
@@ -228,12 +232,12 @@ function page(
   });
   const record =
     (name) =>
-    (...args) => (
+    (...args) => {
       log.push(
         `${name} ${JSON.stringify(args[0]?.map?.((t) => t.id ?? t) ?? args[0])}`,
-      ),
-      name === "picker" ? true : Promise.resolve(null)
-    );
+      );
+      return name === "picker" ? true : Promise.resolve(null);
+    };
   const svc = {
     has: (need) => !lacks.includes(need),
     targets: (on) => selection.targets(on),
@@ -255,7 +259,10 @@ function page(
     },
     toast: { error: record("toast"), success: record("toast") },
     edit: record("edit"),
-    group: (what, fn) => (log.push(`group ${what}`), fn()),
+    group: (what, fn) => {
+      log.push(`group ${what}`);
+      return fn();
+    },
     split: record("split"),
     close: record("close"),
     newPlot: record("newPlot"),
@@ -867,12 +874,16 @@ function peakPage(specs, selected) {
   const ws = {
     plots,
     setPlot: (id, patch) => void (plots[id] = { ...plots[id], ...patch }),
-    setView: (id, patch) =>
-      void (log.views.push([id, "fRange", ...patch.fRange]),
-      (pvs[id].xd = patch.fRange)),
+    setView: (id, patch) => {
+      log.views.push([id, "fRange", ...patch.fRange]);
+      pvs[id].xd = patch.fRange;
+    },
   };
   const cursors = new CursorEdits(ws, {
-    group: (what, fn) => (log.edits.push(what), fn()),
+    group: (what, fn) => {
+      log.edits.push(what);
+      return fn();
+    },
   });
   const views = {};
   for (const { id, kind, g, view } of specs) {
@@ -920,8 +931,10 @@ function peakPage(specs, selected) {
     });
     pvs[id] = pv;
     views[id] = {
-      show: (lo, hi) =>
-        void (log.views.push([id, "show", lo, hi]), (pv.xd = [lo, hi])),
+      show: (lo, hi) => {
+        log.views.push([id, "show", lo, hi]);
+        pv.xd = [lo, hi];
+      },
       pause: () => void log.views.push([id, "pause"]),
     };
   }
@@ -940,7 +953,12 @@ function peakPage(specs, selected) {
     ws,
     selection,
     cursors,
-    history: { step: (fn) => (log.steps++, fn()) },
+    history: {
+      step: (fn) => {
+        log.steps++;
+        return fn();
+      },
+    },
   });
   /** X cursor `name` of plot `id`. */
   const x = (id, name) => xOf(plots[id].cursors, plots[id].kind)[name];

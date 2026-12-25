@@ -5,7 +5,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { gone, press, settle, text } from "./alone.ts";
 import { drawnPlots } from "./drawn.ts";
 
-afterEach(() => (gone(), vi.restoreAllMocks()));
+afterEach(() => {
+  gone();
+  return vi.restoreAllMocks();
+});
 
 const pop = (selector: string) =>
   document.querySelector<HTMLElement>(
@@ -28,7 +31,7 @@ it.each(["y", "x"])(
       axis === "y"
         ? [(a.x0 + a.x1) / 2, a.lane.y + 9]
         : [P.x + 9, P.y + P.h + 8];
-    const open = async () => (
+    const open = async () => {
       pv.overlay.dispatchEvent(
         new MouseEvent("contextmenu", {
           bubbles: true,
@@ -36,20 +39,18 @@ it.each(["y", "x"])(
           clientX,
           clientY,
         }),
-      ),
-      settle()
-    );
+      );
+      return settle();
+    };
     const range = () =>
       (axis === "y" ? pv.yBounds(a.key) : pv.xd)!.map((v) => +v.toPrecision(6));
     /** Types a range, then leaves its last field, or presses Enter there. Returns what the settings then say, the value they sample, and the axis's range. */
     async function type(typed: string[], enter = false) {
-      const last = fields().map(
-        (el, i) => (
-          (el.value = typed[i]),
-          el.dispatchEvent(new Event("input", { bubbles: true })),
-          el
-        ),
-      )[1];
+      const last = fields().map((el, i) => {
+        el.value = typed[i];
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        return el;
+      })[1];
       last.dispatchEvent(
         enter
           ? new KeyboardEvent("keydown", { key: "Enter", bubbles: true })

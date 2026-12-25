@@ -230,7 +230,10 @@
           }
           show();
         },
-        pick: (e) => (pick(active, e), show()),
+        pick: (e) => {
+          pick(active, e);
+          return show();
+        },
         pickAll: () =>
           palette.length > 0 &&
           void selection.pickRows(palette.map((i) => SIGNAL + i.key)),
@@ -273,7 +276,10 @@
                   HTMLElement | null | undefined
               )?.dataset.key ?? null;
             if (menuKey) selection.rowMenu(SIGNAL + menuKey);
-            else (e.preventDefault(), e.stopPropagation());
+            else {
+              e.preventDefault();
+              e.stopPropagation();
+            }
           }}
           class="palette"
           role="listbox"
@@ -324,7 +330,10 @@
               tabindex="-1"
               style="--c: {t ? colorOf(t, colors) : 'var(--muted-foreground)'}"
               animate:flip={{ duration: FLIP_MS }}
-              onclick={(e) => (pick(i, e, e.detail), list?.focus())}
+              onclick={(e) => {
+                pick(i, e, e.detail);
+                list?.focus();
+              }}
               ondblclick={() =>
                 commands.run("addToPlots", { signal: item.key, from: "row" })}
             >

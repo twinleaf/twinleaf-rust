@@ -156,7 +156,9 @@ export class Log {
       this.open = saved?.open === true;
       if (saved?.size >= SIZE.min && saved?.size <= SIZE.max)
         this.size = saved.size;
-    } catch {}
+    } catch {
+      // What is saved cannot be read: the defaults stand.
+    }
   }
 
   #save() {
@@ -165,7 +167,9 @@ export class Log {
         KEY,
         JSON.stringify({ open: this.open, size: this.size }),
       );
-    } catch {}
+    } catch {
+      // The storage refuses it: it is not kept.
+    }
   }
 
   /** How many lines the rows kept stand for, by level, and `loss` those of a loss. */

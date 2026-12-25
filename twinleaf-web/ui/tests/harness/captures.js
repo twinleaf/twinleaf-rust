@@ -289,10 +289,11 @@ export function serveCaptures(hub, captures, route = "/") {
       if (slot.repeat === null) return void (slot.running = false);
       slot.timer = clock.after(
         Math.max(slot.repeat * 1000, failed ? 1000 : 0),
-        () =>
-          wanted(slot)
-            ? run(slot)
-            : ((slot.running = false), tell(slot, "idle")),
+        () => {
+          if (wanted(slot)) return run(slot);
+          slot.running = false;
+          tell(slot, "idle");
+        },
       );
     });
   };

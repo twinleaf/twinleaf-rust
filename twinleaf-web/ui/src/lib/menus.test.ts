@@ -54,15 +54,13 @@ beforeAll(async () => {
     tab = page.ws.activeId,
     tell = (kind: string, fields: object) =>
       hub.text(change(kind, hub.seq + 1, { route: "/", ...fields }));
-  vi.spyOn(api, "rows").mockImplementation(
-    async ({ t0, t1 }) => (
-      await new Promise<void>((done) => clock.after(COUNTS_MS, done)),
-      reply("rows-past-limit", {
-        count: Math.round((t1 - t0) * rate),
-        oldest: 0,
-      })
-    ),
-  );
+  vi.spyOn(api, "rows").mockImplementation(async ({ t0, t1 }) => {
+    await new Promise<void>((done) => clock.after(COUNTS_MS, done));
+    return reply("rows-past-limit", {
+      count: Math.round((t1 - t0) * rate),
+      oldest: 0,
+    });
+  });
   tell("routes", { mounts: null, routes: ["/"] });
   tell("device", { name: "test", serial: "1", presence: "alive" });
   tell("table", {
@@ -85,19 +83,20 @@ beforeAll(async () => {
     "b",
     0.5,
   );
-  page.history.group(
-    "Prepare",
-    () => (
-      page.ws.setPlot(plots.A, { cursors }),
-      page.ws.arrange("rows"),
-      page.ws.addTab(),
-      page.ws.selectTab(tab)
-    ),
-  );
+  page.history.group("Prepare", () => {
+    page.ws.setPlot(plots.A, { cursors });
+    page.ws.arrange("rows");
+    page.ws.addTab();
+    return page.ws.selectTab(tab);
+  });
   for (const id of w.ids) page.views.of(id).follow();
   await w.draw();
 });
-afterAll(() => (gone(), vi.unstubAllGlobals(), vi.restoreAllMocks()));
+afterAll(() => {
+  gone();
+  vi.unstubAllGlobals();
+  return vi.restoreAllMocks();
+});
 
 /** What each menu or popover is opened by a right-click on, plot `id`'s where it is a plot's; or a press on its button. */
 const MENUS: Record<string, (id: string) => Element> = {

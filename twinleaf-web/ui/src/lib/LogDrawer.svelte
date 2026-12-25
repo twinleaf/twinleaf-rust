@@ -149,10 +149,10 @@
     // The drawer resized keeps the newest row in view while it follows.
     const resized = new ResizeObserver(() => following && toEnd());
     resized.observe(el);
-    return () => (
-      el.removeEventListener("scroll", scrolled),
-      resized.disconnect()
-    );
+    return () => {
+      el.removeEventListener("scroll", scrolled);
+      return resized.disconnect();
+    };
   });
   function stop() {
     stoppedAt = log.rows.at(-1)?.n ?? 0;
@@ -293,8 +293,11 @@
           );
         },
         show: () => (current ? void showOnPlots(current) : false),
-        pickAll: () =>
-          lines.length ? void ((picks = order), (at ??= order.at(-1)!)) : false,
+        pickAll: () => {
+          if (!lines.length) return false;
+          picks = order;
+          at ??= order.at(-1)!;
+        },
         copy: () => (picked.size ? void copy() : false),
       },
     }),
@@ -462,8 +465,10 @@
               disabled={row.time === null}
               aria-label={show.label}
               title={row.time === null ? words.NO_MOMENT : show.label}
-              onclick={(e) => (e.stopPropagation(), showOnPlots(row))}
-              ><show.icon /></button
+              onclick={(e) => {
+                e.stopPropagation();
+                showOnPlots(row);
+              }}><show.icon /></button
             >
           </div>
         {/if}

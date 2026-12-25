@@ -176,7 +176,9 @@ export class Docks {
     let saved = null;
     try {
       saved = JSON.parse(storage?.getItem(KEY) ?? "null");
-    } catch {}
+    } catch {
+      // What is saved cannot be read: the defaults stand.
+    }
     this.#arrange(normalize(saved), false);
   }
 
@@ -212,7 +214,9 @@ export class Docks {
         KEY,
         JSON.stringify({ left: this.left, right: this.right, hidden }),
       );
-    } catch {}
+    } catch {
+      // The storage refuses it: it is not kept.
+    }
   }
 
   /** Whether `side` shows its panels: it has some, and is not hidden. */

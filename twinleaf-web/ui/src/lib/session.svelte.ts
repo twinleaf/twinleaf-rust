@@ -519,8 +519,8 @@ export class Session {
 
   /** The trace of signal `key`, or the Capture of a capture's, read reactively: a component asks again as traces arrive and captures are listed. */
   trace(key: string) {
-    this.signals;
-    this.captures;
+    void this.signals;
+    void this.captures;
     return this.byKey.get(key);
   }
 

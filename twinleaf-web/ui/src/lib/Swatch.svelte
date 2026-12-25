@@ -30,14 +30,14 @@
           ? current
           : NAMES[current]}"
         title="Change the colour"
-        onpointerdown={(e) => (
-          e.stopPropagation(),
-          (props.onpointerdown as ((e: PointerEvent) => void) | undefined)?.(e)
-        )}
-        onclick={(e) => (
-          e.stopPropagation(),
-          (props.onclick as ((e: MouseEvent) => void) | undefined)?.(e)
-        )}><i></i></button
+        onpointerdown={(e) => {
+          e.stopPropagation();
+          (props.onpointerdown as ((e: PointerEvent) => void) | undefined)?.(e);
+        }}
+        onclick={(e) => {
+          e.stopPropagation();
+          (props.onclick as ((e: MouseEvent) => void) | undefined)?.(e);
+        }}><i></i></button
       >
     {/snippet}
   </Popover.Trigger>

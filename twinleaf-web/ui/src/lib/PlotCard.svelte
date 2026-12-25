@@ -477,7 +477,10 @@
         (el) => el && sizing.observe(el),
       );
     watch();
-    const chips = new MutationObserver(() => (watch(), mark()));
+    const chips = new MutationObserver(() => {
+      watch();
+      return mark();
+    });
     chips.observe(node, { childList: true });
     node.addEventListener("scroll", mark, { passive: true });
     node.addEventListener("wheel", wheel, { passive: false });
@@ -912,8 +915,11 @@
   function openPicker(action: string) {
     const open = (
       {
-        enterSignals: () =>
-          plot.items.length ? ((active = 0), zone!.focus()) : openAdd(),
+        enterSignals: () => {
+          if (!plot.items.length) return openAdd();
+          active = 0;
+          zone!.focus();
+        },
         addSignals: () => openAdd(),
         kind: openKind,
       } as Partial<Record<string, () => unknown>>
@@ -1088,16 +1094,16 @@
             }}
             onconsider={consider}
             onfinalize={finalize}
-            oncontextmenucapture={(e: MouseEvent) => (
-              (signalFilter = ""),
-              (addActive = 0),
-              (menuChip = makeCurrent(
+            oncontextmenucapture={(e: MouseEvent) => {
+              signalFilter = "";
+              addActive = 0;
+              menuChip = makeCurrent(
                 (
                   (e.target as Element).closest?.(".trace-chip") as
                     HTMLElement | null | undefined
                 )?.dataset.key ?? null,
-              ))
-            )}
+              );
+            }}
             onfocus={(e) =>
               (zoneFocused = e.currentTarget.matches(":focus-visible"))}
             onblur={() => (zoneFocused = false)}
@@ -1364,7 +1370,10 @@
           {...props}
           class="plot-body"
           bind:this={body}
-          oncontextmenucapture={(e) => (recountCopy(), contextAt(e))}
+          oncontextmenucapture={(e) => {
+            recountCopy();
+            contextAt(e);
+          }}
         >
           <canvas bind:this={overlay}></canvas>
           <!-- A popover for x and one for y, so that one opens as the other closes. -->

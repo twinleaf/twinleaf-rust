@@ -134,7 +134,11 @@
     from?.focus();
   }
   // Escape while it asks keeps the limit, and leaves the popover open.
-  escapeFirst(() => !!asking && (keep(), true));
+  escapeFirst(() => {
+    if (!asking) return false;
+    keep();
+    return true;
+  });
 
   const setBudget = (i: number) =>
     set(memory.maxAge, HISTORY_BUDGETS[i], "memory");

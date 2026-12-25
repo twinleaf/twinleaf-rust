@@ -18,7 +18,11 @@ import { bytesEstimate } from "./units.ts";
 import type { PlotHost } from "./plothost.ts";
 import type { Plot } from "./tabs.ts";
 
-afterEach(() => (gone(), vi.unstubAllGlobals(), vi.restoreAllMocks()));
+afterEach(() => {
+  gone();
+  vi.unstubAllGlobals();
+  return vi.restoreAllMocks();
+});
 
 const all = (selector: string) => [
   ...document.querySelectorAll<HTMLElement>(
@@ -77,7 +81,10 @@ async function dialog(...args: Parameters<typeof drawnPlots>) {
     answer = vi.fn(async (_?: AbortSignal | null) => new Response("t,v\n"));
   let blob = new Blob();
   Object.assign(URL, {
-    createObjectURL: (b: Blob) => ((blob = b), "blob:"),
+    createObjectURL: (b: Blob) => {
+      blob = b;
+      return "blob:";
+    },
     revokeObjectURL() {},
   });
   vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
@@ -85,15 +92,12 @@ async function dialog(...args: Parameters<typeof drawnPlots>) {
   ) {
     saved.push({ name: this.download, blob });
   });
-  vi.stubGlobal(
-    "fetch",
-    async (url: string, init?: RequestInit) => (
-      asked.push(
-        Object.fromEntries(new URL(url, "http://127.0.0.1").searchParams),
-      ),
-      answer(init?.signal)
-    ),
-  );
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    asked.push(
+      Object.fromEntries(new URL(url, "http://127.0.0.1").searchParams),
+    );
+    return answer(init?.signal);
+  });
   const notices = (["success", "error", "warning"] as const).map((level) =>
     vi.spyOn(toast, level).mockReturnValue(0),
   );
@@ -528,19 +532,19 @@ describe("the export dialog", { timeout: 60_000 }, () => {
       await set(name, value);
     const rows: [name: string, value?: string, as?: Partial<Plot>][] = [
       [control("Dark")!.ariaPressed === "true" ? "White" : "Dark"],
-      ["Grid", , { grid: false }],
+      ["Grid", undefined, { grid: false }],
       ["Date and time"],
       ["Device"],
       ["X axis shows", "secs", { xTime: "seconds" }],
       ["X label", "Seconds of it"],
       ["Plot 1"],
       ["Title", "A title"],
-      ["Independent", , { mode: "independent" }],
-      ["Stacked", , { mode: "stacked" }],
-      ["Overlay", , { mode: "overlay" }],
-      ["Legend shown", , { legend: true }],
-      ["Bottom left", , { legendAt: { x: 0, y: 1 } }],
-      ["Cursors middle right", , { readoutAt: { x: 1, y: 0.5 } }],
+      ["Independent", undefined, { mode: "independent" }],
+      ["Stacked", undefined, { mode: "stacked" }],
+      ["Overlay", undefined, { mode: "overlay" }],
+      ["Legend shown", undefined, { legend: true }],
+      ["Bottom left", undefined, { legendAt: { x: 0, y: 1 } }],
+      ["Cursors middle right", undefined, { readoutAt: { x: 1, y: 0.5 } }],
       ["Name of mag.x", "Field"],
       ["Axis digits", "5"],
       ["Axis notation", "exp"],
@@ -554,7 +558,7 @@ describe("the export dialog", { timeout: 60_000 }, () => {
           },
         },
       ],
-      ["Cursors shown", , { readout: false }],
+      ["Cursors shown", undefined, { readout: false }],
     ];
     await w.frames(3);
     for (const [name, value, as] of rows) {
@@ -647,7 +651,7 @@ describe("the export dialog", { timeout: 60_000 }, () => {
       await w.frames(4);
       return land;
     };
-    let want = [...keys];
+    const want = [...keys];
     for (const [from, to] of [
       [2, 0],
       [0, 1],
@@ -714,18 +718,15 @@ describe("the export dialog", { timeout: 60_000 }, () => {
     });
     vi.stubGlobal(
       "showSaveFilePicker",
-      async ({ suggestedName }: { suggestedName: string }) => (
-        pick("file"),
-        file(suggestedName)
-      ),
+      async ({ suggestedName }: { suggestedName: string }) => {
+        pick("file");
+        return file(suggestedName);
+      },
     );
-    vi.stubGlobal(
-      "showDirectoryPicker",
-      async () => (
-        pick("folder"),
-        { getFileHandle: async (name: string) => file(name) }
-      ),
-    );
+    vi.stubGlobal("showDirectoryPicker", async () => {
+      pick("folder");
+      return { getFileHandle: async (name: string) => file(name) };
+    });
     const bar = () =>
         all("[role=progressbar]")[0]?.getAttribute("aria-valuenow"),
       feed = async (n: number, bytes: number, end = false) => {

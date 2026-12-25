@@ -89,7 +89,10 @@ const control = (name) =>
   all("button, input, select").find(
     (el) => (el.ariaLabel ?? el.textContent.trim()) === name,
   );
-const press = async (name) => (await clickOn(control(name)), await settle());
+const press = async (name) => {
+  await clickOn(control(name));
+  return await settle();
+};
 /** Opens the dialog from the first plot's menu with both plots selected, and waits until its figure is drawn. */
 async function open() {
   page.ws.selection.only(ids);

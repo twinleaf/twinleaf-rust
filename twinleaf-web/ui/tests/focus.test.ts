@@ -62,8 +62,14 @@ beforeAll(async () => {
   colour = getComputedStyle(probe).borderTopColor;
   probe.remove();
 });
-afterAll(() => (page.dispose(), vi.restoreAllMocks()));
-beforeEach(async () => (await closeAll(), await focusPage()));
+afterAll(() => {
+  page.dispose();
+  return vi.restoreAllMocks();
+});
+beforeEach(async () => {
+  await closeAll();
+  return await focusPage();
+});
 
 const all = (selector: string, within: ParentNode = document) => [
   ...within.querySelectorAll<HTMLElement>(selector),

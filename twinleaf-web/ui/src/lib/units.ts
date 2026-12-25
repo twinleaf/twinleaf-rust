@@ -173,12 +173,11 @@ export const UNIT_PREFIXES = [-15, -12, -9, -6, -3, 0, 3, 6];
 export function axisFormat(
   s: Partial<AxisFormat> | null | undefined,
 ): AxisFormat {
-  // No list holds undefined, so what `includes` passes is set.
   return {
-    label: LABELS.includes(s?.label!) ? s!.label! : "off",
-    digits: DIGITS.includes(s?.digits!) ? s!.digits! : null,
-    notation: NOTATIONS.includes(s?.notation!) ? s!.notation! : "auto",
-    unit: UNIT_PREFIXES.includes(s?.unit!) ? s!.unit! : null,
+    label: LABELS.find((v) => v === s?.label) ?? "off",
+    digits: DIGITS.find((v) => v === s?.digits) ?? null,
+    notation: NOTATIONS.find((v) => v === s?.notation) ?? "auto",
+    unit: UNIT_PREFIXES.find((v) => v === s?.unit) ?? null,
   };
 }
 

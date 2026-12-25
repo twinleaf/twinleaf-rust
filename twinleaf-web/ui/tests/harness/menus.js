@@ -133,26 +133,26 @@ export async function axisPopover(page, id, which) {
 
 /** Each menu of the page, `open(page, id)` opening it on plot `id` where it is a plot's, and returning it. */
 export const MENUS = {
-  "the plot menu": async (page, id) => (
-    await rightClick(await plotSpot(page, id)),
-    openMenu()
-  ),
-  "a chip’s menu": async (page, id) => (
-    await rightClick(centre(leafOf(id).querySelector(".trace-chip .name"))),
-    openMenu()
-  ),
-  "a legend row’s menu": async (page) => (
+  "the plot menu": async (page, id) => {
+    await rightClick(await plotSpot(page, id));
+    return openMenu();
+  },
+  "a chip’s menu": async (page, id) => {
+    await rightClick(centre(leafOf(id).querySelector(".trace-chip .name")));
+    return openMenu();
+  },
+  "a legend row’s menu": async (page) => {
     await rightClick(
       centre(leafOf(page.ids[0]).querySelector(".pinned-legend .row")),
-    ),
-    openMenu()
-  ),
-  "the readout’s menu": async (page) => (
+    );
+    return openMenu();
+  },
+  "the readout’s menu": async (page) => {
     await rightClick(
       centre(leafOf(page.ids[0]).querySelector(".cursor-readout")),
-    ),
-    openMenu()
-  ),
+    );
+    return openMenu();
+  },
   "the add-signal menu": async (page, id) => {
     await commands.mouse([["move", ...centre(leafOf(id))]]);
     await click(
@@ -160,60 +160,60 @@ export const MENUS = {
     );
     return openMenu();
   },
-  "the Signals list’s menu": async () => (
-    await rightClick(centre(document.querySelector(".palette .chip"))),
-    openMenu()
-  ),
-  "a tab’s menu": async () => (
-    await rightClick(centre(document.querySelector("[role=tab]"))),
-    openMenu()
-  ),
-  "a dock panel’s menu": async () => (
-    await rightClick(centre(document.querySelector(".dock-head"))),
-    openMenu()
-  ),
-  "the properties menu": async () => (
-    await rightClick(centre(document.querySelector("tr[id^=prop-]"))),
-    openMenu()
-  ),
-  "the Layout dropdown": async () => (
+  "the Signals list’s menu": async () => {
+    await rightClick(centre(document.querySelector(".palette .chip")));
+    return openMenu();
+  },
+  "a tab’s menu": async () => {
+    await rightClick(centre(document.querySelector("[role=tab]")));
+    return openMenu();
+  },
+  "a dock panel’s menu": async () => {
+    await rightClick(centre(document.querySelector(".dock-head")));
+    return openMenu();
+  },
+  "the properties menu": async () => {
+    await rightClick(centre(document.querySelector("tr[id^=prop-]")));
+    return openMenu();
+  },
+  "the Layout dropdown": async () => {
     await click(
       centre(
         [...document.querySelectorAll("button")].find(
           (b) => b.textContent.trim() === "Layout",
         ),
       ),
-    ),
-    openMenu()
-  ),
-  "the File dropdown": async () => (
+    );
+    return openMenu();
+  },
+  "the File dropdown": async () => {
     await click(
       centre(
         [...document.querySelectorAll("button")].find(
           (b) => b.textContent.trim() === "File",
         ),
       ),
-    ),
-    openMenu()
-  ),
-  "the Kind submenu": async (page, id) => (
-    await MENUS["the plot menu"](page, id),
-    await click(centre(row("Kind"))),
-    openMenu(true)
-  ),
-  "the Move to tab submenu": async (page, id) => (
-    await MENUS["the plot menu"](page, id),
-    await click(centre(row("Move to tab"))),
-    openMenu(true)
-  ),
-  "the Move to submenu": async (page, id) => (
-    await MENUS["a chip’s menu"](page, id),
-    await click(centre(row("Move to"))),
-    openMenu(true)
-  ),
-  "the Axis submenu": async (page) => (
-    await MENUS["a chip’s menu"](page, page.ids[0]),
-    await click(centre(row("Axis"))),
-    openMenu(true)
-  ),
+    );
+    return openMenu();
+  },
+  "the Kind submenu": async (page, id) => {
+    await MENUS["the plot menu"](page, id);
+    await click(centre(row("Kind")));
+    return openMenu(true);
+  },
+  "the Move to tab submenu": async (page, id) => {
+    await MENUS["the plot menu"](page, id);
+    await click(centre(row("Move to tab")));
+    return openMenu(true);
+  },
+  "the Move to submenu": async (page, id) => {
+    await MENUS["a chip’s menu"](page, id);
+    await click(centre(row("Move to")));
+    return openMenu(true);
+  },
+  "the Axis submenu": async (page) => {
+    await MENUS["a chip’s menu"](page, page.ids[0]);
+    await click(centre(row("Axis")));
+    return openMenu(true);
+  },
 };

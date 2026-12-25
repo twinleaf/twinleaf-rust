@@ -87,7 +87,10 @@ export function alone() {
       }),
     );
     const app = mount(Tips, { target, props: { delay: 0, children }, context });
-    ends.unshift(() => (void unmount(app), target.remove()));
+    ends.unshift(() => {
+      void unmount(app);
+      return target.remove();
+    });
     flushSync();
     return target;
   }

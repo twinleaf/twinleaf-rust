@@ -244,11 +244,11 @@ function places(
     [
       "the log drawer",
       {},
-      () => (
-        w.hub.text(change("log-device", w.hub.seq + 1, { n: 1, time: 15 })),
-        w.hub.log.show(),
-        frames(2)
-      ),
+      () => {
+        w.hub.text(change("log-device", w.hub.seq + 1, { n: 1, time: 15 }));
+        w.hub.log.show();
+        return frames(2);
+      },
       ".log-frame",
     ],
   ];
@@ -398,7 +398,10 @@ it("is run by each control that names it, on what the control is of, with the ch
     let el = await at(place, [ids[1]]);
     // A field left as it was sets nothing.
     calls.length = 0;
-    all("input", el).forEach((field) => (field.focus(), field.blur()));
+    all("input", el).forEach((field) => {
+      field.focus();
+      return field.blur();
+    });
     expect(calls, `${name}, its fields visited`).toEqual([]);
     const controls = () =>
         all("[data-command]", el).filter(
@@ -565,17 +568,19 @@ it("is run by Enter on its row alone while the row is highlighted, by the pointe
     row.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
     await frames(1);
     expect(all("[data-highlighted]").map(words), said).toEqual([words(row)]);
-    if (row.hasAttribute("aria-haspopup"))
-      (await key("Enter"), expect(row.ariaExpanded, said).toBe("true"));
-    else
+    if (row.hasAttribute("aria-haspopup")) {
+      await key("Enter");
+      expect(row.ariaExpanded, said).toBe("true");
+    } else
       expect(
         did(() => strike("Enter")),
         said,
       ).toBe(one);
   }
   const rows = all(ROW, await at(place));
-  for (const row of rows)
-    (await key("ArrowDown"),
-      expect(all("[data-highlighted]").map(words)).toEqual([words(row)]));
+  for (const row of rows) {
+    await key("ArrowDown");
+    expect(all("[data-highlighted]").map(words)).toEqual([words(row)]);
+  }
   expect(did(() => strike("Enter"))).toBe(does.at(-1));
 });

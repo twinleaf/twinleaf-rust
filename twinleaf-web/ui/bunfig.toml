@@ -1,0 +1,5 @@
+# Svelte's compiler supplies these names, so no file declares them.
+[lint.globals]
+"$state" = false
+"$derived" = false
+"$effect" = false

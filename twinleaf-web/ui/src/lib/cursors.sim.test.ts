@@ -391,8 +391,11 @@ const FIELDS = {
     w: fc.integer({ min: 20, max: 60 }),
   }),
 };
-const all = fc.record(FIELDS);
-type Shape = typeof all extends fc.Arbitrary<infer S> ? S : never;
+type Shape = {
+  [K in keyof typeof FIELDS]: (typeof FIELDS)[K] extends fc.Arbitrary<infer S>
+    ? S
+    : never;
+};
 
 /** Three plots on the page, every one selected: the one played on, another of a time series, and one of a spectrum. */
 function open() {
@@ -1478,7 +1481,9 @@ function frame(w: World, see: See, laws = LAWS) {
     try {
       holds(w, see);
     } catch (e) {
-      throw new Error(`${law}: ${e instanceof Error ? e.message : e}`);
+      throw new Error(`${law}: ${e instanceof Error ? e.message : e}`, {
+        cause: e,
+      });
     }
 }
 function settle(w: World, see: See) {

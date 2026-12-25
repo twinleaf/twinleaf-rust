@@ -789,7 +789,10 @@ const undo = step(
   9,
   fc.record({ n: times, redo: fc.boolean() }),
   (w, { n, redo }) => {
-    for (let i = 0; i < n; i++) (w.undo(redo), w.rests());
+    for (let i = 0; i < n; i++) {
+      w.undo(redo);
+      w.rests();
+    }
   },
 );
 const back = step(
@@ -797,7 +800,10 @@ const back = step(
   9,
   fc.record({ n: times, by: fc.constantFrom("back", "back", "forward") }),
   (w, { n, by }) => {
-    for (let i = 0; i < n; i++) (w.look(by), w.rests());
+    for (let i = 0; i < n; i++) {
+      w.look(by);
+      w.rests();
+    }
   },
 );
 const showing = fc.record({

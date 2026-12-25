@@ -115,7 +115,10 @@ describe("a key", () => {
             if (o.id !== "element")
               undo.push(
                 claim(o.id, {
-                  on: () => (asked.push(o.id), takers.includes(o.id)),
+                  on: () => {
+                    asked.push(o.id);
+                    return takers.includes(o.id);
+                  },
                 }),
               );
           // A field keeps what is typed in it; another element keeps nothing.

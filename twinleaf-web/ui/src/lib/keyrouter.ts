@@ -161,12 +161,13 @@ function offer(
     if (o.place && !action) continue;
     for (const c of [...claims.get(o.id)!]) {
       if (c.when && !c.when(e, at)) continue;
-      const fn = typeof c.on === "function" ? c.on : c.on[action!];
-      if (!fn) continue;
-      const answer =
-        typeof c.on === "function"
-          ? (fn as Extract<Claim["on"], Function>)(action, e, at)
-          : (fn as Handler)(e, at);
+      let answer: unknown;
+      if (typeof c.on === "function") answer = c.on(action, e, at);
+      else {
+        const fn = c.on[action!];
+        if (!fn) continue;
+        answer = fn(e, at);
+      }
       if (answer !== false) return [o.id, answer !== PAGE];
     }
   }

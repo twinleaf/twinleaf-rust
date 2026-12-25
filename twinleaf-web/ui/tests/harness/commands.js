@@ -27,21 +27,27 @@ export async function mouse(ctx, steps) {
     let take;
     if (type === "move") take = () => ctx.page.mouse.move(...at(x, y));
     else if (type === "down")
-      take = () => (
-        buttons.add(x ?? "left"),
-        ctx.page.mouse.down({ button: x ?? "left" })
-      );
+      take = () => {
+        buttons.add(x ?? "left");
+        return ctx.page.mouse.down({ button: x ?? "left" });
+      };
     else if (type === "up")
-      take = () => (
-        buttons.delete(x ?? "left"),
-        ctx.page.mouse.up({ button: x ?? "left" })
-      );
+      take = () => {
+        buttons.delete(x ?? "left");
+        return ctx.page.mouse.up({ button: x ?? "left" });
+      };
     else if (type === "dblclick")
       take = () => ctx.page.mouse.dblclick(...at(x, y));
     else if (type === "hold")
-      take = () => (keys.add(x), ctx.page.keyboard.down(x));
+      take = () => {
+        keys.add(x);
+        return ctx.page.keyboard.down(x);
+      };
     else if (type === "let go")
-      take = () => (keys.delete(x), ctx.page.keyboard.up(x));
+      take = () => {
+        keys.delete(x);
+        return ctx.page.keyboard.up(x);
+      };
     else if (type === "wait")
       take = () => frame.evaluate((ms) => window.pageWaits(ms), x);
     else if (type === "release")

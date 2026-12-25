@@ -155,13 +155,13 @@ it("a popup layer stays inside the window at any size, and reaches past its edge
         if (
           tall - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom) >
           1.5 * parseFloat(css.lineHeight)
-        )
+        ) {
+          wrapped++;
           expect(
             wide,
             `“${text}” in ${width} px, wrapped`,
-          ).toBeGreaterThanOrEqual(
-            (wrapped++, Math.min(TIP_LEAST, width - 2 * TIP_EDGE)),
-          );
+          ).toBeGreaterThanOrEqual(Math.min(TIP_LEAST, width - 2 * TIP_EDGE));
+        }
         unmount(stage);
         await commands.mouse([["move", width / 2, height / 2]]);
         await until(() => !tip(), 2000);

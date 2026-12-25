@@ -111,18 +111,37 @@ const own = Object.fromEntries(
 function timeLibraries() {
   const held = new Map();
   let ids = 1e9;
-  const hold = (cancel) => (held.set(++ids, cancel), ids);
-  const release = (name) => (id) =>
-    held.has(id)
-      ? (clock.cancel(held.get(id)), void held.delete(id))
-      : own[name](id);
+  const hold = (cancel) => {
+    held.set(++ids, cancel);
+    return ids;
+  };
+  const release = (name) => (id) => {
+    if (!held.has(id)) return own[name](id);
+    clock.cancel(held.get(id));
+    held.delete(id);
+  };
   Object.assign(window, {
     setTimeout: (fn, ms, ...args) =>
-      hold(clock.after(ms, () => (fn(...args), flushSync()))),
+      hold(
+        clock.after(ms, () => {
+          fn(...args);
+          return flushSync();
+        }),
+      ),
     setInterval: (fn, ms, ...args) =>
-      hold(clock.every(ms, () => (fn(...args), flushSync()))),
+      hold(
+        clock.every(ms, () => {
+          fn(...args);
+          return flushSync();
+        }),
+      ),
     requestAnimationFrame: (fn) =>
-      hold(clock.frame((now) => (fn(now), flushSync()))),
+      hold(
+        clock.frame((now) => {
+          fn(now);
+          return flushSync();
+        }),
+      ),
     clearTimeout: release("clearTimeout"),
     clearInterval: release("clearInterval"),
     cancelAnimationFrame: release("cancelAnimationFrame"),
@@ -133,7 +152,10 @@ function timeLibraries() {
 const task = () =>
   new Promise((done) => {
     const { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => (port1.close(), done());
+    port1.onmessage = () => {
+      port1.close();
+      return done();
+    };
     port2.postMessage(null);
   });
 
@@ -210,7 +232,10 @@ export function watchFrames(read) {
     own.requestAnimationFrame(note);
   };
   note();
-  return () => ((on = false), noted);
+  return () => {
+    on = false;
+    return noted;
+  };
 }
 
 /**
@@ -303,7 +328,7 @@ export async function mountPage(
     localStorage.setItem(k, JSON.stringify(v));
   // A plot of captures' keys is a capture plot, any other a time plot (tabs.ts `joined`).
   const ps = keys
-    .map((k) => newPlot("time", "overlay", []))
+    .map(() => newPlot("time", "overlay", []))
     .map((p, i) => ({ ...p, ...joined(p, keys[i]) }));
   const tab = makeTab("A", {
     plots: Object.fromEntries(ps.map((p) => [p.id, p])),
@@ -891,12 +916,10 @@ export function holdHistory(
       };
       asked.push(ask);
       if (delay > 0)
-        await new Promise(
-          (done) => (
-            clock.after(delay, done),
-            signal?.addEventListener("abort", done)
-          ),
-        );
+        await new Promise((done) => {
+          clock.after(delay, done);
+          return signal?.addEventListener("abort", done);
+        });
       if (signal?.aborted) {
         ask.aborted = true;
         ask.crossed = clock.now() >= ask.at + delay;

@@ -998,9 +998,10 @@ it("draws of its signals those of its kind: a spectrum as it comes and a capture
         // A paused view shows it on another plot too, as a copy is.
         const { kind, shots, shotCount } = cfg,
           on = live ? pv : plot(),
-          signals = [false, true].flatMap(
-            (captures) => (Object.assign(cfg, { captures }), on.traces()),
-          ),
+          signals = [false, true].flatMap((captures) => {
+            Object.assign(cfg, { captures });
+            return on.traces();
+          }),
           now = signals.map((t) => on.sliceOf(t)),
           [line, shot] = now,
           draws = [n, kind, shots, shotCount].join();

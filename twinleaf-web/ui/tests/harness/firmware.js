@@ -160,17 +160,20 @@ export function serveFirmware(hub, devices) {
     queue.shift();
     if (queue.length) run(queue[0]);
   };
-  const fail = (slot, step, error) => (
-    tell(slot, "failed", { step, error }),
-    next()
-  );
+  const fail = (slot, step, error) => {
+    tell(slot, "failed", { step, error });
+    return next();
+  };
   /** Runs `slot`'s job a step at a time, each after its time, failing where `failing` says. */
   function run(slot) {
     const job = slot.job,
       failing = api.failing[slot.route];
     delete api.failing[slot.route];
-    const fails = (step) =>
-      failing?.step === step && (fail(slot, step, failing.error), true);
+    const fails = (step) => {
+      if (failing?.step !== step) return false;
+      fail(slot, step, failing.error);
+      return true;
+    };
     const after = (ms, then) => (slot.timer = clock.after(ms, then));
     const finalize = () => {
       if (fails("finalize")) return;

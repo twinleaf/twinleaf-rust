@@ -56,11 +56,11 @@ function flat(canvas: HTMLCanvasElement) {
           else if (name !== "measureText") calls.push([name, ...args]);
           return SAID[name]?.(...args);
         }),
-      set: (fields, name, value) => (
-        calls.push([name, value]),
-        (fields[name] = value),
-        true
-      ),
+      set: (fields, name, value) => {
+        calls.push([name, value]);
+        fields[name] = value;
+        return true;
+      },
     });
   told.set(canvas, calls);
   return ctx;
@@ -278,8 +278,10 @@ export async function drawnPlots(
   const ids = plotIds(ws.layout),
     host = page.plots;
   host.surface(document.createElement("canvas"));
-  if (whole) (hub.close(), made.show(whole, {}));
-  else
+  if (whole) {
+    hub.close();
+    made.show(whole, {});
+  } else
     for (const id of ids)
       made.show(PlotCard, {
         host,

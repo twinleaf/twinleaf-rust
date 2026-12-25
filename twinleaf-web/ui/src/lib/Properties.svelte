@@ -407,8 +407,10 @@
       ? 'from'
       : 'to'} Favorites"
     title={starred ? "Remove from Favorites" : "Add to Favorites"}
-    onclick={(e) => (e.stopPropagation(), pin(carried(row.name), !starred))}
-    ><RiStar /></button
+    onclick={(e) => {
+      e.stopPropagation();
+      pin(carried(row.name), !starred);
+    }}><RiStar /></button
   >
   {@const said = row.differs ? [] : words.notes(row.rpc)}
   {@const kept = `${row.rpc.type ?? "no type"} · ${row.rpc.access.join("/") || "action"}${row.rpc.persistent ? " · persistent" : ""}`}
@@ -606,10 +608,10 @@
                     data-state={i === active ? "selected" : undefined}
                     class={picked ? "picked" : ""}
                     aria-selected={picked}
-                    onclick={(e) => (
-                      selection.pickRow(key, e),
-                      tableEl?.focus()
-                    )}
+                    onclick={(e) => {
+                      selection.pickRow(key, e);
+                      tableEl?.focus();
+                    }}
                     oncontextmenucapture={() => selection.rowMenu(key)}
                     onpointerdown={(e) => carry(row.name, e)}
                   >

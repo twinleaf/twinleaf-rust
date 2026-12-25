@@ -44,20 +44,23 @@ beforeAll(async () => {
     ],
     ROUTES,
   );
-  w.hub.read = async (route: string, names: string[]) => (
-    reads.push(`${names} ${route}`),
-    reply("read", {
+  w.hub.read = async (route: string, names: string[]) => {
+    reads.push(`${names} ${route}`);
+    return reply("read", {
       values: Object.fromEntries(
         names.map((n) => [
           n,
           outcome("ok", { route, value: n === "enable" ? false : 42 }),
         ]),
       ),
-    })
-  );
+    });
+  };
 });
 afterAll(() => w.end());
-beforeEach(() => void (vi.spyOn(w.hub, "call").mockClear(), (reads = [])));
+beforeEach(() => {
+  vi.spyOn(w.hub, "call").mockClear();
+  reads = [];
+});
 
 const text = (el: Element | null | undefined) =>
   el ? el.textContent!.replace(/\s+/g, " ").trim() : null;
@@ -80,13 +83,13 @@ const look = () => ({
 const notice = () => text(one("[data-sonner-toast]:not([data-removed=true])"));
 
 it("a write from the palette says what one from the edit bar does, in its notice, whose Revert puts the value back, and in why it takes no other", async () => {
-  const bar = async (value: string) => (
+  const bar = async (value: string) => {
     type(
       one<HTMLInputElement>('input[aria-label="New value of gain"]')!,
       value,
-    ),
-    await frames()
-  );
+    );
+    return await frames();
+  };
   await key("Control+k");
   for (const k of ["g", "a", "i", "n", "Tab", "3", "0", "0"]) await key(k);
   const why = look().why;
@@ -196,12 +199,17 @@ it.each(Object.entries(STORIES))("%s", async (_, story) => {
   await key("Control+k");
   expect(document.activeElement?.className).toBe(field()?.className);
   for (const [keys, seen] of story) {
-    for (const k of /^[a-z0-9]+$/.test(keys) ? keys : [keys])
-      (strike(k), flushSync());
+    for (const k of /^[a-z0-9]+$/.test(keys) ? keys : [keys]) {
+      strike(k);
+      flushSync();
+    }
     await frames(4);
     expect(look(), keys).toMatchObject(seen);
   }
-  if (one(".pal-chip")) (await key("Escape"), await key("Escape"));
+  if (one(".pal-chip")) {
+    await key("Escape");
+    await key("Escape");
+  }
   await key("Escape");
   await closed();
 });

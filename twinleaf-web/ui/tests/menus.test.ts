@@ -460,8 +460,10 @@ async function signal(
   // The search may match no signal.
   if (!el) return;
   // One under an open menu cannot be pressed: the menu goes first, as a person has it go.
-  if (!el.contains(document.elementFromPoint(...spot(el))))
-    (await pressKey("Escape"), await gone());
+  if (!el.contains(document.elementFromPoint(...spot(el)))) {
+    await pressKey("Escape");
+    await gone();
+  }
   const [x, y] = spot(el),
     view = el
       .closest("[data-slot=scroll-area-viewport]")
@@ -665,16 +667,21 @@ async function rest() {
 
 /** The page as it was made, nothing open over it. */
 async function reset() {
-  for (let i = 0; i < 6 && document.querySelector(LAYER); i++)
-    (await pressKey("Escape"), await rest());
+  for (let i = 0; i < 6 && document.querySelector(LAYER); i++) {
+    await pressKey("Escape");
+    await rest();
+  }
   expect(document.querySelector(LAYER), "every layer closed").toBe(null);
   if (search()?.matches(":not(:placeholder-shown)"))
     await PLAY.search(does("search"));
   while (page.history.undos.length) page.history.undo();
   page.ws.selection.clear();
   await settle(1);
-  if (kept() !== asMade)
-    (meet("a page made again"), page.dispose(), await open());
+  if (kept() !== asMade) {
+    meet("a page made again");
+    page.dispose();
+    await open();
+  }
 }
 
 const T = [

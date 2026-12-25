@@ -118,7 +118,10 @@ const button = (name: string) =>
     (b) => text(b) === name || b.getAttribute("aria-label") === name,
   )!;
 
-afterEach(() => (gone(), vi.restoreAllMocks()));
+afterEach(() => {
+  gone();
+  return vi.restoreAllMocks();
+});
 function open() {
   const made = alone(),
     { hub, page, time } = made,
@@ -145,12 +148,13 @@ function open() {
     /** Opens the dialog of the device at `route`, by what its row offers or else by the row's menu. */
     async open(route: string) {
       const offer = row(route).querySelector(".offer");
-      if (!offer)
-        (press(row(route), { button: 2 }),
-          row(route).dispatchEvent(
-            new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
-          ),
-          await settle());
+      if (!offer) {
+        press(row(route), { button: 2 });
+        row(route).dispatchEvent(
+          new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+        );
+        await settle();
+      }
       await this.press(
         offer ??
           document.querySelector(
@@ -589,14 +593,15 @@ describe("an upgrade", () => {
                 wants.push(ask("cancel", { route }));
               if (["Cancel", "Close", "Escape"].includes(name)) d = null;
               if (button) await w.press(button);
-              else
-                (dialog()!.dispatchEvent(
+              else {
+                dialog()!.dispatchEvent(
                   new KeyboardEvent("keydown", {
                     key: "Escape",
                     bubbles: true,
                   }),
-                ),
-                  await settle());
+                );
+                await settle();
+              }
             }
             expect(
               w.fw.posted.slice(from),

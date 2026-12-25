@@ -19,7 +19,6 @@ import {
   key,
   one,
   strike,
-  type,
   whole,
 } from "../../tests/harness/whole.ts";
 import type { Command } from "./commands.ts";
@@ -50,15 +49,12 @@ beforeAll(async () => {
     ],
   );
   // Paused, with its cursors and their readout, so there is something for a key to take away.
-  w.history.group(
-    "Cursors",
-    () => (
-      w.views.of(ids[0]).show(10, 20, clock.now()),
-      w.ws.setPlot(ids[0], {
-        cursors: withX(withX(undefined, "time", "a", 14), "time", "b", 16),
-      })
-    ),
-  );
+  w.history.group("Cursors", () => {
+    w.views.of(ids[0]).show(10, 20, clock.now());
+    return w.ws.setPlot(ids[0], {
+      cursors: withX(withX(undefined, "time", "a", 14), "time", "b", 16),
+    });
+  });
   // A row picked, so the edit bar shows its field.
   await click(one("tr[id^=prop-] td:last-child")!);
   await frames(20);
@@ -102,11 +98,11 @@ async function each(
   set: (el?: HTMLElement) => void,
   fn: (el: HTMLElement) => unknown,
 ) {
-  const found = () => (
-    set(),
-    flushSync(),
-    places().filter((el) => el.matches(matches))
-  );
+  const found = () => {
+    set();
+    flushSync();
+    return places().filter((el) => el.matches(matches));
+  };
   for (const [i, was] of found().entries()) {
     set(was);
     flushSync();
@@ -114,7 +110,11 @@ async function each(
   }
 }
 /** `strike`s, and says who took the key: a claimant of the router's by its id, or null for the element or no one. */
-const taker = (name: string) => (strike(name), flushSync(), lastKey()!.by);
+const taker = (name: string) => {
+  strike(name);
+  flushSync();
+  return lastKey()!.by;
+};
 const FIELD = "input:not([type=checkbox]), textarea",
   OPEN = "[data-slot$=-content]:not([data-state=closed])";
 
@@ -175,12 +175,12 @@ it("Escape leaves the maximized view, the selection kept, then deselects, then g
   // One plot maximized, and it or a property row picked.
   await each(
     "*",
-    (el) => (
-      w.ws.maximize([ids[0]]),
-      el && !el.closest(".dock-panel")
+    (el) => {
+      w.ws.maximize([ids[0]]);
+      return el && !el.closest(".dock-panel")
         ? w.selection.only([ids[0]])
-        : w.selection.pickRows(["settings:gain"])
-    ),
+        : w.selection.pickRows(["settings:gain"]);
+    },
     (el) => {
       focus(el, el.role ? "press" : "keys");
       for (let press = 1; press < 5; press++) {
@@ -282,16 +282,19 @@ it("typed in a field is the field’s, in every field on the page; Escape then p
 
 it("Space or Enter on a button is the page’s after a click, Space to pause and nothing pressed; after the keyboard moved focus there it presses the button once", async () => {
   const pressed: EventTarget[] = [],
-    note = (e: Event) => (
-      e.stopImmediatePropagation(),
-      e.preventDefault(),
-      pressed.push(e.target!)
-    ),
+    note = (e: Event) => {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      return pressed.push(e.target!);
+    },
     met = new Set<string>();
   window.addEventListener("click", note, true);
   await each(
     "button",
-    () => (w.ws.maximize([ids[0]]), w.selection.pickRows(["settings:gain"])),
+    () => {
+      w.ws.maximize([ids[0]]);
+      return w.selection.pickRows(["settings:gain"]);
+    },
     async (el) => {
       // A list keeps every key pressed in it but Escape, however focus came; and the keyboard moves focus to no button of a list or a table, and a checkbox has a key of its own.
       const list = !!el.closest("[role=listbox]");
@@ -320,7 +323,10 @@ it("Space or Enter on a button is the page’s after a click, Space to pause and
         if (pauses) expect(took, said).toBe("pause");
         expect(kept().live.join() !== live.join(), said).toBe(pauses);
         met.add(list ? "in a list" : opened ? "opens" : by);
-        if (opened) (await key("Escape"), await frames(6));
+        if (opened) {
+          await key("Escape");
+          await frames(6);
+        }
       }
     },
   );

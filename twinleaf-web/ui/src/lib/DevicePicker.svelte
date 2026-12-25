@@ -155,10 +155,10 @@
           class="h-7 text-xs"
           placeholder="tcp://host or udp://127.0.0.1:7855"
           bind:value={typed}
-          onkeydown={(e) => (
-            e.stopPropagation(),
-            e.key === "Enter" && addTyped()
-          )}
+          onkeydown={(e) => {
+            e.stopPropagation();
+            e.key === "Enter" && addTyped();
+          }}
         />
         <Button size="xs" variant="outline" onclick={addTyped}>Add</Button>
       </div>

@@ -36,7 +36,13 @@
     )}
     {...restProps}
     {@attach (el) => layer.element(el)}
-    onInteractOutside={(e) => (layer.outside(), onInteractOutside?.(e))}
-    onCloseAutoFocus={(e) => (layer.closing(e), onCloseAutoFocus?.(e))}
+    onInteractOutside={(e) => {
+      layer.outside();
+      return onInteractOutside?.(e);
+    }}
+    onCloseAutoFocus={(e) => {
+      layer.closing(e);
+      return onCloseAutoFocus?.(e);
+    }}
   />
 </ContextMenuPortal>

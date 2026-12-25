@@ -94,7 +94,7 @@ export class Page {
   // The devices unchecked in the Devices panel, by route, one set per hub,
   // and the checked ones the Properties panels show.
   unchecked = $derived.by(() => {
-    this.hub.session;
+    void this.hub.session;
     return new SvelteSet<string>();
   });
   checked = $derived.by(() =>
@@ -183,7 +183,10 @@ export class Page {
       openUpgrade: (route) =>
         void (this.upgrading = route === null ? { all: true } : { route }),
       // The toolbar shows a view that moved, and the tabs are kept with it.
-      viewChanged: () => (this.refreshToolbar(), void this.#viewMoves++),
+      viewChanged: () => {
+        this.refreshToolbar();
+        this.#viewMoves++;
+      },
       place: {
         startMove: (id, e) => drags.startMove(id, e),
         otherPlots: (id) =>
@@ -235,13 +238,13 @@ export class Page {
     const end = $effect.root(() => {
       // The toolbar shows the open tab's views: opening another tab shows its.
       $effect(() => {
-        ws.activeId;
+        void ws.activeId;
         untrack(() => this.refreshToolbar());
       });
       // The tabs are kept as they change, and so are the views of paused time plots, as they move and as each gesture leaves them.
       $effect(() => {
-        this.#viewMoves;
-        history.gestures;
+        void this.#viewMoves;
+        void history.gestures;
         saveTabs(this.storage, ws.tabs, ws.activeId, (id) => views.get(id));
       });
       // A plot keeps its view while an undo or a redo can bring it back, and a
@@ -262,7 +265,7 @@ export class Page {
       });
       // A paused plot reads its history again as it comes back, becomes a time plot or changes signals.
       $effect(() => {
-        ws.tabs;
+        void ws.tabs;
         untrack(() => plots.readChanged());
       });
       // The hub estimates the spectra of the open tab's spectrum plots only.
@@ -272,7 +275,7 @@ export class Page {
       // A new session, or a new decimation, drops every window, so each paused
       // plot reads its own again.
       $effect(() => {
-        hub.session.detailsDropped;
+        void hub.session.detailsDropped;
         untrack(() => plots.rereadWindows());
       });
       // Ends loading the plots kept paused.

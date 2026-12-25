@@ -35,7 +35,7 @@ import type { TraceInfo } from "./protocol.ts";
 import type { ShotMode } from "./shots.ts";
 import type { CursorFrame, LaidTag, Snapped } from "./cursorlayer.ts";
 import type { SnapSignal } from "./snap.ts";
-import type { AxisSettings, AxisSide, At, Plot } from "./tabs.ts";
+import type { AxisSettings, At, Plot } from "./tabs.ts";
 import type { AxisFormat, Form } from "./units.ts";
 import type { Ease, Wheel } from "./wheelzoom.ts";
 import type { History } from "./history.svelte.ts";
@@ -2718,8 +2718,14 @@ export class PlotView {
         const [l, c, r] = layout;
         ctx.fillStyle = T.tipText;
         const y = top + 13;
-        if (l) ((ctx.textAlign = "left"), ctx.fillText(l, P.x + inset, y));
-        if (r) ((ctx.textAlign = "right"), ctx.fillText(r, P.x + P.w - 6, y));
+        if (l) {
+          ctx.textAlign = "left";
+          ctx.fillText(l, P.x + inset, y);
+        }
+        if (r) {
+          ctx.textAlign = "right";
+          ctx.fillText(r, P.x + P.w - 6, y);
+        }
         // The span centred, or, beside the pause alone, left.
         ctx.textAlign = l || !r ? "center" : "left";
         ctx.fillText(c, l || !r ? P.x + P.w / 2 : P.x + inset, y);
@@ -3616,7 +3622,10 @@ export class PlotView {
         // Up from the x axis: a Y cursor on the axis of the lowest lane.
         const lane = this.geo!.lanes.at(-1);
         const key = lane && this.yTargets(lane.y + lane.h / 2)[0];
-        if (!key) return ((drag.mode = "none"), true);
+        if (!key) {
+          drag.mode = "none";
+          return true;
+        }
         const a = this.yAxes.find((a) => a.key === key)!;
         drag.mode = "ycursor";
         drag.key = key;
@@ -3630,8 +3639,10 @@ export class PlotView {
           Math.abs(this.pxOf(v)! - e.clientX),
         );
       } else if (drag.mode === "axis") {
-        if (isTime()) ((drag.mode = "seek"), (this.seeking = true));
-        else drag.mode = "none";
+        if (isTime()) {
+          drag.mode = "seek";
+          this.seeking = true;
+        } else drag.mode = "none";
       } else drag.started = true;
       return true;
     };
@@ -3894,7 +3905,7 @@ export class PlotView {
       was.spectra === spectra
     )
       return was.slice;
-    let slice: Slice | null = null;
+    let slice: Slice | null;
     if (spectra) {
       const s = spectraShown(c.shots, mode, count);
       slice = s && {
@@ -4029,9 +4040,10 @@ export function followY(st: Following, lo: number, hi: number, perf: number) {
     shown = [lo, hi];
   const dt = Math.min(100, perf - (st.at ?? perf));
   st.at = perf;
-  if (!st.range || !st.goal)
-    (Object.assign(st, { range: st.range ?? [...want], loose: [null, null] }),
-      (st.goal = [...st.range]));
+  if (!st.range || !st.goal) {
+    Object.assign(st, { range: st.range ?? [...want], loose: [null, null] });
+    st.goal = [...st.range];
+  }
   const span = st.goal[1] - st.goal[0],
     room = Y_FOLLOW.room * (want[1] - want[0]);
   const ease = reducedMotion?.matches ? 1 : 1 - Math.exp(-dt / Y_FOLLOW.easeMs);
@@ -4044,8 +4056,10 @@ export function followY(st: Following, lo: number, hi: number, perf: number) {
       st.loose[i] = null;
     } else if (-past > Y_FOLLOW.slack * span) {
       st.loose[i] ??= perf;
-      if (perf - st.loose[i] >= Y_FOLLOW.settleMs)
-        ((st.goal[i] = want[i]), (st.loose[i] = null));
+      if (perf - st.loose[i] >= Y_FOLLOW.settleMs) {
+        st.goal[i] = want[i];
+        st.loose[i] = null;
+      }
     } else st.loose[i] = null;
     const left = st.goal[i] - st.range[i];
     st.range[i] =
@@ -4056,7 +4070,10 @@ export function followY(st: Following, lo: number, hi: number, perf: number) {
 /** A y range fitted to values from `lo` to `hi`, with room above and below, or null when they are not numbers. */
 function fitted(lo: number, hi: number): Span | null {
   if (!isFinite(lo) || !isFinite(hi)) return null;
-  if (lo === hi) ((lo -= 0.5), (hi += 0.5));
+  if (lo === hi) {
+    lo -= 0.5;
+    hi += 0.5;
+  }
   const pad = (hi - lo) * 0.08;
   return [lo - pad, hi + pad];
 }

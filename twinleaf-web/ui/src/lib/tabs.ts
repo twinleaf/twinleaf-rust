@@ -380,7 +380,9 @@ export function loadTabs(storage: Pick<Storage, "getItem">): {
           : tabs[0].id,
         views,
       };
-  } catch {}
+  } catch {
+    // What is saved cannot be read: the defaults stand.
+  }
   const t = makeTab("Main");
   return { tabs: [t], activeId: t.id, views: new Map<string, PausedView>() };
 }
@@ -410,7 +412,9 @@ export function saveTabs(
   });
   try {
     storage.setItem(SAVE_KEY, JSON.stringify({ tabs: kept, activeId }));
-  } catch {}
+  } catch {
+    // The storage refuses it: it is not kept.
+  }
 }
 
 /** The text of a file of `tabs`, to share them. */

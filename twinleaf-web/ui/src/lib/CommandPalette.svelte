@@ -67,7 +67,10 @@
   let answers = $state<Awaited<ReturnType<DeviceWrites["read"]>> | null>(null);
   $effect(() => {
     open;
-    untrack(() => ((current = searching()), (answers = null)));
+    untrack(() => {
+      current = searching();
+      return (answers = null);
+    });
   });
 
   /** The value of a property's row in the list, as its item names it. */

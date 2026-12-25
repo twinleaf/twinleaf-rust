@@ -32,7 +32,10 @@ describe("the popup layers", () => {
               closed: 0,
             };
             const close = layer.close;
-            layer.close = () => (layer.closed++, close());
+            layer.close = () => {
+              layer.closed++;
+              return close();
+            };
             all.push(layer);
           });
           for (const [open, k] of steps) {

@@ -217,10 +217,10 @@ it("a star lies over the end of its name’s cell, shows under the pointer and o
         box(td).right - box(name).right,
       ];
     };
-    const away = async () => (
-      await commands.mouse([["move", ...centre(head("settings"))]]),
-      await frames(2)
-    );
+    const away = async () => {
+      await commands.mouse([["move", ...centre(head("settings"))]]);
+      return await frames(2);
+    };
     await away();
     expect(looks(), `${key}, the pointer away`).toEqual([0, false, pad, pad]);
     expect([box(star).right, box(star).top, box(star).bottom]).toEqual([
@@ -335,7 +335,11 @@ it("a row or an action let go on Favorites, open or folded, is starred, and else
     return seen;
   }
   const onFavorites = () => centre(favorites()),
-    undone = () => (page.history.undo(), flushSync(), stars());
+    undone = () => {
+      page.history.undo();
+      flushSync();
+      return stars();
+    };
 
   await clickOn(cell("settings:gain"));
   await clickOn(cell("actions:save"), { ctrl: true });

@@ -9,7 +9,7 @@
 // the steps those of before and after. The test fails when a step or a law
 // never came up. The page's own controls are tests/timeview.test.js's.
 import { flushSync } from "svelte";
-import { beforeAll, expect, it, vi } from "vitest";
+import { beforeAll, it, vi } from "vitest";
 import fc from "fast-check";
 import { message, reply, trace } from "../../tests/fixtures/hub.js";
 import * as clock from "./clock.ts";
@@ -317,11 +317,11 @@ class World {
                 ? (x: number) =>
                     stroke === "--plot-crosshair" && x === from && lines.push(x)
                 : own[k as string],
-        set: (own, k, v) => (
-          k === "strokeStyle" && (stroke = v),
-          (own[k as string] = v),
-          true
-        ),
+        set: (own, k, v) => {
+          k === "strokeStyle" && (stroke = v);
+          own[k as string] = v;
+          return true;
+        },
       });
     overlay.getContext = (() => recorder) as never;
     const pv = new PlotView({
@@ -375,7 +375,10 @@ class World {
     flushSync();
     const { host, ws } = this;
     for (const pv of host.registry)
-      if (!ws.plots[pv.plotId]) (pv.remove(), host.registry.delete(pv));
+      if (!ws.plots[pv.plotId]) {
+        pv.remove();
+        host.registry.delete(pv);
+      }
     for (const id of Object.keys(ws.plots)) if (!host.pv(id)) this.mount(id);
     // The browser says the pointer left a plot that is hidden.
     if (this.pointed && !ws.shows(this.pointed.id)) this.leaveAll();
@@ -479,12 +482,10 @@ class World {
       { width, t0, t1 },
     );
     if (this.delay)
-      await new Promise<void>(
-        (done) => (
-          clock.after(this.delay, done),
-          signal.addEventListener("abort", () => done())
-        ),
-      );
+      await new Promise<void>((done) => {
+        clock.after(this.delay, done);
+        return signal.addEventListener("abort", () => done());
+      });
     if (signal.aborted) throw signal.reason;
     const rows = this.rows(id, t0, t1),
       ratio = Math.max(1, Math.ceil(rows.length / width));
@@ -531,13 +532,19 @@ class World {
   /** Lets `ms` pass, in frames far apart when it is long, running `each` after each. */
   async pass(ms: number, each = () => {}) {
     const n = Math.min(8, Math.ceil(ms / clock.FRAME_MS));
-    for (let i = 0; i < n; i++) (await this.frame(ms / n), each());
+    for (let i = 0; i < n; i++) {
+      await this.frame(ms / n);
+      each();
+    }
   }
   /** Lets every plot's wheel ease to rest, running `each` after each frame. */
   async eased(each = () => {}) {
     const easing = () =>
       [...this.host.registry].some((pv) => pv.timeZoom?.eases.size);
-    for (let i = 0; easing() && i < 20; i++) (await this.frame(50), each());
+    for (let i = 0; easing() && i < 20; i++) {
+      await this.frame(50);
+      each();
+    }
     law("rests", !easing());
   }
   /** Lets the wheel's ease rest and every reply land, and holds each paused plot to be drawn as finely as it can be. */
@@ -1280,8 +1287,10 @@ const key = step(
         .filter((pv) => !pv.view.live && w.ws.plots[pv.plotId].kind === "time")
         .map((pv) => ({ id: pv.plotId, range: w.across(pv.plotId)[0] }));
     await w.gesture(then, async () => {
-      for (let i = 0; i < (key.startsWith("Arrow") ? n : 1); i++)
-        (i && (await w.pass(100)), press(key, { shiftKey: shift }));
+      for (let i = 0; i < (key.startsWith("Arrow") ? n : 1); i++) {
+        i && (await w.pass(100));
+        press(key, { shiftKey: shift });
+      }
     });
     if (ARROWS[key])
       for (const {
@@ -1377,7 +1386,10 @@ step(
     const set = (s: number) =>
       w.host.commands.run("window", { from: "toolbar", how: { s, typed } });
     if (typed) set(next);
-    await w.gesture(then, () => (typed || set(next), set(s)));
+    await w.gesture(then, () => {
+      typed || set(next);
+      return set(s);
+    });
   },
 );
 
@@ -1578,7 +1590,7 @@ const reload = step(
       holds = ({ view: { right = 0, span = 0, pausedAt } }: Shot, id: string) =>
         right - span >= w.limits(id, pausedAt)[0] - 1e-9 &&
         pausedAt! - 1e-9 <= w.now() - DELAY;
-    for (const [id, s] of was)
+    for (const [id] of was)
       if (!paused.some(([p]) => p === id))
         law("loadsLive", w.host.view(id).live);
     for (const [id, s] of paused)

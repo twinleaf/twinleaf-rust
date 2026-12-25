@@ -56,7 +56,10 @@ const toolbar = (text) =>
 const field = () =>
   document.querySelector('.top-bar input[aria-label="Time window"]');
 const body = (id) => centre(leafOf(id).querySelector(".plot-body"));
-const click = async (el) => (el.click(), settle(1));
+const click = async (el) => {
+  el.click();
+  return settle(1);
+};
 const live = (id) => view(id).live;
 /** Plot `id` and those selected with it; for no plot, as for a key, those selected, or every one while none is. */
 const actsOn = (id) =>

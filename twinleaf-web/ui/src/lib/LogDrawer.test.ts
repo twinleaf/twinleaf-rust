@@ -38,7 +38,7 @@ const listed = () =>
       : `${el.matches(".log-cut") ? "— " : ""}${text(el)}`,
   );
 /** Presses key `key` in the list, `mods` held. */
-const strike = (key: string, mods: KeyboardEventInit = {}) => (
+const strike = (key: string, mods: KeyboardEventInit = {}) => {
   one(".log-list").dispatchEvent(
     new KeyboardEvent("keydown", {
       key,
@@ -46,12 +46,15 @@ const strike = (key: string, mods: KeyboardEventInit = {}) => (
       cancelable: true,
       ...mods,
     }),
-  ),
-  flushSync()
-);
+  );
+  return flushSync();
+};
 const level = (name: string) => one(`.log-bar [data-level=${name}]`);
 
-afterEach(() => (gone(), vi.restoreAllMocks()));
+afterEach(() => {
+  gone();
+  return vi.restoreAllMocks();
+});
 /** The drawer over devices VMR 0412 at the root and OMG 0077 at /0. */
 function open() {
   const made = alone(),
@@ -366,10 +369,10 @@ describe("the log drawer", () => {
               .map((i) => i.row.id);
           const picked = () =>
             order().filter((id) => picks.picked.includes(id));
-          const pick = (id: number, how: Mods) => (
-            (picks = pickBy(order(), { ...picks, picked: picked() }, id, how)),
-            (at = id)
-          );
+          const pick = (id: number, how: Mods) => {
+            picks = pickBy(order(), { ...picks, picked: picked() }, id, how);
+            return (at = id);
+          };
           /** What a copy writes: the lines picked, or all the list shows. */
           const copies = () => {
             const shown = items(),
@@ -407,15 +410,15 @@ describe("the log drawer", () => {
                 route: "/0",
                 loss: { cause: "link", seconds: a.link || null },
               });
-            else if (a.level)
-              (press(level(a.level)),
-                Object.assign(filter.levels, {
-                  [a.level]: !filter.levels[a.level as Row["level"]],
-                }));
-            else if (a.loss)
-              (press(one("[data-filter=loss]")),
-                (filter.lossOnly = !filter.lossOnly));
-            else if (a.source !== undefined) {
+            else if (a.level) {
+              press(level(a.level));
+              Object.assign(filter.levels, {
+                [a.level]: !filter.levels[a.level as Row["level"]],
+              });
+            } else if (a.loss) {
+              press(one("[data-filter=loss]"));
+              filter.lossOnly = !filter.lossOnly;
+            } else if (a.source !== undefined) {
               // A part of the proxy is offered once it has said a line.
               const names = await sources(nameOf(a.source));
               filter.source = names.includes(nameOf(a.source)) ? a.source : "";
@@ -423,14 +426,13 @@ describe("the log drawer", () => {
               const field = one(".log-filter") as HTMLInputElement;
               field.value = filter.query = a.query;
               field.dispatchEvent(new Event("input", { bubbles: true }));
-            } else if (a.follow)
-              (press(one(".log-follow")),
-                (stopped =
-                  stopped === null ? (log.rows.at(-1)?.n ?? 0) : null));
-            else if (a.click !== undefined && shown.length)
-              (press(rowAt(a.click).querySelector(".msg")!, how),
-                pick(idAt(a.click), how));
-            else if (a.drag && shown.length) {
+            } else if (a.follow) {
+              press(one(".log-follow"));
+              stopped = stopped === null ? (log.rows.at(-1)?.n ?? 0) : null;
+            } else if (a.click !== undefined && shown.length) {
+              press(rowAt(a.click).querySelector(".msg")!, how);
+              pick(idAt(a.click), how);
+            } else if (a.drag && shown.length) {
               const [from, to, early] = a.drag,
                 over = rowAt(to),
                 pointer = (type: string) =>
@@ -449,12 +451,13 @@ describe("the log drawer", () => {
               w.time.nextFrame();
               pick(idAt(from), {});
               if (idAt(to) !== at) pick(idAt(to), { shiftKey: true });
-            } else if (a.key === "a")
-              (strike("a", how),
-                shown.length &&
-                  ((picks = { ...picks, picked: shown }),
-                  (at ??= shown.at(-1)!)));
-            else if (a.key === "c" || a.copy) {
+            } else if (a.key === "a") {
+              strike("a", how);
+              if (shown.length) {
+                picks = { ...picks, picked: shown };
+                at ??= shown.at(-1)!;
+              }
+            } else if (a.key === "c" || a.copy) {
               // Ctrl+C with no line picked is the page's.
               const want = copies(),
                 from = w.copied.length;
@@ -467,10 +470,10 @@ describe("the log drawer", () => {
                 words.copiedLines(want.length),
               );
               seen.copied++;
-            } else if (a.key === "Escape")
-              (strike("Escape"),
-                picked().length && (picks = { ...picks, picked: [] }));
-            else if (a.key && shown.length) {
+            } else if (a.key === "Escape") {
+              strike("Escape");
+              picked().length && (picks = { ...picks, picked: [] });
+            } else if (a.key && shown.length) {
               strike(a.key, how);
               const i = shown.indexOf(at!),
                 by: Record<string, number> = {

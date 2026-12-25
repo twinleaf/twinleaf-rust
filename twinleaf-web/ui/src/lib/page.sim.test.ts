@@ -238,7 +238,10 @@ function open(specs: readonly Spec[]) {
   const draw = () => {
     flushSync();
     for (const pv of registry)
-      if (!ws.plots[pv.plotId]) (pv.letGo(), registry.delete(pv));
+      if (!ws.plots[pv.plotId]) {
+        pv.letGo();
+        registry.delete(pv);
+      }
     for (const id of Object.keys(ws.plots)) if (!host.pv(id)) show(id);
     host.draw(clock.now());
     // A fault the walk steps around: a plot emptied keeps the axes it drew last, which commands still reach.
@@ -853,14 +856,18 @@ function play(w: World, { redo, click, id, on: o, n, back }: Act) {
       page: { selection },
     } = w,
     first = view(w);
-  if (redo !== null) (page.undo(redo), sound(w, first));
+  if (redo !== null) {
+    page.undo(redo);
+    sound(w, first);
+  }
   w.time.advance(IDLE_MS + 1);
   if (click && "plots" in click) {
     const shown = ws.shownIds(),
       at = click.plots.filter((i) => i < shown.length).map((i) => shown[i]);
-    at.forEach(
-      (p, i) => (selection.click(p, i > 0, 1), w.time.advance(DOUBLE_CLICK_MS)),
-    );
+    at.forEach((p, i) => {
+      selection.click(p, i > 0, 1);
+      return w.time.advance(DOUBLE_CLICK_MS);
+    });
     if (at.length)
       expect([...ws.selected].sort()).toEqual(
         shown.filter((p) => at.filter((q) => q === p).length % 2).sort(),
@@ -977,12 +984,13 @@ function play(w: World, { redo, click, id, on: o, n, back }: Act) {
     moved.length ||
     ws.activeId !== had[0] ||
     text(ws.maximized) !== text(m.maximized)
-  )
-    (expect(
+  ) {
+    expect(
       SAYS[id],
       `${id} changes the page: SAYS holds what it leaves`,
-    ).toBeTruthy(),
-      met.add(id));
+    ).toBeTruthy();
+    met.add(id);
+  }
 
   // Only its plots.
   for (const p of [...edited, ...moved])
@@ -1001,9 +1009,10 @@ function play(w: World, { redo, click, id, on: o, n, back }: Act) {
       );
       if (before.get(p)!.axes.length > 1) met.add("only the axis in its units");
     }
-  if (row.disabled)
-    (expect([did, moved], `${at} is greyed`).toEqual([false, []]),
-      met.add("a greyed row does nothing"));
+  if (row.disabled) {
+    expect([did, moved], `${at} is greyed`).toEqual([false, []]);
+    met.add("a greyed row does nothing");
+  }
 
   // All of its plots, to the same value.
   for (const p of m.ids) {
